@@ -12,6 +12,7 @@ charts:
   - krateo-observability
   - krateo-page-monitor
   - krateo-portal-rollup
+  - krateo-postgres-backup-check
   - krateo-slo-rollup
   - krateo-sse-proxy
   - krateo-store-backup

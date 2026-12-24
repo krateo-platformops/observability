@@ -94,12 +94,13 @@ SELECT ts, 'INFO', 9, concat('svc-', toString(number % 40)),
 FROM (SELECT number, now64(9) - toIntervalMillisecond(intDiv(number * 86000000, {rows})) AS ts,
         {arr}[(number % {len(msgs)}) + 1] AS msg FROM numbers({rows}))
 SETTINGS max_insert_threads = 4, max_block_size = 100000""")
-    wanted = [("ADS: ACK ERROR", "svc-1", {}), ("ADS: CONFIG WARNING", "svc-2", {}),
+    wanted = [("ADS: ACK ERROR", "svc-1", {}), ("ADS: CONFIG WARNING", "svc-2", {"message": [{"key": "policy/krateo-system/x", "warn": "skipped: not supported"}]}),
               ("[reconciler] Alert krateo-system/x refused: threshold 0 above is true for every window", "alert-provider-1a2b3c", {}),
               ("audit records are not reaching the OTLP endpoint", "core-provider-9z", {}),
               ("OTLP export failed", "authn", {"signal": "audit", "recordsLost": 5}),
               ("audit records dropped: the export queue was full", "authn", {"recordsDropped": 3})]
-    near = ["ADS: ACK", "ADS: CONFIG", "[reconciler] synced Alert krateo-system/x -> hyperdx 1 (OK)", "audit records written",
+    # "ADS: CONFIG WARNING" without a policy, backend or route key is a near miss too (0.1.117: a listener whose certificate is not there yet does not count).
+    near = ["ADS: CONFIG WARNING", "ADS: ACK", "ADS: CONFIG", "[reconciler] synced Alert krateo-system/x -> hyperdx 1 (OK)", "audit records written",
             "OTLP export started", "queue was full for traces"]
     out = []
     for k in range(3):

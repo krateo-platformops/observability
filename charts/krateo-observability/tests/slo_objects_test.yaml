@@ -66,6 +66,8 @@ tests:
               app.kubernetes.io/managed-by: Helm
               krateo.io/defaults-set: krateo-observability
               app.kubernetes.io/part-of: krateo-observability
+            annotations:
+              observability.krateo.io/about-composition: "false"
       - equal:
           path: spec
           value:
@@ -129,13 +131,13 @@ tests:
             thresholdType: above
             description: "The spanmetrics connector folded SLI span combinations into its overflow row: more label combinations than its cap (2,000 per service per agent per flush), most likely from new http.route values. Those calls no longer carry service.name, http.route or krateo.sli.error, so the latency and error SLIs under-count without going NO DATA. Find the new routes in otel_traces and raise the cap or narrow the dimensions."
 
-  - it: ships the five in the core tier (50 Alerts, 11 Metrics by default)
+  - it: ships the five in the core tier (55 Alerts, 12 Metrics by default)
     asserts:
       - hasDocuments:
-          count: 50
+          count: 55
         template: default-alerts.yaml
       - hasDocuments:
-          count: 11
+          count: 12
         template: default-metrics.yaml
 
   - it: renders managed-by from the release service on every default Alert and Metric, with the defaults-set label (last document of each file; tests/slo-defaults.py checks every one)

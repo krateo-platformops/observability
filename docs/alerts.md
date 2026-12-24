@@ -130,11 +130,15 @@ about whether your cluster has that problem.
 | `sre-app-out-of-memory` | core | logs | above 0 | 15m | 0 |
 | `sre-certificate-expiry-warning` | core | logs | above 0 | 1h | 7,434 |
 | `sre-gateway-config-rejected` | core | logs, the controller's "ADS: ACK ERROR" line, with a 24 h look-back gate | above 1 | 15m (1d until 0.1.115, which HyperDX looked at once a day) | n/a (0.1.114, no real line yet) |
-| `sre-gateway-config-skipped` | core | logs, the controller's "ADS: CONFIG WARNING" line, with a 24 h look-back gate | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114) |
+| `sre-gateway-config-skipped` | core | logs, the controller's "ADS: CONFIG WARNING" line whose message holds a warning on a policy, backend or route key (0.1.117), with a 24 h look-back gate | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114) |
 | `sre-gateway-config-rejected-metric` | core, off by default | metric `agentgateway_xds_rejects_total`, increase | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114, `defaultAlerts.gates.gatewayRejectsMetric`) |
-| `sre-gateway-config-skipped-metric` | core | metric `agentgateway_xds_warnings_total`, increase | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114, needs otel-collector-daemonset 0.1.58) |
+| `sre-gateway-config-skipped-metric` | core, off by default (0.1.117) | metric `agentgateway_xds_warnings_total`, increase | above 1 | 15m (1d until 0.1.115) | n/a (0.1.114, needs otel-collector-daemonset 0.1.58; `defaultAlerts.gates.gatewayWarningsMetric`) |
+| `sre-certificate-expires-soon`, `sre-certificate-expires-very-soon` | core | logs, the certificate probe's latest line per address, 13 h look-back gate | above 1 | 15m | n/a (0.1.117, krateo-certificate-probe) |
+| `sre-certificate-wrong-name-or-chain`, `sre-certificate-not-served` | core | logs, the same lines; not served = the last two runs of an address both failed | above 1 | 15m | n/a (0.1.117) |
+| `sre-certificate-probe-not-running` | core | logs, the probe's run line: last run failed, or none in 13 h | above 1 | 15m | n/a (0.1.117) |
 | `sre-collector-audit-records-lost` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_audit_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
 | `sre-collector-losing-data` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
+| `sre-collector-export-copies-dropped` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` of an export exporter rose in the last hour | above 1 | 15m | n/a (0.1.117) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
 | `sre-credential-header-in-traces` | core | traces | above 1 | 15m | 0 in 7 days (0.1.38) |
@@ -258,6 +262,8 @@ in `values.yaml` and in this table:
 | `sre-session-relay-creditstate-corrupt` | core | Critical | an owner whose credit entry is corrupt cannot be suspended or credited correctly, so billing control is lost. |
 | `sre-session-relay-creditstate-unhealthy` | core | Critical | a relay pod is refusing new sessions, a user-facing outage in progress. |
 | `sre-session-relay-silent` | core, needs sessionRelay.enabled | Critical | the relay sends no heartbeat, so it is down or cannot report, and session billing stops. |
+| `sre-session-relay-permissions-unhealthy` | core, needs sessionRelay.enabled | Critical | a relay pod has not known for more than 2 minutes which tenants may use a provider outside the cluster (log lines event relay.permissions.unhealthy, reason too_old or never_read); sessions end with 4405, new ones get 503 |
+| `sre-session-relay-permissions-corrupt` | core, needs sessionRelay.enabled | High | the relay found permission entries without a tenant uid (metric relay.permissions.corrupt_entries) |
 | `cmp-slo-api-p95` | core | Medium | the latency objective is missed over 1h; users are slower, not blocked. |
 | `cmp-slo-api-error-ratio` | core | High | users are getting failed requests above the objective over 1h. |
 | `cmp-slo-metrics-overflow` | core | Low | the SLI metrics under-count until the cap is raised; hygiene of the measurement, not of the service. |
@@ -343,6 +349,11 @@ deliberate: a name that silently did nothing would read as an alert that is swit
 from `extraAlerts`. The refusals run when `defaultAlerts.enabled` is true. Both keys are declared in
 `values.schema.json`, `extraAlerts` with the same item schema as `alerts` (`$defs/defaultAlert`).
 `tests/default-alerts-customise.py` holds all of it, including that the default render is unchanged.
+
+Every Alert the chart ships carries the annotation `observability.krateo.io/about-composition: "false"` (0.1.119): the
+composition controller stamps its labels on every object a chart brings, and the portal reads the annotation to tell an
+alert about the platform from one about the composition. An `extraAlerts` entry gets no such annotation; its optional
+`metadataAnnotations` (strings) are its only ones, and on a shipped entry they win over the chart's.
 
 ## What a threshold means
 
@@ -754,6 +765,46 @@ carries the query that names service, namespace, endpoint and `since`. **The rec
 
 **Until core-provider 2.13.185 is installed the programs write neither line and the alert stays silent;** this is stated here and not as a chart floor, because this chart does not install them. `tests/audit-export-failing-docker.py` runs the `where` in ClickHouse over
 failing only, failing then recovered, two services with one recovered, a failure line 3 hours old, the same service in two namespaces with one recovered, the hourly repeat, recovered then failed again, and the lines on another source.
+
+## `defaultAlerts.foreignWorkloads`: workloads of other platforms that run here (0.1.118)
+
+A customer's platform is a virtual cluster on ours. Its pods are synced into one host namespace and run on our nodes, so a customer's container that crash-loops, or an image that cannot be pulled, raises the same alerts on the host as on the customer's own platform, which raises them for itself. Without a way to tell them apart, the host opens a second alert and a second incident for a problem that is the customer's.
+
+`defaultAlerts.foreignWorkloads` lists those objects. Each entry is `{namespace, name}` and, optionally, `exceptName`: full-match RE2 patterns (write `.*` to mean every one; it is never implied). An event is left out only when its `involvedObject.namespace` AND `involvedObject.name` match the SAME entry and its name does not match that entry's `exceptName`. The namespace alone would hide too much: on a host namespace of a customer the virtual cluster's control plane, its etcd, the etcd snapshots and the edge gateway run beside the customer's synced pods, and if one of them fails the customer's platform is down and cannot say so itself. They keep firing because their names are not in the synced form. A row with no namespace or no name is never left out. The default `[]` renders every `where` and description exactly as before, and an entry without `exceptName` renders as it did before the field existed (tests/foreign-workloads-docker.py compares both).
+
+```yaml
+defaultAlerts:
+  foreignWorkloads:
+    - namespace: "tenant-.+"         # a host namespace where a customer's platform runs
+      name: ".+-x-.+-x-.+"           # <name>-x-<namespace>-x-<vcluster>
+      exceptName: ".+-x-(krateo-system|kyverno|cert-manager)-x-.+"   # our own programs inside the customer's platform
+```
+
+**`exceptName`.** The customer's own workloads are left out completely. The programs WE run inside the customer's platform (the platform's namespace, kyverno, certificate and secret operators) are not: nobody would notice if the alerting there is what fails. RE2 has no negative lookahead, so the exception is a field of its own: an event whose name matches `exceptName` is kept even when namespace and name match. An empty `exceptName` is refused (it is not read as "matches nothing"), and it needs `name`, which is required anyway. No names of ours are in the chart's defaults.
+
+**The name form.** vcluster 0.37.9 (the version the self-service blueprint pins) names a synced object `SafeConcatName(name, "x", namespace, "x", vcluster)` (`pkg/util/translate/single_namespace.go`, `SingleNamespaceHostName`): the three joined with `-x-`, so the inner namespace sits between the two `-x-`. A result over 63 characters is cut to its first 52 characters, then `-` and the first 10 hex digits of the SHA-256 of the full name (`SafeConcatName` in `pkg/util/translate/translate.go`; a `.` and `-` that meet at the cut become `-`). **A cut name that no longer shows both `-x-` does not match the entry, so its alert stays: this is on purpose,** because nothing in such a name says which namespace it came from, and a pod of ours there must not be hidden by mistake. A cut name that still shows both `-x-` is judged by the namespace inside it, like any other. The events carry the object's name and namespace only; vcluster's labels (`vcluster.loft.sh/namespace`) are not on them, so the name is all there is to read.
+
+| alert | filtered | why |
+|---|---|---|
+| `sre-pod-crashloop`, `sre-pod-oomkilled`, `sre-image-pull-failure`, `sre-probe-failing`, `sre-job-failed` | yes | a workload's own fault, read from its events |
+| `sre-pod-evicted` | yes | the node pressure behind it is `sre-node-resource-pressure`, which stays complete |
+| `sre-kubernetes-warning-burst` | yes | counts every Warning event, so a customer's fault would raise it |
+| `sre-container-not-ready` | no | a metric alert: its `labels` match a value, not a pattern, so it cannot take the filter |
+| `sre-pod-unschedulable`, `sre-pod-sandbox-failure` | no | the cause is often the platform's capacity or node |
+| `sre-app-panic`, `sre-app-out-of-memory` | no | read container logs; a customer's platform does not collect them by default (`containerLogs` false), so nobody else would see these |
+| `sre-volume-attach-failure` | only some rows | a foreign pod that waits for a Secret or ConfigMap that does not exist is the customer's own fault: its `FailedMount` rows whose message is the kubelet's `MountVolume.SetUp failed for volume "v" : secret "x" not found` (or `configmap`) are left out, and so is the kubelet's grouped row `Unable to attach or mount volumes: unmounted volumes=[...] ...` (it names the volumes, not the cause) but only when the same pod (namespace, name, uid) also has such a "not found" row in the last 25 minutes; a volume that merely hangs gives that grouped row alone, and it counts. `FailedAttachVolume`, every other mount error and every row of a namespace no entry matches keep counting. What remains: a foreign pod with a missing Secret AND a hanging volume at the same time is noticed only once the Secret is there. Wording read from kubernetes v1.32.2 (`pkg/volume/util/operationexecutor`, `pkg/kubelet/kubelet.go`, `pkg/kubelet/volumemanager`); confirmed on a real node. Done with `skipsForeignWorkloadsWhere` (an SQL condition that narrows what is left out) and `skipsForeignWorkloadsNote` (the words in the description) |
+| the node, storage (other than the above), load balancer, Krateo, telemetry, gateway, SLO and security alerts | no | not a workload's own fault |
+
+**Silence is not health.** When the list is not empty, the description of each filtered alert says so and names the entries.
+
+## Alerts that a customer order used to set off (0.1.117)
+
+An ordinary customer order set two alerts to ALERT on the platform, and a third gap hid a certificate that never arrives.
+
+- **`sre-volume-attach-failure`** counted FailedMount and FailedAttachVolume event updates, at least 4 in 15 minutes. A pod that mounts a certificate Secret which does not exist yet retries at once, and the kubelet patches the same event for each retry, so a normal start gave 5 updates within seconds. It now fires when the same event has been repeating for 10 minutes: `lastTimestamp - firstTimestamp >= 600 s` and the event was updated in the last 6 minutes (client-go keeps firstTimestamp when it patches, and when the event expired and is created again; events.k8s.io events are read through eventTime and series.lastObservedTime). A pod that waits for ever fires within about 12 minutes and stays on while its event is updated; one that heals after a minute never fires. Limits: a kubelet restart starts the span again; more than 10 different messages in 10 minutes for one pod make client-go combine them into one new event, so the span starts at the combining. Tested by `tests/customer-order-alerts-docker.py`.
+- **`sre-gateway-config-skipped`** now counts a warning only when its `message[].key` starts with `policy/`, `backend/`, `route/`, `route_group/`, `tcp_route/`, `udp_route/` or `model_route/`: the objects that can carry a protection (a route has inline policies, JWKS, header and credential rules). `listener/` and `bind/` are left out. The warning "TLS certificate is invalid: ..." belongs to a listener (agentgateway crates/agentgateway/src/types/agent_xds.rs, `server_tls_config_from_proto`) and was written seconds before a new customer's certificate existed; the alert then stayed on for a day. Left out as well: a listener's mTLS warnings (the platform uses none). A route skipped as a whole is a refusal and shows in `sre-gateway-config-rejected`; a listener that never gets its certificate shows in `sre-certificate-not-served`. `sre-gateway-config-skipped-metric` cannot read the key, so it ships off (`defaultAlerts.gates.gatewayWarningsMetric`).
+- **Dropped copies for the external export** are not lost data: `sre-collector-losing-data` and `sre-collector-audit-records-lost` leave out the exporters `otlp_grpc/export`, `otlp_grpc/export-audit` and `otlp/export` (the audit alert never counted them with the default `auditExporters`; the exclusion keeps it so), and `sre-collector-export-copies-dropped` (Low) is red for the last hour of a drop, with a runbook that says the store is not affected. `tests/export-copy-names-render.py` reads the exporter names from the rendered collector configs, so a rename turns it red.
+- **The certificate probe alerts** read krateo-certificate-probe's lines (off by default, a run every 6 hours): `sre-certificate-expires-soon` (14 days), `sre-certificate-expires-very-soon` (3 days), `sre-certificate-wrong-name-or-chain`, `sre-certificate-not-served` (the last two runs of an address both failed) and `sre-certificate-probe-not-running` (the last run failed, or none for 13 hours; only where the probe ran in the last 6 days or `defaultAlerts.certificateProbe.expected` is true; it reads run lines only from the probe's namespace, `defaultAlerts.certificateProbe.namespace`, empty = the release namespace, so a customer's copied run line cannot keep it green). They differ from `sre-certificate-expiry-warning`, which reads text that other programs log about a certificate; these read what the public address really serves. Each holds the latest state per address within `defaultAlerts.certificateProbe.maxAgeHours` (13 by default, a bit more than two probe intervals; at most 144), so it returns to OK at the next run after a fix. `sre-certificate-not-served` reads the last two lines of an address whatever their age, within 6 days, so a daily schedule works; its limit is that a removed address stays red until its two failed lines are 6 days old.
 
 ## `sre-gateway-config-*`: a gateway that silently does without part of its configuration (0.1.114)
 

@@ -34,6 +34,9 @@ CONTAINER_LOG = {
     "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-rbac-denied-burst", "sre-upstream-timeouts",
     "sre-snowplow-credential-refused", "sre-gateway-config-rejected", "sre-gateway-config-skipped", "sre-alert-refused",
     "sre-audit-export-failing", "sre-collector-audit-records-lost", "sre-collector-losing-data",
+    "sre-certificate-expires-soon", "sre-certificate-expires-very-soon", "sre-certificate-wrong-name-or-chain",
+    "sre-certificate-not-served", "sre-certificate-probe-not-running", "sre-collector-export-copies-dropped",
+    "sre-postgres-backup-bad", "sre-postgres-backup-check-silent", "sre-session-relay-permissions-unhealthy",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []

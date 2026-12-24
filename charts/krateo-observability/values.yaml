@@ -264,6 +264,12 @@ defaultMetrics:
     unit: "{entry}"
     collectedBy: krateo-llm-relay (OTLP)
     description: Entries of the credit state the relay could not parse. An owner whose entry is corrupt cannot be suspended.
+  - name: relay-permissions-corrupt-entries
+    metricName: relay.permissions.corrupt_entries
+    type: gauge
+    unit: "{entry}"
+    collectedBy: krateo-llm-relay (OTLP)
+    description: Permission entries (the external-provider permission the relay reads per tenant) that carry no tenant uid, so an entry meant to withdraw a permission does not do so. The metric exists only on a relay with a route that needs the permission.
   - name: relay-creditstate-unhealthy
     metricName: relay.creditstate.unhealthy
     type: gauge
@@ -309,12 +315,60 @@ defaultAlerts:
     # no data does not fire them.
     enabled: false
 
+  # The namespace the krateo-postgres-backup-check CronJob of THIS platform runs in (token %POSTGRES_BACKUP_CHECK_NAMESPACE% in the where of
+  # sre-postgres-backup-check-silent; empty = this release's namespace). Needed because our node collectors also read the logs of pods that
+  # are copies of a customer platform's pods, and such a pod's lines carry the same service name: without the namespace, a customer's own
+  # run line would keep the silent alert green while our check is dead. sre-postgres-backup-bad has no such limit: a customer's bad
+  # database is meant to reach us.
+  postgresBackupCheck:
+    namespace: ""
+
   # Switches for single alerts that ship OFF: an entry with `gate: gates.<name>` renders only when defaultAlerts.gates.<name> is true.
   #   gatewayRejectsMetric: sre-gateway-config-rejected-metric. The controller's counter name agentgateway_xds_rejects_total is known from the
   #     source only, not yet read from a live /metrics page (agentgateway_xds_warnings_total was); an alert on a name that never appears sits at OK
   #     and reads as a healthy gateway. Turn it on once the name is confirmed. The log alert sre-gateway-config-rejected needs no switch.
+  #   gatewayWarningsMetric: sre-gateway-config-skipped-metric. The counter agentgateway_xds_warnings_total counts every warning, and a new customer's TLS
+  #     certificate that does not exist yet is one (a listener warning, seconds before the certificate is issued), so the alert rose on every customer order. The
+  #     log alert sre-gateway-config-skipped reads the key of each warning and counts only policy, backend and route objects; it needs no switch.
   gates:
     gatewayRejectsMetric: false
+    postgresBackupCheck: false
+    gatewayWarningsMetric: false
+
+  # The certificate probe (charts/krateo-certificate-probe) is off by default. sre-certificate-probe-not-running fires on "no run for 13 hours" only where the probe has
+  # written a run line in the last 6 days; set this true where the probe is installed, and it fires from the first missing run on, also where it has never run.
+  certificateProbe:
+    expected: false
+    # How old the probe's latest line of an address, or its latest run line, may be before the certificate alerts stop trusting it and sre-certificate-probe-not-running
+    # fires. It has to be a bit MORE than two probe intervals (the default 13 is two intervals of the default 6 hours, plus an hour), or one missed run reads as a dead probe;
+    # set it with the probe's schedule. Upper bound 144: the alerts read the last 6 days.
+    maxAgeHours: 13
+    # The namespace the probe runs in; empty = this release's namespace. sre-certificate-probe-not-running reads run lines only from it, because the node
+    # collectors also read the logs of pods copied from customers' platforms, and a customer's run line must not keep our alert green when our own probe is dead.
+    # The alerts per address are not limited by it. Same style as the Postgres check's namespace value.
+    namespace: ""
+
+  # Workloads of other platforms that run on THIS cluster (0.1.118). On a platform that hosts customers' virtual clusters, a customer's pods run on
+  # this cluster too (a vcluster syncs them into one host namespace as <name>-x-<namespace>-x-<vcluster>), so a customer's crash loop or image that
+  # cannot be pulled raises these alerts here as well as on the customer's own platform, which raises them for itself. List them here and an alert
+  # that carries `skipsForeignWorkloads: true` leaves their events out. An entry is {namespace, name}: each a full-match RE2 pattern, both required;
+  # an event is left out only when the involved object's namespace AND name match the SAME entry, so the vcluster's own control plane pod, which
+  # shares the host namespace, and anything else of ours there (collectors, gateways, databases) keeps firing. Write ".*" for "every one"; it is
+  # never implied. A row with no namespace or no name is never left out. Default [] changes nothing: every where and description is what it was.
+  #   foreignWorkloads:
+  #     - namespace: "tenant-.+"            # a host namespace where a customer's platform runs
+  #       name: ".+-x-.+-x-.+"              # vcluster's name for a synced object: <name>-x-<namespace>-x-<vcluster>
+  #       exceptName: ".+-x-(krateo-system|kyverno|cert-manager)-x-.+"   # optional: programs of ours inside the customer's platform keep firing
+  # exceptName (optional, full-match RE2 like the others): an event whose object name matches it is NOT left out, even when namespace and name match
+  # (RE2 has no negative lookahead, so it is a field of its own). An empty string is refused, never read as "matches nothing".
+  # A synced name over 63 characters is cut by vcluster (v0.37.9 SafeConcatName: its first 52 characters, "-", ten hex digits of a SHA-256). A cut name that
+  # no longer shows both "-x-" does not match the entry above, so its alert stays, ON PURPOSE: nothing can say which namespace it came from. One that
+  # still shows both is judged by the namespace inside it.
+  # Which alerts: sre-pod-crashloop, sre-pod-oomkilled, sre-image-pull-failure, sre-pod-evicted, sre-probe-failing, sre-job-failed, sre-kubernetes-warning-burst, and (only the rows that say a Secret or ConfigMap volume
+  # does not exist) sre-volume-attach-failure
+  # (docs/alerts.md). The alert's description names the entries when the list is not empty, so silence is not read as health. An extraAlerts entry may carry the marker
+  # too; its where must read the event's involvedObject. A metric alert cannot (alert-provider's labels match a value, not a pattern): sre-container-not-ready is not filtered.
+  foreignWorkloads: []
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set
   # false when installing this chart standalone without them.
@@ -427,6 +481,7 @@ defaultAlerts:
       # a container is crash-looping, so part of a workload is down or flapping.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod crash-looping
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'BackOff' AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'restarting failed container') > 0
       threshold: 1
@@ -437,6 +492,7 @@ defaultAlerts:
       # a container is killed at its memory limit and restarts, a degradation that repeats.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod killed for memory
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND (JSONExtractString(Body, 'object', 'reason') = 'OOMKilling' OR positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'oomkill') > 0)
       threshold: 1
@@ -447,6 +503,7 @@ defaultAlerts:
       # the pod cannot start at all until the image or its credentials are fixed.
       severity: High
       tier: core
+      skipsForeignWorkloads: true
       displayName: Image pull failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff') AND positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0
       threshold: 1
@@ -467,6 +524,7 @@ defaultAlerts:
       # Kubernetes reschedules the pod; the node pressure behind it is caught by sre-node-resource-pressure.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Pod evicted
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('Evicted', 'EvictionThresholdMet')
       threshold: 1
@@ -493,6 +551,7 @@ defaultAlerts:
       # restarts from a failing probe, bounded by the 3+ repeats the rule requires; escalates through crash-loop.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Liveness or startup probe failing
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') = 'Unhealthy' AND JSONExtractInt(Body, 'object', 'count') >= 3 AND NOT startsWith(JSONExtractString(Body, 'object', 'message'), 'Readiness probe')
       threshold: 6
@@ -526,6 +585,7 @@ defaultAlerts:
       # the work of one Job did not run; retried or fixed within a day.
       severity: Medium
       tier: core
+      skipsForeignWorkloads: true
       displayName: Job or CronJob failed
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('BackoffLimitExceeded', 'JobFailed', 'FailedCreate')
       threshold: 1
@@ -577,11 +637,32 @@ defaultAlerts:
       severity: Medium
       tier: core
       displayName: Volume mount or attach failing
-      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('FailedMount', 'FailedAttachVolume') AND JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != 'krateo-incident-checks'
-      threshold: 4
+      # A pod WAITS for a volume: the same event (same pod, reason and message) has been repeating for ten minutes. 0.1.117: until then the rule
+      # counted event updates (at least 4 in 15 minutes), and an ordinary start gave five within seconds: a pod that mounts a certificate Secret
+      # that does not exist yet retries at once, and the kubelet patches the SAME event for every retry (client-go tools/record: count + 1, firstTimestamp kept,
+      # also when the event expired and is created again). So lastTimestamp minus firstTimestamp is how long it has been going on. A row counts when that is
+      # at least 600 seconds AND the event was updated within 6 minutes of the row (the kubelet retries at least every 2 minutes; without this a collector
+      # restart, which sends every existing event again as ADDED, would fire on an event that healed long ago). An event written through events.k8s.io (no
+      # firstTimestamp, eventTime and series.lastObservedTime instead) is read too; a row with no usable pair counts nothing. A pod that waits for ever fires
+      # within about 12 minutes and stays on while its event is updated; one that heals after a minute never fires.
+      where: 'ResourceAttributes[''telemetry.source''] = ''k8s-events'' AND JSONExtractString(Body, ''type'') != ''DELETED'' AND JSONExtractString(Body, ''object'', ''reason'') IN (''FailedMount'', ''FailedAttachVolume'') AND JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace'') != ''krateo-incident-checks'' AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) > 0 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) - toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''firstTimestamp''), ''''), nullIf(JSONExtractString(Body, ''object'', ''eventTime''), '''')))) >= 600 AND toUnixTimestamp(parseDateTimeBestEffortOrZero(coalesce(nullIf(JSONExtractString(Body, ''object'', ''series'', ''lastObservedTime''), ''''), nullIf(JSONExtractString(Body, ''object'', ''lastTimestamp''), '''')))) >= toUnixTimestamp(Timestamp) - 360'
+      # 0.1.118: a customer's pod that waits for a Secret or ConfigMap that does not exist is the customer's own fault. With defaultAlerts.foreignWorkloads set, a FOREIGN pod's
+      # FailedMount rows whose message says so are left out (skipsForeignWorkloadsWhere); FailedAttachVolume and every other mount error of a foreign pod keep counting, and so
+      # does everything in a namespace no entry matches. The kubelet also writes a grouped row, "Unable to attach or mount volumes: unmounted volumes=[...] ..." (kubelet.go,
+      # volume_manager.go, kubernetes v1.32.2), that names the volumes and not the cause, and a volume that merely hangs often gives only that row: so it is left out ONLY when the
+      # same pod (namespace, name and uid of the involved object) also has an exact "secret|configmap ... not found" row in the last 25 minutes. The figures: the kubelet retries a failed
+      # mount with a back-off of at most 2 min 2 s (exponential_backoff.go) and waits 2 min 3 s for a pod's volumes (volume_manager.go), and the event recorder lets one pod's events
+      # through at one per 300 s once its burst of 25 is used (client-go events_cache.go, defaultSpamBurst/QPS), so a pod that still waits for its Secret writes that row at least
+      # every 5 minutes; this alert's interval is 15 minutes: 15 + 5 = 20, plus 5 minutes of margin = 25. What remains: a foreign pod with a missing Secret AND a hanging volume at the same
+      # time is noticed only once the Secret is there.
+      skipsForeignWorkloads: true
+      skipsForeignWorkloadsWhere: 'JSONExtractString(Body, ''object'', ''reason'') = ''FailedMount'' AND (match(JSONExtractString(Body, ''object'', ''message''), ''^MountVolume[.]SetUp failed for volume "[^"]*" : (secret|configmap) "[^"]*" not found$'') OR (startsWith(JSONExtractString(Body, ''object'', ''message''), ''Unable to attach or mount volumes: '') AND (JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace''), JSONExtractString(Body, ''object'', ''involvedObject'', ''name''), JSONExtractString(Body, ''object'', ''involvedObject'', ''uid'')) IN (SELECT JSONExtractString(Body, ''object'', ''involvedObject'', ''namespace''), JSONExtractString(Body, ''object'', ''involvedObject'', ''name''), JSONExtractString(Body, ''object'', ''involvedObject'', ''uid'') FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = ''k8s-events'' AND JSONExtractString(Body, ''object'', ''reason'') = ''FailedMount'' AND match(JSONExtractString(Body, ''object'', ''message''), ''^MountVolume[.]SetUp failed for volume "[^"]*" : (secret|configmap) "[^"]*" not found$'') AND Timestamp >= now() - INTERVAL 25 MINUTE)))'
+      skipsForeignWorkloadsNote: "that say a Secret or ConfigMap volume does not exist, and the kubelet's grouped row (it names the volumes, not the cause) of a pod that also has such a row in the last 25 minutes (an attach error, every other mount error and a grouped row alone still count)"
+      threshold: 1
       thresholdType: above
       interval: 15m
-      description: A pod cannot mount one of its volumes.
+      description: "A pod has not been able to mount one of its volumes for 10 minutes: the kubelet (or the attach controller) has been reporting FailedMount or FailedAttachVolume for the same pod since at least that long, and again in the last few minutes. A start that only has to wait a moment for a Secret does not count."
+      runbook: "1. Find the pod: kubectl get events -A --field-selector reason=FailedMount (or reason=FailedAttachVolume), the object is the pod and the message says which volume. 2. kubectl describe pod POD -n NAMESPACE: the Events at the bottom name the volume and the reason. 3. A message with 'not found' names a Secret or ConfigMap the pod mounts that does not exist: create it or fix the name. 'timed out waiting for the condition' or an attach error is the storage side: kubectl describe pvc CLAIM, the storage class, the node. 4. This Alert returns to OK about 15 minutes after the last update of the event, so it clears by itself once the pod mounts."
     - name: sre-pvc-provisioning-failure
       # new storage cannot be provisioned; existing workloads keep running.
       severity: Medium
@@ -706,7 +787,7 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Krateo — controller reconcile errors
-      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'context canceled') = 0 AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'the object has been modified') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
+      where: positionCaseInsensitive(Body, 'Reconciler error') > 0 AND ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'context canceled') = 0 AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'the object has been modified') = 0 AND match(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), '(^|[:;] )canceled($|;)') = 0 AND positionCaseInsensitive(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), '409 Conflict') = 0 AND match(if(isValidJSON(Body), concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), Body), 'was refused([:] Conflict)? [(]409[)]') = 0 AND NOT (JSONExtractString(Body, 'controllerKind') = 'CompositionDefinition' AND JSONExtractString(Body, 'reconcileID') != '' AND JSONExtractString(Body, 'reconcileID') IN (SELECT JSONExtractString(Body, 'reconcileID') FROM otel_logs WHERE ServiceName = 'installer' AND JSONExtractString(Body, 'msg') = 'definition refused' AND JSONExtractString(Body, 'verdict') = 'failed' AND Timestamp >= now() - INTERVAL 20 MINUTE))
       threshold: 3
       thresholdType: above
       interval: 15m
@@ -965,11 +1046,43 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Certificate expiry or TLS verification failure
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND NOT (ServiceName = ''netd'' AND positionCaseInsensitive(Body, ''netlink_metrics.go'') > 0 AND positionCaseInsensitive(Body, ''pods are:'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0)'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND JSONExtractString(Body, ''msg'') != ''Composition drift detected and self-healed'' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND NOT (positionCaseInsensitive(Body, ''dynamic_source.go'') > 0 AND positionCaseInsensitive(Body, ''"Certificate needs renewal"'') > 0) AND NOT (ServiceName = ''netd'' AND positionCaseInsensitive(Body, ''netlink_metrics.go'') > 0 AND positionCaseInsensitive(Body, ''pods are:'') > 0) AND ((positionCaseInsensitive(Body, ''certificate'') > 0 AND (positionCaseInsensitive(Body, ''expir'') > 0 OR positionCaseInsensitive(Body, ''has expired'') > 0)) OR positionCaseInsensitive(Body, ''x509: certificate'') > 0 OR match(Body, ''([:;] |")TLS certificate (signed|does not|is not|verification)''))'
       threshold: 1
       thresholdType: above
       interval: 1h
       description: Something logged an expired, expiring or untrusted TLS certificate.
+    # POSTGRES BACKUPS (two alerts, from the krateo-postgres-backup-check chart's lines; OFF until defaultAlerts.gates.postgresBackupCheck,
+    # because without the check the second one would fire for ever). The check logs one line per CloudNativePG database an hour
+    # (event krateo.postgres.backup.check, result ok | young | excluded | stale | never | last_failed | archiving_failed | not_configured |
+    # unknown) and one run line (event krateo.postgres.backup.run, result success | kinds_not_served | unknown). The alerts are on LOG
+    # lines on purpose: a metric alert opens no incident, and a database that was never backed up has no series at all. The check runs at
+    # minute 17, so a 1h window always holds the last run (HyperDX evaluates once per full interval, on the clock).
+    - name: sre-postgres-backup-bad
+      # a database without a recent good backup cannot be restored to today; fix within the day. One bad line per database per hour.
+      severity: High
+      tier: core
+      signal: containerLogs
+      gate: gates.postgresBackupCheck
+      displayName: A Postgres database has no recent good backup
+      where: "ServiceName = 'krateo-postgres-backup-check' AND ((JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded')) OR (JSONExtractString(Body, 'event') = 'krateo.postgres.backup.run' AND JSONExtractString(Body, 'result') = 'unknown'))"
+      threshold: 1
+      thresholdType: above
+      interval: 1h
+      description: "krateo-postgres-backup-check found a database whose newest good backup is too old, missing, failed after the last success, or whose WAL archiving stopped, or it could not read what it needed (result unknown, never read as fine)."
+      runbook: "The lines name the database: SELECT Timestamp, JSONExtractString(Body, 'namespace') AS ns, JSONExtractString(Body, 'cluster') AS cluster, JSONExtractString(Body, 'result') AS result, JSONExtractString(Body, 'detail') AS detail, JSONExtractFloat(Body, 'age_hours') AS age_hours, JSONExtractFloat(Body, 'limit_hours') AS limit_hours, JSONExtractString(Body, 'archiving') AS archiving, ResourceAttributes['k8s.namespace.name'] AS pod_namespace FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded') AND Timestamp >= now() - INTERVAL 2 HOUR ORDER BY Timestamp DESC. stale: the newest good backup is older than limit_hours (a weekly base backup needs an override in the check's values); never: the plugin's ObjectStore has no success time for that server name; last_failed: a backup failed after the last success, see the backup job's events; archiving_failed: the Cluster condition ContinuousArchiving is not True; not_configured: no backup setup (list the database in the check's exclude with a reason if that is intended); unknown: detail says what could not be read (object_store_not_found, no_object_store_name, time_unreadable, time_in_future, archiving_not_reported). pod_namespace is where the check runs: a customer platform's check is a copy in its own namespace."
+    - name: sre-postgres-backup-check-silent
+      # the check that watches the backups is not running, so nobody knows; look within the day.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      gate: gates.postgresBackupCheck
+      displayName: The Postgres backup check has not finished a run
+      where: "(SELECT count() FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND ResourceAttributes['k8s.namespace.name'] = '%POSTGRES_BACKUP_CHECK_NAMESPACE%' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.run' AND JSONExtractString(Body, 'result') IN ('success', 'kinds_not_served') AND Timestamp >= now() - INTERVAL 10800 SECOND) > 0"
+      threshold: 1
+      thresholdType: below
+      interval: 15m
+      description: "No run line of krateo-postgres-backup-check with result success or kinds_not_served in the last 3 hours: the CronJob is suspended, deleted, failing or its lines do not reach the store. Databases may be unprotected and nobody would know."
+      runbook: "Check the CronJob krateo-postgres-backup-check and its last Job's pod logs (the last line is the run line, with result and detail). If sre-telemetry-pipeline-stalled fires too, start there."
     # THE GATEWAY CONFIGURATION THAT DID NOT TAKE EFFECT (two alerts, from the agentgateway controller's xDS log).
     # The controller hands each proxy its configuration over xDS and writes ONE warn line per answer when it
     # leaves something out: {"level":"warn","msg":"ADS: CONFIG WARNING","component":"krtxds","type":"RDS",
@@ -987,6 +1100,66 @@ defaultAlerts:
     # it, and keeps covering the Alert's later firings for config.incidentCoverWindow, 24h), and the incident
     # names the policy. The where is the exact msg, not a text match: HyperDX's own query text, echoed into
     # another service's log, never equals it.
+    - name: sre-certificate-expires-soon
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: A public certificate expires in 14 days or less
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, argMax(JSONExtractInt(Body, ''days_left''), Timestamp) AS d FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND JSONExtractString(Body, ''result'') = ''ok'' AND JSONHas(Body, ''days_left'') AND Timestamp >= now() - INTERVAL %CERT_PROBE_MAX_AGE_HOURS% HOUR GROUP BY a) WHERE d <= 14) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe read a certificate that a public address really serves, and it has 14 days or less left (or it is already expired). cert-manager normally renews 30 days before the end, so a certificate this close was not renewed. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. The query shows the probe lines; days_left and address name the certificate: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND JSONHas(Body, 'days_left') AND JSONExtractInt(Body, 'days_left') <= 14 AND Timestamp >= now() - INTERVAL 24 HOUR ORDER BY Timestamp DESC LIMIT 50 . 2. gateway (namespace/name) in the line is the Gateway; kubectl get certificate -A and kubectl describe certificate NAME -n NAMESPACE show why it was not renewed (the issuer, a challenge that fails, a rate limit). 3. When the Alert sre-certificate-expires-very-soon is red as well, act today. 4. Returns to OK at the next probe run after the certificate is renewed."
+    - name: sre-certificate-expires-very-soon
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later. Beside sre-certificate-expires-soon, the same state at a nearer date.
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A public certificate expires in 3 days or less
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, argMax(JSONExtractInt(Body, ''days_left''), Timestamp) AS d FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND JSONExtractString(Body, ''result'') = ''ok'' AND JSONHas(Body, ''days_left'') AND Timestamp >= now() - INTERVAL %CERT_PROBE_MAX_AGE_HOURS% HOUR GROUP BY a) WHERE d <= 3) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe read a certificate that a public address really serves, and it has 3 days or less left, or it has expired. Visitors get a browser warning or no page. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. Act now. The query shows the probe lines; days_left and address name the certificate: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND JSONHas(Body, 'days_left') AND JSONExtractInt(Body, 'days_left') <= 3 AND Timestamp >= now() - INTERVAL 24 HOUR ORDER BY Timestamp DESC LIMIT 50 . 2. kubectl describe certificate NAME -n NAMESPACE and kubectl get challenges -A show why it is not renewed; renew it by hand if the issuer is fine (cmctl renew NAME). 3. Returns to OK at the next probe run after the new certificate is served."
+    - name: sre-certificate-wrong-name-or-chain
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later.
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A public address serves a certificate for another name or from an untrusted chain
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, argMax(JSONHas(Body, ''name_match'') AND NOT JSONExtractBool(Body, ''name_match''), Timestamp) AS bad_name, argMax(JSONHas(Body, ''chain_valid'') AND NOT JSONExtractBool(Body, ''chain_valid''), Timestamp) AS bad_chain FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND JSONExtractString(Body, ''result'') = ''ok'' AND Timestamp >= now() - INTERVAL %CERT_PROBE_MAX_AGE_HOURS% HOUR GROUP BY a) WHERE bad_name OR bad_chain) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe read the certificate a public address serves and it does not name the address (name_match false) or its chain is not trusted (chain_valid false). A visitor gets a browser warning. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. FIRST, where the platform uses a private CA, check the probe's setting trust.caConfigMap (krateo-certificate-probe values): a chain from a private CA reads chain_valid false for a good reason until the probe trusts that CA, and then every address under it is red together. 2. The query shows the lines; name_match false means the certificate is for another name, chain_valid false that it is self-signed, from an unknown issuer, or the chain is incomplete: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND (JSONExtractBool(Body, 'name_match') = 0 AND JSONHas(Body, 'name_match') OR JSONExtractBool(Body, 'chain_valid') = 0 AND JSONHas(Body, 'chain_valid')) AND Timestamp >= now() - INTERVAL 24 HOUR ORDER BY Timestamp DESC LIMIT 50 . 3. issuer in the line says who signed it. A staging issuer or a default gateway certificate means the real certificate is not issued yet or the listener points at the wrong Secret: kubectl get gateway NAME -n NAMESPACE -o yaml (certificateRefs) and kubectl get certificate -A. 4. A second hostname on a certificate shared by listeners is not checked for its name (the probe asks one name per certificate). 5. Returns to OK at the next run that reads a good certificate."
+    - name: sre-certificate-not-served
+      # Reads the lines of the certificate probe (charts/krateo-observability: krateo-certificate-probe, off by default, one run every 6 hours). Nothing fires where the probe is not installed. The state is the LATEST line of each address in the last defaultAlerts.certificateProbe.maxAgeHours hours (13 by default), so an address that is fixed returns to OK at the next run, at most one probe interval later. Two runs in a row, because a brand-new customer's address has no certificate for the first minutes, and a run can hit it. This is also where a listener whose certificate never appears is seen (the gateway warning alert leaves listener warnings out).
+      severity: High
+      tier: core
+      signal: containerLogs
+      displayName: A public address has had no certificate in two probe runs in a row
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''address'') AS a, groupArray((Timestamp, JSONExtractString(Body, ''result''))) AS g FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe'' AND Timestamp >= now() - INTERVAL 6 DAY GROUP BY a) WHERE length(g) >= 2 AND arrayAll(x -> x.2 = ''failed'', arraySlice(arrayReverseSort(x -> x.1, g), 1, 2))) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe could not read a certificate from a public address in its last two runs in a row (the result is failed: the name does not resolve, the connection is refused or times out, the handshake fails, or the server presents no certificate). One failed run is not enough: a customer who has just been ordered has an address for a few hours before the certificate exists. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. The query shows the failed lines; reason is one of dns, connect, timeout, tls_handshake and no_certificate: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe' AND JSONExtractString(Body, 'result') = 'failed' AND Timestamp >= now() - INTERVAL 3 DAY ORDER BY Timestamp DESC LIMIT 50 . 2. dns: the name is not in DNS yet or points nowhere. connect and timeout: the load balancer or the Gateway does not answer on that port. tls_handshake and no_certificate: the listener has no usable certificate (kubectl get certificate -A, kubectl describe gateway NAME -n NAMESPACE, the Secret named in certificateRefs). 3. The last two lines of an address count whatever their age, within 6 days: an address removed from the cluster keeps this Alert red until its two failed lines are 6 days old (or until the probe's lines for it are newer and good). 4. Returns to OK at the next run that reads a certificate."
+    - name: sre-certificate-probe-not-running
+      # Run failed or silent for 13 hours, read only in the probe's own namespace (defaultAlerts.certificateProbe.namespace) (more than two missed runs at the default 6 hours; widen the 13 if the probe's schedule is slower).
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: The certificate probe has failed or is not running
+      where: '((SELECT argMax(JSONExtractString(Body, ''result''), Timestamp) FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND ResourceAttributes[''k8s.namespace.name''] = ''%CERT_PROBE_NAMESPACE%'' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'', ''run'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe.run'' AND Timestamp >= now() - INTERVAL %CERT_PROBE_MAX_AGE_HOURS% HOUR) = ''failed'' OR ((SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND ResourceAttributes[''k8s.namespace.name''] = ''%CERT_PROBE_NAMESPACE%'' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'', ''run'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe.run'' AND Timestamp >= now() - INTERVAL %CERT_PROBE_MAX_AGE_HOURS% HOUR) = 0 AND ((SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND ResourceAttributes[''k8s.namespace.name''] = ''%CERT_PROBE_NAMESPACE%'' AND hasAllTokens(lower(Body), [''krateo'', ''certificate'', ''probe'', ''run'']) AND JSONExtractString(Body, ''event'') = ''krateo.certificate.probe.run'' AND Timestamp >= now() - INTERVAL 6 DAY) > 0 OR %CERT_PROBE_EXPECTED% = 1)))'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The certificate probe's last run line says it failed (it could not list Gateways or routes, or it broke), or no run line has been written for defaultAlerts.certificateProbe.maxAgeHours hours (13 by default). The probe runs every 6 hours by default, so one run is missed before this fires. It fires on a missing run only where the probe has written a run line in the last 6 days, or where defaultAlerts.certificateProbe.expected is true (set it where the probe is installed); it stays silent where the probe was never installed. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
+      runbook: "1. The query shows the run lines: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['krateo', 'certificate', 'probe', 'run']) AND JSONExtractString(Body, 'event') = 'krateo.certificate.probe.run' AND Timestamp >= now() - INTERVAL 3 DAY ORDER BY Timestamp DESC LIMIT 20 . 2. result failed: kubectl get jobs -n NAMESPACE and kubectl logs of the latest Job pod (the probe's ClusterRole may be missing, or the Gateway API is not served). 3. No line at all: kubectl get cronjob -n NAMESPACE, is it suspended, and does the Job start (a quota, an image that cannot be pulled, a network policy that blocks the logs)? 4. If the probe was removed on purpose, it clears 6 days after the last run line (or set defaultAlerts.certificateProbe.expected to false and disable this alert). 5. While the probe is down, nothing else in this group can fire."
     - name: sre-gateway-config-rejected
       # a proxy refused a whole configuration: it keeps running the previous one, so a change (a new route, a
       # guard) is not in force; a degradation that becomes an outage on the next restart.
@@ -1006,12 +1179,12 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Gateway skipped part of a configuration (ADS CONFIG WARNING)
-      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''config'', ''warning''])) AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'' AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND (hasAllTokens(lower(Body), [''ads'', ''config'', ''warning''])) AND JSONExtractString(Body, ''msg'') = ''ADS: CONFIG WARNING'' AND arrayExists(d -> JSONExtractString(d, ''warn'') != '''' AND match(JSONExtractString(d, ''key''), ''^(policy|backend|route|route_group|tcp_route|udp_route|model_route)/''), JSONExtractArrayRaw(Body, ''message'')) AND Timestamp >= now() - INTERVAL 86400 SECOND) > 0'
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. The agentgateway controller left part of a configuration out (ADS CONFIG WARNING). The policy still shows Accepted and Attached, so the protection it describes may be missing. The log line is written once.
-      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . In the row, message[].key names the policy (policy/backend/<namespace>/<name>) and warn says what was skipped. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
+      description: The query in this alert's where only checks that the line was written in the last day, so the rows shown with it are not the cause; the evidence is the query in the runbook. The agentgateway controller left part of a policy, a backend or a route out (ADS CONFIG WARNING), so a protection that object describes may be missing; the object still shows Accepted and Attached. Only warnings on objects that can carry a protection count (key starting with policy/, backend/, route/, route_group/, tcp_route/, udp_route/ or model_route/). A warning on a listener (for example a customer's TLS certificate that does not exist yet) is a serving problem and not a missing protection, and the certificate probe alerts show an address that stays without a certificate. The log line is written once.
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT Timestamp, Body FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['ads', 'config', 'warning'])) AND JSONExtractString(Body, 'msg') = 'ADS: CONFIG WARNING' AND arrayExists(d -> JSONExtractString(d, 'warn') != '' AND match(JSONExtractString(d, 'key'), '^(policy|backend|route|route_group|tcp_route|udp_route|model_route)/'), JSONExtractArrayRaw(Body, 'message')) AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC LIMIT 20 . In the row, message[].key names the object (policy/backend/<namespace>/<name>, backend/..., route/...) and warn says what was skipped; entries whose key starts with listener/ or bind/ do not open this alert. A route skipped as a whole shows as a refusal in sre-gateway-config-rejected, not here. Fix that policy; the line is not repeated, so this Alert returns to OK after a day whether or not it is fixed. The incident it opens is what stays until the policy is repaired."
     # The same two events from the controller's own counters (agentgateway-xds-rejects / -warnings, a rise over 15 minutes). A
     # metric alert opens no incident, so these are the notification, and the two log alerts above are the incident; the
     # metric still counts when the log pipeline is down, and the log line names the policy where the counter does not.
@@ -1031,9 +1204,12 @@ defaultAlerts:
       description: "The agentgateway controller's count of refused configurations rose in the last 15 minutes. The proxy keeps the configuration it had. The log alert sre-gateway-config-rejected has the row that names the policy."
       runbook: "Find the refused object with the query in the runbook of sre-gateway-config-rejected (message key), or the Warning event AgentGatewayNackError on the Gateway. Fix it. This Alert returns to OK 15 minutes after the rise whether or not it is fixed; the log alert holds the state for a day."
     - name: sre-gateway-config-skipped-metric
-      # the same skip as sre-gateway-config-skipped, from the controller's counter.
+      # the same skip as sre-gateway-config-skipped, from the controller's counter. OFF by default (defaultAlerts.gates.gatewayWarningsMetric):
+      # the counter cannot say which object the warning was about, so it also rises for a customer's TLS certificate that does not exist yet
+      # (a listener warning, seconds before the certificate is issued), which the log alert leaves out by the key.
       severity: Medium
       tier: core
+      gate: gates.gatewayWarningsMetric
       displayName: Gateway skipped part of a configuration (xDS warnings counter rose)
       metricRef: agentgateway-xds-warnings
       aggregation: increase
@@ -1059,23 +1235,37 @@ defaultAlerts:
       tier: core
       signal: containerLogs
       displayName: Audit records were lost
-      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_audit_records_lost'' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
+      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_audit_records_lost'' AND Attributes[''exporter''] NOT IN (''otlp_grpc/export'', ''otlp_grpc/export-audit'', ''otlp/export'') AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
       threshold: 1
       thresholdType: above
       interval: 15m
       description: "The query in this alert's where only checks that an audit exporter's lost-records counter rose in the last 24 hours, so the rows shown with it are not the cause; the evidence is the query in the runbook. An audit exporter of one of our collectors failed to send or could not queue audit records (or an audit-only receiver refused them): they are gone. Red for 24 hours after the last loss."
-      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_audit_records_lost' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The loss happened between last_reading_at_old_value and first_reading_at_new_value (the counter is read every minute, so the span is the width of that gap, or of an outage); `lost` is the number of audit records missing, a lower bound (records dropped just before a collector restarted during a ClickHouse outage are in no counter). Put the count and that span in the audit documents: the records are gone: compare that span with the programs' own counts (their log lines recordsLost / recordsDropped, see sre-audit-export-failing) and with their own logs. The sealed audit table cannot show them: it seals only what arrived, and its check stays ok. Reason: send_failed = ClickHouse was unreachable longer than the retry window (5 minutes); enqueue_failed = the exporter's queue was full; refused = an audit-only receiver refused the sender. Then: read the pod's log around last_reading_at_old_value (kubectl logs --previous if it restarted), check ClickHouse (sre-telemetry-pipeline-stalled, pod Ready, disk). The loss is not recoverable: record it in the incident log."
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_audit_records_lost' AND Attributes['exporter'] NOT IN ('otlp_grpc/export', 'otlp_grpc/export-audit', 'otlp/export') AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The loss happened between last_reading_at_old_value and first_reading_at_new_value (the counter is read every minute, so the span is the width of that gap, or of an outage); `lost` is the number of audit records missing, a lower bound (records dropped just before a collector restarted during a ClickHouse outage are in no counter). Put the count and that span in the audit documents: the records are gone: compare that span with the programs' own counts (their log lines recordsLost / recordsDropped, see sre-audit-export-failing) and with their own logs. The sealed audit table cannot show them: it seals only what arrived, and its check stays ok. Reason: send_failed = ClickHouse was unreachable longer than the retry window (5 minutes); enqueue_failed = the exporter's queue was full; refused = an audit-only receiver refused the sender. Then: read the pod's log around last_reading_at_old_value (kubectl logs --previous if it restarted), check ClickHouse (sre-telemetry-pipeline-stalled, pod Ready, disk). The loss is not recoverable: record it in the incident log."
     - name: sre-collector-losing-data
       severity: High
       tier: core
       signal: containerLogs
       displayName: A collector is losing data
-      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_records_lost'' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
+      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_records_lost'' AND Attributes[''exporter''] NOT IN (''otlp_grpc/export'', ''otlp_grpc/export-audit'', ''otlp/export'') AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 86400 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND))) > 0'
       threshold: 1
       thresholdType: above
       interval: 15m
       description: "The query in this alert's where only checks that a collector's lost-records counter rose in the last 24 hours, so the rows shown with it are not the cause; the evidence is the query in the runbook. A collector failed to send or could not queue records, spans or metric points, or its receivers refused them. Refusals are retried by most senders, so a refused row is a warning more than a loss."
-      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_records_lost' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The exporter or receiver says where: send_failed or enqueue_failed on clickhouse* = ClickHouse unreachable or too slow; on otlp_grpc/export* = the export copy, not the primary write; refused on otlp = the memory limiter is shedding load (raise the collector's memory or reduce senders). Read the pod's log; otelcol_exporter_queue_size against otelcol_exporter_queue_capacity shows how close the queue is."
+      runbook: "The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, Attributes['receiver'] AS receiver, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 86400 SECOND) AS before, max(Value) AS now_value, now_value - before AS lost, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_records_lost' AND Attributes['exporter'] NOT IN ('otlp_grpc/export', 'otlp_grpc/export-audit', 'otlp/export') AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY pod, reason, exporter, receiver, counter_started HAVING now_value > before ORDER BY lost DESC. The exporter or receiver says where: send_failed or enqueue_failed on clickhouse* = ClickHouse unreachable or too slow; the exporters of the copy for the external export (otlp_grpc/export, otlp_grpc/export-audit, otlp/export) are NOT counted here: a dropped copy is not lost data, the store has it, and sre-collector-export-copies-dropped shows it; refused on otlp = the memory limiter is shedding load (raise the collector's memory or reduce senders). Read the pod's log; otelcol_exporter_queue_size against otelcol_exporter_queue_capacity shows how close the queue is."
+    - name: sre-collector-export-copies-dropped
+      # copies meant for the external export are being dropped; the store has the data, so Low, and only while it is happening (the last hour, not 24 hours).
+      # The exporters are the ones our collector charts write (otlp_grpc/export and otlp_grpc/export-audit in the daemonset, the audit collector and the tail sampler, otlp/export in the deployment chart);
+      # tests/export-copy-names-render.py reads them from the rendered configs, so a rename turns it red. They are left out of sre-collector-losing-data and sre-collector-audit-records-lost.
+      severity: Low
+      tier: core
+      signal: containerLogs
+      displayName: Copies for the external export are being dropped
+      where: '(SELECT count() FROM (SELECT 1 FROM otel_metrics_sum WHERE MetricName = ''krateo_collector_records_lost'' AND Attributes[''exporter''] IN (''otlp_grpc/export'', ''otlp_grpc/export-audit'', ''otlp/export'') AND TimeUnix > now() - INTERVAL 7200 SECOND GROUP BY ResourceAttributes[''k8s.pod.name''], Attributes[''reason''], Attributes[''exporter''], Attributes[''receiver''], StartTimeUnix HAVING maxIf(Value, TimeUnix > now() - INTERVAL 3600 SECOND) > maxIf(Value, TimeUnix <= now() - INTERVAL 3600 SECOND))) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks that the dropped-records counter of an export exporter rose in the last hour, so the rows shown with it are not the cause; the evidence is the query in the runbook. A collector could not hand a copy to the export collector and dropped it. The data is not lost: ClickHouse has it. Red for an hour after the last drop."
+      runbook: "1. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); this query is: SELECT ResourceAttributes['k8s.pod.name'] AS pod, Attributes['reason'] AS reason, Attributes['exporter'] AS exporter, StartTimeUnix AS counter_started, maxIf(Value, TimeUnix <= now() - INTERVAL 3600 SECOND) AS before, max(Value) AS now_value, now_value - before AS dropped FROM otel_metrics_sum WHERE MetricName = 'krateo_collector_records_lost' AND Attributes['exporter'] IN ('otlp_grpc/export', 'otlp_grpc/export-audit', 'otlp/export') AND TimeUnix > now() - INTERVAL 7200 SECOND GROUP BY pod, reason, exporter, counter_started HAVING now_value > before ORDER BY dropped DESC . 2. The store is NOT affected: these are copies that were meant for the export collector (krateo-otel-export) and were dropped on the way (a full queue, the collector slow, not reachable, or restarting). Everything is in ClickHouse and every dashboard and alert reads it from there. What is missing is the copy for the outside destination, for the hour or so the counter rose. 3. Look at the export collector: kubectl get pods -n NAMESPACE (krateo-otel-export), its log, and whether the destination it sends to answers. The copy is not retried (by design, so a slow export never holds back a ClickHouse write); once the collector is back, new data flows again and the missing hour is not replayed. If the outside destination needs the gap filled, it has to be exported again from the store. 4. Returns to OK an hour after the last drop."
     # The redaction detector for installer#394. The collectors DO sweep JWTs out of log bodies
     # AND log attributes (transform/log_statements: replace_pattern on body.string, because a map
     # body ignores replace_pattern on body, and replace_all_patterns on attributes) — but that
@@ -1368,6 +1558,46 @@ defaultAlerts:
       interval: 15m
       description: "The session relay has sent no heartbeat in the last 15 minutes (it sends one a minute from every replica), so it is down or cannot reach the collector, and session billing records may be lost."
       runbook: "1. Check the session relay's pods (kubectl get pods in its namespace: Ready, restarts, OOMKilled) and its log. 2. Check the telemetry collector Service the relay exports to: it has endpoints, and sre-telemetry-pipeline-stalled is not firing; if it is, start there, the heartbeat rows come through the same pipeline. 3. Billing records written while the relay cannot export may be lost: check sre-session-relay-metering-dropped too, and treat the silent window as unbilled until the relay's own record count says otherwise. 4. The alert clears when a heartbeat arrives, at the next evaluation after the relay is back."
+    # The relay's permission to use a provider outside the cluster (agentgateway-policies 0.8.34). Two alerts,
+    # both behind defaultAlerts.sessionRelay.enabled (a relay without that route has neither the log lines nor the metric).
+    # (1) The relay writes one JSON log line to stderr per change of the permission entries' health, and repeats the ERROR ones every 5 minutes
+    # (realtime-relay-hop/internal/permissions/watcher.go:41-42 the event names, :198-211 the lines): event relay.permissions.unhealthy with reason list_failed
+    # (WARN, the last view still stands, NOT an incident), too_old or never_read (ERROR: nobody is permitted, running sessions end with 4405 and new ones get 503),
+    # and event relay.permissions.healthy. The alert reads the LAST line of each relay pod in the last 15 minutes: an unhealthy ERROR line whose streak (the
+    # first ERROR line after the last healthy line) is at least 2 minutes old. A healthy line ends it. 15 minutes is more than the 5.5 minutes between two
+    # repeats, so a window holds a line as long as the problem lasts. It is a log alert and not the gauge relay.permissions.unhealthy because a log alert
+    # opens an Incident with every alert-provider version; there is no second alert on the gauge for the same condition.
+    - name: sre-session-relay-permissions-unhealthy
+      # the relay cannot tell which tenants may use an outside provider: nobody is permitted, running sessions end and new ones are refused.
+      severity: Critical
+      tier: core
+      signal: containerLogs
+      gate: sessionRelay
+      displayName: Session relay does not know who may use an outside provider
+      where: '(SELECT count() FROM (SELECT pod, maxIf(ts, ok) AS last_ok, argMax(bad, ts) AS last_bad, groupArrayIf(ts, bad) AS bad_times FROM (SELECT ResourceAttributes[''k8s.pod.name''] AS pod, Timestamp AS ts, (JSONExtractString(Body, ''event'') = ''relay.permissions.unhealthy'' AND JSONExtractString(Body, ''reason'') IN (''too_old'', ''never_read'')) AS bad, (JSONExtractString(Body, ''event'') = ''relay.permissions.healthy'') AS ok FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND hasAllTokens(lower(Body), [''relay'', ''permissions'']) AND JSONExtractString(Body, ''event'') IN (''relay.permissions.unhealthy'', ''relay.permissions.healthy'') AND Timestamp >= now() - INTERVAL 15 MINUTE) GROUP BY pod) WHERE last_bad AND arrayExists(t -> t > last_ok AND t <= now() - INTERVAL 2 MINUTE, bad_times)) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "At least one session relay pod has not known for more than 2 minutes which tenants may use a provider outside the cluster (reason too_old: no successful read of the permission entries for longer than permissions.failClosedAfterSeconds; reason never_read: nothing has been read since the pod started). Nobody is permitted meanwhile: running sessions with such a provider end with close code 4405, new ones get 503. The query in this alert's where only checks that such a line exists, so the rows HyperDX shows with it are not the cause; the evidence is the query in the runbook. It closes by itself after the relay writes relay.permissions.healthy."
+      runbook: "The rows HyperDX shows with this alert are not the cause; this query is: SELECT Timestamp, ResourceAttributes['k8s.pod.name'] AS pod, JSONExtractString(Body, 'event') AS event, JSONExtractString(Body, 'reason') AS reason FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['relay', 'permissions']) AND JSONExtractString(Body, 'event') IN ('relay.permissions.unhealthy', 'relay.permissions.healthy') AND Timestamp >= now() - INTERVAL 1 HOUR ORDER BY Timestamp DESC LIMIT 30 . 1. reason never_read: the pod started and could not list the permission ConfigMaps yet: kubectl get pods and kubectl logs of the relay, and its ServiceAccount's right to get, list and watch ConfigMaps in the permissions namespace (kubectl auth can-i list configmaps -n NAMESPACE --as system:serviceaccount:NAMESPACE:NAME). 2. reason too_old: the pod read them before and then could not for longer than the limit: look at the Kubernetes API server (is it reachable from the relay pod: NetworkPolicy, API server restart) and at the relay's log lines just before the first too_old line. 3. A line with reason list_failed (WARN) is the first sign: one failed list while the last view still stands, not an incident. 4. Do not paste the ConfigMaps into a ticket: they name tenants. 5. The alert clears when the relay writes relay.permissions.healthy; sessions that already ended stay ended. 6. A pod that is deleted while unhealthy writes no healthy line: the alert stays on until its last line is 15 minutes old and then goes quiet by itself; if the cause is still there, the new pod writes its own never_read line and the alert returns about 2 minutes later."
+    # (2) The same relay counts the entries it cannot use (no tenant uid): a withdrawal written without the uid does not take effect. The metric exists only on a relay
+    # that needs the permission; no points means OK. A metric alert opens no Incident until alert-provider has spec.opensIncident (0.2.110): set it to true here
+    # when that field is final.
+    - name: sre-session-relay-permissions-corrupt
+      # an entry meant to withdraw a permission does not do so without its tenant uid.
+      severity: High
+      tier: core
+      gate: sessionRelay
+      displayName: Session relay has permission entries without a tenant uid
+      metricRef: relay-permissions-corrupt-entries
+      aggregation: max
+      labels:
+        service.name: "%SESSION_RELAY_SERVICE%"
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The session relay found at least one permission entry without a tenant uid (the highest count in the last 15 minutes is 1 or more). Such an entry cannot be assigned to a tenant, so an entry that was meant to withdraw a permission does not withdraw it. A window with no points does not fire it."
+      runbook: "1. The metric only counts the entries and names no tenant. List the ConfigMaps with the label krateo.io/llm-permissions in the permissions namespace and look for the ones without the key tenantUid: kubectl get configmap -n NAMESPACE -l krateo.io/llm-permissions=true -o name, then read each one's keys. Do not paste an entry into a ticket: it names a tenant. 2. Correct the entry at its source, the component that writes the permission entries; the relay's log line 'permission entries without a tenant uid changed' says how many there are and how many there were. 3. The alert clears about 15 minutes after the count is back to 0."
     # THE SLO ALERTS (0.1.52), the CMP API objectives over the span metrics above, each judged on
     # the last hour. Their specs are the CMP team's SLO generator output, the objects proven on
     # a production cluster on 2026-11-10; the chart is now their only source. Keep them equal to
@@ -1440,7 +1670,7 @@ defaultAlerts:
       tier: extended
       signal: containerLogs
       displayName: Users are being denied access
-      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403 AND JSONExtractString(Body, ''work_origin'') = ''customer''))'
+      where: 'ResourceAttributes[''telemetry.source''] = '''' AND ServiceName NOT IN (''krateo-observability'', ''krateo-alert-troubleshooter'', ''krateo-alert-provider'', ''incident-controller'', ''incident-provider'', ''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-clickstack-keeper-keeper'', ''krateo-clickstack-mongodb'', ''clickhouse-mcp-server'', ''clickhouse-operator'', ''incident-agent'', ''autopilot'', ''agentiko'', ''kagent'', ''repo-mcp-server'') AND (positionCaseInsensitive(Body, ''is forbidden: user'') > 0 OR position(Body, '' failed: 403 Forbidden'') > 0 OR match(Body, ''was refused([:] Forbidden)? [(]403[)]'') > 0 OR positionCaseInsensitive(Body, ''permission denied'') > 0 OR position(Body, ''AccessDenied'') > 0 OR (ServiceName = ''snowplow'' AND JSONType(Body, ''err'') = ''Object'' AND JSONExtractInt(Body, ''err'', ''status'') = 403 AND JSONExtractString(Body, ''work_origin'') = ''customer''))'
       threshold: 20
       thresholdType: above
       interval: 15m
@@ -1475,7 +1705,7 @@ defaultAlerts:
       tier: extended
       signal: containerLogs
       displayName: Upstream timeouts elevated
-      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0 OR (ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (504, 429)))
+      where: ResourceAttributes['telemetry.source'] = '' AND ServiceName NOT IN ('krateo-observability', 'krateo-alert-troubleshooter', 'krateo-alert-provider', 'incident-controller', 'incident-provider', 'krateo-clickstack', 'krateo-clickstack-clickhouse-clickhouse', 'krateo-clickstack-keeper-keeper', 'krateo-clickstack-mongodb', 'clickhouse-mcp-server', 'clickhouse-operator', 'incident-agent', 'autopilot', 'agentiko', 'kagent', 'repo-mcp-server') AND (position(Body, 'context deadline exceeded') > 0 OR match(Body, '(["]|[:;] )(deadline exceeded|network timeout)') OR positionCaseInsensitive(Body, 'i/o timeout') > 0 OR positionCaseInsensitive(Body, 'connection refused') > 0 OR (ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (504, 429)))
       threshold: 50
       thresholdType: above
       interval: 15m
@@ -1510,6 +1740,7 @@ defaultAlerts:
       # far more warnings than usual; a pointer to look, not an incident by itself.
       severity: Low
       tier: extended
+      skipsForeignWorkloads: true
       displayName: Kubernetes warning events elevated
       where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'type') = 'Warning' AND JSONExtractString(Body, 'object', 'reason') NOT IN ('DeleteNotDeclared', 'KeptExistenceUnanswerable')
       threshold: 100
@@ -2146,7 +2377,8 @@ clickstack:
                       SELECT ON default.otel_metrics_summary, SELECT ON default.krateo_audit,
                       SELECT ON cmp.health_records, SELECT ON showback.usage_records,
                       SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows
-              # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent.
+              # mcp_reader: clickhouse-mcp-server's run_query for clickstack-agent and incident-agent. Telemetry only
+              # (0.1.119): the assistants' login reads telemetry only (logs, traces and metrics).
               mcp_reader:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_MCP_READER_SHA256
@@ -2155,7 +2387,7 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
-                      SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit
+                      SELECT ON default.otel_metrics_histogram
               # nightly_reader: nightly-review reads otel_logs only (a production cluster query_log, 3 days).
               nightly_reader:
                 password_sha256_hex:
@@ -2166,7 +2398,13 @@ clickstack:
               # audit_sealer (0.1.108: the two checkpoint tables): the krateo-audit-worm seal CronJob. Every run executes schema.sql's
               # CREATE ... IF NOT EXISTS, and CREATE MATERIALIZED VIEW IF NOT EXISTS checks SELECT and
               # INSERT on its TO table (krateo_audit_worm) even when the view exists, so the sealer
-              # can write WORM rows; it can already write seals. NEVER ALTER, DELETE, DROP or TRUNCATE.
+              # can write WORM rows; it can already write seals. NEVER ALTER (but see below), DELETE, DROP or TRUNCATE.
+              # 0.1.116: ALTER MODIFY SETTING on krateo_audit_seal ONLY. krateo-audit-worm 0.2.1 gives that table
+              # non_replicated_deduplication_window (two sealers at once must not write two seals with one number) and sets it on a table an
+              # earlier release made. The right changes a MergeTree setting of that one table and nothing in it: not a row (no ALTER
+              # UPDATE or DELETE), not the columns, the key or a TTL, not another table. What it does allow: a setting that weakens the table's
+              # own behaviour, for example the window back to 0 (the guard is gone, and the sealer says seal_unguarded and its read-back still reports a doubled
+              # number), or a limit that makes inserts fail (the sealer stops, loudly). Neither alters a seal already written.
               audit_sealer:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_AUDIT_SEALER_SHA256
@@ -2178,7 +2416,8 @@ clickstack:
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal,
                       CREATE VIEW ON default.krateo_audit_worm_mv,
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_checkpoint,
-                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state
+                      SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state,
+                      ALTER MODIFY SETTING ON default.krateo_audit_seal
               # audit_verifier: the krateo-audit-worm verify CronJob. SHOW TABLES on the view: without
               # it the view is invisible to the user and verify reports `unprotected`. 0.1.108: SELECT on the checkpoint
               # table, the signer-state table and the export table, which the chart's later releases create and fill.
@@ -2555,6 +2794,12 @@ clickstack:
                   - query: '{{ if dig "clickhouseDefaultUser" "closed" false .Values.global }}GRANT ALL ON *.*{{ else }}GRANT ALL ON *.* WITH GRANT OPTION{{ end }}'
               # `app` and `otelcollector` are NOT changed here (0.1.42 switches no client).
           extraConfig:
+            # CRASH REPORTS AND LOGICAL ERRORS stay in the cluster (0.1.116): the server's default configuration sends a crash report, with a stack
+            # trace and version, to the maker's error-tracking service, and can send a "logical error" the same way. A private platform sends nothing
+            # outside without being asked; set either back to "true" to switch it on. The logs and system.crash_log keep the same record locally.
+            send_crash_reports:
+              enabled: "false"
+              send_logical_errors: "false"
             # SERVER LOG FILES — the other half of the retention incident below (set in settings.logger).
             # That fix bounded the system.* log TABLES with a 3-day ttl, but the server's own
             # log FILES on /var/log/clickhouse-server share the SAME PVC as the data, and nothing
@@ -2851,6 +3096,9 @@ clickstack:
     # came back. An empty string overrides upstream's value the same way in every Helm version.
     config:
       MONGO_URI: ""
+      # HyperDX sends usage figures to its maker, and with it loads a third-party script (reo.dev) in the browser; a private platform sends nothing
+      # outside without being asked (0.1.116). A string, like the key upstream renders ("true"); set "true" to switch it back on.
+      USAGE_STATS_ENABLED: "false"
       # Added by clickstack 3.5.0: the retention its bundled collector gives the tables it creates.
       # Only HyperDX's OpAMP config template reads it (opampController.js, with its own 720h
       # default), for the bundled collector this chart disables. The collectors that create otel_*

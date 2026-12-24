@@ -14,6 +14,7 @@ this set's, and on one with only failed runs; and stay quiet only while a succes
 Run: python3 charts/krateo-store-backup/tests/backup-alerts-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
 import json
+import re
 import pathlib
 import sys
 
@@ -37,9 +38,14 @@ def line(set_name, result, svc=SVC):
                        "kind": "full", "backup_id": "x", "rows": 1, "bytes": 1, "duration_seconds": 1}, separators=(",", ":"))
 
 
-def row(ago_seconds, body, svc=SVC):
+NS = ""   # the release's namespace, read from the rendered Alerts below
+OTHER_NS = "tenant-x-krateo-system-x-vc"   # a copy of a customer platform's pod, as our node collectors read it
+
+
+def row(ago_seconds, body, svc=SVC, ns=None):
     esc = body.replace("'", "''")
-    return f"INSERT INTO otel_logs (Timestamp, ServiceName, Body) VALUES (now64(9) - INTERVAL {ago_seconds} SECOND, '{svc}', '{esc}')"
+    return (f"INSERT INTO otel_logs (Timestamp, ServiceName, Body, ResourceAttributes) VALUES "
+            f"(now64(9) - INTERVAL {ago_seconds} SECOND, '{svc}', '{esc}', map('k8s.namespace.name', '{ns or NS}'))")
 
 
 try:
@@ -49,6 +55,7 @@ try:
     ok(sorted(alerts) == ["krateo-store-backup-audit-failed", "krateo-store-backup-audit-stale", "krateo-store-backup-billing-failed", "krateo-store-backup-billing-stale"],
        "two Alerts per set", sorted(alerts))
     stale, failed = alerts["krateo-store-backup-audit-stale"], alerts["krateo-store-backup-audit-failed"]
+    NS = next(d["metadata"]["namespace"] for d in docs if d["kind"] == "Alert")
     ok(stale["thresholdType"] == "below" and stale["threshold"] == 1 and failed["thresholdType"] == "above" and failed["threshold"] == 1,
        "stale is below 1, failed is above 1 (not 0: above is value >= threshold)")
     ok(failed["interval"] == "15m" and stale["interval"] == "15m", "both alerts are evaluated every 15 minutes (HyperDX evaluates once per full interval: a 1d interval is up to a day late)", (failed["interval"], stale["interval"]))
@@ -123,6 +130,43 @@ try:
     L.ch(row(900, line("audit", "failed")))
     L.ch(row(1000, line("audit", "success"), "another-service"))
     ok(fires(failed), "a success of another service does not clear it")
+    # two namespaces: a customer platform's copy of the pod writes the same service name and set name from another namespace
+    reset()
+    L.ch(heartbeat)
+    L.ch(row(100, line("audit", "success"), ns=OTHER_NS))
+    ok(fires(stale), "a success of the same set from ANOTHER namespace does not keep stale green")
+    L.ch(row(100, line("audit", "success")))
+    ok(not fires(stale), "and our own namespace's success does")
+    ok(f"ResourceAttributes['k8s.namespace.name'] = '{NS}'" in stale["where"] and f"k8s.namespace.name'] = '{NS}'" not in failed["where"],
+       "only stale is limited to the release's namespace; failed is not (it pairs by namespace instead)", NS)
+    reset()
+    L.ch(heartbeat)
+    L.ch(row(20 * 60, line("audit", "failed"), ns=OTHER_NS))
+    ok(fires(failed), "a failed backup from ANOTHER namespace fires failed (a fault inside a customer platform must reach us)")
+    # the pairing is per namespace
+    reset(); L.ch(heartbeat)
+    L.ch(row(20 * 60, line("audit", "failed"))); L.ch(row(300, line("audit", "success"), ns=OTHER_NS))
+    ok(fires(failed), "(a) our failure, then ANOTHER namespace's success of the same set: still fires")
+    L.ch(row(100, line("audit", "success")))
+    ok(not fires(failed), "(b) our failure, then our success: clears")
+    reset(); L.ch(heartbeat)
+    L.ch(row(20 * 60, line("audit", "failed"), ns=OTHER_NS)); L.ch(row(300, line("audit", "success"), ns=OTHER_NS))
+    ok(not fires(failed), "(c) another namespace's failure, then its own success: clears")
+    reset(); L.ch(heartbeat)
+    L.ch(row(20 * 60, line("audit", "failed"), ns=OTHER_NS)); L.ch(row(300, line("audit", "success")))
+    ok(fires(failed), "(d) another namespace's failure, then OUR success: still fires")
+    reset(); L.ch(heartbeat)
+    L.ch(row(20 * 60, line("audit", "failed"))); L.ch(row(20 * 60, line("audit", "failed"), ns=OTHER_NS)); L.ch(row(300, line("audit", "success")))
+    ok(fires(failed), "(e) both namespaces failed, only ours succeeded: theirs keeps it firing")
+    L.ch(row(100, line("audit", "success"), ns=OTHER_NS))
+    ok(not fires(failed), "(f) and when theirs succeeds too, it is quiet")
+    reset(); L.ch(heartbeat)
+    L.ch(row(20 * 60, line("audit", "failed"), ns=OTHER_NS))
+    ok("pod_namespace" in failed.get("runbook", "") and "k8s.namespace.name" in failed.get("runbook", ""), "the failed runbook query shows the pod's namespace")
+    # the runbook query runs
+    m = re.search(r"SELECT .*? ORDER BY Timestamp DESC", failed["runbook"])
+    out = L.ch(m.group(0).replace("INTERVAL 7200 SECOND", "INTERVAL 1 DAY") + " FORMAT TSV") if m else ""
+    ok(OTHER_NS in out, "the runbook query returns the failed run with its pod namespace", out)
     # the rendered annotation is the name both wheres look for
     cron = next(d for d in docs if d["kind"] == "CronJob")
     svc = cron["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["annotations"]["resource.opentelemetry.io/service.name"]

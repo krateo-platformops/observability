@@ -242,8 +242,16 @@ stage resolves the name once, at its start, and uses that one address for every 
 
 Keep backups for a **short recovery window** (35 days in the examples), not as long as the data. A backup is a full copy of the
 table, so a row deleted from the table by its row TTL after N days is still in every backup taken before that, for as long as the
-backup is kept (M days): a row can live up to **N + M days, plus one chain** (the chain is pruned whole, when its newest backup
-is older than `retentionDays`). A long `retentionDays`, or a bucket lock for as long as the data's own retention, therefore does not
+backup is kept: a row can live up to **N + `retentionDays` + the length of one chain** ("up to six weeks" with the examples' 35 days
+is not a fixed number, it is that sum). A chain is pruned whole, when its **newest** backup is older than `retentionDays`, so the
+last copy of a row leaves the store only when the chain holding it has ended and then aged out. The length of a chain is the set's
+`fullEvery` (7 days by default: a new full starts a new chain) plus any delay before a full succeeds; with the example's 35 days and the default weekly `fullEvery` a row is
+gone from the backups at the latest N + 35 + 7 = N + 42 days after it was written, plus up to one schedule interval, because
+pruning runs only at the end of a successful run. **What makes it longer:** a full backup that fails. The old chain then keeps
+growing and is the newest complete chain, which pruning never deletes whatever its age, and nothing in the chart sets an upper limit:
+the bound above holds only while full backups succeed (the `failed` and `maxAge` alerts are what tell you when they do not). The
+leftovers of a failed full (no `metadata.json`) are removed after two days and do not count.
+A long `retentionDays`, or a bucket lock for as long as the data's own retention, therefore does not
 shorten anything, it lengthens how long data that should be gone can still be read. Long-term evidence belongs in a separate
 write-once export of the rows themselves, not in backups. Choose `retentionDays` for the longest time back you would restore to
 (plus `fullEvery`, because a chain is only pruned whole), and lock a bucket, if at all, for that time.
@@ -378,6 +386,19 @@ Pick the backup: the newest chain is the greatest id under `<prefix>/<set>/`; it
 `metadata.json`. The backup's `<url>` is `<endpoint>/<bucket>/<prefix>/<set>/<chain>/<backup>`. An incremental restores the full
 state in ONE `RESTORE` (ClickHouse reads its base itself, so the store key needs to read both); never restore the full and then the
 incrementals on top of it. A restore needs only a store key that can **list and read** (the policy below); it was measured with such a key.
+
+Three things a restore script must get right (each was a real fault in a first version of the restore test, which a green count did not show):
+
+1. **Reading `metadata.json` into a query.** The file is pretty-printed JSON. Handed to ClickHouse as a query parameter it is read in the escaped
+   text form, where a raw line break ends the value, so the query answers "lists no table" and nothing is restored. Double the backslashes and turn
+   line breaks and tabs into spaces first (outside a JSON string they mean nothing; inside one JSON writes them as `\n` and `\t`), then check
+   `isValidJSON` before reading any field, and stop with a message if it is not valid.
+2. **Room, checked before the restore and never skipped silently.** The need is about 1.5 times the sum of `size_bytes` of the chain's `metadata.json`
+   files up to the backup being restored, plus 1 GiB. Compare it with the volume's limit and with the free space of the node's volume, print all three, and stop
+   with a code of its own when it does not fit. If a number cannot be worked out (the free space came out empty, or awk printed a large product as `9.4e+10`), stop:
+   a check that cannot run must not read as a check that passed. Multiply in the shell, not in awk.
+3. **Read the whole log of the good case.** A summary of "N of N checks passed" proves only that the checks ran; the good case's log shows what was restored
+   (tables, rows against `metadata.json`, first and last record, parts that did not pass `CHECK TABLE`) and is read by a person once, top to bottom.
 
 The restore the weekly check does is on its OWN throwaway server, never the platform's. Two cases, both measured
 (`tests/backup-replicated-docker.py`, ClickHouse 26.10.3.7) on tables of a DatabaseReplicated database with Replicated engines:
@@ -617,6 +638,8 @@ alert-provider-crd, so install after it or set `alerting.enabled: false`):
 - `<set>-failed`: a `result=failed` line, within `alerting.maxAge`, with no `success` line after it. Evaluated every 15 minutes; it stays red until a success follows and clears at the next evaluation. `alerting.failedWindow` is still accepted but has no effect since 0.1.2 (HyperDX evaluates once per full interval, so a 1d interval reported a failure up to a day late; the interval is now fixed at 15 minutes).
 - Both alerts find the run's log lines by the service name `krateo-store-backup` (the chart's name, or `nameOverride`). The job's pod carries the annotation `resource.opentelemetry.io/service.name` with that name, because the collector would otherwise take the service name from the release's instance label (`krateo-store-backup-<8 characters>` through core-provider).
 - `<set>-stale`: no `success` line within the set's `maxAge`, **including none ever and a job that never ran**.
+- **Which namespace counts.** `stale` counts only success lines written from the release's own namespace (`k8s.namespace.name`): the platform's node collectors also read the logs of pods that are copies of a customer platform's pods, and such a pod carries the same service name and possibly the same set name, so without this a customer's success would keep this platform's stale alert green while its own backup is dead. `failed` is deliberately **not** limited: a failed backup inside a customer's platform is a fault that must reach whoever runs the platform, and its runbook query shows `pod_namespace`, the namespace of the pod that ran it.
+- **A success clears only a failure of its own namespace.** `failed` pairs a failed line with a later success by set name **and** namespace (a namespace whose newest success is newer than its newest failure is out), so a customer platform's success of a set called `audit` cannot clear our failed `audit` backup, nor ours theirs.
 
 Why the second one is built the way it is. An alert that counts success lines (`below 1`) can only look as far back as its
 HyperDX interval, which is at most a day, so a `maxAge` of 26 hours or three days cannot be expressed that way. And it must

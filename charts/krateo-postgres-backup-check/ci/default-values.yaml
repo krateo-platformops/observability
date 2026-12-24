@@ -1,0 +1,6 @@
+# The smallest valid configuration, for the gates that render every chart with its defaults: switched on, with the API server
+# named for the network policy. 203.0.113.0/24 is documentation space, nobody's address.
+enabled: true
+networkPolicy:
+  apiServerCidrs:
+    - 203.0.113.10/32

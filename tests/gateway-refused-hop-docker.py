@@ -236,8 +236,22 @@ def run(image, cfg, cases, shape16):
         sh("docker", "rm", "-f", name, check=False)
 
 
+def error_lines(logs):
+    """The lines of a collector log that report an error: its LEVEL is error, fatal or panic (the second tab-separated field of a console line),
+    or the line is the startup failure ("Error: ..." or "... finished with error"). A line that only holds the word, such as a statement that
+    names a field (error_full) or the setting error_mode, is not one."""
+    out = []
+    for line in logs.splitlines():
+        parts = line.split("\t")
+        level = parts[1].strip().lower() if len(parts) > 1 else ""
+        if level in ("error", "fatal", "panic", "dpanic") or line.lstrip().lower().startswith("error:") or "finished with error" in line:
+            out.append(line)
+    return out
+
+
 def verify(cases, logs, pts, audit, work):
-    check("Everything is ready" in logs and "error" not in logs.lower().replace("error_mode", ""), "the collector started the gateway pipelines without error")
+    check("Everything is ready" in logs and not error_lines(logs), "the collector started the gateway pipelines without error"
+          + ("" if not error_lines(logs) else f": {error_lines(logs)[:2]}"))
     sent = len(cases)
     check(sent >= MIN_CASES, f"examined at least {MIN_CASES} records ({sent})")
     refused_pts = [p for p in pts if p[0] == METRIC]
@@ -290,6 +304,14 @@ def main():
     global LABEL
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     relay, image = render(root)
+    # the judge of "without error" has controls: a line that merely names a field or a setting is not an error, a real error level and
+    # a collector that cannot start are
+    check(not error_lines("2026-12-23T10:00:00.000Z\tinfo\ttransformprocessor\tstatement set(attributes[\"error_full\"]) where error_mode ignore"),
+          "CONTROL: an info line that holds the words error_full and error_mode is not an error")
+    check(bool(error_lines("2026-12-23T10:00:00.000Z\terror\texporterhelper\tExporting failed")) and bool(error_lines("Error: failed to get config")),
+          "CONTROL: a line of level error, and the startup failure, are errors")
+    broken = sh("docker", "run", "--rm", image, "--config=/does-not-exist.yaml", check=False)
+    check(bool(error_lines(broken.stdout + broken.stderr)), "CONTROL: a collector given a configuration that does not exist reports an error the judge finds")
     cfg = test_config(relay)
     cases = build_cases()
     for label, shape16 in (("agentgateway < 1.6", False), ("agentgateway >= 1.6", True)):

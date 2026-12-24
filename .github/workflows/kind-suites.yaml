@@ -8,6 +8,7 @@
 #   store-backup-e2e  charts/krateo-store-backup/tests/e2e-kind.sh (the chart's CronJob against ClickHouse and MinIO)
 #   store-backup-alerts-kind  charts/krateo-store-backup/tests/alerts-through-collector-kind.py (a run's log line through the real node agent)
 #   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
+#   volume-events      tests/volume-events-kind.py (creates its own kind cluster): a real FailedMount event through sre-volume-attach-failure
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
@@ -28,6 +29,8 @@ on:
       - "tests/fixtures/old-subcharts/**"
       - "tests/clickstack-upgrade-kind.py"
       - "tests/slo-dashboard-kind.py"
+      - "tests/volume-events-kind.py"
+      - "tests/customer-order-alerts-docker.py"
       - "tests/export-identity-kind.py"
       - "tests/slo_grid.py"
       - "tests/clickhouse_users_expected.py"
@@ -182,6 +185,26 @@ jobs:
       - name: Install the chart on kind and check what the dashboard provisioner does
         run: python3 tests/slo-dashboard-kind.py
 
+  volume-events:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: A real FailedMount event from a kind cluster through sre-volume-attach-failure
+        run: python3 tests/volume-events-kind.py
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -238,6 +261,9 @@ jobs:
     # Every old chart with --expect-change flags also gets audit-immutability (0.1.108): ClickHouse gains the user audit_exporter and its password
     # variable (the pod rolls once), and audit_sealer's and audit_verifier's one grants item each gains the tables the next krateo-audit-worm
     # releases use (checkpoints, signer state, export); every old chart from 0.1.42 on has both users with the same old statements.
+    # Every old chart with --expect-change flags also gets audit-sealer-setting (0.1.116), named BEFORE audit-immutability: audit_sealer's one grants item
+    # gains ALTER MODIFY SETTING ON default.krateo_audit_seal (krateo-audit-worm 0.2.1 sets the seal table's deduplication window with it); it puts the
+    # item back to the 0.1.108 statement, which audit-immutability then expects. It adds no variable and rides the restart of the other named changes.
     # Every old chart with --expect-change flags also gets schema-job (0.1.99, the release these entries upgrade to): extraConfig.startup_scripts is gone
     # (the schema it made, and the dedup window, the billing tables and views and the llm_usage database, is applied by a Job and a CronJob
     # that are not part of the ClickHouse CR), ClickHouse gains the user chart_ddl and its password variable (the pod rolls once), and the older
@@ -249,6 +275,10 @@ jobs:
     # gains its suffix (SELECT on krateo_maintenance_windows; for slo_rollup also ALTER ADD COLUMN and ALTER ORDER BY on krateo_slo_daily and
     # DROP VIEW on its view). It adds no variable and rides the restart of the other named changes. Named FIRST: its snowplow_reader
     # suffix is the outermost, after portal-rollup's and ops-users' own.
+    # faa3b9d is 0.1.114, the release the demo runs before this one (clickstack 3.8.0, HyperDX 2.46.0): the only ClickHouse changes up to 0.1.117 are
+    # crash-reports and audit-sealer-setting (0.1.116), so ClickHouse restarts once and nothing else rolls; the run prints how long the restart took.
+    # Every old chart with --expect-change flags also gets assistants-login-grant (0.1.119): mcp_reader's one grants item is the logs, the traces and the
+    # three metrics tables. It adds no variable and rides the restart of the other named changes.
     # Every entry also reads mongod's WiredTiger cache from the server after the install and after the upgrade
     # (256 MiB, the default under the memory limit).
     strategy:
@@ -257,31 +287,34 @@ jobs:
         include:
           - old: f1a75c5e3f9b17ad435117c98db940d4a8ef19ef
             old-tag: "2.35.0"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change billing-views --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change billing-views --expect-change usage-collector --expect-change ops-users --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
           - old: 0516cd2ef10fba2c97ccbf9e192922b4aaf7297b
             old-tag: "2.35.0"
             flags: ""
           - old: d41ee9ddcafcc082a014558659afa0ab434372ed
             old-tag: "2.39.1"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change default-user --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
           - old: 7f9537a1ba03a877c40acdb1571a1784ddd6c715
             old-tag: "2.46.0"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
           - old: e7b1e1a9c5d0218606725e8ce7c6e6f578ccb462
             old-tag: "2.46.0"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change single-logger --expect-change mongo-memory --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
           - old: 0c99c23abc87d53600b556ffdec930e8a3c77ebb
             old-tag: "2.46.0"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change portal-rollup --expect-change mongo-cache-default --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
           - old: abb0d7f6d1cfc4f63ca20ef7cf74eeb062ad17f7
             old-tag: "2.46.0"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change llm-usage-writer --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
           - old: 34fbcfdea4cb6cb5233d7cc16b1865343e3c79a6
             old-tag: "2.46.0"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change showback-user --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
           - old: dcf55ad9029529e920071153057e78fcbd8b09a8
             old-tag: "2.46.0"
-            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change showback-migrate-grants --expect-change showback-alter-grant --expect-change audit-immutability --expect-change maintenance-windows"
+            flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change showback-migrate-grants --expect-change showback-alter-grant --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant"
+          - old: faa3b9d855405f2b58d6bd557a4d11630c944ba7
+            old-tag: "2.46.0"
+            flags: "--expect-change crash-reports --expect-change audit-sealer-setting --expect-change assistants-login-grant"
     steps:
       - uses: actions/checkout@v7
         with:

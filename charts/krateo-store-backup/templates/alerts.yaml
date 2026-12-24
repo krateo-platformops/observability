@@ -3,13 +3,13 @@
   the collector's container logs, and the Alert CRD from alert-provider-crd: install after it or set alerting.enabled=false).
 
   <set>-failed : the last run failed. Gated like stale, in one sentence in the where: "a result=failed line exists, within the last
-  maxAge, that no later success follows" (the later success is max() over the set's success lines; with none ever, max() of
-  nothing is 1970, so every failure counts). With the gate true the pipeline's rows count and `above 1` fires; with it false the
+  maxAge, in a namespace whose newest success is not newer than its newest failure" (the pairing is per namespace; with no success ever, the
+  newest success is 1970, so every failure counts). With the gate true the pipeline's rows count and `above 1` fires; with it false the
   count is 0 and nothing fires. The alert stays red until a success follows, and clears at the first evaluation after it. It is
   evaluated every 15 minutes: HyperDX evaluates once per FULL interval (a 1d interval is checked at midnight UTC, up to a day late).
   HyperDX's `above` is value >= threshold, so the threshold is 1: with 0 it would be red for ever (0 >= 0).
 
-  <set>-stale  : no successful backup within maxAge, INCLUDING none ever and a job that never ran. An alert that counts
+  <set>-stale  : no successful backup of THIS release's namespace within maxAge, INCLUDING none ever and a job that never ran. An alert that counts
   the success lines (`below 1`) can only look back as far as its window (at most a day), and a set whose maxAge is longer
   could not be expressed. So it counts the pipeline's own rows instead, gated on one sentence in the where: "a
   success line exists in the last maxAge". With such a line the gate is true, the rows count and the alert is quiet.
@@ -27,6 +27,12 @@
 {{- if not $s.suspend }}
 {{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'event') = 'krateo.backup.run' AND JSONExtractString(Body, 'set') = '%s'" $svc $s.name }}
 {{- $success := printf "%s AND JSONExtractString(Body, 'result') = 'success'" $line }}
+{{- /* stale counts only the RELEASE'S OWN namespace: our node collectors also read the logs of pods that are copies of a customer platform's
+       pods, and such a pod carries the same service name and may carry the same set name, so a customer's success would keep this platform's
+       stale alert green while its own backup is dead. failed is NOT limited: a failed backup inside a customer's platform is a fault that must
+       reach us, and its runbook query shows the pod's namespace. But a success clears only a failure of the SAME namespace: the failure is
+       paired with the later success by (set, namespace), so a customer's success of a set of the same name cannot clear ours, nor ours theirs. */}}
+{{- $successHere := printf "%s AND ResourceAttributes['k8s.namespace.name'] = '%s'" $success ($.Release.Namespace | replace "'" "''") }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -40,11 +46,12 @@ spec:
   displayName: {{ printf "Backup set %s: last run failed" $s.name | quote }}
   # a failed backup leaves the set uncovered until the next one succeeds.
   severity: High
-  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'result') = 'failed' AND Timestamp > (SELECT max(Timestamp) FROM otel_logs WHERE %s) AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $line $success (int $s.maxAgeSeconds) | quote }}
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'result') = 'failed' AND Timestamp >= now() - INTERVAL %d SECOND AND ResourceAttributes['k8s.namespace.name'] NOT IN (SELECT ResourceAttributes['k8s.namespace.name'] FROM otel_logs WHERE %s GROUP BY ResourceAttributes['k8s.namespace.name'] HAVING maxIf(Timestamp, JSONExtractString(Body, 'result') = 'success') > maxIf(Timestamp, JSONExtractString(Body, 'result') = 'failed'))) > 0" $line (int $s.maxAgeSeconds) $line | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m
   description: {{ printf "The last backup of set %s failed (see the reason in its krateo.backup.run line), and no run has succeeded since." $s.name | quote }}
+  runbook: {{ printf "The failed runs, and whose they are: SELECT Timestamp, ResourceAttributes['k8s.namespace.name'] AS pod_namespace, JSONExtractString(Body, 'reason') AS reason, JSONExtractString(Body, 'kind') AS kind FROM otel_logs WHERE %s AND JSONExtractString(Body, 'result') = 'failed' AND Timestamp >= now() - INTERVAL %d SECOND ORDER BY Timestamp DESC. pod_namespace is the namespace of the pod that ran the backup: another namespace than the platform's own is a customer platform's backup (a copy of its pod)." $line (int $s.maxAgeSeconds) | quote }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -58,7 +65,7 @@ spec:
   displayName: {{ printf "Backup set %s: no recent successful backup" $s.name | quote }}
   # nothing recent to restore from: the set may be unrecoverable. Fires too when no backup has ever succeeded.
   severity: High
-  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $success (int $s.maxAgeSeconds) | quote }}
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $successHere (int $s.maxAgeSeconds) | quote }}
   threshold: 1
   thresholdType: below
   interval: 15m
