@@ -9,22 +9,38 @@ set:
   checkpoint.signer.transit.auth.verifyRole: verify
   checkpoint.signer.transit.auth.audience: audit-worm
 tests:
-  - it: renders exactly seven Alerts
+  - it: renders exactly eleven Alerts
     asserts:
       - hasDocuments:
-          count: 7
+          count: 11
       - isKind:
           of: Alert
         documentIndex: 0
       - isKind:
           of: Alert
-        documentIndex: 6
-  - it: renders the two chain Alerts and the store Alert when checkpoints are off (the default)
+        documentIndex: 7
+      - matchRegex:
+          path: metadata.name
+          pattern: -verifier-full-pass-stale$
+        documentIndex: 7
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 7
+      - equal:
+          path: spec.interval
+          value: 15m
+        documentIndex: 7
+      - matchRegex:
+          path: spec.where
+          pattern: krateo.audit.verify.mode'\) IN \('full', ''\)
+        documentIndex: 7
+  - it: renders the chain Alerts, the store Alert, the full-pass Alert, the unreadable Alert and the sealer Alert when checkpoints are off (the default)
     set:
       checkpoint.enabled: false
     asserts:
       - hasDocuments:
-          count: 3
+          count: 7
   - it: every Alert has a severity in the CRD's enum
     asserts:
       - matchRegex:
@@ -113,7 +129,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.where
-          pattern: "IN \\('tampered', 'unprotected', 'unsealed', 'stale'\\)$"
+          pattern: "IN \\('tampered', 'unprotected', 'unsealed', 'stale', 'unknown'\\)$"
         documentIndex: 0
   - it: the checkpoint tamper Alert matches the sealer's events as well as the verifier's statuses
     asserts:

@@ -119,9 +119,75 @@ data:
     FROM checked
     FORMAT TSVRaw;
 
+  # The same check as verify-chain.sql for ONE RANGE of seals (the batches of the full run, and the window of the fast run). Parameters: prev_seq, hi (the seals
+  # with seal_seq > prev_seq and <= hi), and the seal before the range as the caller carries it: its seal_hash (prev_hash) and its window_end (prev_end). The first
+  # seal of the range must be number prev_seq + 1, start where prev_end ended and link to prev_hash: the carried values, never the first seal's own columns, so a
+  # seal rewritten at the end of one batch is caught at the start of the next. Rows are read only from prev_end on.
+  verify-chain-range.sql: |
+    WITH
+        seals AS
+        (
+            SELECT
+                seal_seq, window_start, window_end, segment_hash, prev_seal_hash, seal_hash,
+                lagInFrame(seal_seq, 1, {prev_seq:UInt64}) OVER w AS expected_seq,
+                lagInFrame(seal_hash, 1, {prev_hash:String}) OVER w AS expected_prev,
+                lagInFrame(window_end, 1, toDateTime64({prev_end:String}, 9)) OVER w AS expected_start
+            FROM {{ .Values.sealTable }}
+            WHERE seal_seq > {prev_seq:UInt64} AND seal_seq <= {hi:UInt64}
+            WINDOW w AS (ORDER BY seal_seq ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        ),
+        segments AS
+        (
+            SELECT s.seal_seq AS seal_seq, arrayStringConcat(arraySort(groupArray(w.row_hash)), '') AS row_hashes
+            FROM (SELECT 0 AS k, ingested_at, row_hash FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64({prev_end:String}, 9)) AS w
+            ASOF INNER JOIN (SELECT 0 AS k, seal_seq, window_start, window_end FROM {{ .Values.sealTable }} WHERE seal_seq > {prev_seq:UInt64} AND seal_seq <= {hi:UInt64}) AS s
+                ON w.k = s.k AND w.ingested_at > s.window_start
+            WHERE w.ingested_at <= s.window_end
+            GROUP BY s.seal_seq
+        ),
+        checked AS
+        (
+            SELECT
+                seal_seq, window_end,
+                if(match(seal_hash, '^[0-9a-f]{64}$'), seal_hash, '') AS clean_hash,
+                lower(hex(SHA256(row_hashes))) AS segment,
+                arrayFilter(x -> x != '', [
+                    if(seal_seq != expected_seq + 1, concat(toString(seal_seq), ':sequence'), ''),
+                    if(window_start != expected_start OR window_end < window_start, concat(toString(seal_seq), ':window'), ''),
+                    if(clean_hash = '', concat(toString(seal_seq), ':hash'), ''),
+                    if(segment != segment_hash, concat(toString(seal_seq), ':segment'), ''),
+                    if(lower(hex(SHA256(concat(segment, prev_seal_hash)))) != seal_hash, concat(toString(seal_seq), ':seal'), ''),
+                    if(prev_seal_hash != expected_prev, concat(toString(seal_seq), ':linkage'), '')
+                ]) AS problems
+            FROM seals LEFT JOIN segments USING (seal_seq)
+            ORDER BY seal_seq
+        )
+    SELECT concat(
+        toString(count()), '|',
+        toString(max(seal_seq)), '|',
+        argMax(clean_hash, seal_seq), '|',
+        toString(argMax(window_end, seal_seq)), '|',
+        toString(length(arrayFlatten(groupArray(problems)))), '|',
+        arrayStringConcat(arraySlice(arrayFlatten(groupArray(problems)), 1, 50), ' '))
+    FROM checked
+    FORMAT TSVRaw;
+
   lib.sh: |
     # Shared by seal.sh and verify.sh.
-    CHQ() { clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@"; }
+    # With CHERR set (verify.sh does, when /work is writable) a failed query leaves its error text there, so that finalize can say WHICH table could not be read and with what
+    # ClickHouse error code (the status `unreadable`). The text still goes to stderr, as before; a successful query leaves CHERR as it was.
+    CHQ() {
+      if [ -z "${CHERR:-}" ]; then
+        clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@"
+        return
+      fi
+      _cq=0
+      clickhouse-client --host "$CH_HOST" --port "$CH_PORT" --database "$CH_DB" --history_file=/dev/null "$@" 2>"$CHERR.now" || _cq=$?
+      if [ -s "$CHERR.now" ]; then cat "$CHERR.now" >&2; fi
+      if [ "$_cq" != "0" ]; then cp "$CHERR.now" "$CHERR" 2>/dev/null || true; fi
+      rm -f "$CHERR.now"
+      return "$_cq"
+    }
 
     # has NAME -> 1 if a table, view or materialized view NAME exists in CH_DB, 0 if not. Any other
     # answer (a failed query, an empty one) is an error, never "absent".
@@ -153,8 +219,9 @@ data:
     # which is the one thing that cannot work while ClickHouse is down). Every value is a name or a number the script chose, ERROR is cut to safe characters.
     emit_local() {
       _e=$(printf '%s' "${6:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)
-      printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"}}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e"
+      _m=""; [ "$1" != "krateo-audit-verifier" ] || _m=$(printf ',"krateo.audit.verify.mode":"%s"' "${VERIFY_MODE:-full}")
+      printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"%s}}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e" "$_m"
     }
 
     # require_store SERVICE: the first thing a job does with the database. If the database cannot be asked a question at all (ClickHouse down, scaled to zero,
@@ -259,6 +326,26 @@ data:
       trap - EXIT
       if [ "$_rc" != "0" ] && [ "${STORE_REPORTED:-0}" != "1" ] && command -v clickhouse-client >/dev/null 2>&1 && ! _o=$(CHQ -q "SELECT 1" 2>&1); then
         emit_local "${SVC:-krateo-audit-worm}" store_unreachable ERROR 17 "audit database unreachable during the run" "$_o"
+      fi
+      # The verifier ended without a status line although the database answers: some table could not be read (a damaged part, a failed or empty query). That is neither a
+      # clean chain nor a tampered one, and without this line only the silence Alert would notice, an hour later. The line names the table and ClickHouse's error code and
+      # carries no data: both are picked out of the error text, which is never passed on.
+      if [ "$_rc" != "0" ] && [ "${STORE_REPORTED:-0}" != "1" ] && [ "${SVC:-}" = "krateo-audit-verifier" ] && [ "${VERIFY_LINE:-0}" != "1" ] && command -v clickhouse-client >/dev/null 2>&1 && ( unset CHERR; CHQ -q "SELECT 1" ) >/dev/null 2>&1; then
+        _t=none; _c=none; _n=none
+        if [ -n "${CHERR:-}" ] && [ -s "$CHERR" ]; then
+          # The error text of a failed read often names no table (a checksum error names a file), and the echoed query names several. Of the tables the text mentions, the first
+          # that cannot be read ON ITS OWN is the one named; when none fails alone (a damage that only a join sees) the first one mentioned is. The probe runs only on this
+          # failure path, reads one table, and its own error text never replaces the original (CHERR is unset in the subshell).
+          for _tb in {{ .Values.sealTable }} {{ .Values.wormTable }} {{ .Values.checkpointTable }}; do
+            grep -q "$_tb" "$CHERR" || continue
+            [ "$_t" = "none" ] && _t=$_tb
+            if ! ( unset CHERR; CHQ -q "SELECT count() FROM $_tb WHERE NOT ignore(*) SETTINGS max_execution_time = 60" ) >/dev/null 2>&1; then _t=$_tb; break; fi
+          done
+          _c=$(sed -n 's/.*Code: \([0-9][0-9]*\).*/\1/p' "$CHERR" | head -1); [ -n "$_c" ] || _c=none
+          _n=$(grep -o '([A-Z][A-Z_0-9]*)' "$CHERR" | tail -1 | tr -d '()'); [ -n "$_n" ] || _n=none
+        fi
+        emit_local krateo-audit-verifier unreadable ERROR 17 "audit chain could not be read; nothing was concluded" "table=$_t code=$_c name=$_n exit=$_rc"
+        [ "$_rc" = "2" ] || _rc=1   # the documented exit code of the status (2 stays for "the answer was empty"); the client's own code (40, 158, ...) is on the line as exit=
       fi
       exit "$_rc"
     }
@@ -471,6 +558,8 @@ data:
     # on the line's ABSENCE (a stopped verifier). Exits 1 unless ok.
     set -eu
     . /scripts/lib.sh
+    # A failed query leaves its error text here (lib.sh's CHQ), for the status `unreadable`.
+    if [ -w /work ]; then CHERR=/work/ch.err; rm -f "$CHERR" "$CHERR.now"; fi
 
     # A RESTORED copy (AUDIT_VERIFY_RESTORED=true, default off, so the CronJob is unchanged): the question is only "is this the chain that was sealed". The seal chain (sequence,
     # window, segment hash, seal hash, linkage) and the hash of every row are checked; the mirroring view, staleness, unsealed rows, checkpoints, the signed head and the signer are
@@ -513,40 +602,200 @@ data:
     if [ "$HAS_WORM$HAS_MV$HAS_SEAL" = "000" ]; then
       # Fresh install, first seal run not yet happened: nothing to verify.
       emit krateo-audit-verifier ok INFO 9 "audit seal chain not initialized yet" ",'krateo.audit.checked_seals','0'"
+      VERIFY_LINE=1
       exit 0
+    fi
+
+    # The first seal run on a new installation creates the log table, the view and the seal table one after the other: a verifier that looks in between sees one of them
+    # missing. That is "not initialized yet", and ONLY when nothing could have been deleted: no seal exists, and every one of the tables that do exist was created in the
+    # last ten minutes (metadata_modification_time). Every other missing table is `tampered` at once: an old log table without its seal table is what somebody who deleted
+    # the evidence leaves behind. No waiting and no second look (a wait would let the sealer create the table again and hide a deletion).
+    if [ "$HAS_WORM" != "1" ] || [ "$HAS_SEAL" != "1" ]; then
+      _young_s=${VERIFY_INIT_SECONDS:-600}
+      case "$_young_s" in ''|*[!0-9]*) echo "VERIFY_INIT_SECONDS '$_young_s' is not a number" >&2; exit 2 ;; esac
+      _ns=0
+      if [ "$HAS_SEAL" = "1" ]; then _ns=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }}"); case "$_ns" in ''|*[!0-9]*) echo "seal count: the query answered '$_ns', not a number" >&2; exit 2 ;; esac; fi
+      if [ "$_ns" = "0" ]; then
+        _young=$(CHQ -q "SELECT toUInt8(count() > 0 AND countIf(metadata_modification_time < now() - INTERVAL $_young_s SECOND) = 0) FROM system.tables WHERE database = currentDatabase() AND name IN ('{{ .Values.wormTable }}', '{{ .Values.wormTable }}_mv', '{{ .Values.sealTable }}')")
+        case "$_young" in 0|1) ;; *) echo "table age: the query answered '$_young', not 0 or 1" >&2; exit 2 ;; esac
+        if [ "$_young" = "1" ]; then
+          emit krateo-audit-verifier ok INFO 9 "audit seal chain not initialized yet (the first seal run is creating its tables)" ",'krateo.audit.checked_seals','0','krateo.audit.verify.initializing','1'"
+          VERIFY_LINE=1
+          exit 0
+        fi
+      fi
     fi
 
     PROBLEMS=""
     [ "$HAS_WORM" = "1" ] || PROBLEMS="$PROBLEMS worm_table:missing"
     [ "$HAS_SEAL" = "1" ] || PROBLEMS="$PROBLEMS seal_table:missing"
 
+    # THE TWO SPEEDS (VERIFY_MODE). full (the default): the whole chain, in batches of VERIFY_BATCH_SEALS seals, so that the memory the server needs is bounded by one
+    # batch and not by the table. fast: the seals of the last VERIFY_FAST_WINDOW_HOURS hours, starting from the STORED hash of the seal before them; whatever is older is
+    # the full run's. Both read the same way (a range of seals, the rows of exactly those windows) and both rehash every row they read, plus every row after the last
+    # seal. One line per run says which it was: a fast "ok" is "ok since the last clean full pass".
+    # A query that fails or answers with nothing must end the run (exit 2, no status line), never read as "nothing missing": `[ "" -gt 1 ]` is an error that an `if` takes for false.
+    need_num() { case "$2" in ''|*[!0-9]*) echo "$1: the query answered '$2', not a number" >&2; exit 2 ;; esac; }
+    RETENTION_DAYS=${VERIFY_EXPIRY_RETENTION_DAYS:-0}
+    case "$RETENTION_DAYS" in ''|*[!0-9]*) echo "VERIFY_EXPIRY_RETENTION_DAYS '$RETENTION_DAYS' is not a number" >&2; exit 2 ;; esac
+    # front_check OLDEST: the chain begins at seal OLDEST, not at 1 (or the seal the run was carrying is gone). A missing front is the oldest evidence being DELETED unless an
+    # expiry is configured AND every missing window ended longer ago than the retention, by the database's clock AND by the time of the newest signed head when there is one
+    # (so a clock set forward does not open the door). Otherwise: front_missing, which is `tampered`. Either way the run goes on from the oldest seal left, from its stored
+    # values, so the rest of the chain is still verified. The end of the last missing window is the window_start of the oldest seal left.
+    front_check() {
+      _fo=$1
+      _fs=$(CHQ -q "SELECT toString(any(window_start)) FROM {{ .Values.sealTable }} WHERE seal_seq = $_fo")
+      PREV_SEQ=$((_fo - 1))
+      PREV_HASH=$(CHQ -q "SELECT any(prev_seal_hash) FROM {{ .Values.sealTable }} WHERE seal_seq = $_fo")
+      [ -n "$_fs" ] && [ -n "$PREV_HASH" ] || { echo "front_check: seal $_fo has no readable window_start or prev_seal_hash" >&2; exit 2; }
+      PREV_END=$_fs
+      LAST_END=$_fs
+      _allowed=0; _unknown=0
+      if [ "$RETENTION_DAYS" -gt 0 ]; then
+        _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < now64(9) - toIntervalDay($RETENTION_DAYS))")
+        need_num "expiry (database clock)" "$_allowed"
+        if [ "$_allowed" = "1" ] && [ "${CP_ENABLED:-0}" = "1" ]; then
+          # With checkpoints on the database clock alone never accepts a missing front: a signed head, verified in THIS run (the key service read ok, a record that exists, its
+          # signature ok against a pinned key), must also say the windows are old. No such head (key service down, record unreadable or invalid): not ok and not expired.
+          _hv=$(awk -F'\t' '$1 == "head" { print $2 }' /work/sig.tsv 2>/dev/null || true)
+          if [ "$(sed -n 1p /work/crosscheck.status 2>/dev/null || true)" != "ok" ] || [ "$(sed -n 's/^HEAD_STATE=//p' /work/svc/head.env 2>/dev/null || true)" != "exists" ] || [ ! -r /work/svc/head.msg ] || [ "$_hv" != "ok" ]; then
+            _allowed=0; _unknown=1
+          fi
+        fi
+        if [ "$_allowed" = "1" ] && [ -r /work/svc/head.msg ]; then
+          _hns=$(msgf /work/svc/head.msg signed_at_ns)
+          case "$_hns" in
+            ''|*[!0-9]*) _allowed=0; _unknown=1 ;;
+            *) _allowed=$(CHQ -q "SELECT toUInt8(toDateTime64('$_fs', 9) < fromUnixTimestamp64Nano(toInt64($_hns)) - toIntervalDay($RETENTION_DAYS))"); need_num "expiry (signed head)" "$_allowed" ;;
+          esac
+        fi
+      fi
+      if [ "$_unknown" = "1" ]; then
+        # the windows are old enough by the database clock, but no verified signed head backs it: neither ok nor expired
+        UNKNOWN_REASON=head_unavailable; FRONT_MISSING=$_fo
+        echo "the chain begins at seal $_fo; an expiry is configured but no verified signed head confirms it: unknown (head_unavailable)"
+      elif [ "$_allowed" = "1" ]; then
+        EXPIRED_FROM=$_fo
+        echo "the chain begins at seal $_fo: the windows before it ended more than $RETENTION_DAYS days ago (expired)"
+      else
+        FRONT_MISSING=$_fo
+        CHAIN_PROBLEM_COUNT=$((CHAIN_PROBLEM_COUNT + 1))
+        PROBLEMS="$PROBLEMS front_missing:$_fo"
+        echo "the chain begins at seal $_fo and the seals before it are gone without an expiry that covers them"
+      fi
+    }
+    MODE=${VERIFY_MODE:-full}
+    BATCH=${VERIFY_BATCH_SEALS:-1000}
+    FASTH=${VERIFY_FAST_WINDOW_HOURS:-26}
+    BATCH_SLEEP=${VERIFY_BATCH_SLEEP_SECONDS:-0}
+    case "$MODE" in fast|full) ;; *) echo "unknown VERIFY_MODE '$MODE'" >&2; exit 2 ;; esac
+    STARTED_AT=$(date +%s)
     CHECKED=0
     CHAIN_PROBLEM_COUNT=0
+    CHAIN_PROBLEMS=""
     AGE=0
     LAST_SEAL_AT=""
     HEAD_SEQ=0
     HEAD_HASH=""
     LAST_END="1970-01-01 00:00:00"
+    MISMATCHED=0
+    RUN_T="now64(9)"   # replaced by the instant read together with the newest seal, when there is a seal table to read
+    BATCHES=0
+    CHAIN_FROM=0
+    EXPIRED_FROM=0
+    FRONT_MISSING=0
+    UNKNOWN_REASON=""
     if [ "$HAS_WORM" = "1" ] && [ "$HAS_SEAL" = "1" ]; then
-      AGE=$(CHQ -q "SELECT ifNull(toUInt64(dateDiff('second', max(sealed_at), now64(9))), 4294967295) FROM {{ .Values.sealTable }}")
+      # The newest seal and the database's clock are read TOGETHER, in one query, and that instant (RUN_T) stands for "now" in every comparison below that is about the
+      # seals read here: a pass of hours must not call a row unsealed because new seals (above MAXSEQ, not loaded) were written while it ran. Only IMPOSSIBLE keeps the real clock.
+      _mt=$(CHQ -q "SELECT ifNull(max(seal_seq), 0), toUnixTimestamp64Nano(now64(9)) FROM {{ .Values.sealTable }}")
+      MAXSEQ=${_mt%%[[:space:]]*}; RUN_NS=${_mt##*[[:space:]]}
+      need_num MAXSEQ "$MAXSEQ"; need_num RUN_NS "$RUN_NS"
+      RUN_T="fromUnixTimestamp64Nano(toInt64($RUN_NS))"
+      AGE=$(CHQ -q "SELECT ifNull(toUInt64(greatest(dateDiff('second', max(sealed_at), $RUN_T), 0)), 4294967295) FROM {{ .Values.sealTable }}")
       LAST_SEAL_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(sealed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM {{ .Values.sealTable }}")
-      # Assigned first: set -e can't see a failure inside the here-document, and a failed query
-      # must fail the run, never report an empty chain as ok.
-      CHAIN=$(CHQ --queries-file /scripts/verify-chain.sql)
-      IFS='|' read -r CHECKED HEAD_SEQ HEAD_HASH LAST_END CHAIN_PROBLEM_COUNT CHAIN_PROBLEMS <<CHAINEOF
-    $CHAIN
-    CHAINEOF
+      need_num AGE "$AGE"
+      PREV_SEQ=0
+      PREV_HASH=$(CHQ -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))")
+      PREV_END="1970-01-01 00:00:00.000000000"
+      if [ "$MODE" = "fast" ] && [ "$MAXSEQ" != "0" ]; then
+        # the first seal whose window ended inside the fast window (the newest one when none did: sealing has stopped, which is `stale`'s to say), and the seal before it as stored
+        FIRST=$(CHQ -q "SELECT ifNull(nullIf(min(seal_seq), 0), $MAXSEQ) FROM {{ .Values.sealTable }} WHERE window_end > $RUN_T - toIntervalHour($FASTH)"); need_num FIRST "$FIRST"
+        if [ "$FIRST" -gt 1 ]; then
+          PREV_SEQ=$((FIRST - 1))
+          PREV_HASH=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
+          PREV_END=$(CHQ -q "SELECT toString(ifNull(maxIf(window_end, seal_seq = $PREV_SEQ), toDateTime64('1970-01-01 00:00:00', 9))) FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
+          CHAIN_FROM=$FIRST
+        else
+          CHAIN_FROM=1
+        fi
+      elif [ "$MAXSEQ" != "0" ]; then
+        CHAIN_FROM=1
+      fi
+      LAST_END=$PREV_END
+      # A chain that does not begin with seal 1 (both speeds): see front_check. In the fast run the seal before its window is then the oldest seal left only when the window begins there.
+      if [ "$MAXSEQ" != "0" ]; then
+        OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}"); need_num OLDEST "$OLDEST"
+        if [ "$OLDEST" -gt 1 ]; then
+          if [ "$MODE" = "full" ] || [ "$PREV_SEQ" -lt "$OLDEST" ]; then
+            front_check "$OLDEST"
+            [ "$MODE" = "full" ] || CHAIN_FROM=$OLDEST
+          else
+            front_check "$OLDEST"
+            # only the question is asked in the fast run's window: the run itself keeps the base it computed above
+            PREV_SEQ=$((FIRST - 1)); PREV_HASH=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
+            PREV_END=$(CHQ -q "SELECT toString(ifNull(maxIf(window_end, seal_seq = $PREV_SEQ), toDateTime64('1970-01-01 00:00:00', 9))) FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ")
+            LAST_END=$PREV_END
+          fi
+        fi
+      fi
+      # Assigned first: set -e can't see a failure inside the here-document, and a failed query must fail the run, never report an empty chain as ok.
+      while [ "$PREV_SEQ" -lt "$MAXSEQ" ]; do
+        if [ "$BATCHES" -gt 0 ]; then
+          # The seal this run carries is gone, with every older one: the oldest windows were removed while it ran. That is an expiry only if front_check says so (a configured
+          # retention that covers every missing window); otherwise the oldest evidence was deleted: front_missing. A seal missing from the MIDDLE is not this (the carried seal is
+          # still there) and stays a `sequence` problem.
+          CARRIED=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq = $PREV_SEQ"); need_num CARRIED "$CARRIED"
+          if [ "$CARRIED" = "0" ]; then
+            OLDEST=$(CHQ -q "SELECT ifNull(min(seal_seq), 0) FROM {{ .Values.sealTable }}"); need_num OLDEST "$OLDEST"
+            if [ "$OLDEST" -gt "$PREV_SEQ" ]; then
+              front_check "$OLDEST"
+            fi
+          fi
+        fi
+        HI=$((PREV_SEQ + BATCH))
+        RANGE=$(CHQ --param_prev_seq="$PREV_SEQ" --param_hi="$HI" --param_prev_hash="$PREV_HASH" --param_prev_end="$PREV_END" --queries-file /scripts/verify-chain-range.sql)
+        IFS='|' read -r R_COUNT R_MAX R_HASH R_END R_PCOUNT R_PROBLEMS <<RANGEEOF
+    $RANGE
+    RANGEEOF
+        need_num R_COUNT "$R_COUNT"; need_num R_PCOUNT "$R_PCOUNT"
+        [ "$R_COUNT" = "0" ] || { need_num R_MAX "$R_MAX"; [ -n "$R_END" ] && { [ -n "$R_HASH" ] || [ "$R_PCOUNT" != "0" ]; } || { echo "the range query answered without a hash or an end: $RANGE" >&2; exit 2; }; }
+        BATCHES=$((BATCHES + 1))
+        CHECKED=$((CHECKED + R_COUNT))
+        CHAIN_PROBLEM_COUNT=$((CHAIN_PROBLEM_COUNT + R_PCOUNT))
+        [ "$R_PCOUNT" = "0" ] || CHAIN_PROBLEMS="$CHAIN_PROBLEMS $R_PROBLEMS"
+        if [ "$R_COUNT" != "0" ]; then
+          # the rows of exactly these windows, rehashed (a row's content edited with its row_hash left alone would otherwise verify clean)
+          M=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$PREV_END', 9) AND ingested_at <= toDateTime64('$R_END', 9)"); need_num M "$M"
+          MISMATCHED=$((MISMATCHED + M))
+          HEAD_SEQ=$R_MAX; HEAD_HASH=$R_HASH; LAST_END=$R_END
+          PREV_SEQ=$R_MAX; PREV_HASH=$R_HASH; PREV_END=$R_END
+        else
+          PREV_SEQ=$HI
+        fi
+        [ "$PREV_SEQ" -ge "$MAXSEQ" ] || { echo "batch $BATCHES: seals up to $PREV_SEQ of $MAXSEQ checked"; [ "$BATCH_SLEEP" = "0" ] || sleep "$BATCH_SLEEP"; }
+      done
+      CHAIN_PROBLEMS=$(echo "$CHAIN_PROBLEMS" | tr -s ' ' | cut -c1-2000)
       [ "$CHAIN_PROBLEM_COUNT" = "0" ] || PROBLEMS="$PROBLEMS $CHAIN_PROBLEMS"
     fi
 
-    # Every WORM row must still hash to the row_hash stamped at ingestion. The segment
-    # check above only re-hashes the stored row_hash values, so without this an edit to
-    # a row's content (leaving row_hash alone) would verify clean.
-    MISMATCHED=0
+    # The rows after the last seal (the ones not sealed yet) are rehashed too: the batches read only the rows of sealed windows.
     if [ "$HAS_WORM" = "1" ]; then
-      MISMATCHED=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }}")
+      TAIL=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$LAST_END', 9)"); need_num TAIL "$TAIL"
+      MISMATCHED=$((MISMATCHED + TAIL))
       [ "$MISMATCHED" != "0" ] && PROBLEMS="$PROBLEMS rows:$MISMATCHED"
     fi
+    DURATION=$(( $(date +%s) - STARTED_AT ))
 
     STALE=$([ "$AGE" -gt {{ .Values.verify.staleAfterSeconds }} ] && echo 1 || echo 0)
 
@@ -556,7 +805,7 @@ data:
     # otherwise verify as "ok" or merely "stale". A fresh install has no such rows.
     UNSEALED=0
     if [ "$HAS_WORM" = "1" ]; then
-      UNSEALED=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$LAST_END' AND ingested_at < now64(9) - INTERVAL {{ .Values.verify.staleAfterSeconds }} SECOND")
+      UNSEALED=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$LAST_END' AND ingested_at < $RUN_T - INTERVAL {{ .Values.verify.staleAfterSeconds }} SECOND")
       # ingested_at is the MV's now64(9), so a row before the first window or from the future
       # was not written by the mirror, however valid its row_hash is. A row past the last window
       # can be waiting for the next seal, but neither of these can.
@@ -591,7 +840,7 @@ data:
             # no record: the first anchor is yet to come, unless copies of heads exist (a record that was deleted for good)
             if [ "$CP_COPIES" != "0" ]; then CP_HEAD_MISSING=1
             elif [ "$HAS_SEAL" = "1" ]; then
-              CP_OVERDUE=$(CHQ -q "SELECT count() FROM $SEALT WHERE window_end < now64(9) - toIntervalSecond($((LAGS + G)))")
+              CP_OVERDUE=$(CHQ -q "SELECT count() FROM $SEALT WHERE window_end < $RUN_T - toIntervalSecond($((LAGS + G)))")
             fi ;;
           missing) CP_HEAD_MISSING=1 ;;
           exists)
@@ -610,8 +859,8 @@ data:
               H_PSEQ=$(msgf /work/svc/head.msg prev_head_seq); case "$H_PSEQ" in ''|*[!0-9]*) H_PSEQ=0 ;; esac
               CP_REGRESS=$((CP_REGRESS + $(awk -F'\t' -v h="$H_SEQ" -v p="$H_PSEQ" '$1 != "head" && $2 == "ok" && $3 == "1" && ($1 + 0 > h + 0 || ($1 + 0 > p + 0 && $1 + 0 < h + 0))' /work/sig.tsv | wc -l)))
               # behind: seals above the head. Owed once their window ended more than the seal lag and the grace ago (window_end is in the hash chain, through the rows it holds)
-              CP_BEHIND=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end < now64(9) - toIntervalSecond($((LAGS + G)))")
-              CP_PENDING=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end >= now64(9) - toIntervalSecond($((LAGS + G)))")
+              CP_BEHIND=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end < $RUN_T - toIntervalSecond($((LAGS + G)))")
+              CP_PENDING=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end >= $RUN_T - toIntervalSecond($((LAGS + G)))")
             fi ;;
           *) CP_HEAD_INVALID=1 ;;
         esac
@@ -650,6 +899,8 @@ data:
       STATUS=unprotected; SEV_TEXT=ERROR; SEV_NUM=17   # mirroring is off: new audit rows are not being sealed
     elif [ "$UNSEALED" != "0" ]; then
       STATUS=unsealed; SEV_TEXT=ERROR; SEV_NUM=17      # old rows outside every seal: sealing stopped or seals were removed
+    elif [ -n "$UNKNOWN_REASON" ]; then
+      STATUS=unknown; SEV_TEXT=ERROR; SEV_NUM=17       # a missing front that only the clock calls an expiry: not ok, not expired, not proven tampered
     elif [ "$CP_MID" = "1" ]; then
       STATUS=$CP_STATUS; SEV_TEXT=ERROR; SEV_NUM=17
     elif [ "$CHECKED" = "0" ]; then
@@ -661,11 +912,12 @@ data:
     else
       STATUS=ok; SEV_TEXT=INFO; SEV_NUM=9
     fi
-    PROBLEMS_TRIM=$(echo "$PROBLEMS" | sed 's/^ *//')
+    PROBLEMS_TRIM=$(echo "$PROBLEMS" | sed 's/^ *//; s/ *$//')
 
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.
-    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.unknown_reason','$UNKNOWN_REASON','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+    VERIFY_LINE=1
 
     case "$STATUS" in ok|anchor_pending|signer_unavailable) exit 0 ;; *) exit 1 ;; esac
 
