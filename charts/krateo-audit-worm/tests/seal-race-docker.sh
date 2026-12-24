@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Two sealers at once against one seal table: the real seal.sh from the rendered chart, a real ClickHouse in one container, no cluster.
+# Each sealer (and each verifier) runs in a container of its OWN, like the Job's pod: its own in-memory /work, a read-only root, the user, the dropped capabilities and
+# the memory limit read from the rendered chart (tests/seal-race-podargs.py), talking to the server over a network. Two sealers in one container would share /work
+# (ch.err and ch.err.now), which two pods never do, and a test that does so reports faults no pod has.
+# Every non-zero exit of a sealer must be explained by an ERROR line with a status in its OWN output (tests/seal-race-rules.py --reason), in every part.
 #
 #   usage: [IMAGE=clickhouse/clickhouse-server:<tag>] [ROUNDS=20] tests/seal-race-docker.sh [chart-dir]
 #
@@ -12,14 +16,17 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 IMAGE="${IMAGE:-clickhouse/clickhouse-server:26.10.3.7-alpine}"
 ROUNDS="${ROUNDS:-20}"
 NAME="audit-race-$$"
+NET="audit-race-net-$$"
 W="$(mktemp -d)"
-trap 'docker rm -f "$NAME" >/dev/null 2>&1; rm -rf "$W"' EXIT
+RES="${RESULTS:-$W/red}"   # the output of a sealer whose exit nobody explained is kept here
+mkdir -p "$RES"
+trap 'docker rm -f "$NAME" "$NAME-a" "$NAME-b" "$NAME-one" >/dev/null 2>&1; docker network rm "$NET" >/dev/null 2>&1; if [ -z "${RESULTS:-}" ]; then rm -rf "$W"; else cp -R "$W/red/." "$RES/" 2>/dev/null; rm -rf "$W"; fi' EXIT
 FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
 
 python3 "$HERE/seal-race-rules.py" --self-test && pass "the rule itself: allowed and forbidden cases" || fail "the rule itself is wrong"
-mkdir -p "$W/scripts"
+mkdir -p "$W/scripts" "$W/scripts-mut" "$W/go"
 helm template t "$CHART" --set seal.lagSeconds=0 --show-only templates/configmap-scripts.yaml > "$W/cm.yaml"
 python3 - "$W" <<'PY'
 import sys, yaml
@@ -28,14 +35,53 @@ for name, body in yaml.safe_load(open(f"{w}/cm.yaml"))["data"].items():
     open(f"{w}/scripts/{name}", "w").write(body)
 PY
 python3 "$HERE/images.py" pull "$IMAGE" || { echo "FAIL  the image $IMAGE could not be pulled"; exit 1; }   # one place for the second source (tests/images.py)
-docker run -d --name "$NAME" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
+docker network create "$NET" >/dev/null || { echo "FAIL  no docker network"; exit 1; }
+docker run -d --name "$NAME" --network "$NET" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 "$IMAGE" >/dev/null
 CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
 GOT_VERSION="$(CH -q 'SELECT version()' 2>/dev/null | tr -d '\r')"
 WANT_VERSION="${IMAGE##*:}"; WANT_VERSION="${WANT_VERSION%-alpine}"
 echo "server: $GOT_VERSION"
 if [ "$GOT_VERSION" != "$WANT_VERSION" ]; then echo "FAIL  the server says '$GOT_VERSION', the image says '$WANT_VERSION'"; exit 1; fi
-script() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
+PODARGS_seal="$(python3 "$HERE/seal-race-podargs.py" "$CHART" seal 2>/dev/null)" && PODARGS_verify="$(python3 "$HERE/seal-race-podargs.py" "$CHART" verify 2>/dev/null)" || { echo "FAIL  the pod arguments could not be read from the rendered chart"; exit 1; }
+echo "a sealer runs as: docker run $PODARGS_seal"
+# A job in a container of its own, the way the chart's pod runs it. jobrun KIND SCRIPT-PATH [CONTAINER-NAME]: KIND (seal or verify) names the CronJob whose user, root and
+# limits are used. With BARRIER=1 the container waits until $W/go/go exists, so that two of them start their script at the same moment (the containers take a while to start).
+jobrun() {
+  local kind="$1" path="$2" cname="${3:-$NAME-one}" wait=""
+  [ "${BARRIER:-0}" = "1" ] && wait='while [ ! -e /go/go ]; do :; done; '
+  # shellcheck disable=SC2046
+  docker run --rm --name "$cname" --network "$NET" $(python3 "$HERE/seal-race-podargs.py" "$CHART" "$kind" 2>/dev/null) \
+    -v "$W/scripts:/scripts:ro" -v "$W/scripts-mut:/scripts-mut:ro" -v "$W/go:/go:ro" \
+    -e CH_HOST="$NAME" -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER="${JU:-e2e}" -e CLICKHOUSE_PASSWORD="${JP:-e2e}" -e LAG_SECONDS=0 \
+    --entrypoint sh "$IMAGE" -c "${wait}exec sh $path" 2>&1
+}
+# two of them at once, released together: output in $W/a.out and $W/b.out, exits in RA and RB
+two() { # KIND SCRIPT-PATH
+  rm -f "$W/go/go"
+  BARRIER=1 jobrun "$1" "$2" "$NAME-a" >"$W/a.out" & local PA=$!
+  BARRIER=1 jobrun "$1" "$2" "$NAME-b" >"$W/b.out" & local PB=$!
+  local i
+  for i in $(seq 1 200); do
+    [ "$(docker inspect -f '{{.State.Running}}' "$NAME-a" 2>/dev/null)$(docker inspect -f '{{.State.Running}}' "$NAME-b" 2>/dev/null)" = "truetrue" ] && break
+    sleep 0.2
+  done
+  touch "$W/go/go"
+  wait $PA; RA=$?; wait $PB; RB=$?
+}
+script() { jobrun "$1" "/scripts/$1.sh"; }
+# the rule of this file: a sealer that exits non-zero says why in its own output. Counts the unexplained ones in UNEXPLAINED and keeps their output.
+UNEXPLAINED=0
+explain() { # LABEL RA RB  (output in $W/a.out and $W/b.out)
+  local side rc
+  for side in a b; do
+    rc=$RA; [ "$side" = "b" ] && rc=$RB
+    if [ "$rc" != "0" ] && ! python3 "$HERE/seal-race-rules.py" --reason "$W/$side.out"; then
+      UNEXPLAINED=$((UNEXPLAINED+1)); echo "  UNEXPLAINED exit $rc of sealer $side in $1:"; sed 's/^/    | /' "$W/$side.out" | tail -15
+      cp "$W/$side.out" "$RES/$(echo "$1" | tr ' /' '__')-$side.out" 2>/dev/null || true
+    fi
+  done
+}
 insert() { CH -q "INSERT INTO krateo_audit SELECT now64(9), lower(hex(rand64())), lower(hex(rand64())), 'INFO', 'audit', concat('row ', toString(number), ' ', toString(rand())), map('a','1'), map('b','2') FROM numbers($1)"; }
 CH -q "CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp"
 status() { script verify | grep -o '"krateo.audit.status":"[^"]*"' | tail -1 | cut -d'"' -f4; }
@@ -46,9 +92,7 @@ for r in $(seq 1 "$ROUNDS"); do
   script seal >"$W/s1.out" || { fail "round $r: the lone sealer failed"; cat "$W/s1.out"; }   # seal 1 covers an empty table, as on a fresh install
   [ "$(CH -q 'SELECT count() FROM krateo_audit_seal')" = "1" ] || fail "round $r: the lone seal is not there (a deduplicated first insert after TRUNCATE?)"
   insert 3; sleep 1.1
-  script seal >"$W/a.out" & PA=$!
-  script seal >"$W/b.out" & PB=$!
-  wait $PA; RA=$?; wait $PB; RB=$?
+  two seal /scripts/seal.sh; explain "round $r" 
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 2")
   S=$(status)
   echo "round $r: seals numbered 2: $N; sealer exits $RA $RB; verify: $S"
@@ -60,6 +104,7 @@ echo "rounds with two seals of the same number: $dup_rounds of $ROUNDS; verify n
 [ "$dup_rounds" -eq 0 ] && pass "two sealers at once never wrote two seals with one number" || fail "two sealers at once wrote two seals with one number in $dup_rounds of $ROUNDS rounds"
 [ "$bad_status" -eq 0 ] && pass "verify stayed ok after every race" || fail "verify said something other than ok after $bad_status of $ROUNDS races"
 [ "$one_lost" -eq 0 ] && pass "a seal 2 exists after every race" || fail "no seal 2 after $one_lost races"
+[ "$UNEXPLAINED" -eq 0 ] && pass "every non-zero exit of a sealer was explained by an ERROR line of its own" || fail "$UNEXPLAINED non-zero exits of a sealer had no ERROR line with a status in their own output"
 
 # One quiet round: no rows between the sealers, so two sealers that overlap build the same segment and the same hash. $1 is the seal script to run (the chart's
 # own, or a mutant of it), $2 "race" (both start at once) or "late" (the second starts after the first has ended). Prints the rule's verdict
@@ -67,14 +112,12 @@ echo "rounds with two seals of the same number: $dup_rounds of $ROUNDS; verify n
 quiet_round() {
   local script="$1" mode="$2"
   CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_seal"; CH -q "TRUNCATE TABLE IF EXISTS krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit"
-  docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/seal.sh >"$W/s1.out" 2>&1; sleep 1.1
+  jobrun seal /scripts/seal.sh >"$W/s1.out"; sleep 1.1
   if [ "$mode" = "late" ]; then
-    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/a.out" 2>&1; sleep 1.1
-    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/b.out" 2>&1
+    jobrun seal "$script" >"$W/a.out"; sleep 1.1
+    jobrun seal "$script" >"$W/b.out"
   else
-    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/a.out" 2>&1 & local PA=$!
-    docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "$script" >"$W/b.out" 2>&1 & local PB=$!
-    wait $PA; wait $PB
+    two seal "$script"
   fi
   CH -q "SELECT seal_seq, seal_hash, toString(window_end) FROM krateo_audit_seal ORDER BY seal_seq FORMAT TSV" >"$W/seals.tsv"
   python3 "$HERE/seal-race-rules.py" "$W/seals.tsv" "$W/s1.out" "$W/a.out" "$W/b.out"
@@ -106,8 +149,8 @@ done
 [ "$l_bad" -eq 0 ] && pass "a later sealer writes seal 3: 3 seals, 3 events, no seal_race" || fail "a later sealer did not simply write the next seal in $l_bad of 5 rounds"
 
 echo "== counter-check: the read-back by hash alone (before it compared the window end) must break the rule =="
-docker exec "$NAME" sh -c "mkdir -p /scripts-mut && sed \"s/ AND window_end = toDateTime64('\\\$WM', 9)//\" /scripts/seal.sh > /scripts-mut/seal.sh && chmod +x /scripts-mut/seal.sh"
-if docker exec "$NAME" sh -c "grep -q \"window_end = toDateTime64\" /scripts-mut/seal.sh"; then fail "the mutant still compares the window end: the counter-check proves nothing"; else pass "the mutant seal.sh compares the hash only"; fi
+sed "s/ AND window_end = toDateTime64('\$WM', 9)//" "$W/scripts/seal.sh" > "$W/scripts-mut/seal.sh" && chmod +x "$W/scripts-mut/seal.sh"
+if grep -q "window_end = toDateTime64" "$W/scripts-mut/seal.sh"; then fail "the mutant still compares the window end: the counter-check proves nothing"; else pass "the mutant seal.sh compares the hash only"; fi
 m_bad=0; M="${MUTANT_ROUNDS:-30}"
 start_load
 for r in $(seq 1 "$M"); do
@@ -124,8 +167,7 @@ legacy_seal() { CH -q "DROP TABLE IF EXISTS krateo_audit_seal"; CH -q "CREATE TA
 legacy_seal
 CH -q "CREATE USER IF NOT EXISTS sealer IDENTIFIED BY 'sealer'"
 CH -q "GRANT SELECT ON default.krateo_audit, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_worm, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_seal, CREATE VIEW ON default.krateo_audit_worm_mv, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_checkpoint, SELECT, INSERT, CREATE TABLE ON default.krateo_audit_signer_state TO sealer"
-docker exec -u 0 "$NAME" sh -c "mkdir -p /work && chmod 777 /work"   # the seal pod's work volume
-lscript() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=sealer -e CLICKHOUSE_PASSWORD=sealer -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
+lscript() { JU=sealer JP=sealer jobrun seal "/scripts/$1.sh"; }   # a container of its own, with its own /work, like every other job here
 window() { CH -q "SELECT toUInt64OrZero(extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)')) FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_seal'"; }
 OUT=$(lscript seal); RC=$?
 [ "$RC" -eq 0 ] && pass "no window and no right to set one: the sealer still seals (it does not stop the evidence)" || { fail "the sealer failed without a deduplication window (exit $RC)"; echo "$OUT" | tail -5; }
@@ -135,13 +177,11 @@ OUT=$(lscript seal); RC=$?
 echo "$OUT" | grep '"krateo.audit.status":"seal_unguarded"' | grep -q '"severity_text":"WARN"' && pass "...at WARN" || fail "seal_unguarded is not WARN"
 
 echo "== without the guard, a doubled number is reported by the run that sees it, at once =="
-G="${GAP_ROUNDS:-12}"; g_dup=0; g_unseen=0
+G="${GAP_ROUNDS:-30}"; g_dup=0; g_unseen=0
 for r in $(seq 1 "$G"); do
   legacy_seal; CH -q "TRUNCATE TABLE krateo_audit_worm"; CH -q "TRUNCATE TABLE krateo_audit"
   lscript seal >/dev/null; insert 3; sleep 1.1
-  lscript seal >"$W/a.out" & PA=$!
-  lscript seal >"$W/b.out" & PB=$!
-  wait $PA; RA=$?; wait $PB; RB=$?
+  JU=sealer JP=sealer two seal /scripts/seal.sh; explain "unguarded round $r"
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 2")
   echo "unguarded round $r: seals numbered 2: $N; sealer exits $RA $RB"
   if [ "$N" -gt 1 ]; then
@@ -150,6 +190,7 @@ for r in $(seq 1 "$G"); do
   fi
 done
 echo "unguarded rounds with a doubled number: $g_dup of $G (informational: without the guard it depends on timing)"
+[ "$UNEXPLAINED" -eq 0 ] && pass "...and every non-zero exit so far was explained by an ERROR line of its own" || fail "$UNEXPLAINED non-zero exits had no ERROR line with a status in their own output"
 [ "$g_unseen" -eq 0 ] && pass "every doubled number was reported by a sealer: seal_not_unique, ERROR, exit 1" || fail "$g_unseen doubled numbers were not reported by any sealer"
 
 echo "== the right to set the window =="
@@ -177,13 +218,11 @@ OUT=$(script seal); RC=$?
 [ "$(CH -q 'SELECT count() FROM krateo_audit_seal WHERE seal_seq = 3')" = "1" ] && pass "after the restore seal 3 is written, not dropped" || { fail "seal 3 after a restore is missing (exit $RC)"; echo "$OUT" | tail -3; }
 
 echo "== the first run, with two sealers at once on tables that do not exist yet =="
-FR="${FIRST_ROUNDS:-10}"; f_dup=0; f_bad=0; f_exit=0
+FR="${FIRST_ROUNDS:-30}"; f_dup=0; f_bad=0; f_exit=0
 for r in $(seq 1 "$FR"); do
   for t in krateo_audit_seal krateo_audit_worm_mv krateo_audit_worm krateo_audit_checkpoint krateo_audit_signer_state; do CH -q "DROP TABLE IF EXISTS $t"; done
   CH -q "TRUNCATE TABLE krateo_audit"
-  script seal >"$W/a.out" & PA=$!
-  script seal >"$W/b.out" & PB=$!
-  wait $PA; RA=$?; wait $PB; RB=$?
+  two seal /scripts/seal.sh; explain "first-run round $r"
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 1" 2>/dev/null); S=$(status)
   echo "first-run round $r: seals numbered 1: $N; sealer exits $RA $RB; verify: $S"
   [ "$N" != "1" ] && f_dup=$((f_dup+1))
@@ -192,18 +231,17 @@ for r in $(seq 1 "$FR"); do
 done
 [ "$f_dup" -eq 0 ] && pass "first run, two at once: exactly one seal 1 in every round" || fail "first run, two at once: $f_dup of $FR rounds without exactly one seal 1"
 [ "$f_bad" -eq 0 ] && pass "first run, two at once: verify ok after every round" || fail "first run, two at once: verify not ok after $f_bad of $FR rounds"
-echo "first-run rounds in which a sealer exited non-zero: $f_exit of $FR (informational)"
+echo "first-run rounds in which a sealer exited non-zero: $f_exit of $FR"
+[ "$UNEXPLAINED" -eq 0 ] && pass "first run, two at once: every non-zero exit says why in the sealer's own line" || fail "first run, two at once: $UNEXPLAINED non-zero exits so far had no ERROR line with a status in their own output"
 
 echo "== the chain restarted by reset, with two sealers at once (the seal table is gone, the WORM table holds rows) =="
-RR="${RESET_ROUNDS:-10}"; r_dup=0; r_resets=0; r_exit=0
+RR="${RESET_ROUNDS:-30}"; r_dup=0; r_resets=0; r_exit=0
 for r in $(seq 1 "$RR"); do
   for t in krateo_audit_seal krateo_audit_worm_mv krateo_audit_worm krateo_audit_checkpoint krateo_audit_signer_state; do CH -q "DROP TABLE IF EXISTS $t"; done
   CH -q "TRUNCATE TABLE krateo_audit"
   script seal >/dev/null; insert 3; sleep 1.1
   CH -q "TRUNCATE TABLE krateo_audit_seal"
-  script seal >"$W/a.out" & PA=$!
-  script seal >"$W/b.out" & PB=$!
-  wait $PA; RA=$?; wait $PB; RB=$?
+  two seal /scripts/seal.sh; explain "reset round $r"
   N=$(CH -q "SELECT count() FROM krateo_audit_seal WHERE seal_seq = 1"); T=$(CH -q "SELECT count() FROM krateo_audit_seal")
   C=$(cat "$W/a.out" "$W/b.out" | grep -c '"krateo.audit.status":"chain_reset"')
   echo "reset round $r: seals: $T, numbered 1: $N; chain_reset lines: $C; sealer exits $RA $RB"
@@ -212,6 +250,8 @@ for r in $(seq 1 "$RR"); do
 done
 [ "$r_dup" -eq 0 ] && pass "reset, two at once: exactly one seal in every round" || fail "reset, two at once: $r_dup of $RR rounds without exactly one seal"
 [ "$r_resets" -eq 0 ] && pass "reset, two at once: chain_reset is said once, by the sealer that wrote the seal" || fail "reset, two at once: chain_reset lines other than one in $r_resets of $RR rounds"
+
+[ "$UNEXPLAINED" -eq 0 ] && pass "reset, two at once: every non-zero exit says why in the sealer's own line" || fail "reset, two at once: $UNEXPLAINED non-zero exits in all parts had no ERROR line with a status in their own output"
 
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
 echo "all seal-race checks passed"
