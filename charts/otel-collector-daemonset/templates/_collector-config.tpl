@@ -214,7 +214,7 @@ Empty or unset: this template is not called and the config is the one built befo
 */}}
 {{- define "otel-collector-daemonset.withOtlpLogSources" -}}
 {{- $cfg := .config | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "extraOtlpLogSources: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "extraOtlpLogSources: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $pairs := list }}
 {{- range $s := .sources }}
   {{- $pairs = append $pairs (printf "(resource.attributes[\"service.name\"] == %s and instrumentation_scope.name == %s)" (toJson $s.serviceName) (toJson $s.scopeName)) }}
@@ -268,7 +268,7 @@ browser span to service.name (marker included: a browser span has no identity to
 */}}
 {{- define "otel-collector-daemonset.withPushedIdentity" -}}
 {{- $cfg := .config | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "pushed identity: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "pushed identity: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $processors := $cfg.processors | default dict }}
 {{- $keys := list "k8s.namespace.name" "k8s.pod.name" }}
 {{- range $id, $proc := $processors }}
@@ -377,7 +377,7 @@ and only the export copy is lost.
 */}}
 {{- define "otel-collector-daemonset.withExportCollector" -}}
 {{- $cfg := .config | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "exportCollector: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "exportCollector: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $ec := .ec }}
 {{- $exporters := $cfg.exporters | default dict }}
 {{- $_ := set $exporters "otlp_grpc/export" (dict
@@ -440,7 +440,7 @@ checks the run id against the namespace it came from (docs/gateway.md).
 */}}
 {{- define "otel-collector-daemonset.withGateway" -}}
 {{- $cfg := .config | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "krateoGateway: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "krateoGateway: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $gw := .gw }}
 {{- $insecure := true }}
 {{- if hasKey $gw "insecure" }}{{ $insecure = $gw.insecure }}{{ end }}
@@ -519,7 +519,7 @@ clickhouse/audit exporter, which is what creates krateo_audit in the child.
 {{- fail (printf "opentelemetry-collector.mode is deployment (a child cluster), and presets %s are enabled. They read the node: hostPath volumes, hostmetrics, kubeletstats, which a child's baseline Pod Security Standard refuses. Set opentelemetry-collector.presets.<name>.enabled to false for logsCollection, hostMetrics and kubeletMetrics (and opentelemetry-collector.clusterRole.rules to [] to drop nodes/proxy)." (join ", " $on)) }}
 {{- end }}
 {{- $cfg := include "opentelemetry-collector.deploymentConfig" . | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "child mode: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "child mode: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $hostReceivers := list "filelog" "hostmetrics" "kubeletstats" }}
 {{- $receivers := $cfg.receivers | default dict }}
 {{- range $r := $hostReceivers }}{{ $_ := unset $receivers $r }}{{ end }}

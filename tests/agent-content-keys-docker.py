@@ -37,6 +37,18 @@ CONTENT_KEYS = {
     "gen_ai.input.messages": "[...]",
     "gen_ai.output.messages": "[...]",
     "gen_ai.system_instructions": "You are...",
+    # 0.1.63: what a current library writes (ADK schema otel_semconv_1_44, the GenAI semantic conventions, the gateway, OpenLLMetry, MCP)
+    "gen_ai.tool.call.arguments": '{"namespace":"team-a","name":"db-password"}',
+    "gen_ai.tool.call.result": "password: hunter2",
+    "gen_ai.tool.definitions": '[{"name":"k8s_get_secret"}]',
+    "gen_ai.tool_calls": '[{"name":"k8s_get_secret","arguments":"{\\"ns\\":\\"a\\"}"}]',
+    "gen_ai.retrieval.query.text": "show me the db password",
+    "gen_ai.retrieval.documents": "[...]",
+    "mcp.request.argument.namespace": "team-a",
+    "traceloop.entity.input": "show me the db password",
+    "traceloop.entity.output": "here it is",
+    "llm.prompts.0.content": "show me the db password",
+    "llm.completions.0.content": "here it is",
 }
 INNOCENT = {
     "gen_ai.operation.name": "execute_tool",
@@ -46,6 +58,33 @@ INNOCENT = {
     "gen_ai.prompt_tokens_estimate": "kept: prefix gen_ai.prompt but not the content key",
     "kagent.user_id": "user-1",
     "gen_ai.conversation.id": "conv-1",
+    # 0.1.63, counter-test: everything our views, cost and usage read, and the ids and counts a family rule must not catch
+    "gen_ai.usage.output_tokens": "300",
+    "gen_ai.usage.cache_read.input_tokens": "10",
+    "gen_ai.usage.cache_write.input_tokens": "11",
+    "gen_ai.usage.reasoning.output_tokens": "12",
+    "gen_ai.usage.audio.input_tokens": "13",
+    "gen_ai.request.temperature": "0.2",
+    "gen_ai.request.max_tokens": "1000",
+    "gen_ai.response.model": "gpt-4o-2024",
+    "gen_ai.response.finish_reasons": "stop",
+    "gen_ai.response.id": "resp-1",
+    "gen_ai.provider.name": "openai",
+    "gen_ai.agent.name": "k8s-agent",
+    "gen_ai.tool.call.id": "call-1",
+    "gen_ai.invoke_agent.tool_calls": "3",
+    "gen_ai.workflow.name": "wf",
+    "gen_ai.node.name": "node",
+    "mcp.method.name": "tools/call",
+    "error.type": "timeout",
+    "user.id": "user-1",
+    "kagent.capture.input_truncated": "true",
+    "http.route": "/call",
+    "krateo.widget.name": "w",
+    "krateo.interaction.abandoned": "true",
+    "krateo.read_loop.changes": "2",
+    "llm.usage.total_tokens": "1500",
+    "traceloop.span.kind": "task",
 }
 
 
@@ -71,7 +110,7 @@ def payloads():
             "startTimeUnixNano": now, "endTimeUnixNano": now,
             "attributes": kv({**CONTENT_KEYS, **INNOCENT}),
             "events": [{"timeUnixNano": now, "name": "gen_ai.content.prompt",
-                        "attributes": kv({"gen_ai.prompt": "show me the db password", "detail": "kept"})}],
+                        "attributes": kv({**CONTENT_KEYS, **INNOCENT, "gen_ai.prompt": "show me the db password", "detail": "kept"})}],
         }]}]}]}
     logs = {"resourceLogs": [{"resource": {"attributes": kv({"service.name": "agent-gateway"})},
         "scopeLogs": [{"scope": {"name": "request"}, "logRecords": [{
@@ -144,6 +183,8 @@ def main():
     check(not (span_attrs & set(CONTENT_KEYS)), f"span: no content key left {sorted(span_attrs & set(CONTENT_KEYS))}")
     check(set(INNOCENT) <= span_attrs, f"span: metadata kept, user id included {sorted(span_attrs)}")
     check("gen_ai.prompt" not in event_attrs and "detail" in event_attrs, f"span event: prompt dropped, detail kept {sorted(event_attrs)}")
+    check(not (event_attrs & set(CONTENT_KEYS)), f"span event: no content key left {sorted(event_attrs & set(CONTENT_KEYS))}")
+    check(set(INNOCENT) <= event_attrs, f"span event: the keys that must survive did {sorted(set(INNOCENT) - event_attrs)}")
     return 1 if failed else 0
 
 

@@ -653,6 +653,15 @@ opentelemetry-collector:
         # the fix (reported privately). Drop the Authorization header attr outright; redact any JWT
         # (eyJ base64url incl. its dots) from every sink it can land in.
         log_statements:
+          # 0.1.63: the agent-content families (see the span statements below) on the OTLP logs of FOREIGN producers: a GenAI library that
+          # sends its "operation details" event as a log record (child mode's logs/otlp-pods, extraOtlpLogSources). The agent gateway's access
+          # log (a record with the `gateway` attribute) and the audit records (event.name audit) are left as they are.
+          - context: log
+            conditions:
+              - 'attributes["event.name"] != "audit" and attributes["gateway"] == nil'
+            statements:
+              - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents))($|\\.)")'
+              - 'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
           - context: log
             statements:
               - 'replace_pattern(body, "\\x1b\\[[0-9;]*[mGKHFABCDsu]", "")'
@@ -788,7 +797,14 @@ opentelemetry-collector:
               # The newer semconv content keys (gen_ai.input.messages, output.messages,
               # system_instructions) are included so an upstream upgrade can't reintroduce content.
               - 'delete_matching_keys(attributes, "^gcp\\.vertex\\.agent\\.(tool_response|tool_call_args|llm_request|llm_response)$")'
-              - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions)($|\\.)")'
+              # 0.1.63, the families a current GenAI library writes (read in the GenAI semantic conventions, google/adk-go internal/telemetry at
+              # the schema kagent pins, otel_semconv_1_44, and agentgateway's tracing): gen_ai.tool.call.arguments and .result (the ADK's tool
+              # arguments and answer, on execute_tool spans), gen_ai.tool.definitions, gen_ai.tool_calls (the gateway's tool calls, includeToolCalls),
+              # gen_ai.retrieval.query.text and .documents, mcp.request.argument.<name> (an MCP request's arguments), OpenLLMetry's
+              # traceloop.entity.input/output and llm.prompts/completions. Anchored so that counts and ids stay: gen_ai.invoke_agent.tool_calls,
+              # gen_ai.tool.call.id, gen_ai.tool.name, gen_ai.usage.*; tests/agent-content-keys-docker.py holds the keys that MUST survive.
+              - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents))($|\\.)")'
+              - 'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
               # MEASURED on a production cluster 2026-10-22 (installer#396): 22 spans still carried a raw JWT
               # after the per-key statements below, every one of them in `http.path`, on spans named
               # `GET /events/*` and `GET krateo-sse-proxy...:8080`. The enumerated keys could not
@@ -820,12 +836,34 @@ opentelemetry-collector:
               - 'replace_pattern(attributes["http.request.header.referer"], "\\?(?s:.+)", "?<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["http.request.header.referer"] != nil'
               - 'replace_pattern(attributes["referer"], "\\?(?s:.+)", "?<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["referer"] != nil'
               - 'set(attributes["url.query"], "<REDACTED>") where kind == SPAN_KIND_SERVER and attributes["gateway"] != nil and attributes["url.query"] != nil and attributes["url.query"] != ""'
+              # 0.1.63: THE FAILURE TEXT of a model or tool call is not stored. A span with a GenAI key (operation, tool, provider, model, MCP method,
+              # the ADK's invocation id) keeps its status and error.type, and its status message becomes one word of a closed list, chosen by the
+              # FIRST pattern that fits, in this order: forbidden, not_found, context_length, rate_limited, timeout, invalid_request; else
+              # "error (text withheld)". The word cannot quote the text (a Kubernetes answer names the person and the object). The full text stays in
+              # the agent's pod log. exception.message, exception.stacktrace and error.message are deleted on such spans and their events.
+              # The order is part of the test (tests/agent-content-keys-docker.py). Other spans keep their message, after the sweeps above.
+              - 'set(cache["lbl"], "forbidden") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and status.message != "" and IsMatch(status.message, "(?i)(forbidden|unauthori[sz]ed|permission denied|access denied|\\b40[13]\\b|cannot (get|list|create|update|patch|delete|watch) )")'
+              - 'set(cache["lbl"], "not_found") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and status.message != "" and cache["lbl"] == nil and IsMatch(status.message, "(?i)(not found|does not exist|no such|\\b404\\b)")'
+              - 'set(cache["lbl"], "context_length") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and status.message != "" and cache["lbl"] == nil and IsMatch(status.message, "(?i)(context.?(length|window)|maximum context|too many tokens|token limit)")'
+              - 'set(cache["lbl"], "rate_limited") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and status.message != "" and cache["lbl"] == nil and IsMatch(status.message, "(?i)(rate.?limit|too many requests|quota|resource.?exhausted|\\b429\\b)")'
+              - 'set(cache["lbl"], "timeout") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and status.message != "" and cache["lbl"] == nil and IsMatch(status.message, "(?i)(timed? ?out|timeout|deadline exceeded)")'
+              - 'set(cache["lbl"], "invalid_request") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and status.message != "" and cache["lbl"] == nil and IsMatch(status.message, "(?i)(invalid|bad request|malformed|unprocessable|validation|schema|\\b(400|422)\\b)")'
+              - 'set(cache["lbl"], "error (text withheld)") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and status.message != "" and cache["lbl"] == nil'
+              - 'set(status.message, cache["lbl"]) where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil) and cache["lbl"] != nil'
+              - 'delete_key(attributes, "exception.message") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil)'
+              - 'delete_key(attributes, "exception.stacktrace") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil)'
+              - 'delete_key(attributes, "error.message") where (attributes["gen_ai.operation.name"] != nil or attributes["gen_ai.tool.name"] != nil or attributes["gen_ai.provider.name"] != nil or attributes["gen_ai.request.model"] != nil or attributes["mcp.method.name"] != nil or attributes["gcp.vertex.agent.invocation_id"] != nil)'
           - context: spanevent
             statements:
               - 'delete_matching_keys(attributes, "(?i)(authorization|cookie)")'
               # Agent content, as on spans above: some GenAI instrumentations emit it as span events.
               - 'delete_matching_keys(attributes, "^gcp\\.vertex\\.agent\\.(tool_response|tool_call_args|llm_request|llm_response)$")'
-              - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions)($|\\.)")'
+              - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents))($|\\.)")'
+              - 'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
+              # 0.1.63: the exception text of a model or tool call span (its events), see the span statements above.
+              - 'delete_key(attributes, "exception.message") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
+              - 'delete_key(attributes, "exception.stacktrace") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
+              - 'delete_key(attributes, "error.message") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_pattern(attributes["exception.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["exception.message"] != nil'
               - 'replace_pattern(attributes["error.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["error.message"] != nil'
