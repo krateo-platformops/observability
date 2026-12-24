@@ -44,9 +44,22 @@ serviceAccount:
 networkPolicy:
   enabled: true
   dnsPeers: []
-  # Where the Kubernetes API server is (it is not a pod): CIDRs, port 443 unless apiServerPort says otherwise. Required.
-  apiServerCidrs: []
-  apiServerPort: 443
+  # How the policy names the Kubernetes API server (it is not a pod); the same three words as the platform's other charts:
+  #   port     (default) the API server's own TCP port(s) in apiServerPorts, to ANY destination, no address. Works on every CNI. PLAINLY: it opens
+  #            that port (6443) on every host, inside and outside the cluster (every pod, and the internet), and nothing else. Measured on Cilium
+  #            1.20 in kind, with kube-proxy and with its replacement. apiServerCIDRs must be empty, and apiServerPorts must not list 443 or any
+  #            port of "ports": it would lift the block on private addresses ("except") for the listeners' port, which protects against a route
+  #            that points at an inner address. A platform whose API server listens on 443 needs address, cilium or its own policy.
+  #   address  those ports to the CIDRs in apiServerCIDRs (required; an empty list is refused). Cilium does not match an address that belongs to a
+  #            node; on a managed cluster, where the API server is not a node, this has not been measured.
+  #   cilium   a CiliumNetworkPolicy with toEntities kube-apiserver on apiServerPorts, next to the standard rule for DNS and the listeners; it
+  #            opens nothing else. The install fails with a clear sentence when the cluster does not serve cilium.io/v2 CiliumNetworkPolicy.
+  #            Measured only where the API server is a node (kind); on a managed cluster it has not been measured.
+  # The API server's port, read-only: kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[0].ports[0].port}'
+  # (its addresses, for "address": {range .items[*].endpoints[*]}{.addresses[*]}{"\n"}{end} of the same command).
+  apiServerEgress: port
+  apiServerPorts: [6443]
+  apiServerCIDRs: []
   ports: [443]
   # Address ranges the probe is not allowed to reach on those ports. Remove an entry when your gateways have an address in it.
   except:

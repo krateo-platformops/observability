@@ -9,7 +9,7 @@ type: application
 # two upstream images pinned by digest: alpine/k8s (kubectl, to list the Gateways and routes; it has no openssl binary) and
 # nicolaka/netshoot (openssl, jq, bash, to read the certificates; it has no kubectl).
 # 0.1.0: first release.
-version: 0.1.0
+version: 0.1.1
 keywords:
   - certificate
   - tls
