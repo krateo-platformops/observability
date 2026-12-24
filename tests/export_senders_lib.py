@@ -107,6 +107,18 @@ def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_st
     """
     cfg = copy.deepcopy(relay)
     pipes = {}
+    # A pipeline whose export copy goes through a forward connector (it has no batch processor of its own: the ClickHouse exporter batches) brings
+    # the pipeline that reads the connector along, so the cut config is whole; no_batch on the pipeline then takes the batch out of that one.
+    pipelines = list(pipelines)
+    shield_of = {}
+    for name in list(pipelines):
+        for e in cfg["service"]["pipelines"].get(name, {}).get("exporters", []):
+            if e.startswith("forward/export-"):
+                reader = [n for n, q in cfg["service"]["pipelines"].items() if q["receivers"] == [e]]
+                if reader and reader[0] not in pipelines:
+                    pipelines.append(reader[0])
+                    shield_of[name] = reader[0]
+    no_batch = set(no_batch) | {shield_of[n] for n in no_batch if n in shield_of}
     for name in pipelines:
         if name not in cfg["service"]["pipelines"]:
             raise SystemExit(f"rendered config has no pipeline {name}")
