@@ -155,6 +155,8 @@ if rc == 0:
     check("new values default as documented: no mark, no failed-request path, no callback path, en-US, user agent with the chart version",
           cfg["ready"]["userTimingMark"] == "" and cfg["ready"]["failedRequestPath"] == "" and cfg["signIn"]["callbackPath"] == ""
           and cfg["browserLanguage"] == "en-US" and cfg["userAgentSuffix"] == "KrateoPageMonitor/" + cfg["chartVersion"], str(cfg))
+    check("the browser is started without component updates and Safe Browsing auto updates",
+          {"--disable-component-update", "--safebrowsing-disable-auto-update", "--headless=new", "--no-first-run"} <= set(cfg["chromeArgs"]), str(cfg["chromeArgs"]))
     check("the browser may burst to 2 CPUs, the script to 200m", cs["browser"]["resources"]["limits"]["cpu"] == "2"
           and cs["monitor"]["resources"]["limits"]["cpu"] == "200m")
     check("the configuration holds file paths and no credential", cfg["signIn"]["userFile"] == "/secrets/signin/username"

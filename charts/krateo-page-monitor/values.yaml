@@ -96,6 +96,9 @@ alerting:
 # Egress of the pod: DNS, the portal's port and, when otlp.endpoint is set, its port, nothing else, and no ingress. The
 # portal is named by its address, which a NetworkPolicy cannot follow: the rule is by PORT. Name its addresses in
 # portalCidrs (the identity provider's in formOriginCidrs, the collector's in otlpCidrs) to narrow it.
+# WITHOUT portalCidrs the pod may reach ANY address on the portal's port (443 for an https portal): the browser's own background
+# calls to a third party on that port are then not stopped by the policy (the two browser switches in chromeArgs stop the ones known
+# today). Set portalCidrs to the portal's address in every installation that can.
 networkPolicy:
   enabled: true
   dnsPeers: []
