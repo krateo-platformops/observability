@@ -159,6 +159,10 @@ def case(label, event, replicas):
     return COUNT - got
 
 
+# 0.1.66: the two keys auditCollector.waitForPods (default 30s) adds to the audit copies' k8sattributes, and to nothing else.
+WAIT = {"wait_for_metadata": True, "wait_for_metadata_timeout": "30s"}
+
+
 def render(root):
     def docs(*a):
         return [d for d in yaml.safe_load_all(sh("helm", "template", REL, str(root / CHART), "-n", NS, *a)) if d]
@@ -185,8 +189,8 @@ def render(root):
           "its own statistics: four pipelines from the loopback receiver to an exporter it has, the audit one keeps clickhouse/audit's counters")
     diff = [(kind, n) for kind in ("receivers", "processors", "exporters", "connectors") for n in audit[kind] if audit[kind][n] != agent[kind][n]]
     check(diff == [("processors", "k8sattributes")] and "filter" not in audit["processors"]["k8sattributes"]
-          and {k_: v for k_, v in agent["processors"]["k8sattributes"].items() if k_ != "filter"} == audit["processors"]["k8sattributes"],
-          f"its components are the agents' own, less k8sattributes' node filter ({diff})")
+          and {**{k_: v for k_, v in agent["processors"]["k8sattributes"].items() if k_ != "filter"}, **WAIT} == audit["processors"]["k8sattributes"],
+          f"its components are the agents' own, less k8sattributes' node filter, plus its wait for the list of pods ({diff})")
     spec = next(d for d in extra if d["kind"] == "Deployment")["spec"]["template"]["spec"]
     c = spec["containers"][0]
     refs = set(re.findall(r"\$\{env:(\w+)", yaml.safe_dump(audit)))
