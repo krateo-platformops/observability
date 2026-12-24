@@ -18,6 +18,7 @@ on:
       - "tests/otlp-log-routing-docker.py"
       - "tests/collector-self-telemetry-docker.py"
       - "tests/collector-loss-window-docker.py"
+      - "tests/collector-queue-filling-docker.py"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
@@ -33,6 +34,7 @@ on:
       - "tests/otlp-log-routing-docker.py"
       - "tests/collector-self-telemetry-docker.py"
       - "tests/collector-loss-window-docker.py"
+      - "tests/collector-queue-filling-docker.py"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
@@ -84,3 +86,6 @@ jobs:
       - name: The 24-hour rule of the collector loss alerts
         if: ${{ !cancelled() }}
         run: python3 tests/collector-loss-window-docker.py .
+      - name: The 15-minute rule of the collector queue alert
+        if: ${{ !cancelled() }}
+        run: python3 tests/collector-queue-filling-docker.py .

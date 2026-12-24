@@ -37,3 +37,26 @@ def make_tables(container, root=".", user="default", password="", *helm_args):
     """Run the Job's script in `container` against its own server, as `user`. Returns (exit code, log). A test that gets a non-zero code
     must fail on it: its collector would otherwise insert into tables that do not exist."""
     return apply_schema(container, collector_schema(root, *helm_args), user, password)
+
+
+def make_tables_kube(kubectl, root=".", user="default", env_password="CLICKHOUSE_PASSWORD", *helm_args):
+    """The same, in a ClickHouse POD of a kind cluster. `kubectl` is the command that runs something in that pod up to and including `--`,
+    with stdin passed (for example ["kubectl", "-n", ns, "exec", "-i", "deploy/ch", "--"]). The Job's script reads CLICKHOUSE_PASSWORD from the
+    environment, so `env_password` names the pod's own variable that holds it (the pod of these tests already has it). Returns (code, log)."""
+    import io
+    import tarfile
+    data = collector_schema(root, *helm_args)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for k, v in data.items():
+            b = v.encode()
+            ti = tarfile.TarInfo(k)
+            ti.size = len(b)
+            ti.mode = 0o644
+            t.addfile(ti, io.BytesIO(b))
+    r = subprocess.run([*kubectl, "sh", "-c", "rm -rf /schema && mkdir /schema && tar -x -C /schema"], input=buf.getvalue(), capture_output=True)
+    if r.returncode != 0:
+        return r.returncode, "copy failed: " + r.stderr.decode()[-300:]
+    script = f'CH_HOST=127.0.0.1 CH_USER={user} CLICKHOUSE_PASSWORD="${env_password}" SCHEMA_BACKOFF=1 SCHEMA_ATTEMPTS=3 sh /schema/apply.sh'
+    p = subprocess.run([*kubectl, "sh", "-c", script], capture_output=True, text=True)
+    return p.returncode, p.stderr
