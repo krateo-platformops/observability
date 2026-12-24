@@ -1,3 +1,6 @@
+{{- if or (ge (mul 2 (int .Values.clickhouse.queryTimeoutSeconds)) (int .Values.activeDeadlineSeconds)) (ge (mul 2 (int .Values.clickhouse.connectTimeoutSeconds)) (int .Values.activeDeadlineSeconds)) }}
+{{- fail (printf "krateo-slo-rollup: clickhouse.queryTimeoutSeconds is %d and clickhouse.connectTimeoutSeconds is %d, but activeDeadlineSeconds is %d: one ClickHouse call may run that long and the job still needs time to say what happened, so twice each of the first two must stay below the third" (int .Values.clickhouse.queryTimeoutSeconds) (int .Values.clickhouse.connectTimeoutSeconds) (int .Values.activeDeadlineSeconds)) }}
+{{- end }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -36,6 +39,9 @@ spec:
                 - name: scripts
                   mountPath: /scripts
                   readOnly: true
+                # The marker a call that got no answer leaves (scripts: CHQ), so the rest of the run makes no further call.
+                - name: work
+                  mountPath: /work
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -43,6 +49,9 @@ spec:
                 {{- toYaml . | nindent 16 }}
               {{- end }}
           volumes:
+            - name: work
+              emptyDir:
+                sizeLimit: 1Mi
             - name: scripts
               configMap:
                 name: {{ include "krateo-slo-rollup.fullname" . }}-scripts

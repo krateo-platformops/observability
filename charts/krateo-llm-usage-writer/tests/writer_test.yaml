@@ -903,3 +903,23 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "userLabel"
+
+  - it: every ClickHouse call of the writer has a time limit from clickhouse.*TimeoutSeconds, in the initContainer and in the main container
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CH_QUERY_TIMEOUT")].value
+          pattern: ^60$
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env[?(@.name == "CH_CONNECT_TIMEOUT")].value
+          pattern: ^15$
+  - it: refuses a ClickHouse limit that the Job's deadline cannot hold
+    set:
+      enabled: true
+      clickhouse.queryTimeoutSeconds: 200
+    template: guards.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: twice each of the first two must stay below the third

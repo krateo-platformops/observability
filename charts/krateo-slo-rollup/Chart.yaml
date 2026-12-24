@@ -37,7 +37,7 @@ type: application
 # nothing. A missing window table gives the plain view and a WARN, never a failed refresh; maintenanceTable "" turns the split off. The schema.sql key now holds
 # the table only; the view is view-maintenance.sql and view-plain.sql. Needs krateo-observability >= 0.1.110 (slo_rollup gains SELECT on the window table,
 # ALTER ADD COLUMN and ALTER ORDER BY on the rollup table, DROP VIEW on its view). The rollup still recomputes only recomputeDays (6) days: see the README.
-version: 0.1.9
+version: 0.1.10
 keywords:
   - slo
   - rollup

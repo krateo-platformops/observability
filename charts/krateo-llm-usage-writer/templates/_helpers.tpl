@@ -76,6 +76,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.clickhouse.host | quote }}
 - name: CH_PORT
   value: {{ .Values.clickhouse.port | quote }}
+- name: CH_CONNECT_TIMEOUT
+  value: {{ .Values.clickhouse.connectTimeoutSeconds | quote }}
+- name: CH_QUERY_TIMEOUT
+  value: {{ .Values.clickhouse.queryTimeoutSeconds | quote }}
 - name: CH_VIEW
   value: {{ .Values.clickhouse.view | quote }}
 - name: COST_WHERE
@@ -91,6 +95,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.clickhouse.host | quote }}
 - name: CH_PORT
   value: {{ .Values.clickhouse.port | quote }}
+- name: CH_CONNECT_TIMEOUT
+  value: {{ .Values.clickhouse.connectTimeoutSeconds | quote }}
+- name: CH_QUERY_TIMEOUT
+  value: {{ .Values.clickhouse.queryTimeoutSeconds | quote }}
 - name: CH_VIEW
   value: {{ .Values.clickhouse.view | quote }}
 {{ include "krateo-llm-usage-writer.chLogin" .Values.clickhouse.credentialsSecret }}
@@ -132,6 +140,9 @@ checks only the url's shape (and allows the empty string) because it cannot see 
 */}}
 {{- define "krateo-llm-usage-writer.guards" -}}
 {{- if .Values.enabled }}
+{{- if or (ge (mul 2 (int .Values.clickhouse.queryTimeoutSeconds)) (int .Values.activeDeadlineSeconds)) (ge (mul 2 (int .Values.clickhouse.connectTimeoutSeconds)) (int .Values.activeDeadlineSeconds)) }}
+{{- fail (printf "krateo-llm-usage-writer: clickhouse.queryTimeoutSeconds is %d and clickhouse.connectTimeoutSeconds is %d, but activeDeadlineSeconds is %d: one ClickHouse call may run that long and the job still needs time to say what happened, so twice each of the first two must stay below the third" (int .Values.clickhouse.queryTimeoutSeconds) (int .Values.clickhouse.connectTimeoutSeconds) (int .Values.activeDeadlineSeconds)) }}
+{{- end }}
 {{- range $k := list "url" "org" "audience" }}
 {{- if not (index $.Values.showback $k) }}
 {{- fail (printf "showback.%s is required when enabled is true (it is empty). Set showback.%s, or leave it unset to take the chart's default." $k $k) }}

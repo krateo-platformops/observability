@@ -166,3 +166,32 @@ tests:
       - equal:
           path: spec.concurrencyPolicy
           value: Forbid
+
+  - it: every ClickHouse call has a time limit, set from clickhouse.*TimeoutSeconds, and the script carries it on the client
+    template: cronjob-apply.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CH_CONNECT_TIMEOUT, value: "30"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CH_QUERY_TIMEOUT, value: "120"}
+  - it: the script's client call has connect, handshake, receive and server limits and a wall-clock cap, and no bare clickhouse-client call is left
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: --connect_timeout="\$CH_CONNECT_TIMEOUT" --handshake_timeout_ms=\$\(\(CH_CONNECT_TIMEOUT \* 1000\)\) --send_timeout=\$\(\(_qt \+ 10\)\) --receive_timeout=\$\(\(_qt \+ 10\)\) \$_srv
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: timeout -k 5 \$_hard
+      - notMatchRegex:
+          path: data["apply.sh"]
+          pattern: CHQ\(\) \{ clickhouse-client
+  - it: refuses a query limit that the Job's own deadline cannot hold
+    template: cronjob-apply.yaml
+    set:
+      clickhouse.queryTimeoutSeconds: 3600
+    asserts:
+      - failedTemplate:
+          errorPattern: twice each of the first two must stay below the third

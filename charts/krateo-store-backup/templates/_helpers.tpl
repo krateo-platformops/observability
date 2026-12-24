@@ -80,6 +80,9 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- fail (printf "krateo-store-backup: set %q: with pathStyle false the bucket %q must be a DNS label (lowercase letters, digits and '-', 3 to 63 characters, no dot): the AWS CLI falls back to path style for any other name while ClickHouse keeps the bucket in the host name, so the two would address different objects" $name $bucket) -}}
 {{- end -}}
 {{- $deadline := int $root.Values.activeDeadlineSeconds -}}
+{{- if or (ge (mul 2 (int $root.Values.clickhouse.queryTimeoutSeconds)) $deadline) (ge (mul 2 (int $root.Values.clickhouse.connectTimeoutSeconds)) $deadline) -}}
+{{- fail (printf "krateo-store-backup: clickhouse.queryTimeoutSeconds (%d) and clickhouse.connectTimeoutSeconds (%d): twice each must stay below activeDeadlineSeconds (%d), so one ClickHouse call that hangs still leaves the run time to write its failed line" (int $root.Values.clickhouse.queryTimeoutSeconds) (int $root.Values.clickhouse.connectTimeoutSeconds) $deadline) -}}
+{{- end -}}
 {{- $bt := int ($set.backupTimeoutSeconds | default $root.Values.backupTimeoutSeconds) -}}
 {{- if eq $bt 0 -}}{{- $bt = sub $deadline 1800 | int -}}{{- end -}}
 {{- if or (lt $bt 60) (gt $bt (sub $deadline 900)) -}}

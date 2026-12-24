@@ -38,6 +38,8 @@
       "properties": {
         "host": { "type": "string", "minLength": 1 },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "connectTimeoutSeconds": { "type": "integer", "minimum": 1 },
+        "queryTimeoutSeconds": { "type": "integer", "minimum": 1 },
         "view": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$",

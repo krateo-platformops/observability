@@ -34,6 +34,14 @@
           "minimum": 1,
           "maximum": 65535
         },
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
         "database": {
           "type": "string",
           "minLength": 1
@@ -230,6 +238,11 @@
           "type": "integer",
           "minimum": 60,
           "description": "How long after the cutover the backfill waits, so rows with an event time before the cutover that are still being inserted have landed. At least 60: the cutover is a minute boundary, the rows just before it are stamped within that minute and are inserted after it by the collectors' batching, and a run that starts at the boundary would otherwise backfill before they land and lose them."
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The longest one call of the delete and the copy-in (the backfill) may run; replaces clickhouse.queryTimeoutSeconds for those calls. Twice this must stay below activeDeadlineSeconds."
         },
         "cutoverAheadSeconds": {
           "type": "integer",

@@ -680,3 +680,38 @@ tests:
     template: networkpolicy.yaml
     asserts:
       - failedTemplate: {}
+
+  - it: every ClickHouse call has a time limit; the BACKUP statement sends no server limit of its own, the counts keep theirs
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", retentionDays: 30}
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["backup.sh"]
+          pattern: --handshake_timeout_ms=\$\(\(CH_CONNECT_TIMEOUT \* 1000\)\) --send_timeout=\$\(\(_qt \+ 10\)\) --receive_timeout=\$\(\(_qt \+ 10\)\) \$_srv
+      - matchRegex:
+          path: data["backup.sh"]
+          pattern: \( CH_NOSRV=1; CHQ --query_id "\$BACKUP_ID" \)
+      - matchRegex:
+          path: data["backup.sh"]
+          pattern: cnt\(\) \{ \( CH_QT="\$\{COUNT_MAX_SECONDS:-120\}"
+      - notMatchRegex:
+          path: data["backup.sh"]
+          pattern: CHQ\(\) \{ clickhouse-client
+  - it: refuses a ClickHouse limit that the deadline cannot hold
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}, queryTimeoutSeconds: 12000}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", retentionDays: 30}
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: twice each must stay below activeDeadlineSeconds
