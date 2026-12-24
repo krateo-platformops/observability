@@ -23,7 +23,8 @@
 #   store-backup-replicated  a DatabaseReplicated database: backup, incremental, restore into a standalone server with a read-only store key
 #   store-backup-secrets   no secret in any log, argument, query log or object, with a positive control per sink
 #   store-backup-restore-fresh  the whole cluster is gone: the backup restored into a freshly installed platform, with the real seal and verify scripts
-#   store-backup-retry     the store retry (visible, bounded, never on a refusal) and totals above 2^31
+#   store-backup-retry     a failed store call is final (no second layer around the CLI), the CLI's own words, and totals above 2^31
+#   store-backup-refusal   a store that refuses for 12 s: the CLI rides it out; AccessDenied and a lasting refusal end red; the mutant; what ClickHouse's own upload does
 #   store-backup-profile   the platform's backup-user profile (6 h limit, 2 GiB, 4 threads), two sets at once, and a profile timeout
 #   store-backup-alerts    both Alerts' where, run in ClickHouse, including a set that never succeeded
 
@@ -93,6 +94,9 @@ jobs:
       - name: The schema is closed and typed
         if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/schema-typed.py
+      - name: The store-call function is the same text in the export and in the backup
+        if: ${{ !cancelled() }}
+        run: python3 hack/check-store-call.py
       - name: The export renders only when asked, and with its credentials apart
         if: ${{ !cancelled() }}
         run: python3 charts/krateo-audit-worm/tests/export-render.py
@@ -108,6 +112,9 @@ jobs:
       - name: The auditors' script on good days and on tampered ones
         if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/export-auditor.sh
+      - name: Short refusals by the store are retried, an answer is not
+        if: ${{ !cancelled() }}
+        run: python3 -u charts/krateo-audit-worm/tests/s3-retry-docker.py .
       # The second source for the Docker Hub images (tests/images.py), proven where it is needed: Docker Hub is made to refuse, the 24.8 ClickHouse image (not pulled by anything yet) must arrive from
       # mirror.gcr.io under its own name with the pinned digest, and an image with no pin must still stop the run. Also red here if the mirror stops answering us.
       - name: The second source for Docker Hub images works from this runner
@@ -234,6 +241,7 @@ jobs:
           - {name: resume, args: "--only resume"}
           - {name: concurrent, args: "--only concurrent"}
           - {name: storedown, args: "--only storedown"}
+          - {name: deadline, args: "--only deadline"}
           - {name: differs, args: "--only differs"}
           - {name: lock, args: "--only lock"}
           - {name: locklater, args: "--only locklater"}
@@ -503,6 +511,25 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The store retry, and totals above 2^31
         run: python3 charts/krateo-store-backup/tests/backup-retry-docker.py
+
+  store-backup-refusal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: A store that refuses for a short time
+        run: python3 charts/krateo-store-backup/tests/store-refusal-docker.py
 
   store-backup-restore-fresh:
     runs-on: ubuntu-latest

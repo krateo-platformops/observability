@@ -912,7 +912,7 @@ def s_squat(lab, chk):
     # the auditors' script
     dirs = [d for d in lab.download(bucket, "audit", versions=True) if d.name == day]
     rc, out = verify_dirs(dirs, "--manifest-sha256", recorded, "--retention-days", "1")
-    chk(f"the evidence is" in out and recorded in out, "with the recorded hash the script names the version it uses", out[-500:])
+    chk("the record of this check is" in out and recorded in out, "with the recorded hash the script names the version it uses", out[-500:])
     chk("version_differs" in out and rc == 1, "and reports the squatter's version as an incident", out[-500:])
     rc2, out2 = verify_dirs(dirs, "--retention-days", "1")
     chk("origin not proven" not in out2 or "version_differs" in out2, "without the hash the script never claims the origin is proven", out2[-300:])
@@ -1363,7 +1363,61 @@ def deep_merge_all(a, b):
     return deep_merge(a, b)
 
 
-SCENARIOS = {"boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
+def s_deadline(lab, chk):
+    """The Job's time limit with a store that hangs: the kubelet sends TERM and kills 30 s later. The producer writes its last line in that time, with the
+    reason `deadline`, the seconds, the tasks given to the shipper and the days exported, although the shipper is stuck (the test's hold sleeps 600 s after the
+    manifest, as a hanging call would). Without the shorter wait of finish() the line comes after the KILL, which is to say never."""
+    seals = fresh(lab, chain_lock())
+    bucket = lab.bucket(lock=True)
+    key, secret, pol = lab.user("writer", WRITER, bucket)
+    lab.reset_export()
+    said = 'echo "ship: put $key existed=$existed readback=not_verified" >&2'
+    before = lab.mutate.get("export-ship.sh", lambda t: t)
+
+    def hold(text):
+        text = before(text)
+        assert text.count(said) == 1, "the store script's line after an unverified put has changed: update this hold"
+        return text.replace(said, said + '\n    case "$key" in *manifest.json) sleep 600 ;; esac')
+
+    lab.mutate["export-ship.sh"] = hold
+    before_p = lab.mutate.get("export-produce.sh", lambda t: t)
+
+    def once(slow):
+        """One run; slow: a producer made artificially slow (it waits 25 s instead of 10 s for the shipper) to show that the measurement CAN exceed 15 s."""
+        lab.term_at = lab.line_at = None
+        if slow:
+            def slowed(text):
+                text = before_p(text)
+                assert text.count("_max=50") == 1, "the producer's wait for the shipper has changed: update this control"
+                return text.replace("_max=50", "_max=125")
+            lab.mutate["export-produce.sh"] = slowed
+        try:
+            lab.reset_export()
+            r = lab.run_export(lab.values(bucket, "dl", lock=LOCK_ONE, **WO), key=key, secret=secret, env_patch={"JOB_DEADLINE_SECONDS": "5"},
+                               on_start=lambda names, err: lab.term_after(3, names, err))
+        finally:
+            lab.mutate["export-produce.sh"] = before_p
+        t0 = lab.term_at or time.time()
+        # When the PRODUCER ended and when its last line appeared, not when the run ended: the store container is held by the test's own sleep and ends at the kubelet's KILL.
+        end = r.ended.get("produce", time.time()) - t0
+        line = (lab.line_at - t0) if lab.line_at else None
+        shipper = r.ended.get("ship", time.time()) - t0
+        print(f"deadline {'(slow producer control)' if slow else ''}: TERM at 0 s, the producer's last line at {line if line is None else round(line, 1)} s, the producer ended at {end:.1f} s, the store container ended at {shipper:.1f} s", flush=True)
+        return r, line, end
+
+    try:
+        r, line, end = once(False)
+        chk(lab.term_at is not None, "CONTROL the TERM was sent")
+        chk(r.line is not None and r.result() == "failed" and r.reason() == "deadline", "the last line is there: failed, reason deadline", (r.line, r.err))
+        chk(line is not None and line < 15 and end < 15, f"the line appeared {line if line is None else round(line, 1)} s after the TERM and the producer ended at {end:.1f} s: both within 15 s, well inside the kubelet's 30 s", (line, end))
+        chk("stopped by SIGTERM" in (r.attr("text") or json.dumps(r.line or {})), "the line says what happened (stopped by SIGTERM, tasks, days)", r.line)
+        r2, line2, end2 = once(True)
+        chk(line2 is not None and line2 > 15, f"CONTROL a producer made slow shows more than 15 s ({line2 if line2 is None else round(line2, 1)} s): the measurement can turn red", (line2, end2))
+    finally:
+        lab.mutate["export-ship.sh"] = before
+
+
+SCENARIOS = {"deadline": s_deadline, "boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
              "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "future": s_future, "helperbound": s_helper_bound, "restore": s_restore, "ceiling": s_ceiling, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
              "versions": s_versions, "lifecycle": s_lifecycle, "secrets": s_secrets, "large": s_large,
              "chaintamper": s_chaintamper, "signed": s_signed, "signdown": s_signdown, "signrefused": s_signrefused}

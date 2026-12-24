@@ -34,13 +34,15 @@ data:
       mkdir -p "$W/aws"
       export AWS_CONFIG_FILE="$W/aws/config" AWS_SHARED_CREDENTIALS_FILE=/dev/null
       export AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
+      # The CLI's own retries inside one attempt of store_call (the chart's values s3.retry, passed by the Job).
+      export AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-3}" AWS_RETRY_MODE="${AWS_RETRY_MODE:-standard}"
       # Stores other than the original reject the default integrity checksums of a recent CLI.
       export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
       if [ "$S3_PATH_STYLE" = "true" ]; then printf '[default]\ns3 =\n    addressing_style = path\n' > "$AWS_CONFIG_FILE"
       else printf '[default]\ns3 =\n    addressing_style = virtual\n' > "$AWS_CONFIG_FILE"; fi
       if [ -n "${S3_REGION:-}" ]; then export AWS_DEFAULT_REGION="$S3_REGION"; fi
     }
-    AWS() { aws --endpoint-url "$S3_ENDPOINT" "$@"; }
+    AWS() { aws --endpoint-url "$S3_ENDPOINT" --cli-read-timeout "${S3_READ_TIMEOUT:-30}" --cli-connect-timeout "${S3_CONNECT_TIMEOUT:-10}" "$@"; }
 
     # How the CLI says the store answered with a refusal, or that a key is not there: always "An error occurred (<code>) when calling ...",
     # whether from s3api ("(AccessDenied)"), s3 cp ("fatal error: An error occurred (404) ..."), or s3 rm ("delete failed: ... (AccessDenied)").
@@ -48,21 +50,63 @@ data:
     STORE_REFUSED='An error occurred \((AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Forbidden|403)\)'
     STORE_ABSENT='An error occurred \((NoSuchKey|NoSuchBucket|404)\)'
 
-    # AWSR: AWS with up to three attempts and growing pauses, for the reads of the plan and the write of metadata.json: a store hiccup
-    # must not throw away a backup that took hours. Never retried: a refusal (AccessDenied and the like) and a key that is not there, which
-    # are final answers. Every failed attempt is logged with its error, and counted in $W/store_retries (the run line's store_retries).
-    # Standard output comes through only from the attempt that succeeded; standard error of the last attempt stays in $W/aws.err.
-    AWSR() {
-      local i=1 rc pause="${STORE_RETRY_PAUSE:-2}"
+    # --- store_call begin: the same text in krateo-audit-worm files/export-ship.sh and krateo-store-backup lib.sh (hack/check-store-call.py compares them) ---
+    # store_retriable ERRFILE: 0 when the CLI's error is one that may pass: HTTP 500, 502, 503 or 504, SlowDown, ServiceUnavailable, InternalError, RequestTimeout,
+    # a throttle, a timeout, a refused or reset connection, a name that does not resolve. Anything else (AccessDenied, NoSuchKey, any other 4xx, a bad
+    # signature) is an answer and ends the call at once.
+    store_retriable() {
+      grep -Eq 'An error occurred \((500|502|503|504|InternalError|ServiceUnavailable|SlowDown|RequestTimeout|Throttling|ThrottlingException|TooManyRequestsException)\)|Could not connect to the endpoint|[Cc]onnect timeout|[Rr]ead timeout|[Cc]onnection (was closed|reset|aborted)|Connection refused|EndpointConnectionError|Temporary failure in name resolution|Name or service not known|Broken pipe|IncompleteRead' "$1" 2>/dev/null
+    }
+    # store_call ERRFILE CMD ARGS...: runs CMD, and the standard output of the attempt that worked comes out. A failed attempt that store_retriable accepts is
+    # repeated every STORE_RETRY_PAUSE seconds (default 3) until STORE_RETRY_SECONDS (default 60) have passed since the call began; each repeat adds a line to
+    # $W/store_retries and a note to file descriptor STORE_NOTE_FD (default 2). Anything else ends the call at once with the exit code of CMD. The standard error of the last attempt is
+    # in ERRFILE. CMD runs in the background and the shell waits for it: bash runs a trap only after a foreground child has ended, and a TERM must be taken at once.
+    store_call() {
+      local err=$1 rc n=0 start=$SECONDS pause=${STORE_RETRY_PAUSE:-3} limit=${STORE_RETRY_SECONDS:-60}
+      shift
       while :; do
-        AWS "$@" >"$W/awsr.out" 2>"$W/aws.err"; rc=$?
-        if [ "$rc" -eq 0 ]; then cat "$W/awsr.out"; return 0; fi
-        if [ "$i" -ge 3 ] || grep -Eq "$STORE_REFUSED|$STORE_ABSENT" "$W/aws.err" 2>/dev/null; then return "$rc"; fi
-        log "store: attempt $i of 3 failed (exit $rc): $(head -c 300 "$W/aws.err" | tr '\n' ' '); trying again in ${pause}s"
-        echo x >> "$W/store_retries"
-        sleep "$pause"; pause=$((pause * 3)); i=$((i + 1))
+        "$@" >"$err.out" 2>"$err" &
+        SC_PID=$!
+        wait "$SC_PID"
+        rc=$?
+        SC_PID=""
+        if [ "$rc" -eq 0 ]; then cat "$err.out"; return 0; fi
+        store_retriable "$err" || return "$rc"
+        [ $((SECONDS - start + pause)) -le "$limit" ] || return "$rc"
+        n=$((n + 1))
+        echo x >>"$W/store_retries"
+        echo "store: attempt $n failed (exit $rc): $(head -c 200 "$err" | tr '\n' ' '); trying again in ${pause}s" >&"${STORE_NOTE_FD:-2}"
+        sleep "$pause" &
+        wait $!
       done
     }
+    # --- store_call end ---
+
+    # AWSR: AWS for the reads of the plan and the write of metadata.json, by time (store_call). A refusal (AccessDenied and the like) and a key
+    # that is not there are final answers and are not repeated. The run line's store_retries counts the repeats. Standard output comes through
+    # only from a call that succeeded; standard error of the last attempt stays in $W/aws.err.
+    AWSR() {
+      local rc
+      store_call "$W/aws.err" AWS "$@"; rc=$?
+      if [ "$rc" -ne 0 ]; then log "store: the call failed (exit $rc): $(head -c 300 "$W/aws.err" | tr '\n' ' ')"; fi
+      return "$rc"
+    }
+
+    # stage_term <stage>: called by supervise.sh when the pod gets TERM. The TERM of the kubelet at the Job's time limit (activeDeadlineSeconds) or a deletion. It gives 30 s before it kills, and no
+    # later stage runs, so the stage that is running writes the run's line itself: failed, reason deadline, and the stage in the log.
+    stage_term() {
+      local end s retries
+      end=$(now_epoch)
+      if [ -f "$W/plan.env" ]; then . "$W/plan.env" 2>/dev/null || true; fi
+      s=${START_EPOCH:-$end}
+      retries=$({ cat "$W/store_retries" 2>/dev/null || true; } | wc -l | tr -d ' ')
+      jq -nc --arg set "${SET_NAME:-}" --arg kind "${KIND:-}" --arg id "${BACKUP_ID:-}" --argjson d "$(( end - s ))" --argjson retries "$retries" \
+        '{event: "krateo.backup.run", set: $set, result: "failed", reason: "deadline", kind: $kind, backup_id: $id, rows: 0, bytes: 0, duration_seconds: $d, store_retries: $retries}'
+      log "deadline: stopped by TERM in the $1 stage after $(( end - s )) s"
+      exit 143
+    }
+    # nap <seconds>: sleep that a TERM interrupts at once (bash runs a trap only after a foreground child has ended).
+    nap() { sleep "$1" & wait $!; }
 
     # list_dirs <prefix ending in /> -> the names one level below it, sorted. Returns 1 when the store does not answer.
     list_dirs() {
@@ -83,6 +127,17 @@ data:
       if grep -Eq "$STORE_REFUSED" "$W/aws.err" 2>/dev/null; then echo store_credentials; else echo store_unreachable; fi
     }
 
+  supervise.sh: |
+    # Starts a stage as a child and waits for it with `wait`, which a TERM interrupts at once (a bash that waits for a foreground child, or for a
+    # command substitution such as chains=$(list_dirs ...), runs its TERM trap only when that has ended, which is too late for the kubelet's 30 s).
+    # On TERM (the Job's time limit, a deletion) the child is stopped and the run's line is written with reason deadline.
+    # Usage: supervise.sh <plan|backup|finalize>
+    . /scripts/lib.sh
+    bash "/scripts/$1.sh" &
+    CHILD=$!
+    trap 'kill -TERM "$CHILD" 2>/dev/null; stage_term "$1"' TERM INT
+    wait "$CHILD"
+    exit $?
   plan.sh: |
     # The plan stage (the AWS CLI image). Reads the store and decides: a full backup, or an incremental against the latest FULL.
     # It never exits non-zero: a failure is written for the finalize stage, which logs it and fails the Job.
@@ -304,13 +359,13 @@ data:
         for _ in 1 2 3 4 5 6; do
           st=$(CHQ -q "SELECT status FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null) || st="?"
           [ "$st" = "CREATING_BACKUP" ] || break
-          sleep 5
+          nap 5
         done
         # CANCEL_STATUS: "?" = the server gave no answer, "gone" = it answered and does not know the id. With "?" or CREATING_BACKUP finalize leaves the objects alone.
         put CANCEL_STATUS "${st:-gone}" "$W/result.env"
         fail backup_timeout "the backup $BACKUP_ID did not finish in ${BACKUP_TIMEOUT_SECONDS} s; after the cancel system.backups says: ${st:-?}"
       fi
-      sleep "${POLL_SECONDS:-10}"
+      nap "${POLL_SECONDS:-10}"
     done
     ended=$(now_epoch)
     if [ "$status" != "BACKUP_CREATED" ]; then

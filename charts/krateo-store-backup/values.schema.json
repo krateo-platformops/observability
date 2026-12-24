@@ -38,6 +38,37 @@
         },
         "pathStyle": {
           "type": "boolean"
+        },
+        "retry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxAttempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10
+            },
+            "readTimeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 300
+            },
+            "connectTimeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 120
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1800
+            },
+            "pauseSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            }
+          }
         }
       }
     },

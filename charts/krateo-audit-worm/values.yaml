@@ -1,4 +1,4 @@
-# krateo-audit-worm — tamper-evidence for the audit trail.
+# krateo-audit-worm — sealing of the audit records.
 #
 # This chart adds NO new ingest path: it reads the krateo_audit table the OTel
 # collector already writes (event.name=="audit" pipeline, 730d TTL), copies each
@@ -157,7 +157,7 @@ verify:
   # Seconds to wait between two batches (0 = none): a throttle for a server that is busy at that hour.
   batchSleepSeconds: 0
   # Expiry of the oldest sealed windows. The chart removes nothing itself; this tells the verifier that SOMETHING (a policy of yours) does. 0 = there is no expiry: a chain
-  # that does not begin with seal 1 is then `tampered` (front_missing), because the only way for the oldest seals to go is somebody deleting the oldest evidence. With a
+  # that does not begin with seal 1 is then `tampered` (front_missing), because the only way for the oldest seals to go is somebody deleting the oldest seals. With a
   # number of days, a missing front is accepted only when EVERY missing window ended longer ago than that, by the database's clock and by the time of the newest signed head
   # (a clock set forward does not open it); a window removed earlier is still front_missing. Must be the retention your own expiry uses (see krateo-audit-worm's retention).
   expiry:
@@ -263,6 +263,12 @@ export:
     conditionalWrite: true
     # A CA bundle for a store behind a private CA: a Secret holding the PEM under `key`.
     caSecret: {name: "", key: ca.crt}
+    # Requests the store refuses for a short time are repeated by TIME: a call that fails with an error that may pass (HTTP 500, 502, 503 or 504, SlowDown,
+    # ServiceUnavailable, InternalError, a timeout, a refused or reset connection) is tried again every pauseSeconds until `seconds` have passed since the call
+    # began, and then it fails with the store's own error. AccessDenied, NoSuchKey and any other 4xx are answers: they end the call at once and are never
+    # repeated. `attempts` is the AWS CLI's own number of tries inside one attempt of the loop (AWS_MAX_ATTEMPTS, in the CLI's standard mode; the CLI's legacy mode was measured not to repeat a 503 at all, so the mode is not a value). The CLI waits 30 s for the
+    # answer to a small call and 300 s for the put and get of a day's files, per attempt. Every repeat is logged and counted (the line's store_retries).
+    retry: {seconds: 60, pauseSeconds: 3, attempts: 3}
   # The WRITER's key pair, never inline: an existing Secret, or an ExternalSecret this chart renders (external-secrets.io/v1) into
   # <fullname>-export-s3. The writer needs put object and put retention; in readBack mode also head/get/list and get retention; never delete.
   credentials:
@@ -283,6 +289,11 @@ export:
     # The retention in days after the covered instant (manifest covers_until_ns). The program refuses to send a date outside
     # retentionDays-1 .. retentionDays+2 days after it. A retention below 30 days needs allowShortRetention (a test switch).
     # Raising it later extends the lock of EVERY day already exported (the catch-up); in COMPLIANCE that cannot be taken back.
+    # The value this must match is krateo-observability's global.otelRetention.auditDays (default 732 days), the TTL its schema Job puts on
+    # krateo_audit when it creates the table, counted from the row's own Timestamp. The two are not equal on purpose: the copy's lock runs
+    # retentionDays (730) after the END of the day a manifest covers, so the source row, kept 732 days from its own time, lives about two
+    # days longer than the copy's lock, never shorter. Keep that order when changing either value: a row that expires before the lock of
+    # its copy leaves the copy as the only record, a lock that outlasts the row by much is a copy kept longer than the audit retention.
     retentionDays: 730
     # COMPLIANCE only: the same number again, typed a second time on purpose; the render fails when it differs or is missing (0).
     confirmRetentionDays: 0

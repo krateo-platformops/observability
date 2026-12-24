@@ -1,6 +1,6 @@
 # krateo-audit-worm
 
-Tamper-evidence (WORM) for the Krateo audit trail.
+Sealed audit records: stored records are sealed, so later changes would be noticed.
 
 The OTel collector already writes the canonical audit records (`event.name="audit"`)
 to the ClickHouse `krateo_audit` table with 730-day retention. That table is a
@@ -20,7 +20,7 @@ windows into a hash chain that a verifier recomputes.
 |---|---|
 | `…-scripts` ConfigMap | the schema + seal + verify logic, and the checkpoint steps |
 | `…-checkpoint-keys` ConfigMap | the trusted public keys of the signed head, from `checkpoint.publicKeys` |
-| `…-seal`, `…-verify` ServiceAccounts | no RBAC; their projected token is how the pods log in to the key service |
+| `…-seal`, `…-verify` ServiceAccounts (and `…-export` while the export is on) | no RBAC, always rendered and always named by their CronJobs; the projected token, mounted only with the signature, is how the pods log in to the key service |
 | `…-seal` CronJob | every `seal.schedule`: applies the schema idempotently (WORM table, ingestion-stamping materialized view, seal table), then seals the window `(prev, now()-lagSeconds]` and chains `seal_hash = SHA256(segment_hash ‖ prev_seal_hash)`; then signs the newest seal if it is past the signed head (see The signed head) |
 | `…-verify` CronJob | every `verify.schedule`, recomputes the chain, checks the signed head against the pinned public keys and emits one OTel-shaped JSON line (`status`, below); **exits non-zero** unless `ok` |
 
@@ -236,7 +236,7 @@ What that means, plainly: **a row or a seal changed long ago is found by the nex
 Alert `verifier-full-pass-stale` (`verify.full.maxAgeHours`, 48) fires when there has been no full line with a clean chain for that long, which also covers a full run that was killed (it writes no
 `ok`). On a fresh install it holds until the first full pass has run (start one by hand, below); the alert provider's warm-up for absence Alerts delays it as it does the others. Whoever reads the line (a portal tile, an Alert, a person) must read `mode`: "fast ok" is not "everything ok".
 **A chain that does not begin with seal 1 is `tampered` (`front_missing`, with the number it begins at), in both speeds and also when it happens between two batches of a run.** The chart removes
-nothing itself, so by default the only way the oldest seals can disappear is somebody deleting the oldest evidence. If a policy of yours expires the oldest sealed windows, say so with
+nothing itself, so by default the only way the oldest seals can disappear is somebody deleting the oldest seals. If a policy of yours expires the oldest sealed windows, say so with
 `verify.expiry.retentionDays` (default 0, meaning no expiry): a missing front is then accepted only when every missing window ended longer ago than that, by the database's clock **and** by the time of
 the newest signed head (so a clock set forward does not open it), and the line says `expired_from_seq`. A window removed earlier than that is still `front_missing`. The run goes on from the oldest seal
 left, from its stored values, so the rest of the chain is still verified. A seal missing from the middle is `tampered` as before.
@@ -255,7 +255,7 @@ A real new installation has no higher number before it and stays quiet.
 
 1. Find out why. A restore to an earlier point (a backup put back over the tables) fires it, and that is right: the chain is shorter than it was, and what was sealed after the restore point is not in the tables.
 2. If it was a planned restore, acknowledge the Alert. It clears by itself seven days after the last higher line, and also as soon as the chain passes its old head.
-3. If nobody restored anything, treat it as the loss of evidence: the signed head (`checkpoint.enabled`) and the backups say what the chain was. Delete nothing more.
+3. If nobody restored anything, treat it as a loss of records: the signed head (`checkpoint.enabled`) and the backups say what the chain was. Delete nothing more.
 
 Limit: whoever can also delete the verifier's log lines from the log store hides this Alert, and the signed head (with copies kept outside the cluster) is what covers that.
 
@@ -267,7 +267,7 @@ which ClickHouse error (for example `table=krateo_audit_worm code=40 name=CHECKS
 1. Run `CHECK TABLE <table>` on the table the line names (a read-only account is enough). It names the damaged part.
 2. A damaged or missing part is storage damage until shown otherwise. Restore the table from the backup that holds it (krateo-store-backup) into a database of its own and run the verifier there
    (`AUDIT_VERIFY_RESTORED=true`, "Checking a restored copy"): if it says `ok`, the chain that was sealed is the chain in the backup.
-3. **Delete nothing.** Not the part, not the seal, not the row: removing what cannot be read removes the evidence that tells damage from forgery.
+3. **Delete nothing.** Not the part, not the seal, not the row: removing what cannot be read removes what tells damage from forgery.
 
 A part that was **detached** (not damaged: taken out of the table, as an operator's `DETACH PART` or a failed merge can) is different: the rows are missing, and the verifier cannot tell that from a deletion. It says
 `tampered` with the seals whose segment no longer matches, and that can be damage and not forgery. `SELECT name, reason FROM system.detached_parts WHERE table = '<table>'` says whether a part is waiting; attaching
@@ -532,7 +532,7 @@ tamper-resistance:
 
 ## The export (optional, off by default)
 
-`export.enabled=true` adds a CronJob that writes, for each closed UTC day, a **write-once evidence copy of that day's sealed records** to an
+`export.enabled=true` adds a CronJob that writes, for each closed UTC day, a **copy of that day's sealed records** (write-once while the bucket lock is on, `export.lock.enabled`, default false) to an
 S3-compatible bucket, so that someone who holds the files can check the day against the hash chain **without our database**. It is a separate
 CronJob: sealing and verifying never wait for the store. With `export.enabled=false` nothing of it renders.
 
@@ -600,7 +600,7 @@ Before it writes anything the Job recomputes every seal of the day from the rows
 | result | meaning |
 |---|---|
 | `verified` | every recorded object is there with the recorded sha256, the lock as recorded, and no other version exists |
-| `foreign` | all of that, and other versions exist too: the evidence is intact and an incident is open |
+| `foreign` | all of that, and other versions exist too: the stored copy is intact and an incident is open |
 | `differs` | a recorded object has no version with the recorded sha256 (missing, or a different object holds the name): an alarm; the next export run puts the real object again |
 | `retention` | a version's retain-until is earlier **or later** than recorded, or its mode is weaker |
 | `unreadable` | the store could not be read: never `verified`, and never a reason to upload anything |
@@ -629,12 +629,12 @@ restored database can be *older* than the bucket (days exist there that it does 
 version appears and the verifier ends with `verified`; a restore never makes days "exported again" in the bucket. The manifest of a day also names the previous day's `covers_until_ns` (`previous_day`), which is how the
 auditors' script knows the real instant when the day before the oldest one present expired.
 
-**`probe/`.** A write-only run puts `<prefix>/probe/<UTC date>.txt` to test the condition. It is no evidence, it is not locked by this Job (a bucket with a default retention would lock it anyway), and every check ignores it.
+**`probe/`.** A write-only run puts `<prefix>/probe/<UTC date>.txt` to test the condition. It is not a record of a day, it is not locked by this Job (a bucket with a default retention would lock it anyway), and every check ignores it.
 
 ### Which version counts
 
-A store with versions can hold several copies of `manifest.json` and of each file. Neither the newest nor the oldest is the evidence, because the hash chain has no key and can be recomputed by
-anyone who can write. **The evidence is the version of `manifest.json` whose sha256 equals the one the database recorded for that day (later: the signed checkpoint), and of each file the version the
+A store with versions can hold several copies of `manifest.json` and of each file. Neither the newest nor the oldest is the version that counts, because the hash chain has no key and can be recomputed by
+anyone who can write. **The version that counts is the version of `manifest.json` whose sha256 equals the one the database recorded for that day (later: the signed checkpoint), and of each file the version the
 manifest names by sha256. Every other version is an incident.** Get the recorded hashes from the database, not the bucket, with a login that may read the writer's table (the verifier's, or a read-only auditor
 login with `SELECT ON default.krateo_audit_export`): `SELECT day, argMax(manifest_sha256, recorded_at) FROM krateo_audit_export GROUP BY day ORDER BY day FORMAT TSV`.
 
@@ -733,10 +733,16 @@ With `--retention-days N`, a day before the oldest directory given whose retenti
 `locked since <applied_at of the first lock record>, retained until ...` or `no lock record: never locked by this export`. The store's own answer (`aws s3api get-object-retention`, with the reader's key) stays
 the authority; the files only document it, and when a day was *written* is the objects' `LastModified` in the store, because the manifest deliberately holds no time.
 
+### Retries of the store's requests
+
+Requests the store refuses for a short time are repeated for at least `export.s3.retry.seconds` (default 60). A call that fails with an error that may pass (HTTP 500, 502, 503 or 504, SlowDown, ServiceUnavailable, InternalError, a timeout, a refused or reset connection) is tried again every `export.s3.retry.pauseSeconds` (default 3) until that time has passed since the call began; then it fails with the store's own error and nothing counts as uploaded. AccessDenied, NoSuchKey, NoSuchBucket and any other 4xx are answers: they end the call at once and are never repeated. Inside each attempt the CLI makes `export.s3.retry.attempts` of its own (default 3, the CLI's standard mode; its legacy mode was measured not to repeat a 503 at all, so the mode is not a value; before 0.2.4 the CLI alone made 5). A small call waits 30 s for the answer, the put and get of a day's files 300 s, per attempt. What bounds an upload is not a value of its own: the read timeout covers only the wait for the store's answer, so a large file is bounded by the Job's `activeDeadlineSeconds` alone, and when that ends the Job the last line is written with the reason `deadline` (below). The read-back of an object through a pipe (`s3 cp ... -`) cannot be started again halfway, so it has the CLI's attempts only. Every repeat is written to the container's log.
+
+The longest one call can take is `seconds` + `pauseSeconds` + `attempts` x 310 s (10 s to connect and 300 s for the answer, per attempt) plus 10 s for the CLI's own waits between its attempts, 1003 s with the defaults. The 10 s is an allowance over what was measured: with three attempts the CLI's waits summed to at most 2.08 s against a store answering 503 SlowDown and 0.22 s against 503 ServiceUnavailable, ten runs each. The render refuses an `export.activeDeadlineSeconds` or `export.verify.activeDeadlineSeconds` that is not above it. When the Job's time limit is reached the kubelet sends TERM and kills 60 s later (`terminationGracePeriodSeconds: 60`): the producer then writes its last line with the reason `deadline` (or `exporter_interrupted` for another stop), the seconds it ran, the tasks given to the store helper and the days exported, waiting about 10 s for the helper. `tests/s3-retry-docker.py` (the loop against a stand-in store and the real CLI image) and the `deadline` scenario of `tests/export-flow.py` show both.
+
 ### Signing the export
 
 Off by default (`export.signing.enabled: false`): the run line says `signing=disabled`, NOTES says the export is **not signed**, and nothing about a key service is rendered
-(no container, no ServiceAccount, no ConfigMap, no Alert). Without a signature the manifests prove only what the database says: they match its record, or they do not.
+(no container, no ConfigMap, no Alert; the export's ServiceAccount is still there and named, with no token mounted). Without a signature the manifests prove only what the database says: they match its record, or they do not.
 An installation with no key service is therefore quiet, not alarmed: the unsigned-day Alert exists only once signing is configured.
 
 Switched on, each day's manifest is signed by a **second key** in the key service that `checkpoint.signer.transit` names (the same address, auth mount, audience, namespace and CA;
@@ -777,7 +783,7 @@ of tampering) fires when a day has stayed unsigned for more than `export.signing
 **The heads.** With `checkpoint.enabled` the day's `checkpoints.jsonl` holds the signed heads of the seals **below** the day's last seal, each with its message and signature as the key service
 returned them. The newest seals of a day are covered by the heads of the next day's file: a head can still be written, after the day was exported, for a seal that already exists, and a
 locked file that changed could not be regenerated as recorded. A head is signed by the heads' key, at seal time; the manifest signature is made by the export's key, at export time, over
-the whole day. The two are independent evidence.
+the whole day. The two are independent checks.
 
 **What the signature proves, and what it does not.** That the export job, with access to the key service, made this manifest, at the latest at the time in the message (never before
 the day's end). An auditor with the pinned public key and the bucket alone can tell it from a false day written by someone who can write to the bucket, whatever the database says. Whoever
@@ -826,7 +832,7 @@ A fire is a value of at least 1, and where the condition is a subquery over the 
 | `export-verifier-stale` | no healthy verifier run for `export.verify.withinSeconds` | 15 min | 15 min after the next healthy run |
 
 Failure reasons: `chain_broken`, `chain_gap`, `chain_link_broken`, `object_differs`, `readback_mismatch`, `lock_not_in_force`, `lock_not_applied`, `lock_refused`, `lock_date_out_of_range`, `bucket_without_lock`, `bucket_missing`,
-`store_unreachable`, `store_denied`, `upload_digest_mismatch`, `clickhouse_*`, `store_timeout`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not
+`store_unreachable`, `store_denied`, `upload_digest_mismatch`, `clickhouse_*`, `store_timeout`, `deadline` (the Job's time limit stopped the run), `exporter_interrupted`. A day stuck on `object_differs` means the store holds an object under a key this export wants, with other content: look at the object, do not
 delete it blindly. Do not change `export.partMaxBytes` while a day is half written (the parts would differ from the ones already there).
 
 ## The database login
@@ -863,6 +869,6 @@ Turning it on needs `checkpoint.signer.transit.{address,keyName,auth.sealRole,au
 
 ## Scope
 
-Tamper-**evidence** (detects edits/deletes after the fact), not tamper-resistance.
+Stored records are sealed, so later changes would be noticed; the seal does not prevent them.
 An object-lock/retention-lock cold tier would add physical prevention, but needs a
 WORM-capable bucket and credentials this chart does not hold yet.

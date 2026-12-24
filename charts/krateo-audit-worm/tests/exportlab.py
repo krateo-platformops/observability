@@ -154,6 +154,7 @@ class Result:
         self.out = {}
         self.err = {}
         self.line = None  # the attributes of the run line
+        self.ended = {}  # container name -> the time it ended
 
     def reason(self):
         return (self.line or {}).get("krateo.audit.export.reason", "")
@@ -703,12 +704,20 @@ class Lab:
         running = {k: subprocess.Popen(cmd, stdout=f[0], stderr=f[1]) for k, (cmd, f) in procs.items()}
         if on_start:
             threading.Thread(target=on_start, args=(names, self.tmp / f"{work}-ship.err"), daemon=True).start()
-        for k, p in running.items():
-            try:
-                res.rc[k] = p.wait(timeout=1800)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                res.rc[k] = "timeout"
+        # Each container's own end time is kept (res.ended): the run ends when the LAST one ends, which says nothing about when the first one did.
+        deadline = time.time() + 1800
+        while len(res.rc) < len(running):
+            for k, p in running.items():
+                if k not in res.rc and p.poll() is not None:
+                    res.rc[k] = p.returncode
+                    res.ended[k] = time.time()
+            if time.time() > deadline:
+                for k, p in running.items():
+                    if k not in res.rc:
+                        p.kill()
+                        res.rc[k] = "timeout"
+                break
+            time.sleep(0.05)
         for k, f in files.items():
             f[0].close()
             f[1].close()
@@ -781,6 +790,32 @@ class Lab:
         finally:
             sh("docker", "rm", "-f", "-v", name, check=False)
         return out
+
+    def term_after(self, count, names, ship_err, grace=30):
+        """As the kubelet does at a Job's time limit: TERM to both containers once the store container has reported `count` objects, and KILL after `grace` seconds.
+        self.term_at is the time of the TERM."""
+        for _ in range(6000):
+            try:
+                if ship_err.read_text().count("ship: put ") >= count:
+                    break
+            except FileNotFoundError:
+                pass
+            time.sleep(0.05)
+        self.term_at = time.time()
+        self.line_at = None
+        for n in names.values():
+            sh("docker", "kill", "--signal=TERM", n, check=False)
+        threading.Timer(grace, lambda: [sh("docker", "kill", n, check=False) for n in names.values()]).start()
+        # The time the producer's last line itself appeared in its output (polled every 50 ms), apart from when the container ended.
+        out = ship_err.with_name(ship_err.name.replace("-ship.err", "-produce.out"))
+        for _ in range(int((grace + 15) / 0.05)):
+            try:
+                if "krateo.audit.export" in out.read_text():
+                    self.line_at = time.time()
+                    break
+            except FileNotFoundError:
+                pass
+            time.sleep(0.05)
 
     def kill_after(self, count, names, ship_err):
         """Kill both containers once the store container has reported `count` objects written (its stderr has one line per object)."""
