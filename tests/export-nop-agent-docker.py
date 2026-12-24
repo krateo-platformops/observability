@@ -43,7 +43,7 @@ STAND_IN = {
     "exporters": {"file": {"path": "/out/received.jsonl", "flush_interval": "1s"}},
     "service": {"pipelines": {s: {"receivers": ["otlp"], "exporters": ["file"]} for s in ("logs", "metrics", "traces")}},
 }
-DESTINATIONS = {"destinations": [{"name": "d", "endpoint": "standin:4317", "protocol": "grpc", "insecure": True,
+DESTINATIONS = {"destinations": [{"name": "d", "endpoint": "standin:4317", "protocol": "grpc", "tls": {"insecure": True},
                                   "signals": ["metrics", "traces"]}]}
 
 
@@ -147,4 +147,5 @@ def main():
     sys.exit(1 if FAILS else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
