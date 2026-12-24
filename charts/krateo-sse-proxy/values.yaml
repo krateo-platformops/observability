@@ -49,7 +49,8 @@ auth:
   # parameter means the token counts, anything else is unknown (503 at the start after one retry; an open stream ends
   # after sessionCheckGiveUpAfter without a clear answer). Empty = nothing is asked, as before. The token goes only to
   # this address (no redirect is followed). Where network rules are enforced, sse-proxy needs a way out to it and the
-  # one that answers needs a way in from sse-proxy; this chart adds no NetworkPolicy.
+  # one that answers needs a way in from sse-proxy; this chart adds no NetworkPolicy. The value is the whole address
+  # that is asked, path included (snowplow: its /refreshes route on its http port).
   sessionCheckUrl: ""
   # How often an open stream asks again (a Go duration). Empty = the program's default, 30s.
   sessionCheckInterval: ""
