@@ -37,6 +37,7 @@ import lab  # noqa: E402
 
 ROOT = pathlib.Path(next((a for a in sys.argv[1:] if not a.startswith("--")), pathlib.Path(__file__).resolve().parents[3])).resolve()
 sys.path.insert(0, str(ROOT / "tests"))
+import chart_schema  # noqa: E402
 spec = importlib.util.spec_from_file_location("eik", ROOT / "tests" / "export-identity-kind.py")
 eik = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(eik)
@@ -196,6 +197,9 @@ def main():
             eik.sh("kubectl", "--kubeconfig", eik.KC, "--context", f"kind-{eik.CLUSTER}", "create", "ns", n)
         eik.kc("apply", "-f", "-", input=eik.infra(pw))
         eik.kc("rollout", "status", "deploy/ch", "--timeout=180s")
+        # The collectors create no table (0.1.64): the chart's own schema Job makes them, as it does on a platform. otel_writer is this server's one user.
+        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", eik.KC, "--context", f"kind-{eik.CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], ROOT, "otel_writer")
+        check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:]})")
         eik.kc("rollout", "status", "deploy/export", "--timeout=180s")
         # the chart's own services: a ClickHouse Service by the short name the values use, the two Secrets
         kbk("apply", "-f", "-", input=yaml.safe_dump_all([

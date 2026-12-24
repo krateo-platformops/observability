@@ -255,6 +255,16 @@ def main() -> int:
         except RuntimeError:
             check("I schema", True, f"rejects {why}")
 
+    # K: nodePort is written only when service.type is NodePort (as authn and frontend do); with another type it is ignored, not refused
+    def svc_port(values):
+        svc = next(o for o in render(root, values) if o["kind"] == "Service")
+        return svc["spec"]["type"], svc["spec"]["ports"][0].get("nodePort")
+    check("K nodePort", svc_port({"service": {"type": "NodePort", "nodePort": 31003}}) == ("NodePort", 31003), "NodePort with a nodePort: written")
+    check("K nodePort", svc_port({"service": {"type": "ClusterIP", "nodePort": 31003}}) == ("ClusterIP", None), "ClusterIP with a nodePort: not written")
+    check("K nodePort", svc_port({"service": {"type": "LoadBalancer", "nodePort": 31003}}) == ("LoadBalancer", None), "LoadBalancer with a nodePort: not written")
+    check("K nodePort", svc_port({"service": {"type": "NodePort"}}) == ("NodePort", None), "NodePort without a nodePort: none written (the cluster picks)")
+    check("K nodePort", svc_port({}) == ("ClusterIP", None), "defaults: ClusterIP, none")
+
     print()
     if failures:
         print(f"FAILED: {len(failures)} assertion(s)")

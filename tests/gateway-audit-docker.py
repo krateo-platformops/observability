@@ -233,6 +233,8 @@ def build_cases(base):
     lr = add("gateway-failure", a2a, "projected"); set_attr(lr, "reason", "UpstreamFailure"); set_attr(lr, "http.status", 503)
     lr = add("long-ua", a2a, "projected"); set_attr(lr, "user_agent", "x" * 1500)
     lr = add("method-other", a2a, "projected"); set_attr(lr, "http.method", "PROPFIND")
+    lr = add("a2a-method-empty", a2a, "excluded"); set_attr(lr, "a2a.method", "")  # an empty method is no method (agent-card fetch), as MCP's empty method is
+    lr = add("a2a-method-absent", a2a, "excluded"); lr["attributes"] = [x for x in lr["attributes"] if x["key"] != "a2a.method"]
     dele = find(lambda a: a.get("protocol") == "a2a" and a.get("principal") == "agent" and a.get("subject_principal"))
     lr = add("deep-chain", dele, "projected")
     set_attr(lr, "act", json.dumps({"sub": "sa:one", "principal": "agent", "act": {"sub": "sa:two", "principal": "service",

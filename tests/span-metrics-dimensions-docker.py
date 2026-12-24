@@ -112,7 +112,7 @@ def read_rows(path):
     rows = {}
     if not path.exists():
         return rows
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         for rm in json.loads(line).get("resourceMetrics", []):
             for sm in rm.get("scopeMetrics", []):
                 for m in sm.get("metrics", []):
@@ -149,6 +149,11 @@ def main():
         if subprocess.run(["docker", "exec", f"{net}-ch", "clickhouse-client", "-q", "SELECT 1"], capture_output=True).returncode == 0:
             break
         time.sleep(1)
+    sys.path.insert(0, str(root / "tests"))
+    import chart_schema  # the metric tables come from the chart's schema Job: the chart's exporter creates none
+    rc_schema, log_schema = chart_schema.make_tables(f"{net}-ch", root)
+    if rc_schema != 0:
+        raise SystemExit("the chart's schema Job failed: " + log_schema[-300:])
     cfg = {
         "receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}},
         "processors": {p: relay["processors"][p] for p in [*pipe["processors"], *keep_procs]},

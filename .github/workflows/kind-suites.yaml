@@ -316,7 +316,7 @@ jobs:
             flags: "--expect-change published-passwords --expect-change audit-export-users --expect-change backup-user --expect-change analyst-slo-grants --expect-change slo-maintenance-grants --expect-change schema-job --expect-change otel-dedup-window --expect-change gateway-writer --expect-change sandbox-verdict --expect-change billing-views --expect-change usage-ddl-grant --expect-change showback-migrate-grants --expect-change showback-alter-grant --expect-change crash-reports --expect-change audit-sealer-setting --expect-change audit-immutability --expect-change maintenance-windows --expect-change assistants-login-grant --expect-change portal-wait-end"
           - old: faa3b9d855405f2b58d6bd557a4d11630c944ba7
             old-tag: "2.46.0"
-            flags: "--expect-change crash-reports --expect-change audit-sealer-setting --expect-change assistants-login-grant --expect-change portal-wait-end"
+            flags: "--expect-change crash-reports --expect-change audit-sealer-setting --expect-change assistants-login-grant --expect-change portal-wait-end --expect-change collector-tables"
     steps:
       - uses: actions/checkout@v7
         with:

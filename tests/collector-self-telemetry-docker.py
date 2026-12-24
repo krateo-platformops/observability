@@ -115,6 +115,11 @@ def start_ch(net, pw):
     sh("docker", "run", "-d", "--name", name, "--network", net, "-e", "CLICKHOUSE_USER=ttl", "-e", f"CLICKHOUSE_PASSWORD={pw}", CH_IMAGE)
     for _ in range(120):
         if ch_query(name, pw, "SELECT 1").strip() == "1":
+            sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+            import chart_schema  # the tables come from the chart's schema Job: the chart's exporters create none
+            rc_schema, log_schema = chart_schema.make_tables(name, pathlib.Path(__file__).resolve().parent.parent, "ttl", pw)
+            if rc_schema != 0:
+                raise SystemExit("the chart's schema Job failed: " + log_schema[-300:])
             return name
         time.sleep(1)
     raise SystemExit("ClickHouse never answered")

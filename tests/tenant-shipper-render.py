@@ -225,8 +225,69 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-INTENDED_ADDED = {"default values": FP_ADD, "auditCollector on": FP_ADD * 2, "child mode": FP_ADD}
-INTENDED_REMOVED = {"default values": FP_DEL, "auditCollector on": FP_DEL * 2, "child mode": FP_DEL}
+# 0.1.64 (collectors start without ClickHouse): per ClickHouse exporter create_schema false, no ttl, retry 6 h, a blocking byte queue; the memory limiter's
+# check_interval 1s; and the processor transform/event-name with its place in the pipelines that write otel_logs. Read from the diff, dead text once the base has it.
+_NS = {'auditCollector on': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824',
+                                 '          sizer: bytes', '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore',
+                                 '        log_statements:', '        - conditions:', '          - event_name != ""',
+                                 '          - attributes["event.name"] == nil', '          context: log', '          statements:',
+                                 '          - set(attributes["event.name"], event_name)', '          - transform/event-name',
+                                 '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824',
+                                 '          sizer: bytes', '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore',
+                                 '        log_statements:', '        - conditions:', '          - event_name != ""',
+                                 '          - attributes["event.name"] == nil', '          context: log', '          statements:',
+                                 '          - set(attributes["event.name"], event_name)', '          max_elapsed_time: 0',
+                                 '          - transform/event-name', '          - transform/event-name'],
+                       'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
+                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17568h',
+                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
+                                   '        check_interval: 5s', '        create_schema: true', '          max_elapsed_time: 300s',
+                                   '        ttl: 168h', '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17568h',
+                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
+                                   '        check_interval: 5s']},
+ 'child mode': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                          '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040', '          sizer: bytes',
+                          '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                          '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216', '          sizer: bytes',
+                          '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                          '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824', '          sizer: bytes',
+                          '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore', '        log_statements:',
+                          '        - conditions:', '          - event_name != ""', '          - attributes["event.name"] == nil',
+                          '          context: log', '          statements:', '          - set(attributes["event.name"], event_name)',
+                          '          - transform/event-name', '          - transform/event-name'],
+                'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h', '        create_schema: true',
+                            '          max_elapsed_time: 300s', '        ttl: 17568h', '        create_schema: true',
+                            '          max_elapsed_time: 300s', '        ttl: 168h', '        check_interval: 5s']},
+ 'default values': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                              '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040',
+                              '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                              '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216',
+                              '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                              '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824',
+                              '          sizer: bytes', '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore',
+                              '        log_statements:', '        - conditions:', '          - event_name != ""',
+                              '          - attributes["event.name"] == nil', '          context: log', '          statements:',
+                              '          - set(attributes["event.name"], event_name)', '          max_elapsed_time: 0',
+                              '          - transform/event-name', '          - transform/event-name'],
+                    'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h', '        create_schema: true',
+                                '          max_elapsed_time: 300s', '        ttl: 17568h', '        create_schema: true',
+                                '          max_elapsed_time: 300s', '        ttl: 168h', '        check_interval: 5s']}}
+# 0.1.64 (the gateway audit projection): an a2a request with an EMPTY a2a.method is excluded like one with none. The condition's YAML-folded lines, once per
+# collector config in the render (the node agent or the child's Deployment, and the audit collector when it is on). Dead text once the base has it.
+A2A_ADD = ['            == "projected" and attributes["protocol"] == "a2a" and (attributes["a2a.method"]', '            == nil or attributes["a2a.method"] == "")']
+A2A_DEL = ['            == "projected" and attributes["protocol"] == "a2a" and attributes["a2a.method"]', '            == nil']
+INTENDED_ADDED = {"default values": FP_ADD + A2A_ADD + _NS["default values"]["added"], "auditCollector on": FP_ADD * 2 + A2A_ADD * 2 + _NS["auditCollector on"]["added"], "child mode": FP_ADD + A2A_ADD + _NS["child mode"]["added"]}
+INTENDED_REMOVED = {"default values": FP_DEL + A2A_DEL + _NS["default values"]["removed"], "auditCollector on": FP_DEL * 2 + A2A_DEL * 2 + _NS["auditCollector on"]["removed"], "child mode": FP_DEL + A2A_DEL + _NS["child mode"]["removed"]}
 
 
 def without_url_masking(text):
@@ -239,6 +300,21 @@ def without_url_masking(text):
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             d["data"]["relay"] = undo_agent_content(undo_address_form(undo_error_full(undo_collector_statistics(undo_url_masking(yaml.safe_load(d["data"]["relay"]))))))
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
+def without_exporter_batching(text):
+    from export_senders_lib import undo_exporter_batching
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            d["data"]["relay"] = undo_exporter_batching(yaml.safe_load(d["data"]["relay"]))
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -277,6 +353,11 @@ def test_identity(root, new, tmp):
             # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_url_masking(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+        if rendered and "min_size: 1048576" not in a.stdout and "min_size: 1048576" in b.stdout:
+            # This revision's intended change (0.1.64, the ClickHouse exporters batch and no batch processor stands in front of them), undone on both
+            # sides through the one definition export_senders_lib.undo_exporter_batching; any other difference still shows.
+            al = yaml.safe_dump_all(without_exporter_batching(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_exporter_batching(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         diff = [l for l in difflib.unified_diff(al, bl, lineterm="", n=0) if not l.startswith(("---", "+++", "@@"))] if rendered else []
         # diff lines are "+text" / "-text"; the file headers were dropped above, so a real added "---" is "+---".
         added, removed = [l[1:] for l in diff if l[0] == "+"], [l[1:] for l in diff if l[0] == "-"]
@@ -292,7 +373,7 @@ def test_identity(root, new, tmp):
         if not (identical or declared) and rendered:
             for l in diff[:30]:
                 print("      " + l)
-            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}; removed: {removed[:5]}")
+            print(f"      unexpected added: {[l for l in added if l not in expected][:5]}; declared but missing: {[l for l in expected if l not in added][:5]}; removed not declared: {[l for l in removed if l not in expected_removed][:5]}; declared removed but missing: {[l for l in expected_removed if l not in removed][:5]}")
         if not rendered:
             print(f"      base: {a.stderr.strip()[:200]} / new: {b.stderr.strip()[:200]}")
 

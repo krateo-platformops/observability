@@ -94,7 +94,7 @@ def main():
             time.sleep(1)
             path = work / "out" / "traces.json"
             if path.exists():
-                for line in path.read_text().splitlines():
+                for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
                     for rs in json.loads(line).get("resourceSpans", []):
                         a = {x["key"]: x["value"]["stringValue"] for x in rs["resource"]["attributes"]}
                         got[a.get("service.name")] = a

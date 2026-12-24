@@ -375,8 +375,8 @@ def audit_part(root, image, relay_default):
     pipes = relay["service"]["pipelines"]
     for name in ("logs/audit", "logs/gateway-audit"):
         procs = pipes[name]["processors"]
-        check(APROC in procs and procs[procs.index(APROC):] == [APROC, "batch"],
-              f"pipeline {name}: {APROC} is followed by batch and nothing else, so no later processor can write an address field ({procs})")
+        check(APROC in procs and procs[procs.index(APROC):] == [APROC],
+              f"pipeline {name}: {APROC} is the last processor (the exporter batches, no batch processor follows), so no later processor can write an address field ({procs})")
     for label, val in (("no verbs", [{"group": "", "resource": "secrets"}]), ("empty verbs", [{"group": "", "resource": "secrets", "verbs": []}]),
                        ("a wildcard verb", [{"group": "", "resource": "secrets", "verbs": ["*"]}]),
                        ("a wildcard resource", [{"group": "", "resource": "*", "verbs": ["get"]}]),

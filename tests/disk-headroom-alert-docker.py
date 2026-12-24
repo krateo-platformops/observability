@@ -1,34 +1,39 @@
 #!/usr/bin/env python3
-"""sre-clickhouse-disk-headroom fires on a SUSTAINED low, not on one restart sample (0.1.66).
+"""sre-clickhouse-disk-headroom fires on a sustained low, not on one restart sample (0.1.66, model corrected in 0.1.122).
 
 ClickHouse reports one sample of 0 when it restarts (a production cluster, 2026-11-29: 0 at 21:12:30Z, every
-other sample 7.3-7.5 GiB). The alert aggregated the minimum over its 15-minute window, so that one
-sample fired it on every roll. It now aggregates the maximum.
+other sample 7.3-7.5 GiB) and then a reading a minute (scrape_interval 60s).
+
+HyperDX reads a GAUGE as each series' LAST reading in an interval (measured on 2.46.0 on 24 December;
+renderChartConfig.ts: last_value(Value) per series and interval), and min or max only combine the series of a group.
+The 0.1.66 model (the max of every point in a 15m window) was not what HyperDX runs: a zero that was the last reading
+of a 15m window fired the alert. The alert is now interval 5m with consecutiveWindows 2: it fires when the last reading
+of each of two 5-minute windows in a row is below the threshold, and a window with no reading is no data (it does not
+fire and restarts the count).
 
 1. Render. The Alert's metricRef names the Metric whose metricName is the scraped family, with
-   aggregation max, thresholdType below, threshold 3 GiB, interval 15m.
+   aggregation max, thresholdType below, threshold 3 GiB, interval 5m, consecutiveWindows 2, and a description that
+   says "last reading" and never "highest" or "whole window".
 2. Run. A throwaway ClickHouse of the version a production cluster runs, an otel_metrics_gauge with the columns
-   a metric alert reads, samples dated from now() at the collector's 30s scrape. An alert FIRES when
-   the rendered aggregation of the points in the last `interval` is below the threshold (`below`
-   does NOT fire on an empty window since 0.1.72: alert-provider 0.2.90 pushes the rule as its
-   shortfall, which HyperDX's empty-window 0 does not exceed). This models alert-provider's documented
-   evaluation; it does not run alert-provider.
+   a metric alert reads, samples dated from now() at the collector's 60s scrape. The alert's value in a window is the
+   LAST reading in it (one series); it FIRES when that is below the threshold in each of the last 2 windows. This models
+   alert-provider's and HyperDX's documented evaluation; it does not run them.
 
-   no fire   (a) one 0 among 7 GiB samples (the restart artefact), at the start, middle and end of
-                 the window; two adjacent zeros
-             (b) a disk that fell below 3 GiB for the last 5 of 15 minutes (sudden fill, not yet seen:
-                 the stated trade-off)
-   no fire   (e) a window with no samples (a new child cluster, or ClickHouse not answering): no evidence
-   fire      (c) every sample in the window below 3 GiB; the same ending in a 0; all samples 0 (full
-                 disk)
-             (d) the sudden fill of (b), once the whole window is below 3 GiB
-   controls  the same restart fixture under `min` FIRES (the fixture is the artefact, not a quiet
-             series), and another metric's low samples do not fire this one
+   no fire   (a) one 0 among 7 GiB samples (the restart artefact), as the newest sample, as the last reading of the
+                 older window, in the middle; two adjacent zeros
+             (b) a disk that fell below 3 GiB for the last 5 of 10 minutes (sudden fill, only one window low)
+             (e) no samples; samples only in the newest window (the older window has none: no data restarts the count)
+   fire      (c) every sample below 3 GiB; the same ending in a 0; all samples 0 (full disk)
+             (d) a fill that has lasted 6 minutes, so the last reading of both windows is low
+   controls  the restart fixture read over ONE window fires (the fixture is the artefact, not a quiet series),
+             and another metric's low samples do not fire this one
 
 Run: python3 tests/disk-headroom-alert-docker.py [repo-root]
 Needs docker and helm. Exit 0 = every expectation held, 1 = at least one did not.
 """
 import json
+import math
+import re
 import pathlib
 import socket
 import subprocess
@@ -45,7 +50,7 @@ CHART = "charts/krateo-observability"
 ALERT = "sre-clickhouse-disk-headroom"
 FAMILY = "ClickHouseAsyncMetrics_FilesystemMainPathAvailableBytes"
 GIB = 1024 ** 3
-SCRAPE = 30  # seconds between samples (the collector's scrape interval)
+SCRAPE = 60  # seconds between samples (the collector's scrape interval, otel-collector-daemonset values.yaml)
 DDL = ("CREATE TABLE otel_metrics_gauge (MetricName String, TimeUnix DateTime64(9), Value Float64, "
        "ResourceAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY (MetricName, TimeUnix)")
 FAILS = 0
@@ -130,12 +135,20 @@ class DB:
         if values:
             ch(self.port, f"INSERT INTO otel_metrics_gauge VALUES {values}")
 
-    def fires(self, aggregation, interval_minutes, threshold):
-        agg = {"max": "max", "min": "min"}[aggregation]
-        out = ch(self.port, f"SELECT count(), {agg}(Value) FROM otel_metrics_gauge WHERE MetricName = '{FAMILY}' "
-                            f"AND TimeUnix >= now64(9) - INTERVAL {interval_minutes} MINUTE FORMAT JSONCompact")
-        n, v = json.loads(out)["data"][0]
-        return n != 0 and float(v) < threshold  # an empty window is no evidence: it does not fire
+    def fires(self, interval_minutes, windows, threshold):
+        """The last reading of the series in each of the last `windows` intervals (window 0 is the newest); fires when all of
+        them are below the threshold. A window with no reading is no data: no fire."""
+        out = ch(self.port, f"SELECT (toUnixTimestamp64Nano(now64(9)) - toUnixTimestamp64Nano(TimeUnix)) / 1e9, Value "
+                            f"FROM otel_metrics_gauge WHERE MetricName = '{FAMILY}' "
+                            f"AND TimeUnix >= now64(9) - INTERVAL {windows * interval_minutes} MINUTE FORMAT JSONCompact")
+        width = interval_minutes * 60
+        last = {}
+        for age, v in json.loads(out)["data"]:
+            age = float(age)
+            w = max(0, math.ceil((age - 5) / width) - 1)  # a few seconds of drift at a boundary are allowed
+            if w not in last or age < last[w][0]:
+                last[w] = (age, float(v))
+        return all(w in last and last[w][1] < threshold for w in range(windows))
 
 
 def main():
@@ -149,39 +162,45 @@ def main():
     metric = metrics.get(ref)
     check(metric is not None and metric.get("metricName") == FAMILY,
           f"metricRef {ref!r} is a Metric whose metricName is {FAMILY}")
-    for k, v in {"aggregation": "max", "thresholdType": "below", "threshold": 3 * GIB, "interval": "15m"}.items():
+    for k, v in {"aggregation": "max", "thresholdType": "below", "threshold": 3 * GIB, "interval": "5m",
+                 "consecutiveWindows": 2}.items():
         check(spec.get(k) == v, f"{ALERT}: spec.{k} = {spec.get(k)!r}, want {v!r}")
-    check("sustained" in spec.get("description", "") or "whole last 15 minutes" in spec.get("description", ""),
-          "the description states the sustained window and the detection delay")
-    agg, thr = spec["aggregation"], spec["threshold"]
+    text = spec.get("description", "") + " " + spec.get("runbook", "")
+    check("last reading" in spec.get("description", "") and not re.search(r"\b(lowest|highest|whole window|whole last)\b", text),
+          "the description says what the alert reads (the last reading of each window), never the highest or the whole window")
+    thr, windows = spec["threshold"], spec["consecutiveWindows"]
     minutes = int(spec["interval"].rstrip("m"))
+    span = minutes * windows  # the minutes the alert looks back over
 
     with DB() as db:
-        def fires(label, samples, want, aggregation=None):
+        def fires(label, samples, want, windows_used=None):
             db.load(samples)
-            got = db.fires(aggregation or agg, minutes, thr)
+            got = db.fires(minutes, windows_used or windows, thr)
             check(got == want, f"{label}: {'fires' if got else 'does not fire'}, want {'fire' if want else 'no fire'}")
 
         # (a) the restart artefact
-        for label, age in (("one 0 at the start of the window", minutes * 60),
-                           ("one 0 in the middle", minutes * 30),
-                           ("one 0 at the latest sample", SCRAPE)):
-            fires(label, series(minutes, with_zero_at(age)), False)
+        for label, age in (("one 0 as the newest sample", SCRAPE),
+                           ("one 0 as the last reading of the older window", minutes * 60 + SCRAPE),
+                           ("one 0 in the middle of the older window", minutes * 60 + 3 * SCRAPE),
+                           ("one 0 at the start", span * 60)):
+            fires(label, series(span, with_zero_at(age)), False)
         fires("two adjacent zeros among 7 GiB samples",
-              series(minutes, lambda age: 0.0 if age in (SCRAPE * 10, SCRAPE * 11) else 7.4 * GIB), False)
-        # (b) a sudden fill, not yet a sustained low
-        fires("below 3 GiB for the last 5 of 15 minutes", series(minutes, fill_after(5)), False)
+              series(span, lambda age: 0.0 if age in (SCRAPE * 3, SCRAPE * 4) else 7.4 * GIB), False)
+        # (b) a sudden fill, only one window low
+        fires("below 3 GiB for the last 5 of 10 minutes", series(span, fill_after(5)), False)
         # (c) sustained lows
-        fires("every sample at 2 GiB", series(minutes, lambda age: 2 * GIB), True)
-        fires("every sample at 2 GiB, the last one 0", series(minutes, lambda age: 0.0 if age == SCRAPE else 2 * GIB), True)
-        fires("every sample 0 (full disk)", series(minutes, lambda age: 0.0), True)
+        fires("every sample at 2 GiB", series(span, lambda age: 2 * GIB), True)
+        fires("every sample at 2 GiB, the last one 0", series(span, lambda age: 0.0 if age == SCRAPE else 2 * GIB), True)
+        fires("every sample 0 (full disk)", series(span, lambda age: 0.0), True)
+        # (d) a fill that has lasted long enough for both windows to end low
+        fires("the fill, 6 minutes old: the last reading of both windows is low", series(span, fill_after(6)), True)
+        # (e) no data
         fires("no samples (a new child cluster: the metric has not arrived)", [], False)
-        # (d) the same fill once it covers the window
-        fires("the fill, with the whole window below 3 GiB", series(minutes, fill_after(minutes + 1)), True)
+        fires("samples only in the newest window (the older one has none: no data)", series(minutes, lambda age: 0.0), False)
         # controls
-        fires("control: the restart fixture under min", series(minutes, with_zero_at(minutes * 30)), True, "min")
-        fires("control: the healthy series under min", series(minutes, healthy), False, "min")
-        db.load(series(minutes, lambda age: 0.0), name="ClickHouseAsyncMetrics_DiskAvailable")
+        fires("control: the restart zero as the newest sample, read over ONE window", series(span, with_zero_at(SCRAPE)), True, 1)
+        fires("control: the healthy series over one window", series(span, healthy), False, 1)
+        db.load(series(span, lambda age: 0.0), name="ClickHouseAsyncMetrics_DiskAvailable")
         check(int(ch(db.port, f"SELECT count() FROM otel_metrics_gauge WHERE MetricName = '{FAMILY}'")) == 0,
               "control: another family's zeros are not this family's samples (its window is empty)")
 

@@ -242,7 +242,7 @@ def kept_traces(out_dir):
     kept = {}
     if not path.exists():
         return kept
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         for rs in json.loads(line).get("resourceSpans", []):

@@ -4,9 +4,13 @@
   sre-session-relay-metering-dropped      increase of relay.metering.dropped (a cumulative sum) over 15m, >= 1
   sre-session-relay-creditstate-missing   max of relay.creditstate.missing over 15m, >= 1
   sre-session-relay-creditstate-corrupt   max of relay.creditstate.corrupt_entries over 15m, >= 1
-  sre-session-relay-creditstate-unhealthy max of relay.creditstate.unhealthy over 15m, >= 1
+  sre-session-relay-creditstate-unhealthy min of relay.creditstate.unhealthy per pod over 5m, >= 1, two windows in a row
 
-1. Render. Each Alert is core tier, `above` 1 over 15m, names a rendered Metric whose metricName and type are
+A gauge's value in one interval is each SERIES' last reading in it (HyperDX 2.46.0, renderChartConfig.ts, the gauge
+branch: last_value(Value) per AttributesHash and bucket); min or max then combine the series of one group. So a
+reading that is not the last of its interval is never seen, and consecutiveWindows counts intervals.
+
+1. Render. Each Alert is core tier, `above` 1 over its interval, names a rendered Metric whose metricName and type are
    the relay's, and selects the relay by the label service.name, whose value comes from the ONE chart value
    defaultAlerts.sessionRelay.serviceName (default krateo-llm-relay; a second render with another value moves all
    four, and nothing else in the render holds the old name).
@@ -14,8 +18,9 @@
 2. Run. A throwaway ClickHouse of the version a production cluster runs, with the columns of otel_metrics_sum and
    otel_metrics_gauge a metric alert reads. The rows are shaped like the relay's export: a point every 60 s, the
    counter cumulative (temporality 2). The selection is alert-provider's LabelsWhere, built from the RENDERED
-   labels: (Attributes[k] = v OR ResourceAttributes[k] = v). A gauge alert compares the max of the points in the
-   last `interval`; the counter alert compares HyperDX's `increase`, which alert-provider passes straight through
+   labels: (Attributes[k] = v OR ResourceAttributes[k] = v). A gauge alert compares, per group, the min or max over
+   the series of each series' last point in each of its last `consecutiveWindows` intervals (the group fires when
+   every one of those windows is >= the threshold); the counter alert compares HyperDX's `increase`, which alert-provider passes straight through
    (rules.go MetricSelect, aggFn increase) and HyperDX 2.46.0 computes in packages/common-utils/src/core/
    renderChartConfig.ts, the Sum branch (about lines 2220-2300): the Rate of a row is
    greatest(Value - lagInFrame(toNullable(Value), 1, NULL) OVER (PARTITION BY AttributesHash ORDER BY TimeUnix), 0)
@@ -53,10 +58,12 @@ Run: python3 tests/session-relay-alerts-docker.py [repo-root]
 Needs docker and helm. Exit 0 = every expectation held, 1 = at least one did not.
 """
 import json
+import math
 import pathlib
 import socket
 import subprocess
 import sys
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -191,24 +198,47 @@ class DB:
         return int(ch(self.port, f"SELECT count() FROM otel_logs WHERE ({where}) "
                                  f"AND Timestamp >= now64(9) - INTERVAL {minutes} MINUTE").strip())
 
-    def value(self, table, metric_name, labels, agg, minutes, group=None):
-        """The value the alert compares, or 0 for a window with no points (HyperDX reads an empty window as 0)."""
+    def value(self, table, metric_name, labels, agg, minutes, group=None, windows=1):
+        """The value the alert compares, or 0 for a window with no points (HyperDX reads an empty window as 0).
+
+        A gauge (min or max): in each of the last `windows` intervals of `minutes`, each series' LAST point; min or max over
+        the series of a group (a gauge grouped by the pod: alert-provider's groupExpr, the point's attribute, else the
+        resource's; no groupBy is one group). A group's value is its weakest window (it fires only when every window is
+        >= the threshold; a window with no point of the group is no data, so the group does not count), and the alert's
+        value is the highest group's."""
         where = f"MetricName = '{metric_name}' AND {labels_where(labels)}"
-        if agg == "min":
-            # a gauge grouped by the pod (alert-provider's groupExpr: the point's attribute, else the resource's):
-            # one minimum per group over the window, the alert fires when ANY group's value is >= the threshold.
-            key = sql_string(group[0])
-            out = ch(self.port, f"SELECT count(), max(m) FROM (SELECT min(Value) AS m FROM {table} WHERE {where} "
-                                f"AND TimeUnix >= now64(9) - INTERVAL {minutes} MINUTE "
-                                f"GROUP BY if(notEmpty(arrayElement(Attributes, {key})), arrayElement(Attributes, {key}), "
-                                f"arrayElement(ResourceAttributes, {key}))) FORMAT JSONCompact")
-            n, v = json.loads(out)["data"][0]
-            return float(v) if n else 0.0
-        if agg == "max":
-            out = ch(self.port, f"SELECT count(), max(Value) FROM {table} WHERE {where} "
-                                f"AND TimeUnix >= now64(9) - INTERVAL {minutes} MINUTE FORMAT JSONCompact")
-            n, v = json.loads(out)["data"][0]
-            return float(v) if n else 0.0
+        if agg in ("min", "max"):
+            if group:
+                key = sql_string(group[0])
+                gexpr = (f"if(notEmpty(arrayElement(Attributes, {key})), arrayElement(Attributes, {key}), "
+                         f"arrayElement(ResourceAttributes, {key}))")
+            else:
+                gexpr = "''"
+            out = ch(self.port, f"SELECT {gexpr}, cityHash64(ScopeAttributes, ResourceAttributes, Attributes), "
+                                f"(toUnixTimestamp64Nano(now64(9)) - toUnixTimestamp64Nano(TimeUnix)) / 1e9, Value "
+                                f"FROM {table} WHERE {where} AND TimeUnix >= now64(9) - INTERVAL {windows * minutes} MINUTE "
+                                f"FORMAT JSONCompact")
+            width = minutes * 60
+            last = {}  # (group, series, window) -> (age, value) of the newest point
+            for g, series, age, v in json.loads(out)["data"]:
+                # window 0 is (0, width], window 1 (width, 2 width], ...; the points are placed on whole minutes before the
+                # query runs, so a few seconds of drift are allowed at a boundary
+                w = max(0, math.ceil((float(age) - 5) / width) - 1)
+                k = (g, series, w)
+                if k not in last or float(age) < last[k][0]:
+                    last[k] = (float(age), float(v))
+            combine = min if agg == "min" else max
+            best = 0.0
+            for g in {k[0] for k in last}:
+                per_window = []
+                for w in range(windows):
+                    vals = [v for (gg, _, ww), (_, v) in last.items() if gg == g and ww == w]
+                    if not vals:
+                        break
+                    per_window.append(combine(vals))
+                else:
+                    best = max(best, min(per_window))
+            return best
         # increase: HyperDX 2.46.0 renderChartConfig.ts, Sum branch (about lines 2220-2300), as the 2 queries it
         # builds: Rate per row over the series (AttributesHash), then the sum of Rate over the window. A reset is
         # clamped to 0 by greatest(); the first row of a series has a NULL lag, so greatest(NULL, 0) = 0.
@@ -254,8 +284,15 @@ def main():
             check(spec.get(k) == v, f"{name}: spec.{k} = {spec.get(k)!r}, want {v!r}")
         check(spec.get("labels") == {"service.name": DEFAULT_SERVICE},
               f"{name}: labels = {spec.get('labels')!r}, want the default service name only")
+        want_windows = 2 if name.endswith("unhealthy") else None
+        check(spec.get("consecutiveWindows") == want_windows,
+              f"{name}: consecutiveWindows = {spec.get('consecutiveWindows')!r}, want {want_windows!r}")
+        if mtype == "gauge":
+            text = spec.get("description", "") + " " + spec.get("runbook", "")
+            check("last reading" in spec.get("description", "") and not re.search(r"\b(lowest|highest|whole window)\b", text),
+                  f"{name}: the text says what a gauge alert reads (the last reading) and never claims the lowest or highest")
         check(bool(spec.get("runbook")) and "{{" not in spec["runbook"], f"{name}: has a runbook HyperDX accepts")
-    check(len(alerts) == 56 and len(metrics) == 12, f"the default render has 56 Alerts and 12 Metrics ({len(alerts)}, {len(metrics)})")
+    check(len(alerts) == 57 and len(metrics) == 12, f"the default render has 57 Alerts and 12 Metrics ({len(alerts)}, {len(metrics)})")
 
     alerts2, _, text2 = render(root, f"defaultAlerts.sessionRelay.serviceName={OTHER_SERVICE}")
     check(all(alerts2[n].get("labels") == {"service.name": OTHER_SERVICE} for n in WANT),
@@ -267,7 +304,9 @@ def main():
     # 1b. the silence alert: gated, and rendered from the same service-name value
     check(SILENT not in alerts, f"{SILENT} is not rendered by default (defaultAlerts.sessionRelay.enabled is false)")
     on, _, _ = render(root, "defaultAlerts.sessionRelay.enabled=true")
-    check(SILENT in on and len(on) == 59, f"{SILENT} renders with the switch on (59 Alerts: {len(on)})")
+    added = sorted(set(on) - set(alerts))
+    check(SILENT in on and SILENT in added and set(alerts) <= set(on) and len(on) == len(alerts) + len(added),
+          f"{SILENT} renders with the switch on, and the switch only adds Alerts to the {len(alerts)} of the default render ({len(on)}: {added})")
     silent = on[SILENT]
     for k, v in {"thresholdType": "below", "threshold": 1, "interval": "15m"}.items():
         check(silent.get(k) == v, f"{SILENT}: spec.{k} = {silent.get(k)!r}, want {v!r}")
@@ -284,12 +323,13 @@ def main():
     # 2. the run
     minutes = 15
     with DB() as db:
-        def run(name, rows, want, label):
+        def run(name, rows, want, label, windows=None):
             _, mname, mtype, agg = WANT[name]
             table = "otel_metrics_sum" if mtype == "sum" else "otel_metrics_gauge"
             db.load(table, rows)
             spec = specs[name]
-            v = db.value(table, mname, spec["labels"], agg, int(spec["interval"].rstrip("m")), spec.get("groupBy"))
+            v = db.value(table, mname, spec["labels"], agg, int(spec["interval"].rstrip("m")), spec.get("groupBy"),
+                         windows or spec.get("consecutiveWindows") or 1)
             got = v >= spec["threshold"]
             check(got == want, f"{name}: {label}: value {v:g}, {'fires' if got else 'does not fire'}, want {'fire' if want else 'no fire'}")
 
@@ -344,8 +384,10 @@ def main():
             high = 2 if name.endswith("corrupt") else 1
             run(name, points(G, minutes, lambda age: 0), False, "all 0")
             run(name, points(G, minutes, lambda age: high if age <= 300 else 0), True, f"{high} for the last 5 minutes")
-            run(name, points(G, minutes, lambda age: high if 300 < age <= 360 else 0), True,
-                f"a single {high} inside the window, the last point 0 (max over the window)")
+            run(name, points(G, minutes, lambda age: high if age <= 60 else 0), True,
+                f"a {high} at the last reading only: the last reading counts")
+            run(name, points(G, minutes, lambda age: high if 300 < age <= 360 else 0), False,
+                f"a single {high} inside the window, the last reading 0: not seen (a gauge is its last reading per interval)")
             run(name, points(G, minutes, lambda age: high if age > minutes * 60 + 60 else 0), False,
                 f"a {high} that left the window")
             run(name, [], False, "no points (an install with no relay)")
@@ -355,8 +397,8 @@ def main():
             run(name, points(G, minutes, lambda age: high, instance="pod-b") + points(G, minutes, lambda age: 0, instance="pod-a"),
                 True, f"one of two replicas reports {high}")
 
-        # unhealthy: the minimum over 5 minutes, per pod. The relay reports 1 from start until its first credit-state
-        # read (seconds), then 0 or 1 by health.
+        # unhealthy: the last reading of each of two 5-minute windows in a row, per pod. The relay reports 1 from start
+        # until its first credit-state read (seconds), then 0 or 1 by health.
         U = "sre-session-relay-creditstate-unhealthy"
         G = WANT[U][1]
         check(specs[U].get("groupBy") == ["k8s.pod.name"], f"{U}: groupBy = {specs[U].get('groupBy')!r}, want ['k8s.pod.name']")
@@ -367,11 +409,17 @@ def main():
         every = lambda step, top: range(top, 0, -step)
         run(U, pts("pod-a", every(10, 240), lambda age: 1 if age >= 230 else 0), False,
             "startup blip: 1 for 10 s (two exports), then 0 for the rest of the window")
-        run(U, pts("pod-a", every(60, 480), lambda age: 1), True, "1 held for the whole window on one pod")
+        run(U, pts("pod-a", every(60, 480), lambda age: 1), True, "1 held for 8 minutes on one pod (the last reading of both windows)")
         run(U, pts("pod-a", every(60, 480), lambda age: 1) + pts("pod-b", every(60, 480), lambda age: 0), True,
-            "1 held for the whole window on one pod while another pod is 0 (the healthy one does not mask)")
+            "1 held for 8 minutes on one pod while another pod is 0 (the healthy one does not mask)")
+        run(U, pts("pod-a", every(60, 480), lambda age: 1 if age == 60 else 0), False,
+            "a startup blip that is the last reading of the newest window only: one window is not enough")
+        run(U, pts("pod-a", every(60, 480), lambda age: 1 if age == 60 else 0), True,
+            "control: the same blip under ONE window fires, so the fixture is an artefact and not a quiet series", windows=1)
+        run(U, pts("pod-a", every(60, 300), lambda age: 1), False, "1 held for 5 minutes only: the second window has no point of the pod")
         run(U, pts("pod-a", every(60, 480), lambda age: 1 if age > 120 else 0), False, "1 for 3 minutes then 0")
-        run(U, pts("pod-a", every(60, 480), lambda age: 0 if age == 180 else 1), False, "a 0 inside the window, then 1: the minimum is 0")
+        run(U, pts("pod-a", every(60, 480), lambda age: 0 if age == 180 else 1), True,
+            "a 0 inside the window, then 1: not seen (min is over series, each at its last reading), so it fires")
         run(U, pts("pod-a", every(60, 480), lambda age: 1, service=OTHER_SERVICE), False, "decoy: 1 held under another service name")
         run(U, pts("pod-a", every(60, 480), lambda age: 0) + pts("pod-a", every(60, 480), lambda age: 1, service=OTHER_SERVICE), False,
             "decoy: 1 held under another service name next to a healthy relay")

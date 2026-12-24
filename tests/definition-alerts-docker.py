@@ -264,8 +264,12 @@ class DB:
         else:
             raise SystemExit("ClickHouse never answered")
         ch(self.port, self.ddl)
-        # a log alert's where may read another table (the collector loss alerts read otel_metrics_sum): an empty one, so it counts 0
+        # a log alert's where may read another table (the collector loss alerts read otel_metrics_sum, the queue alert otel_metrics_gauge): empty ones, so they count 0
         ch(self.port, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), "
+                      "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) "
+                      "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
+        # the queue alert reads the gauge table the same way
+        ch(self.port, "CREATE TABLE otel_metrics_gauge (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), "
                       "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) "
                       "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
         # the maintenance alert reads krateo_maintenance_windows: the table's own DDL from the chart's schema file, empty

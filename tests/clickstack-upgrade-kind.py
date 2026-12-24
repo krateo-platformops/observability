@@ -188,6 +188,12 @@ After the upgrade it checks:
                      default.krateo_slo_daily, SELECT ON default.krateo_maintenance_windows`; nothing else of the user changes. It adds no env
                      variable, so it rides another named change's restart (name both). Name it BEFORE usage-collector and ops-users, which
                      also append to that statement: its suffix is the outermost;
+       collector-tables
+                     ClickHouse (0.1.122, from a release that has chart_ddl, 0.1.99 and later): chart_ddl's one grants item gains, at its end, the
+                     rights to create krateo_audit, otel_traces_trace_id_ts and its view otel_traces_trace_id_ts_mv, which the schema Job now
+                     makes (the collectors no longer do): CREATE TABLE on the first two, CREATE VIEW on the view, SELECT on otel_traces and SELECT,
+                     INSERT on otel_traces_trace_id_ts; nothing else of the user changes. It adds no env variable, so it rides another named
+                     change's restart (name both). Name it BEFORE maintenance-windows, whose chart_ddl suffix it follows: its suffix is the outermost;
        slo-maintenance-grants
                      ClickHouse (0.1.110, from a release that has slo_rollup and snowplow_reader): snowplow_reader's one grants item becomes the old
                      statement plus `, SELECT ON default.krateo_maintenance_windows`, and slo_rollup's one grants item becomes exactly its 0.1.109
@@ -1859,6 +1865,24 @@ ANALYST_SLO_SUFFIX = ", SELECT ON default.krateo_slo_daily, SELECT ON default.kr
 ANALYST_SLO_GRANTS = {"analyst": ANALYST_SLO_SUFFIX}
 
 
+def _granted(text):
+    """{(privilege, table)} of a GRANT statement or of a part of one: "SELECT, INSERT ON a, CREATE TABLE ON b" is three pairs. A privilege is
+    compared together with its table: a bare "SELECT" stands in every statement. Read piece by piece between the commas outside of brackets:
+    the privileges collected so far belong to the next table named."""
+    out, waiting = set(), []
+    for piece in re.split(r",(?![^(]*\))", text):
+        privilege, on, table = piece.strip().partition(" ON ")
+        privilege = privilege.strip()
+        if privilege.startswith("GRANT "):
+            privilege = privilege[len("GRANT "):].strip()
+        if privilege:
+            waiting.append(privilege)
+        if on and table.split():
+            out.update((w, table.split()[0]) for w in waiting)
+            waiting = []
+    return out
+
+
 def _strip_end_suffix_grants(old, new, suffixes):
     """For each user in suffixes: both specs have it, each with ONE grants item, the new statement ends with the suffix, the old one does not
     already hold what the suffix grants, and nothing else of the user changes. The suffix is stripped from the new statement."""
@@ -1872,7 +1896,7 @@ def _strip_end_suffix_grants(old, new, suffixes):
         og, ng = o.get("grants") or [], n.get("grants") or []
         if len(og) != 1 or len(ng) != 1:
             problems.append(f"{user} must have one GRANT statement on both sides")
-        elif any(t.strip() in og[0].get("query", "") for t in suffix.split(",") if t.strip()):
+        elif _granted(og[0].get("query", "")) & _granted(suffix):
             problems.append(f"the old {user} statement already holds part of {suffix!r}")
         elif not ng[0].get("query", "").endswith(suffix):
             problems.append(f"{user}.grants is {json.dumps(ng)[:200]}, want a statement that ends with {suffix!r}")
@@ -1887,6 +1911,17 @@ def _strip_analyst_slo_grants(old, new):
     """0.1.112 (from a release with analyst). analyst's ONE grants item gains SELECT on krateo_slo_daily and krateo_maintenance_windows at its
     end; nothing else of the user changes. No env variable changes, so ClickHouse rolls only because another named change rolls it."""
     return _strip_end_suffix_grants(old, new, ANALYST_SLO_GRANTS)
+
+
+COLLECTOR_TABLES_SUFFIX = (", CREATE TABLE ON default.krateo_audit, CREATE TABLE ON default.otel_traces_trace_id_ts, "
+                           "CREATE VIEW ON default.otel_traces_trace_id_ts_mv, SELECT ON default.otel_traces, SELECT, INSERT ON default.otel_traces_trace_id_ts")
+
+
+def _strip_collector_tables(old, new):
+    """0.1.122 (from a release with chart_ddl). chart_ddl's ONE grants item gains, at its end, what the schema Job needs to make krateo_audit and
+    the trace-id lookup table and view; nothing else of the user changes. No env variable changes, so ClickHouse rolls only because another named
+    change rolls it."""
+    return _strip_end_suffix_grants(old, new, {"chart_ddl": COLLECTOR_TABLES_SUFFIX})
 
 
 def _strip_ops_users(old, new):
@@ -1965,6 +2000,7 @@ CHANGES = {
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
+    "collector-tables": ("clickhouse", _strip_collector_tables),
     "backup-user": ("clickhouse", _strip_backup_user),
     "audit-export-users": ("clickhouse", _strip_audit_export_users),
     "published-passwords": ("clickhouse", _strip_published_passwords),
@@ -2332,6 +2368,22 @@ def self_test():
         asg_users(n)["analyst"]["grants"][0]["query"] += ANALYST_SLO_SUFFIX
         fn(n)
         return n
+    CT = ["collector-tables"]
+    ct_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+    ct_old = copy.deepcopy(ch47)
+    ct_users(ct_old).update({"chart_ddl": {"password_sha256_hex": {"@from_env": "D"}, "profile": "default",
+                                           "grants": [{"query": "GRANT CREATE DATABASE ON cmp.*, SELECT, INSERT ON default.otel_logs, CREATE TABLE ON default.krateo_maintenance_windows"}]}})
+
+    def with_ct(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ct_old)
+        ct_users(n)["chart_ddl"]["grants"][0]["query"] += COLLECTOR_TABLES_SUFFIX
+        fn(n)
+        return n
+
+    def with_right(base, right):
+        n = copy.deepcopy(base)
+        ct_users(n)["chart_ddl"]["grants"][0]["query"] += right
+        return n
     SMG = ["slo-maintenance-grants"]
     smg_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
     smg_old = copy.deepcopy(ch47)
@@ -2693,6 +2745,17 @@ def self_test():
         ("analyst-slo-grants: analyst changed beyond its grants", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"].update({"profile": "other"})), ASG, False),
         ("analyst-slo-grants: another user widened as well", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["snowplow_reader"]["grants"][0].update({"query": asg_users(n)["snowplow_reader"]["grants"][0]["query"] + ", SELECT ON default.krateo_slo_daily"})), ASG, False),
         ("analyst-slo-grants: the old spec has no analyst", "clickhouse", ch_old, with_asg(base=ch47), ASG, False),
+        ("collector-tables: exactly its changes", "clickhouse", ct_old, with_ct(), CT, True),
+        ("collector-tables: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", ct_old, with_gateway(with_ct()), CT + GW, True),
+        ("collector-tables: changed, not named", "clickhouse", ct_old, with_ct(), [], False),
+        ("collector-tables: named, no change", "clickhouse", ct_old, ct_old, CT, False),
+        ("collector-tables: the old spec already has them", "clickhouse", with_ct(), with_ct(), CT, False),
+        ("collector-tables: the old statement already holds one of the rights, on that table", "clickhouse",
+         ct_with := with_right(ct_old, ", INSERT ON default.otel_traces_trace_id_ts"), with_ct(base=ct_with), CT, False),
+        ("collector-tables: also DROP TABLE", "clickhouse", ct_old, with_ct(lambda n: ct_users(n)["chart_ddl"]["grants"][0].update({"query": ct_users(n)["chart_ddl"]["grants"][0]["query"] + ", DROP TABLE ON default.krateo_audit"})), CT, False),
+        ("collector-tables: a second grants item", "clickhouse", ct_old, with_ct(lambda n: ct_users(n)["chart_ddl"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), CT, False),
+        ("collector-tables: chart_ddl changed beyond its grants", "clickhouse", ct_old, with_ct(lambda n: ct_users(n)["chart_ddl"].update({"profile": "other"})), CT, False),
+        ("collector-tables: the old spec has no chart_ddl", "clickhouse", ch47, with_ct(base=ct_old), CT, False),
         ("slo-maintenance-grants: changed, not named", "clickhouse", smg_old, with_smg(), [], False),
         ("slo-maintenance-grants: named, no change", "clickhouse", smg_old, smg_old, SMG, False),
         ("slo-maintenance-grants: the old spec already has them", "clickhouse", with_smg(), with_smg(), SMG, False),
