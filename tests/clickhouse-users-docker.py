@@ -283,7 +283,7 @@ def caps(met, threads=None, conc=None, mem=None, ro=2, cancel=True):
 PROFILES = {
     "portal_reader": caps(8, 2, 16),
     # 0.1.120: the portal's login holds an answer back until the query has finished (a stopped query is a clean 408, not a broken 200)
-    "portal_reader_snowplow": {**caps(15, 4, 16), "http_wait_end_of_query": 1, "http_response_buffer_size": 4 * 1024 ** 2},
+    "portal_reader_snowplow": {**caps(9, 4, 16), "http_wait_end_of_query": 1, "http_response_buffer_size": 4 * 1024 ** 2},
     "analyst": caps(30, 4, 4, 4 * GiB),
     "mcp_reader": caps(30, 2, 4, 2 * GiB, ro=0, cancel=False),
     "batch_reader": caps(60, 2, 2),
@@ -1475,6 +1475,15 @@ def check_portal_wait_end(port, pws):
             return False
     check(st == 200 and not whole(body) and ("__exception__" in body or "Code: 159" in body),
           f"[ch] control: the same login with http_wait_end_of_query=0 gives a 200 whose body breaks off ({st}, whole JSON {whole(body)}, {len(body)} bytes)")
+    # The profile's own limit, no URL parameter: 9 s (snowplow's page step waits 10), so the same slow query ends in a clean 408 after 9 to 10 s;
+    # and the constraint holds the number: a URL parameter asking for 15 is refused (Code 452, SETTING_CONSTRAINT_VIOLATION).
+    t0 = time.time()
+    st, body = portal_get(port, "snowplow_reader", k, slow)
+    took = time.time() - t0
+    check(st == 408 and "Code: 159" in body and '"data"' not in body and 8.5 <= took <= 10.0,
+          f"[ch] snowplow_reader: the profile's own limit stops a slow query at 9 s with a clean 408 (status {st}, {took:.1f} s)")
+    st, body = portal_get(port, "snowplow_reader", k, "SELECT 1", max_execution_time=15)
+    check(st != 200 and "452" in body, f"[ch] snowplow_reader: a URL parameter max_execution_time=15 is refused by the constraint (status {st})")
     st, body = portal_get(port, "snowplow_reader", k, "SELECT number, repeat('y', 600) AS pad FROM numbers(200) FORMAT JSON")
     check(st == 200 and whole(body) and len(json.loads(body)["data"]) == 200, f"[ch] snowplow_reader: a 200-row answer comes back whole ({st}, {len(body)} bytes)")
     st, body = portal_get(port, "snowplow_reader", k, "SELECT number, repeat('z', 1000) AS pad FROM numbers(6000) FORMAT JSON")

@@ -2143,7 +2143,7 @@ clickstack:
                     max: 2
                   max_concurrent_queries_for_user:
                     const: true
-              # snowplow's admin widgets: 4 threads (the server's CPU limit), 15 s, 16 queries at a time
+              # snowplow's admin widgets: 4 threads (the server's CPU limit), 15 s (9 s from 0.1.120, see below), 16 queries at a time
               # (Diego, 2026-11-24). Measured on a production cluster over 3 days, 10,650 queries: p99 up to 1.0 s,
               # max 6.8 s, at most 6 at once; the slowest cost 9 to 13 CPU-seconds, which 2 threads and
               # 8 s (up to 0.1.56) would have refused. Written out in full on purpose. `profile: portal_reader` (inheritance) does not work here: the
@@ -2151,24 +2151,29 @@ clickstack:
               # override and the inherited 16 wins (measured on kind: getSetting gave 16).
               # snowplow can't send settings per query, so this profile is all it gets.
               # (0.1.120) http_wait_end_of_query 1: the server holds an answer back until the query has finished. Without it a query that
-              # is stopped after its first bytes (the 15 s limit, a memory limit) leaves HTTP 200 and a JSON body that breaks off, and the
+              # is stopped after its first bytes (the time limit, a memory limit) leaves HTTP 200 and a JSON body that breaks off, and the
               # caller may take half an answer for a whole one; with it the same query gives a clean error status (408 for the time limit)
               # and no data. http_response_buffer_size 4194304 (4 MiB): the answer is held in memory up to that size, above it in a temporary
               # file on the server's disk. The largest answer measured on the page's own queries is 131 KB (200 rows), so one query holds a
               # 1 MiB chunk (the buffer's first chunk) and an answer over 4 MiB goes to disk. Source: ClickHouse 26.10.3.7,
               # src/Server/HTTPHandler.cpp (the settings are read after the user's profile; a URL parameter `wait_end_of_query` still
               # overrides it when the setting itself is not in the URL).
+              # (0.1.120) max_execution_time 9, and its constraint's max 9 (both were 15): a page step of snowplow (1.12.98) waits 10 s at most
+              # and then answers 504, and a GET that was answered with 5xx is sent once more. A query between 10 and 15 s therefore never reached
+              # a person, ran twice and its reason was lost. At 9 s ClickHouse stops first (overshoot measured: at most 60 ms) and, with
+              # http_wait_end_of_query, a clean 408 (Code 159) is what snowplow sees. Keep it under snowplow's 10 s; the constraint's max is the
+              # same number so a URL parameter cannot raise it.
               portal_reader_snowplow:
                 readonly: 2
                 cancel_http_readonly_queries_on_client_close: 1
                 http_wait_end_of_query: 1
                 http_response_buffer_size: 4194304
-                max_execution_time: 15
+                max_execution_time: 9
                 max_threads: 4
                 max_concurrent_queries_for_user: 16
                 constraints:
                   max_execution_time:
-                    max: 15
+                    max: 9
                   max_threads:
                     max: 4
                   max_concurrent_queries_for_user:
