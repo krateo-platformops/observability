@@ -58,6 +58,14 @@ with tempfile.TemporaryDirectory() as tmp:
         env = c["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]
         return {e["valueFrom"]["secretKeyRef"]["name"] for e in env if e["name"] in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")}
 
+    def mounts_work(job):
+        c = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-" + job))
+        pod = c["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        return any(m["mountPath"] == "/work" for m in pod["containers"][0]["volumeMounts"]) and any(v["name"] == "work" and "emptyDir" in v for v in pod["volumes"])
+
+    # script() below gives a container /work only if the chart does, with the default values: a folder that only the test provides would hide a gap in the Job
+    work_mount = {j: ["--tmpfs", "/work:mode=1777,size=4m"] if mounts_work(j) else [] for j in ("seal", "verify")}
+    check(mounts_work("verify") and mounts_work("verify-full"), "both verify Jobs mount a writable /work by default (the error text of a failed query is kept there)")
     check(secret_of("seal") == {"clickhouse-audit-sealer-credentials"}, "the sealer reads audit_sealer's Secret", secret_of("seal"))
     check(secret_of("verify") == {"clickhouse-audit-verifier-credentials"}, "the verifier reads audit_verifier's Secret", secret_of("verify"))
     ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
@@ -85,7 +93,8 @@ with tempfile.TemporaryDirectory() as tmp:
             return (r.stdout.strip() if r.returncode == 0 else "ERR " + (m.group(1) if m else r.stderr[:80]))
 
         def script(name, user, pw, env=()):
-            r = sh("docker", "run", "--rm", "--network", net, "-v", f"{tmp}:/scripts:ro", "--entrypoint", "sh", "-e", f"CH_HOST={srv}", "-e", "CH_PORT=9000",
+            # As the chart's Job runs it: not root, a read-only root filesystem, and /work only when the chart mounts it for this script
+            r = sh("docker", "run", "--rm", "--network", net, "--user", "65534:65534", "--read-only", *work_mount[name], "-v", f"{tmp}:/scripts:ro", "--entrypoint", "sh", "-e", f"CH_HOST={srv}", "-e", "CH_PORT=9000",
                    "-e", "CH_DB=default", "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", "LAG_SECONDS=0", *[x for e in env for x in ("-e", e)],
                    CLIENT, f"/scripts/{name}.sh", check=False)
             return r.returncode, r.stdout + r.stderr
@@ -227,6 +236,11 @@ with tempfile.TemporaryDirectory() as tmp:
         err = a.get("krateo.audit.store.error", "")
         check(rc == 1 and a["krateo.audit.status"] == "unreadable" and "table=krateo_audit_worm" in err and "code=40" in err,
               "audit_verifier: a damaged byte in the worm table is unreadable, exit 1, naming the worm table and error 40 (the probe reads one table as audit_verifier)", (rc, a.get("krateo.audit.status"), err))
+        keep_mount, work_mount["verify"] = work_mount["verify"], []
+        rc, a = vattrs(("VERIFY_MODE=full",))
+        check(rc == 1 and a["krateo.audit.status"] == "unreadable" and "table=none" in a.get("krateo.audit.store.error", ""),
+              "CONTROL the same without /work: still unreadable and exit 1, but no table is named (so the check above covers the mount)", (rc, a.get("krateo.audit.status"), a.get("krateo.audit.store.error")))
+        work_mount["verify"] = keep_mount
     finally:
         sh("docker", "rm", "-f", srv, check=False)
         sh("docker", "network", "rm", net, check=False)

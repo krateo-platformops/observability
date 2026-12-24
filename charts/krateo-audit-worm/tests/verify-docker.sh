@@ -30,14 +30,25 @@ for name, body in yaml.safe_load(open(f"{w}/cm.yaml"))["data"].items():
     open(f"{w}/scripts/{name}", "w").write(body)
 PY
 docker run -d --name "$NAME" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
-CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
-docker exec -u 0 "$NAME" sh -c 'mkdir -p /work && chmod 777 /work'   # the verifier leaves a failed query's error text here (CHERR)
+# Every docker exec of this test goes through dx: a time limit, and when it is hit a line that says WHAT hung (the last argument: the query or the script) and what the container
+# was running, instead of a job that stays silent until somebody cancels it. No stdin is attached (no -i): nothing here feeds a command through stdin.
+dx() { # [docker exec options] CONTAINER COMMAND...
+  local rc t="${DX_TIMEOUT:-240}" last="${*: -1}"
+  timeout --foreground "$t" docker exec "$@"; rc=$?
+  if [ "$rc" = 124 ]; then
+    echo "HANG  a docker exec ran longer than ${t}s and was stopped: ...${last: -200}" >&2
+    docker top "$NAME" -eo pid,etime,args 2>&1 | cut -c1-200 >&2
+  fi
+  return "$rc"
+}
+CH() { dx "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
+dx -u 0 "$NAME" sh -c 'mkdir -p /work && chmod 777 /work'   # the verifier leaves a failed query's error text here (CHERR)
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
 WANT_VERSION="${IMAGE##*:}"; WANT_VERSION="${WANT_VERSION%-alpine}"
 GOT_VERSION="$(CH -q "SELECT version()" 2>/dev/null | tr -d '\r')"
 if [ "$GOT_VERSION" != "$WANT_VERSION" ]; then echo "FAIL  the server says '$GOT_VERSION', the image says '$WANT_VERSION'"; exit 1; fi
 echo "server version: $GOT_VERSION"
-script() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS="${LAG:-0}" "$NAME" sh "/scripts/$1.sh" 2>&1; }
+script() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS="${LAG:-0}" "$NAME" sh "/scripts/$1.sh" 2>&1; }
 # verify -> "<exit> <status> <problem_seals>"
 verify() {
   local out rc; out=$(script verify); rc=$?
@@ -49,7 +60,7 @@ print(a.get("krateo.audit.status","none"), a.get("krateo.audit.problem_seals",""
 }
 # the restored-copy mode: verify.sh with AUDIT_VERIFY_RESTORED=true -> "<exit> <status> <service> <problem_seals>"
 rverify() {
-  local out rc; out=$(docker exec -e AUDIT_VERIFY_RESTORED=true -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/verify.sh 2>&1); rc=$?
+  local out rc; out=$(dx -e AUDIT_VERIFY_RESTORED=true -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/verify.sh 2>&1); rc=$?
   local line; line=$(echo "$out" | grep '"krateo.audit.status"' | tail -1)
   echo "$rc $(echo "$line" | python3 -c 'import json,sys
 t=sys.stdin.read().strip()
@@ -185,7 +196,7 @@ echo "== an unreachable or failing ClickHouse is an error, never 'does not exist
 # A query inside a test ([ "$(has T)" != "1" ]) hides its failure from set -e: it reads as an empty
 # answer. The scripts must assign every answer first.
 grep -nE '\[ +"?\$\((has|CHQ)' "$W/scripts/"*.sh | grep -vE '^[^:]+:[0-9]+: *#' && fail "a query runs inside a test, so its failure reads as an answer" || pass "no query runs inside a test"
-noport() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9999 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
+noport() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9999 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
 OUT=$(noport seal); RC=$?
 [ "$RC" != "0" ] && pass "seal, ClickHouse unreachable: the Job fails" || fail "seal, ClickHouse unreachable: the Job passed"
 echo "$OUT" | grep -q 'NETWORK_ERROR\|Connection refused' && pass "seal, ClickHouse unreachable: the log names the connection error" || fail "seal, ClickHouse unreachable: no connection error in the log ($OUT)"
@@ -197,7 +208,7 @@ LINE=$(echo "$OUT" | grep '"krateo.audit.status"' | tail -1)
 echo "$LINE" | grep -q '"krateo.audit.status":"store_unreachable"' && pass "verify, ClickHouse unreachable: its own status, store_unreachable (written without the database), never ok and never a tamper-class status" || fail "verify, ClickHouse unreachable: no store_unreachable line ($OUT)"
 echo "$LINE" | grep -q '"service.name":"krateo-audit-verifier"' && pass "verify, ClickHouse unreachable: the line is the verifier's" || fail "verify, ClickHouse unreachable: not the verifier's line"
 CH -q "CREATE DATABASE IF NOT EXISTS empty_db"
-OUT=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=empty_db -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/seal.sh 2>&1); RC=$?
+OUT=$(dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=empty_db -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/seal.sh 2>&1); RC=$?
 [ "$RC" != "0" ] && echo "$OUT" | grep -q 'does not exist yet' && pass "seal, source table really absent: 'does not exist yet' (control)" || fail "seal, source table really absent: rc=$RC ($OUT)"
 CH -q "DROP DATABASE empty_db"
 
@@ -216,15 +227,15 @@ echo "== a database password that starts with a dash, and never an argument of t
 if grep -n -e '--password' -e '--user' "$W"/scripts/*.sh "$W"/scripts/*.sql 2>/dev/null | grep -v '^[^:]*:[0-9]*: *#' | grep -q .; then fail "a script puts the login on the client's command line"; else pass "no script gives clickhouse-client --user or --password (it reads CLICKHOUSE_USER and CLICKHOUSE_PASSWORD)"; fi
 DASH_PW="-dash$(od -An -tx1 -N 6 /dev/urandom | tr -d ' \n')"
 CH -q "CREATE USER IF NOT EXISTS dashu IDENTIFIED WITH sha256_password BY '$DASH_PW'" && CH -q "GRANT CURRENT GRANTS ON *.* TO dashu" && pass "a user whose password starts with a dash" || fail "could not create the dash user"
-dash_script() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=dashu -e "CLICKHOUSE_PASSWORD=$DASH_PW" -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
+dash_script() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=dashu -e "CLICKHOUSE_PASSWORD=$DASH_PW" -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
 insert 2; sleep 1.1
 dash_script seal >"$W/dash-seal.out"; expect "$?" "0" "seal.sh logs in with a password that starts with a dash"
 OUT=$(dash_script verify | grep '"krateo.audit.status"' | tail -1)
 case "$OUT" in *'"krateo.audit.status":"ok"'*) pass "verify.sh does too, and says ok" ;; *) fail "verify.sh with a dash password: $(echo "$OUT" | cut -c1-200)" ;; esac
 # while a client runs, its command line holds no password: a slow statement is started and the process list read
-( docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=dashu -e "CLICKHOUSE_PASSWORD=$DASH_PW" "$NAME" sh -c '. /scripts/lib.sh; CHQ -q "SELECT sleep(3)"' >/dev/null 2>&1 & )
+( dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=dashu -e "CLICKHOUSE_PASSWORD=$DASH_PW" "$NAME" sh -c '. /scripts/lib.sh; CHQ -q "SELECT sleep(3)"' >/dev/null 2>&1 & )
 sleep 1
-PS=$(docker exec "$NAME" sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline" 2>/dev/null; echo; done' | grep clickhouse-client | grep -v "docker exec")
+PS=$(dx "$NAME" sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline" 2>/dev/null; echo; done' | grep clickhouse-client | grep -v "docker exec")
 if [ -n "$PS" ] && ! grep -qF -e "$DASH_PW" <<<"$PS"; then pass "the running client's command line does not hold the password"; else fail "process list: $(echo "$PS" | cut -c1-200)"; fi
 sleep 3
 CH -q "DROP USER IF EXISTS dashu"
@@ -265,7 +276,7 @@ mini() {
 mini
 expect "$(CH -q "SELECT count() FROM krateo_audit_worm")" "6" "the three-seal chain has its six rows (the view is the real one)"
 vrun() { # ENV=VALUE... : the verifier with extra settings, the status line's attributes as "<exit> <status> <mode> <checked> <batches> <problems>"
-  local out rc; out=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1); rc=$?
+  local out rc; out=$(dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1); rc=$?
   echo "$rc $(echo "$out" | grep '"krateo.audit.status"' | tail -1 | python3 -c 'import json,sys
 t=sys.stdin.read().strip()
 a=json.loads(t)["attributes"] if t else {}
@@ -279,7 +290,7 @@ expect "$(vrun -e VERIFY_BATCH_SEALS=2)" "0 ok full 3 2 -" "full in batches of 2
 expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=0)" "0 ok fast 1 1 -" "fast with an empty window: the newest seal, from the stored hash before it"
 expect "$(vrun -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "0 ok fast 3 1 -" "fast with a window that holds everything: all 3 seals"
 # the chain-shorter Alert compares head_seal_seq across lines of BOTH modes: it must mean the newest seal in each, whatever the window or the batches
-hseq() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1 | grep '"krateo.audit.status"' | tail -1 | python3 -c 'import json,sys
+hseq() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1 | grep '"krateo.audit.status"' | tail -1 | python3 -c 'import json,sys
 print(json.loads(sys.stdin.read())["attributes"].get("krateo.audit.head_seal_seq","none"))' 2>/dev/null; }
 expect "$(hseq)" "3" "the full run's head_seal_seq is the newest seal (3)"
 expect "$(hseq -e VERIFY_BATCH_SEALS=1)" "3" "...also in batches of 1"
@@ -323,7 +334,7 @@ fi
 mini
 # the front: with no expiry configured (the default) the oldest seal and its rows deleted is TAMPERED, before a run and between two batches; with a retention it is an expiry only
 # when every missing window ended longer ago than that, by the database's clock and by the time of the newest signed head
-vstart() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=6 "$@" "$NAME" sh /scripts/verify.sh >"$W/exp.out" 2>&1 & echo $! >"$W/exp.pid"; }
+vstart() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=6 "$@" "$NAME" sh /scripts/verify.sh >"$W/exp.out" 2>&1 & echo $! >"$W/exp.pid"; }
 lastline() { grep '"krateo.audit.status"' "$1" | tail -1 | python3 -c 'import json,sys
 a=json.loads(sys.stdin.read())["attributes"]
 print(a["krateo.audit.status"], a["krateo.audit.verify.expired_from_seq"], a["krateo.audit.verify.front_missing_seq"], a["krateo.audit.problem_seals"] or "-")'; }
@@ -338,7 +349,7 @@ run_expiry() { # EXTRA-ENV...: the front is removed while the verifier waits bet
   wait "$(cat "$W/exp.pid")" 2>/dev/null
   lastline "$W/exp.out"
 }
-run_before() { mini; drop_front; docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh >"$W/b.out" 2>&1; lastline "$W/b.out"; }
+run_before() { mini; drop_front; dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh >"$W/b.out" 2>&1; lastline "$W/b.out"; }
 # (a) the default: tampered, naming the seal the chain begins at
 expect "$(run_before)" "tampered 0 3 front_missing:3" "(a) the oldest seals and their rows deleted before the run, no expiry configured: tampered, front_missing:3"
 expect "$(run_before -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000)" "tampered 0 3 front_missing:3" "(a) the same in the fast run"
@@ -351,19 +362,19 @@ expect "$(run_expiry -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "ok 3 0 -" "(c) the sa
 DAYS_OLD=$(CH -q "SELECT dateDiff('day', toDateTime64('2026-01-01 00:00:04', 9), now64(9))")
 expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=$((DAYS_OLD + 10)))" "tampered 0 3 front_missing:3" "(d) retention longer than the age of the missing windows: tampered"
 # (e) a clock set forward: the newest signed head was made shortly after the windows, so by ITS time they are not old enough
-docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=1767312000000000000\n' > /work/svc/head.msg"
+dx -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=1767312000000000000\n' > /work/svc/head.msg"
 expect "$(run_before -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "tampered 0 3 front_missing:3" "(e) the database's clock says old enough, the newest signed head says it is not: tampered"
-docker exec -u 0 "$NAME" rm -f /work/svc/head.msg
+dx -u 0 "$NAME" rm -f /work/svc/head.msg
 # checkpoints ON (CP_ENABLED=1) and no verified head: the clock alone never accepts the front: unknown, head_unavailable (not ok)
 cpl() { run_before -e CP_ENABLED=1 "$@"; }
 # the signature step ran (an empty list of signatures), the key service answered, and there is no head record
-docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && : > /work/sig.tsv && printf 'ok\n' > /work/crosscheck.status && printf 'HEAD_STATE=none\n' > /work/svc/head.env"
+dx -u 0 "$NAME" sh -c "mkdir -p /work/svc && : > /work/sig.tsv && printf 'ok\n' > /work/crosscheck.status && printf 'HEAD_STATE=none\n' > /work/svc/head.env"
 expect "$(cpl -e VERIFY_EXPIRY_RETENTION_DAYS=30)" "unknown 0 3 -" "(f) checkpoints on, expiry configured, no head file at all: unknown, not ok and not expired"
 grep -q '"krateo.audit.verify.unknown_reason":"head_unavailable"' "$W/b.out" && pass "(f) the reason on the line is head_unavailable" || fail "(f) no head_unavailable reason on the line"
 # a head file that is there, with a signature that does not verify
-docker exec -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=1893456000000000000\nseq=6\nseal_hash=aa\n' > /work/svc/head.msg && printf 'HEAD_STATE=exists\n' > /work/svc/head.env && printf 'ok\n' > /work/crosscheck.status && printf 'head\tinvalid\t0\n' > /work/sig.tsv"
+dx -u 0 "$NAME" sh -c "mkdir -p /work/svc && printf 'signed_at_ns=1893456000000000000\nseq=6\nseal_hash=aa\n' > /work/svc/head.msg && printf 'HEAD_STATE=exists\n' > /work/svc/head.env && printf 'ok\n' > /work/crosscheck.status && printf 'head\tinvalid\t0\n' > /work/sig.tsv"
 R=$(cpl -e VERIFY_EXPIRY_RETENTION_DAYS=30); case "$R" in ok*|*expired*) fail "(f) a head whose signature does not verify: '$R'" ;; *) pass "(f) a head with an invalid signature: not ok ('${R%% *}')" ;; esac
-docker exec -u 0 "$NAME" rm -rf /work/svc /work/crosscheck.status /work/sig.tsv
+dx -u 0 "$NAME" rm -rf /work/svc /work/crosscheck.status /work/sig.tsv
 # MUTATION: the rule removed (every missing front is accepted): (a) turns green
 if mutated nofront verify.sh 's/^    FRONT_MISSING=\$_fo$/    EXPIRED_FROM=$_fo; return 0/'; then
   expect "$(run_before | cut -d' ' -f1)" "ok" "MUTATION the front rule removed: (a) goes green (so (a) covers it)"
@@ -379,7 +390,7 @@ CH -q "CREATE USER IF NOT EXISTS limu IDENTIFIED WITH sha256_password BY 'limpw'
 # a second one for the front case: after drop_front one seal and two rows are left, so only a limit of 1 row makes a query throw there
 CH -q "CREATE USER IF NOT EXISTS limu1 IDENTIFIED WITH sha256_password BY 'limpw' SETTINGS max_rows_to_read = 1, read_overflow_mode = 'throw'" && CH -q "GRANT CURRENT GRANTS ON *.* TO limu1" || fail "could not create the second limited user"
 limrun() { # ENV...: the verifier as the limited user, output in $W/lim.out; prints "<exit> <lines with a status>"
-  docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=${LIMU:-limu} -e CLICKHOUSE_PASSWORD=limpw -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=2 "$@" "$NAME" sh /scripts/verify.sh >"$W/lim.out" 2>&1
+  dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=${LIMU:-limu} -e CLICKHOUSE_PASSWORD=limpw -e LAG_SECONDS=0 -e VERIFY_BATCH_SEALS=2 "$@" "$NAME" sh /scripts/verify.sh >"$W/lim.out" 2>&1
   echo "$? $(grep -c '"krateo.audit.status"' "$W/lim.out")"
 }
 mini
@@ -413,9 +424,9 @@ CH -q "OPTIMIZE TABLE krateo_audit_worm FINAL" >/dev/null 2>&1
 expect "$(vrun | cut -d' ' -f1-2)" "0 ok" "before the damage: ok"
 PARTDIR=$(CH -q "SELECT path FROM system.parts WHERE database = 'default' AND table = 'krateo_audit_worm' AND active LIMIT 1" | tr -d '\r')
 if [ -n "$PARTDIR" ]; then
-  docker exec -u 0 "$NAME" sh -c 'for f in "$1"*.bin; do [ "$(wc -c < "$f")" -gt 40 ] && printf "\377" | dd of="$f" bs=1 seek=30 conv=notrunc 2>/dev/null; done; true' sh "$PARTDIR"
+  dx -u 0 "$NAME" sh -c 'for f in "$1"*.bin; do [ "$(wc -c < "$f")" -gt 40 ] && printf "\377" | dd of="$f" bs=1 seek=30 conv=notrunc 2>/dev/null; done; true' sh "$PARTDIR"
   CH -q "SYSTEM DROP MARK CACHE" >/dev/null; CH -q "SYSTEM DROP UNCOMPRESSED CACHE" >/dev/null
-  DOUT=$(docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_MODE=full "$NAME" sh /scripts/verify.sh 2>&1); DRC=$?
+  DOUT=$(dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e VERIFY_MODE=full "$NAME" sh /scripts/verify.sh 2>&1); DRC=$?
   DLINE=$(echo "$DOUT" | grep '"krateo.audit.status"' | tail -1)
   DSTATUS=$(echo "$DLINE" | python3 -c 'import json,sys
 t=sys.stdin.read().strip()
@@ -444,7 +455,7 @@ echo "== a table missing: not initialized yet, or tampered =="
 WDEF=$(CH -q "SHOW CREATE TABLE krateo_audit_worm FORMAT TSVRaw"); SDEF=$(CH -q "SHOW CREATE TABLE krateo_audit_seal FORMAT TSVRaw")
 case "$WDEF$SDEF" in *"CREATE TABLE"*) ;; *) echo "FAIL  could not read the table definitions: the test stops"; exit 1 ;; esac
 rebuild() { CH -q "DROP TABLE IF EXISTS krateo_audit_worm_mv"; CH -q "DROP TABLE IF EXISTS krateo_audit_worm"; CH -q "DROP TABLE IF EXISTS krateo_audit_seal"; CH -q "$WDEF"; CH -q "$SDEF"; CH -q "$MVDEF0"; }
-vline() { docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1 | grep '"krateo.audit.status"' | tail -1; }
+vline() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1 | grep '"krateo.audit.status"' | tail -1; }
 vfield() { python3 -c 'import json,sys
 t=sys.stdin.read().strip()
 a=json.loads(t)["attributes"] if t else {}

@@ -148,10 +148,9 @@ spec:
                 - name: scripts
                   mountPath: /scripts
                   readOnly: true
-                {{- if $cp }}
+                # verify.sh keeps the error text of a failed query here: without it the status `unreadable` could name neither the table nor the error.
                 - name: work
                   mountPath: /work
-                {{- end }}
               resources:
                 {{- toYaml $.Values.resources | nindent 16 }}
               {{- with $.Values.containerSecurityContext }}
@@ -165,5 +164,10 @@ spec:
                 defaultMode: 0555
             {{- if $cp }}
             {{- include "krateo-audit-worm.cpVolumes" (dict "root" $ "token" true) | nindent 12 }}
+            {{- else }}
+            - name: work
+              emptyDir:
+                medium: Memory
+                sizeLimit: 4Mi
             {{- end }}
 {{- end }}
