@@ -80,6 +80,10 @@ def main():
         qk = st.ch_query(ch, pw, "SELECT DISTINCT arrayStringConcat(arraySort(mapKeys(Attributes)), ',') FROM otel_metrics_gauge WHERE MetricName = 'otelcol_exporter_queue_size' FORMAT TSV")
         print("attribute names of otelcol_exporter_queue_size (the queue alert groups by data_type):\n" + qk)
         check("data_type" in qk, "the queue metric carries the attribute data_type")
+        nocap = st.ch_query(ch, pw, "SELECT count() FROM (SELECT Attributes['exporter'] AS e, Attributes['data_type'] AS d, countIf(MetricName = 'otelcol_exporter_queue_size') AS s, "
+                                    "countIf(MetricName = 'otelcol_exporter_queue_capacity') AS c FROM otel_metrics_gauge WHERE MetricName IN "
+                                    "('otelcol_exporter_queue_size', 'otelcol_exporter_queue_capacity') GROUP BY e, d) WHERE s = 0 OR c = 0 OR d = ''").strip()
+        check(nocap == "0", f"every queue (exporter and data_type) has both readings, size and capacity ({nocap} without)")
         # the cause stays visible: the loss counter's rows still arrive after the rename
         check(st.lost(ch, pw, "krateo_collector_records_lost", "refused") > 0, "the refusals are counted (the sum of the series' own largest values is above 0)")
     finally:
