@@ -1450,13 +1450,13 @@ def portal_get(port, user, key, sql, **params):
 
 def check_portal_wait_end(port, pws):
     """0.1.120: snowplow_reader (the portal's login) holds an answer back until the query has finished. A query that the time limit stops AFTER
-    its first bytes were sent is a clean 408 with no data for this login (the control: the SAME login with the setting turned off in the URL
+    its first bytes were sent is a clean 408 with no data for this login (the control: the SAME login with both settings turned off in the URL
     gives the old answer, HTTP 200 and a JSON body that breaks off, then the exception). A 200-row answer and one larger than the 4 MiB
     buffer (held in a temporary file) come back whole; another profile's login is not changed."""
     k = pws["snowplow_reader"]
-    check(ch(port, "SELECT getSetting('http_wait_end_of_query'), getSetting('http_response_buffer_size')", "snowplow_reader", k)
+    check(ch(port, "SELECT toUInt8(getSetting('http_wait_end_of_query')), getSetting('http_response_buffer_size')", "snowplow_reader", k)
           == (True, "1\t4194304"), "[ch] snowplow_reader: http_wait_end_of_query 1, http_response_buffer_size 4194304")
-    check(ch(port, "SELECT getSetting('http_wait_end_of_query'), getSetting('http_response_buffer_size')", "sse_proxy", pws["sse_proxy"])
+    check(ch(port, "SELECT toUInt8(getSetting('http_wait_end_of_query')), getSetting('http_response_buffer_size')", "sse_proxy", pws["sse_proxy"])
           == (True, "0\t0"), "[ch] control: sse_proxy keeps the defaults (0, 0)")
     # About 2 MB leave at once (more than the 1 MiB the server writes before it sends the first bytes), then one row a second until the
     # 3 s limit. `if(number >= 10, sleep(1), 0)` sleeps per row because max_block_size is 1.
@@ -1465,7 +1465,7 @@ def check_portal_wait_end(port, pws):
     st, body = portal_get(port, "snowplow_reader", k, slow, max_execution_time=3)
     check(st == 408 and "Code: 159" in body and '"data"' not in body,
           f"[ch] snowplow_reader: a query stopped by its time limit after its first bytes is a clean 408 with no data (status {st}, {len(body)} bytes)")
-    st, body = portal_get(port, "snowplow_reader", k, slow, max_execution_time=3, http_wait_end_of_query=0)
+    st, body = portal_get(port, "snowplow_reader", k, slow, max_execution_time=3, http_wait_end_of_query=0, http_response_buffer_size=0)
 
     def whole(b):
         try:
@@ -1474,7 +1474,7 @@ def check_portal_wait_end(port, pws):
         except ValueError:
             return False
     check(st == 200 and not whole(body) and ("__exception__" in body or "Code: 159" in body),
-          f"[ch] control: the same login with http_wait_end_of_query=0 gives a 200 whose body breaks off ({st}, whole JSON {whole(body)}, {len(body)} bytes)")
+          f"[ch] control: the same login with both settings off in the URL gives a 200 whose body breaks off ({st}, whole JSON {whole(body)}, {len(body)} bytes)")
     # The profile's own limit, no URL parameter: 9 s (snowplow's page step waits 10), so the same slow query ends in a clean 408 after 9 to 10 s;
     # and the constraint holds the number: a URL parameter asking for 15 is refused (Code 452, SETTING_CONSTRAINT_VIOLATION).
     t0 = time.time()
