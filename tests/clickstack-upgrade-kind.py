@@ -59,6 +59,8 @@ After the upgrade it checks:
      mongod restart before a replacement counts as two; the sequence is printed) and
      Ready again, and its spec must equal the old one with those changes applied and NOTHING else (any other
      difference fails); a CR with none must not restart and must be identical; Keeper never has one.
+     With --expect-no-roll (only with --expect-change) the named changes are users.d content that the operator reloads live: the CR they touch must NOT restart
+     (same pod, no container restart, 0 disruptions over a longer quiet period) and its spec must still be the old one plus exactly the named changes.
        schema-job    ClickHouse (0.1.99): extraConfig.startup_scripts is removed (the Job applies the schema), containerTemplate.env gains
                      CLICKHOUSE_USER_CHART_DDL_SHA256 and settings.extraUsersConfig.users gains chart_ddl (the fixture's one grants item).
                      While it is named, the startup-script parts of the older changes are skipped (their users, variables and profiles stay
@@ -3000,7 +3002,12 @@ def main():
                          f"({', '.join(sorted(CHANGES))}); repeatable. The CR it touches must restart once and its spec must be "
                          "the old one plus exactly the named changes; every other CR must not restart or change. "
                          "(--self-test: run the spec-comparison controls, no kind)")
+    ap.add_argument("--expect-no-roll", action="store_true",
+                    help="with --expect-change: the named changes must NOT restart the CR they touch (users.d is reloaded live): the pod is not "
+                         "replaced, no container restarts, 0 disruptions are observed, and the spec still equals the old one plus exactly the named changes")
     a = ap.parse_args()
+    if a.expect_no_roll and not a.expect_change:
+        ap.error("--expect-no-roll needs --expect-change")
     if a.expect_no_restart and a.expect_change:
         ap.error("--expect-no-restart and --expect-change exclude each other")
     if len(set(a.expect_change)) != len(a.expect_change):
@@ -3121,7 +3128,7 @@ def main():
         # again, so the checks below do not read the old pod while the operator has not started yet.
         for n, (uid, rs) in sorted(uids_before.items()):
             cr_key = "clickhouse" if n.startswith("krateo-clickstack-clickhouse") else "mongodb" if n.startswith("krateo-clickstack-mongodb") else "keeper"
-            if any(CHANGES[c][0] == cr_key for c in a.expect_change):
+            if any(CHANGES[c][0] == cr_key for c in a.expect_change) and not a.expect_no_roll:
                 wait(f"{n} restarted by the upgrade and Ready again",
                      lambda n=n, uid=uid, rs=rs: (lambda now: bool(now) and (now[0] != uid or now[1] != rs) and pod_ready(kube, n))(pod_uids(kube).get(n)),
                      timeout=900)
@@ -3129,9 +3136,11 @@ def main():
         # every named workload has had its expected disruptions, all are Ready and nothing has moved for a quiet period.
         want_disruptions = {"clickhouse": 0, "keeper": 0, "mongodb": 0}
         for w in want_disruptions:
-            want_disruptions[w] = 1 if any(CHANGES[c][0] == w for c in a.expect_change) else 0
-        wait("every watched pod Ready with its expected disruptions and no movement for 60 s",
-             lambda: tracker.all_ready() and time.time() - tracker.last_change >= 60
+            want_disruptions[w] = 1 if any(CHANGES[c][0] == w for c in a.expect_change) and not a.expect_no_roll else 0
+        # --expect-no-roll: a roll that the operator starts late must not be missed, so the quiet period is longer.
+        quiet = 240 if a.expect_no_roll else 60
+        wait(f"every watched pod Ready with its expected disruptions and no movement for {quiet} s",
+             lambda: tracker.all_ready() and time.time() - tracker.last_change >= quiet
              and all(tracker.disruptions(w) >= e for w, e in want_disruptions.items()), timeout=900, every=5)
         tracker.stop()
         # 0.1.99: the schema (databases, collector tables with the dedup window, billing tables and views) is applied by a Job, not at server
@@ -3505,7 +3514,13 @@ def main():
                 moved = bool(now) and (now[0] != uid or now[1] != rs)
                 cr_key = "clickhouse" if n.startswith("krateo-clickstack-clickhouse") else "mongodb" if n.startswith("krateo-clickstack-mongodb") else "keeper"
                 named = [c for c in a.expect_change if CHANGES[c][0] == cr_key]
-                if named:
+                if named and a.expect_no_roll:
+                    # The named changes are users.d content only: the operator reloads it live, so the pod must stay as it is.
+                    check(bool(now) and not moved and tracker.disruptions(cr_key) == 0,
+                          f"{n}: NOT restarted by the upgrade although its spec changes ({', '.join(named)}): {tracker.disruptions(cr_key)} disruption(s) observed; "
+                          f"sequence: {tracker.report(cr_key)}")
+                    check(pod_ready(kube, n), f"{n}: Ready")
+                elif named:
                     # A StatefulSet roll replaces the pod (new UID); an in-place restart raises restartCount. Once, not more.
                     check(moved, f"{n}: restarted by the upgrade ({', '.join(named)})")
                     d = tracker.disruptions(cr_key)
