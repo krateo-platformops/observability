@@ -1381,7 +1381,7 @@ opentelemetry-collector:
       #   session.id           <- baggage_session, only if of format session_id (^[A-Za-z0-9._-]{1,128}$)
       #   gateway.route / gateway.mcp_tool / asserted.agent_host   route / tool / agent
       #   krateo.audit.incomplete   the missing markers in the library's order (schema_gen.go
-      #                        schemaMarkers): actor, actor_class, action, verb, method, preview, target
+      #                        schemaMarkers): actor, actor_class, action, verb, method, preview, source_ips, target
       # krateo.request.uri is NOT written: the schema allows it for G only once the gateway proves
       # no credential reaches the URI (#1251), which is not proven yet.
       transform/gateway-audit:
@@ -1491,6 +1491,9 @@ opentelemetry-collector:
               - 'set(cache["gaps"], Concat([cache["gaps"], ",actor_class"], "")) where attributes["krateo.audit.actor_class"] == nil'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",verb"], "")) where attributes["krateo.audit.verb"] == nil'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",method"], "")) where attributes["http.request.method"] == nil'
+              # source_ips (library order: after method, before target). The gateway leaves source_xff out of the row and sets source_xff_omitted when the chain is longer than
+              # 1000 bytes. Written for true, as a bool or as text.
+              - 'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true"'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",target"], "")) where attributes["server.address"] == nil'
               - 'replace_pattern(cache["gaps"], "^,", "")'
               - 'set(attributes["krateo.audit.incomplete"], cache["gaps"]) where cache["gaps"] != ""'

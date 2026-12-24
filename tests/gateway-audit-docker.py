@@ -104,6 +104,8 @@ def set_attr(lr, key, value):
     if isinstance(value, list):  # a real OTLP array; its items are strings, or numbers to plant a non-string element
         lr["attributes"].append({"key": key, "value": {"arrayValue": {"values": [
             {"stringValue": v} if isinstance(v, str) else {"intValue": str(v)} for v in value]}}})
+    elif isinstance(value, bool):
+        lr["attributes"].append({"key": key, "value": {"boolValue": value}})
     elif value is not None:
         lr["attributes"].append({"key": key, "value": {"stringValue": value} if isinstance(value, str) else {"intValue": str(value)}})
 
@@ -277,6 +279,11 @@ def build_cases(base):
     # A refused-before-dial hop: no endpoint, so server.address is the route's configured target.
     lr = add("refused-before-dial", a2a, "projected"); set_attr(lr, "endpoint", None)
     set_attr(lr, "reason", "JwtAuth"); set_attr(lr, "http.status", 401)
+    # A forwarded chain the gateway left out of the row (longer than 1000 bytes): source_xff_omitted true, as a bool or as text. The record is marked
+    # `source_ips` (the chain is not known) and source_ips holds the last hop only; a row with a short chain and no flag carries no such mark.
+    lr = add("xff-omitted-bool", a2a, "projected"); set_attr(lr, "src.addr", "10.0.0.5:40001"); set_attr(lr, "source_xff", None); set_attr(lr, "source_xff_omitted", True); set_attr(lr, "user_agent", "facts-test/xff-omitted-bool")
+    lr = add("xff-omitted-text", a2a, "projected"); set_attr(lr, "src.addr", "10.0.0.5:40002"); set_attr(lr, "source_xff", None); set_attr(lr, "source_xff_omitted", "true"); set_attr(lr, "user_agent", "facts-test/xff-omitted-text")
+    lr = add("xff-short", a2a, "projected"); set_attr(lr, "src.addr", "10.0.0.5:40003"); set_attr(lr, "source_xff", "203.0.113.9, 198.51.100.4"); set_attr(lr, "user_agent", "facts-test/xff-short")
     # session.id comes from client-set baggage: only a value of format session_id (audit v0.11.0,
     # ^[A-Za-z0-9._-]{1,128}$) is written; any other shape is refused (no session.id, no marker).
     for i, (val, ok) in enumerate((("a:b", False), ("a+b=c", False), ("a%20b", False), ("x/y@z", False),
@@ -444,6 +451,8 @@ def verify(work, cases, binary, logs):
         a = attrs_of(lr)
         if "server.address" not in a:
             continue  # the target falsifier: checked below
+        if "xff-omitted" in (a.get("user_agent.original") or ""):
+            continue  # the pinned checker (v0.13.0) predates the source_ips marker for the gateway writer (allowed from v0.34.0): asserted by its own case
         code, msg = run_check(binary, wrap(res, sc, lr), work, f"rec{i}")
         # The checker REPORTS a marked gap (`<key>: incomplete`, exit 1): that is the schema's own
         # verdict for an honest gap, and those records are the legacy-token and falsifier cases.
@@ -465,7 +474,7 @@ def verify(work, cases, binary, logs):
                         "source_xff", "user_agent", "route", "tool", "agent", "tokens_in", "mcp.session.id", "jwt.sub", "t",
                         "krateo.gateway_audit.class", "guardrail_detail", "http.method", "http.status", "protocol", "reason",
                         "src.addr", "http.host", "http.path", "http.version", "client.address", "server.port", "url.path",
-                        "url.query", "url.scheme", "network.protocol.version", "raw_peer_address", "verified_client_address"}
+                        "url.query", "url.scheme", "network.protocol.version", "raw_peer_address", "verified_client_address", "source_xff_omitted"}
     check(not leaked, f"closed set: no access-log key survives the projection ({sorted(leaked)})")
     blob = json.dumps([lr for _, _, lr in out])
     check("eyJ" not in blob, "no JWT-shaped value in any projected record")
@@ -547,6 +556,13 @@ def verify(work, cases, binary, logs):
     check(ips_of("facts-test/peer-v4") == [["10.0.0.7"]], f"raw_peer_address: the last (only) source_ips entry is the real peer ({ips_of('facts-test/peer-v4')})")
     check(ips_of("facts-test/peer-v6") == [["fd00::7"]], f"raw_peer_address, IPv6: the whole address, not cut at its last colon ({ips_of('facts-test/peer-v6')})")
     check(ips_of("facts-test/peer-empty") == [["10.0.0.9"]], f"an empty raw_peer_address falls back to src.addr ({ips_of('facts-test/peer-empty')})")
+    for ua in ("facts-test/xff-omitted-bool", "facts-test/xff-omitted-text"):
+        got = recs(lambda a, ua=ua: a.get("user_agent.original") == ua)
+        check(len(got) == 1 and got[0].get("krateo.audit.incomplete") == "source_ips" and ips_of(ua) == [["10.0.0.5"]],
+              f"{ua}: marked source_ips (the chain was left out of the row), source_ips is the last hop only ({[g.get('krateo.audit.incomplete') for g in got]}, {ips_of(ua)})")
+    got = recs(lambda a: a.get("user_agent.original") == "facts-test/xff-short")
+    check(len(got) == 1 and not got[0].get("krateo.audit.incomplete") and ips_of("facts-test/xff-short") == [["203.0.113.9", "198.51.100.4", "10.0.0.5"]],
+          f"a short chain with no flag: no mark, the whole chain ({ips_of('facts-test/xff-short')})")
 
     # user.roles: exactly the `groups` list, or the team split when there is no usable one; "[]" writes none.
     def roles_of(ua):
@@ -593,12 +609,13 @@ def verify(work, cases, binary, logs):
     check("verb,method" in marks or any(m and m.endswith("verb,method") for m in marks), f"dropping http.method marks verb,method in the library's order ({marks})")
     check(any(m and "target" in m for m in marks), "dropping endpoint AND backend_host marks target")
     check(any(m and m.startswith("actor") and not m.startswith("actor_class") for m in marks), "dropping user marks actor")
-    order = ["actor", "actor_class", "action", "verb", "method", "preview", "target"]
+    order = ["actor", "actor_class", "action", "verb", "method", "preview", "source_ips", "target"]
     check(all([order.index(x) for x in m.split(",")] == sorted(order.index(x) for x in m.split(",")) for m in marks if m),
           "every krateo.audit.incomplete lists markers in the library's order")
     for i, (res, sc, lr) in enumerate(out):
         a = attrs_of(lr)
-        if a.get("krateo.audit.incomplete"):
+        # the pinned checker (v0.13.0) does not know the gateway writer may carry the source_ips marker (the library allows it from v0.34.0): the xff-omitted rows are left out here
+        if a.get("krateo.audit.incomplete") and "xff-omitted" not in a.get("user_agent.original", ""):
             code, msg = run_check(binary, wrap(res, sc, lr), work, f"inc{i}")
             check("bad_format" not in msg and "order" not in msg.lower(), f"auditschema accepts the marker list {a['krateo.audit.incomplete']!r}")
 
