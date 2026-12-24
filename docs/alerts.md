@@ -246,7 +246,7 @@ in `values.yaml` and in this table:
 | `sre-gateway-config-skipped` | core | Medium | the policy shows Accepted while part of it is skipped, so a protection may be missing. |
 | `sre-gateway-config-rejected-metric` | core | High | the same refusal, from the controller's counter. |
 | `sre-gateway-config-skipped-metric` | core | Medium | the same skip, from the controller's counter. |
-| `sre-collector-audit-records-lost` | core | Critical | audit records are gone (an audit exporter failed or its queue was full); the loss cannot be recovered. |
+| `sre-collector-audit-records-lost` | core | Critical | audit records were refused or lost by a collector (an audit exporter failed, or its queue was full and the sender was told to repeat); a refused record is repeated by its sender, a failed send is gone. |
 | `sre-collector-losing-data` | core | High | a collector failed to send, queue or accept telemetry; ClickHouse or the memory limit is the usual cause. |
 | `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
