@@ -72,7 +72,7 @@ for c in "${CASES[@]}"; do
   f=${c%%:*}; fn=${c##*:}
   # a fresh listener per case: nc takes one connection
   docker exec chl-listen sh -c 'pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
-  out=$(dx -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen /w/call.sh "/w/$f" "$fn" -q 'SELECT 1')
+  out=$(dx -e CH_WORK=/tmp -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen /w/call.sh "/w/$f" "$fn" -q 'SELECT 1')
   rc=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\) ELAPSED=.*/\1/p'); el=$(printf '%s\n' "$out" | sed -n 's/^RC=.* ELAPSED=\([0-9]*\)/\1/p')
   if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "${el:-99}" -le 25 ] && printf '%s' "$out" | grep -qE 'Code: 209|Code: 210|Timeout|timeout'; then
     ok "silent listener: $f ends after ${el}s (rc $rc) with a timeout line"
@@ -80,6 +80,13 @@ for c in "${CASES[@]}"; do
     fail "silent listener: $f rc=${rc:-?} elapsed=${el:-?}s: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
   fi
 done
+
+# a marker that cannot be written (no /work, or full) must not end the run: the call still returns its status and the script goes on
+docker exec chl-listen sh -c 'pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
+c=${CASES[0]}; f=${c%%:*}; fn=${c##*:}
+out=$(dx -e CH_WORK=/nonexistent-dir -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen /w/call.sh "/w/$f" "$fn" -q 'SELECT 1')
+if printf '%s' "$out" | grep -q '^RC=209 ' && ! printf '%s' "$out" | grep -qi 'nonexistent'; then ok "marker not writable: $f still returns 209 and the run goes on"
+else fail "marker not writable: $f: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"; fi
 
 # --- 3b. a whole run against the silent listener: the first call that gets no answer ends the run's waiting, the rest return at once
 cat > "$W/dump.py" <<'PY'
