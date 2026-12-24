@@ -482,7 +482,7 @@ original_back "the missing-table cases"
 echo "== a row added inside a sealed window =="
 rebuild
 insert 2; seal; insert 2; seal; insert 2; seal
-expect "$(CH -q "SELECT count() FROM krateo_audit_seal")" "3" "three windows sealed by the sealer on the real view (read back)"
+expect "$(CH -q "SELECT count() FROM krateo_audit_seal")" "4" "four seals by the sealer on the real view: an empty first window, then three windows with rows (read back)"
 expect "$(verify | cut -d' ' -f1,2)" "0 ok" "(a) CONTROL: three sealed windows, untouched: ok, exit 0"
 ROWHASH="lower(hex(SHA256(concat(toString(Timestamp), '|', TraceId, '|', SpanId, '|', toString(SeverityText), '|', toString(ServiceName), '|', Body, '|', toString(mapSort(ResourceAttributes)), '|', toString(mapSort(LogAttributes))))))"
 MID2=$(CH -q "SELECT toString(fromUnixTimestamp64Nano(intDiv(toUnixTimestamp64Nano(window_start) + toUnixTimestamp64Nano(window_end), 2))) FROM krateo_audit_seal WHERE seal_seq = 2")
