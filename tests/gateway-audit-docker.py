@@ -26,6 +26,7 @@ OTLP/HTTP, and the checks run on what it writes:
 Run: python3 tests/gateway-audit-docker.py [repo-root]
 Needs docker, helm, go (to build auditschema, or AUDITSCHEMA=/path/to/binary). Exit 0 = all passed.
 """
+# TODO(audit v0.34.0-rc is out): raise the pinned checker (v0.13.0) to it and remove the two skips of the xff-omitted rows (they exist only because the old checker rejects the source_ips marker for the gateway writer).
 import copy
 import json
 import os

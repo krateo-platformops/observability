@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""otel-collector-daemonset 0.1.66: the keys the audit library writes for changes to role bindings and roles are deleted from every record that is not an
+"""otel-collector-daemonset 0.1.65: the keys the audit library writes for changes to role bindings and roles are deleted from every record that is not an
 audit record (the shared log `transform`, condition event.name != "audit"), and from nothing else. Renders the chart with helm template (no cluster, no docker).
 
 Checks:

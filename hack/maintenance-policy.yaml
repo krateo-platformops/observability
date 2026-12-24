@@ -49,6 +49,7 @@ sre-collector-audit-records-lost: {policy: Ignore, why: "audit records are gone 
 sre-collector-losing-data: {policy: Ignore, why: "records lost after the retries: a loss that happens inside a window is still a loss"}
 sre-collector-queue-filling: {policy: Suppress, why: "a collector's queue fills while ClickHouse restarts or is upgraded; the data is held, not lost"}
 sre-collector-audit-queue-copy-gone: {policy: Suppress, why: "a copy is away while its node is drained or replaced; the records wait on its volume and come back with the pod"}
+sre-collector-requests-refused: {policy: Ignore, why: "a refused request is a sender's fault (a body that is unreadable or over the limit), not a node being drained"}
 sre-collector-export-copies-dropped: {policy: Suppress, why: "the copy is dropped while the export collector restarts; the data is not lost"}
 sre-jwt-in-telemetry: {policy: Ignore, why: "a secret in telemetry is a leak, not downtime"}
 sre-jwt-in-traces: {policy: Ignore, why: "a secret in traces is a leak, not downtime"}

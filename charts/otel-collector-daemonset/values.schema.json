@@ -523,7 +523,8 @@
                 "sink": {"type": "string", "pattern": "^$|^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$", "description": "The metrics exporter the three pipelines end in. Empty = clickhouse/metrics, else clickhouse."},
                 "auditExporters": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}, "description": "Exporter ids whose lost log records are lost AUDIT records (krateo_collector_audit_records_lost). Unset = [clickhouse/audit]."},
                 "auditReceivers": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+(/[A-Za-z0-9_-]+)?$"}, "description": "Receiver ids that carry audit records only; their refusals count as audit records lost. The shared otlp receiver is not one of them."},
-                "toExportCollector": {"type": "boolean", "description": "Also send the three pipelines to the export collector (exporter otlp_grpc/export, when exportCollector.endpoint is set), for a backend outside ClickHouse. Off by default."}
+                "toExportCollector": {"type": "boolean", "description": "Also send the three pipelines to the export collector (exporter otlp_grpc/export, when exportCollector.endpoint is set), for a backend outside ClickHouse. Off by default."},
+                "refusedRequests": {"type": "object", "additionalProperties": false, "description": "Requests a receiver refused as unreadable or over the size limit (HTTP 400, 413; gRPC RESOURCE_EXHAUSTED, INVALID_ARGUMENT), stored as krateo_collector_requests_refused. Sets the collector's telemetry level to detailed, with views that keep only the request duration's count by status.", "properties": {"enabled": {"type": "boolean"}}}
               }
             },
             "extraOtlpLogSources": {

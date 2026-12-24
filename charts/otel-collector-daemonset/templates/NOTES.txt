@@ -1,6 +1,6 @@
 {{- if and .Values.auditCollector.enabled (((.Values.auditCollector.queue | default dict).disk | default dict).enabled) }}
 THE AUDIT COLLECTOR KEEPS ITS QUEUE ON DISK ({{ .Release.Name }}-audit, a StatefulSet, one volume per copy).
-Accepted records survive the loss of a pod; they do not survive the loss of the volume.
+Accepted records survive the crash of a pod or a node; they do not survive the loss of the volume.
 A record can be stored twice after a kill (at-least-once).
 
 Switching on: do it while ClickHouse is healthy; the old Deployment's copies flush the records in their memory while they stop.

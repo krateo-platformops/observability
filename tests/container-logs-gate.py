@@ -39,6 +39,7 @@ CONTAINER_LOG = {
     "sre-postgres-backup-bad", "sre-postgres-backup-check-silent", "sre-session-relay-permissions-unhealthy",
     "sre-maintenance-window-open-too-long", "sre-collector-queue-filling",
     "sre-collector-audit-queue-copy-gone",
+    "sre-collector-requests-refused",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []

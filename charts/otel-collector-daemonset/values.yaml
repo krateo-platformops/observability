@@ -306,6 +306,12 @@ opentelemetry-collector:
       auditExporters: [clickhouse/audit]
       auditReceivers: []
       toExportCollector: false
+      # REFUSED REQUESTS (0.1.65; templates/_refused-requests.tpl): a request the receiver refuses as unreadable or over the size limit
+      # (HTTP 400 or 413, gRPC RESOURCE_EXHAUSTED or INVALID_ARGUMENT) is counted from the HTTP and gRPC servers' own metrics. This turns the
+      # collector's telemetry level to detailed with views that keep only the request duration's COUNT by status (no Host, no port, no
+      # method name as a label: a caller chooses those), and stores it as krateo_collector_requests_refused{transport, status}. Alert: sre-collector-requests-refused.
+      refusedRequests:
+        enabled: true
     # ADDRESS MINIMISATION (0.1.59). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and takes it
     # out of the config. A visitor's address is personal data, so a PUBLIC address in the gateway's ordinary log rows and lines
     # (client.address, src.addr, raw_peer_address, verified_client_address, source_xff, and `src.addr=<address>` in free text, port
@@ -720,7 +726,7 @@ opentelemetry-collector:
             statements:
               - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents))($|\\.)")'
               - 'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
-          # 0.1.66: the keys the audit library writes for changes to role bindings and roles name people and groups. They belong to the audit
+          # 0.1.65: the keys the audit library writes for changes to role bindings and roles name people and groups. They belong to the audit
           # table only: every record that is not an audit record loses them here, so they reach no other stream (logs, traces, metrics). An
           # EXPLICIT LIST, not the whole krateo.audit.* family: the audit check's own lines (event.name krateo.audit.integrity) carry other
           # krateo.audit.* keys in the plain log and the alerts of krateo-audit-worm read them there (tests/audit-rights-keys-render.py holds both).

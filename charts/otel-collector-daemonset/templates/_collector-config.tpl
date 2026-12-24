@@ -192,7 +192,11 @@ upstream rendered the ConfigMap.
 {{- /* The collector's own statistics (templates/_self-telemetry.tpl, one definition for every collector chart). Not in a
        forward-only sandbox collector: it writes to no ClickHouse. */}}
 {{- if and $st.enabled (not $gw.forwardOnly) }}
+{{- if (($st.refusedRequests | default dict).enabled) }}
+{{- include "otel-collector-daemonset.withRefusedRequests" (dict "config" (include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st))) }}
+{{- else }}
 {{- include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
+{{- end }}
 {{- else }}
 {{- $base }}
 {{- end }}
