@@ -488,7 +488,17 @@ def phase_validate_deployment():
         if pull.returncode != 0:
             print(f"NOT PROVEN: {image} could not be pulled here ({pull.stderr.strip()[-200:]})")
             return
-        envs = ["-e", "CH_USERNAME=u", "-e", "CH_PASSWORD=p", "-e", "MY_POD_IP=0.0.0.0", "-e", "K8S_NODE_NAME=n", "-e", "K8S_NODE_IP=10.0.0.1"]
+        # The k8sobjects receiver loads an in-cluster client config while the file is validated: a made-up service host and port, and a token
+        # file in the place the client reads it from. Nothing connects; validate only reads the configuration.
+        sa = work / "sa"
+        sa.mkdir()
+        (sa / "token").write_text("not-a-real-token")
+        (sa / "ca.crt").write_text("")
+        for f in (sa, sa / "token", sa / "ca.crt"):
+            os.chmod(f, 0o755 if f.is_dir() else 0o644)
+        envs = ["-e", "CH_USERNAME=u", "-e", "CH_PASSWORD=p", "-e", "MY_POD_IP=0.0.0.0", "-e", "K8S_NODE_NAME=n", "-e", "K8S_NODE_IP=10.0.0.1",
+                "-e", "KUBERNETES_SERVICE_HOST=10.96.0.1", "-e", "KUBERNETES_SERVICE_PORT=443",
+                "-v", f"{sa}:/var/run/secrets/kubernetes.io/serviceaccount:ro"]
         r = sh("docker", "run", "--rm", *envs, "-v", f"{work}/otel.yaml:/cfg/otel.yaml:ro", image, "validate", "--config=/cfg/otel.yaml")
         check(r.returncode == 0, f"{image} validates the chart's rendered configuration ({(r.stdout + r.stderr).strip()[-300:] if r.returncode else 'ok'})")
         bad = copy.deepcopy(relay)
@@ -498,8 +508,8 @@ def phase_validate_deployment():
         r = sh("docker", "run", "--rm", *envs, "-v", f"{work}/bad.yaml:/cfg/otel.yaml:ro", image, "validate", "--config=/cfg/otel.yaml")
         check(r.returncode != 0, "(control) the same image refuses a byte sizer: the chart's batch-counted queue is the only form it takes")
     finally:
-        for p in work.iterdir():
-            p.unlink()
+        for p in sorted(work.rglob("*"), reverse=True):
+            p.unlink() if p.is_file() else p.rmdir()
         work.rmdir()
 
 
