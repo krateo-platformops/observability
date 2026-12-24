@@ -12,7 +12,7 @@
 # IMAGE=<clickhouse image> overrides the image (default: the digest-pinned one of krateo-slo-rollup's values).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/.." && pwd)"
-W=$(mktemp -d /tmp/chlimits.XXXXXX); trap 'docker rm -f chl-listen chl-server >/dev/null 2>&1 </dev/null; rm -rf "$W"' EXIT
+W=$(mktemp -d /tmp/chlimits.XXXXXX); trap 'docker rm -f chl-listen chl-server chl-client >/dev/null 2>&1 </dev/null; docker network rm chl-net >/dev/null 2>&1 </dev/null; rm -rf "$W"' EXIT
 IMAGE=${IMAGE:-$(sed -n 's/^  tag: "\(26[^"]*\)"/\1/p' "$REPO/charts/krateo-slo-rollup/values.yaml" | head -1 | sed 's|^|clickhouse/clickhouse-server:|')}
 FAILS=0
 ok()   { echo "PASS $*"; }
@@ -104,18 +104,22 @@ done
 
 # --- 4. a real server: the server's own limit, then a paused server
 docker rm -f chl-server >/dev/null 2>&1 </dev/null
-docker run -d --name chl-server -v "$W:/w:ro" "$IMAGE" >/dev/null 2>&1 </dev/null || { fail "cannot start the ClickHouse server"; }
+# The client runs in a container of its own, over a network: pausing the server must not freeze the client and its timeout with it.
+docker network create chl-net >/dev/null 2>&1 </dev/null
+docker rm -f chl-client >/dev/null 2>&1 </dev/null
+docker run -d --name chl-server --network chl-net -v "$W:/w:ro" "$IMAGE" >/dev/null 2>&1 </dev/null || { fail "cannot start the ClickHouse server"; }
+docker run -d --name chl-client --network chl-net --entrypoint sleep -v "$W:/w:ro" "$IMAGE" 3000 >/dev/null 2>&1 </dev/null || { fail "cannot start the client container"; }
 for _ in $(seq 1 60); do docker exec chl-server clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 </dev/null && break; sleep 2; done
 if docker exec chl-server clickhouse-client -q 'SELECT 1' >/dev/null 2>&1 </dev/null; then
   for c in "${CASES[@]}"; do
     f=${c%%:*}; fn=${c##*:}
-    out=$(dx -e CH_PORT=9000 -e CH_QUERY_TIMEOUT=2 -e CH_CONNECT_TIMEOUT=3 chl-server /w/call.sh "/w/$f" "$fn" -q 'SELECT sleepEachRow(1) FROM numbers(5) SETTINGS max_block_size = 1 FORMAT Null')
+    out=$(dx -e CH_HOST=chl-server -e CH_PORT=9000 -e CH_QUERY_TIMEOUT=2 -e CH_CONNECT_TIMEOUT=3 chl-client /w/call.sh "/w/$f" "$fn" -q 'SELECT sleepEachRow(1) FROM numbers(5) SETTINGS max_block_size = 1 FORMAT Null')
     if printf '%s' "$out" | grep -q 'Code: 159' && ! printf '%s' "$out" | grep -q 'RC=0'; then ok "server limit: $f the server stops the query (Code 159)"
     else fail "server limit: $f: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"; fi
   done
   # paused server: the client is connected, the server never answers
   c=${CASES[0]}; f=${c%%:*}; fn=${c##*:}
-  ( dx -e CH_PORT=9000 -e CH_QUERY_TIMEOUT=2 -e CH_CONNECT_TIMEOUT=3 chl-server /w/call.sh "/w/$f" "$fn" -q 'SELECT sleepEachRow(1) FROM numbers(30) SETTINGS max_block_size = 1, max_execution_time = 0 FORMAT Null' > "$W/paused.out" ) &
+  ( dx -e CH_HOST=chl-server -e CH_PORT=9000 -e CH_QUERY_TIMEOUT=2 -e CH_CONNECT_TIMEOUT=3 chl-client /w/call.sh "/w/$f" "$fn" -q 'SELECT sleepEachRow(1) FROM numbers(30) SETTINGS max_block_size = 1, max_execution_time = 0 FORMAT Null' > "$W/paused.out" ) &
   sleep 2; docker pause chl-server >/dev/null 2>&1 </dev/null
   wait; docker unpause chl-server >/dev/null 2>&1 </dev/null
   el=$(sed -n 's/^RC=.* ELAPSED=\([0-9]*\)/\1/p' "$W/paused.out")
