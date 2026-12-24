@@ -3122,6 +3122,21 @@ def main():
         tracker.start()
         r = kube.helm("upgrade", REL, str(new), "-n", NS, *values, "--timeout", "15m", check_=False)
         check(r.returncode == 0, "helm upgrade succeeds" + ("" if r.returncode == 0 else f": {r.stderr.strip()[-400:]}"))
+        t_applied = time.time()
+        reload_seen = []
+        if a.expect_no_roll:
+            # How long does ClickHouse take to load the new users.d after the CR changed? Read by SHOW GRANTS FOR chart_ddl (the right the
+            # class adds is the table krateo_audit), every 3 s, from the moment helm returned until the right shows or 10 minutes pass.
+            def _poll_reload():
+                while time.time() - t_applied < 600 and not reload_seen:
+                    try:
+                        if "krateo_audit" in ch(kube, "SHOW GRANTS FOR chart_ddl"):
+                            reload_seen.append(time.time() - t_applied)
+                            return
+                    except Exception:
+                        pass
+                    time.sleep(3)
+            threading.Thread(target=_poll_reload, daemon=True).start()
         time.sleep(10)
         wait_stack(kube)
         # A CR with an intended change rolls its pod: wait for the roll to have happened and the pod to be Ready
@@ -3147,6 +3162,12 @@ def main():
         # start. It runs against the rolled ClickHouse; wait for it before reading any of it.
         wait("the schema Job complete", lambda: any((j.get("status") or {}).get("succeeded") == 1 for j in kube.json(
             "get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]), timeout=900, every=10)
+        if a.expect_no_roll:
+            print(f"     ClickHouse disrupted: {tracker.disruptions('clickhouse')} time(s) (UID changes plus restartCount increments); sequence: {tracker.report('clickhouse')}")
+            print("     users.d reload: chart_ddl's new right showed " + (f"{reload_seen[0]:.0f} s after helm upgrade returned" if reload_seen else "NOT within 10 minutes (or the poll never succeeded)"))
+            for j in kube.json("get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]:
+                st = j.get("status") or {}
+                print(f"     schema Job {j['metadata']['name']}: succeeded {st.get('succeeded', 0)}, failed pods {st.get('failed', 0)}, started {st.get('startTime')}, completed {st.get('completionTime')}")
         cjs = [c["metadata"]["name"] for c in kube.json("get", "cronjob", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]]
         check(cjs == ["krateo-observability-clickhouse-schema"], f"the self-healing schema CronJob exists ({cjs})")
         for w in ("hyperdx", "clickhouse", "keeper", "mongodb"):
