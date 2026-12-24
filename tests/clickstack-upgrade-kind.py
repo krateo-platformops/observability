@@ -141,6 +141,12 @@ After the upgrade it checks:
                      ", SELECT ON default.krateo_audit" (the five telemetry tables stay), nothing else of the user changes. It adds no variable and
                      users.d is reloaded live, so it rides another named change's restart. It is refused when the old item is not the six-table
                      statement, when the new one is not the five-table statement, or when the user differs beyond its grants;
+       portal-wait-end
+                     ClickHouse (0.1.120, from any release with the profile portal_reader_snowplow, 0.1.45 and later): that profile gains exactly
+                     http_wait_end_of_query 1 and http_response_buffer_size 4194304 (the portal's answers are held back until the query has finished,
+                     so a stopped query is a clean 408), nothing else of the profile or of any other profile changes. users.d is reloaded live, so it
+                     adds no variable and rides another named change's restart. It is refused when the old profile already has either key, when
+                     the new profile does not have both with these values, or when the old spec has no portal_reader_snowplow;
        audit-immutability
                      ClickHouse (0.1.108, from any older release that has audit_sealer and audit_verifier, 0.1.42 and later): the env variable
                      CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 (Secret clickhouse-audit-exporter-credentials) and the user audit_exporter are added
@@ -1623,6 +1629,30 @@ def _strip_assistants_login_grant(old, new):
     return problems
 
 
+PORTAL_WAIT_END = {"http_wait_end_of_query": 1, "http_response_buffer_size": 4194304}
+
+
+def _strip_portal_wait_end(old, new):
+    """0.1.120 (from a release with portal_reader_snowplow). The profile gains exactly http_wait_end_of_query 1 and http_response_buffer_size
+    4194304 and nothing else changes in it (a value or a key beyond them is for the general comparison to find). The new profile is put back
+    to the old key set. No variable changes and users.d is reloaded live, so it rides another named change's restart."""
+    problems = []
+    old_prof = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    new_prof = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}
+    o, n = old_prof.get("portal_reader_snowplow"), new_prof.get("portal_reader_snowplow")
+    if o is None or n is None:
+        return [f"profile portal_reader_snowplow missing (old {o is not None}, new {n is not None})"]
+    for key, want in PORTAL_WAIT_END.items():
+        if key in o:
+            problems.append(f"the old portal_reader_snowplow already has {key} ({json.dumps(o[key])})")
+        if n.get(key) != want or isinstance(n.get(key), bool):
+            problems.append(f"portal_reader_snowplow.{key} is {json.dumps(n.get(key))}, want {json.dumps(want)}")
+    if not problems:
+        for key in PORTAL_WAIT_END:
+            del n[key]
+    return problems
+
+
 AEU = {"audit_export_verifier": ("CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256", "clickhouse-audit-export-verifier-credentials", "default"),
        "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly")}
 
@@ -1917,6 +1947,7 @@ CHANGES = {
     "crash-reports": ("clickhouse", _strip_crash_reports),
     "audit-sealer-setting": ("clickhouse", _strip_audit_sealer_setting),
     "assistants-login-grant": ("clickhouse", _strip_assistants_login_grant),
+    "portal-wait-end": ("clickhouse", _strip_portal_wait_end),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
@@ -2193,6 +2224,16 @@ def self_test():
         ai_users(n)["mcp_reader"]["grants"][0]["query"] = MCP_READER_TELEMETRY
         fn(n)
         return n
+    PWE = ["portal-wait-end"]
+
+    def with_pwe(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or ch47)
+        n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"].update(PORTAL_WAIT_END)
+        fn(n)
+        return n
+    pwe_prof = lambda n: n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"]
+    ch47_noprof = copy.deepcopy(ch47)
+    del ch47_noprof["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"]
     MW = ["maintenance-windows"]
     mw_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
     mw_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["maintenance_sync"]
@@ -2695,6 +2736,20 @@ def self_test():
         ("assistants-login-grant: a second grants item", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"]["grants"].append({"query": "GRANT SELECT ON default.krateo_audit"})), ALG, False),
         ("assistants-login-grant: the user changed beyond its grants", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"].update({"profile": "analyst"})), ALG, False),
         ("assistants-login-grant: the old spec has no mcp_reader", "clickhouse", ch47, with_alg(base=alg_old), ALG, False),
+        ("portal-wait-end: exactly the two keys", "clickhouse", ch47, with_pwe(), PWE, True),
+        ("portal-wait-end: beside gateway-writer", "clickhouse", ch47, with_gateway(with_pwe()), PWE + GW, True),
+        ("portal-wait-end: changed, not named", "clickhouse", ch47, with_pwe(), [], False),
+        ("portal-wait-end: named, no change", "clickhouse", ch47, ch47, PWE, False),
+        ("portal-wait-end: the old profile already has them", "clickhouse", with_pwe(), with_pwe(), PWE, False),
+        ("portal-wait-end: only http_wait_end_of_query", "clickhouse", ch47, with_pwe(lambda n: pwe_prof(n).pop("http_response_buffer_size")), PWE, False),
+        ("portal-wait-end: only the buffer size", "clickhouse", ch47, with_pwe(lambda n: pwe_prof(n).pop("http_wait_end_of_query")), PWE, False),
+        ("portal-wait-end: another buffer size (8 MiB)", "clickhouse", ch47, with_pwe(lambda n: pwe_prof(n).update({"http_response_buffer_size": 8388608})), PWE, False),
+        ("portal-wait-end: the setting is off (0)", "clickhouse", ch47, with_pwe(lambda n: pwe_prof(n).update({"http_wait_end_of_query": 0})), PWE, False),
+        ("portal-wait-end: a boolean instead of 1", "clickhouse", ch47, with_pwe(lambda n: pwe_prof(n).update({"http_wait_end_of_query": True})), PWE, False),
+        ("portal-wait-end: a third key in the profile (max_memory_usage)", "clickhouse", ch47, with_pwe(lambda n: pwe_prof(n).update({"max_memory_usage": 1})), PWE, False),
+        ("portal-wait-end: a constraint on it too", "clickhouse", ch47, with_pwe(lambda n: pwe_prof(n)["constraints"].update({"http_wait_end_of_query": {"const": True}})), PWE, False),
+        ("portal-wait-end: the old spec has no portal_reader_snowplow", "clickhouse", ch47_noprof, with_pwe(), PWE, False),
+        ("portal-wait-end: the keys landed in another profile", "clickhouse", ch47, with_pwe(lambda n: (pwe_prof(n).pop("http_wait_end_of_query"), pwe_prof(n).pop("http_response_buffer_size"), n["settings"]["extraUsersConfig"]["profiles"].update({"exec_reader": dict(PORTAL_WAIT_END)}))), PWE, False),
         ("audit-immutability: exactly its changes", "clickhouse", ai_old, with_ai(), AI, True),
         ("audit-immutability: beside gateway-writer", "clickhouse", ai_old, with_gateway(with_ai()), AI + GW, True),
         ("audit-immutability: beside showback-user and llm-usage-writer", "clickhouse", ai_old, with_sb(with_llm(with_ai())), AI + SBK + LU, True),

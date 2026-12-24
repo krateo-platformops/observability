@@ -2150,9 +2150,19 @@ clickstack:
               # operator writes this map with its keys sorted, so `profile` lands after the
               # override and the inherited 16 wins (measured on kind: getSetting gave 16).
               # snowplow can't send settings per query, so this profile is all it gets.
+              # (0.1.120) http_wait_end_of_query 1: the server holds an answer back until the query has finished. Without it a query that
+              # is stopped after its first bytes (the 15 s limit, a memory limit) leaves HTTP 200 and a JSON body that breaks off, and the
+              # caller may take half an answer for a whole one; with it the same query gives a clean error status (408 for the time limit)
+              # and no data. http_response_buffer_size 4194304 (4 MiB): the answer is held in memory up to that size, above it in a temporary
+              # file on the server's disk. The largest answer measured on the page's own queries is 131 KB (200 rows), so one query holds a
+              # 1 MiB chunk (the buffer's first chunk) and an answer over 4 MiB goes to disk. Source: ClickHouse 26.10.3.7,
+              # src/Server/HTTPHandler.cpp (the settings are read after the user's profile; a URL parameter `wait_end_of_query` still
+              # overrides it when the setting itself is not in the URL).
               portal_reader_snowplow:
                 readonly: 2
                 cancel_http_readonly_queries_on_client_close: 1
+                http_wait_end_of_query: 1
+                http_response_buffer_size: 4194304
                 max_execution_time: 15
                 max_threads: 4
                 max_concurrent_queries_for_user: 16
