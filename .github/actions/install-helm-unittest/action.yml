@@ -21,14 +21,15 @@ runs:
       # Same pin as krateo-agentiko/agentgateway-policies#148.
       # HELM_PLUGINS is resolved by the helm already on PATH, so this must run after the Helm setup
       # step and before any `helm unittest` step in the same job.
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         ver=1.2.1
         sha=48e86ecc1467b009630e5954375e5d8494139f73b466df5fe8c04fa45b634939
         f="helm-unittest-linux-amd64-${ver}.tgz"
-        curl -fsSL --retry 3 --retry-all-errors -o "${RUNNER_TEMP}/${f}" \
-          "https://github.com/helm-unittest/helm-unittest/releases/download/v${ver}/${f}"
-        echo "${sha}  ${RUNNER_TEMP}/${f}" | sha256sum -c -
+        bash "${GITHUB_ACTION_PATH}/../install-kind/fetch-release-asset.sh" \
+          helm-unittest/helm-unittest "v${ver}" "${f}" "${sha}" "${RUNNER_TEMP}/${f}"
         d="$(helm env HELM_PLUGINS)/helm-unittest"
         mkdir -p "$d"
         tar -xzf "${RUNNER_TEMP}/${f}" -C "$d"

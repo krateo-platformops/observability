@@ -160,7 +160,11 @@ try:
     V_BAD = lambda s: (lambda: verifier(s))  # noqa: E731
     V_OK = lambda: verifier("ok")  # noqa: E731
     S_OK = lambda: sealer("ok")  # noqa: E731
-    state("chain-not-ok", DAY, [(V_BAD("tampered"), V_OK)], other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK])
+    FULL_AGE = values["verify"]["full"]["maxAgeHours"] * 3600
+    # A clean hourly line must not clear what the daily full pass found: the full pair's KEEP line is a newer fast "ok".
+    state("chain-not-ok", DAY, [(V_BAD("tampered"), V_OK),
+                                (lambda: verifier("tampered", "full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
+          other=[lambda: sealer("head_detached"), V_BAD("checkpoint_key_unpinned")], keep=[S_OK])
     state("checkpoint-invalid", DAY, [(V_BAD("checkpoint_invalid"), V_OK), (lambda: sealer("head_detached"), S_OK)],
           other=[V_BAD("tampered"), S_OK, V_OK], keep=[lambda: export("success", extra=ex_key("days_exported", 1))])
     state("checkpoint-key-unpinned", DAY, [(V_BAD("checkpoint_key_unpinned"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
@@ -168,7 +172,15 @@ try:
     state("head-stale", DAY, [(V_BAD("stale_head"), V_OK), (V_BAD("anchor_overdue"), V_OK)], other=[V_BAD("signer_unavailable"), S_OK], keep=[S_OK])
     state("store-unreachable", DAY, [(lambda: local_line("krateo-audit-verifier", "store_unreachable"), V_OK), (lambda: local_line("krateo-audit-sealer", "store_unreachable"), S_OK)],
           other=[V_BAD("tampered")], keep=[])
-    absence("verifier-silent", SILENT, V_OK, other=[S_OK, lambda: export("success", extra=ex_key("days_exported", 1))])
+    absence("verifier-silent", SILENT, V_OK, other=[S_OK, lambda: export("success", extra=ex_key("days_exported", 1)), lambda: verifier("ok", "full")])
+    # unreadable is its own status: per mode, cleared by a newer clean line of the same mode; a tampered line or the sealer's lines do not fire it.
+    state("chain-unreadable", DAY, [(V_BAD("unreadable"), V_OK), (lambda: verifier("unreadable", "full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
+          other=[V_BAD("tampered"), lambda: sealer("seal_not_unique")], keep=[S_OK])
+    # The sealer's own failed checks; a newer healthy sealer line puts it back; a race it lost (a warning) is not one.
+    state("sealer-error", DAY, [(lambda: sealer("seal_not_unique", "krateo.audit.seal"), S_OK), (lambda: sealer("seal_not_written", "krateo.audit.seal"), S_OK)],
+          other=[lambda: sealer("seal_race", "krateo.audit.seal"), lambda: sealer("seal_unguarded", "krateo.audit.seal"), V_BAD("seal_not_unique")], keep=[V_OK])
+    # A clean FULL line keeps it quiet; a fast one, a full one with the chain not ok, and the sealer's do not.
+    absence("verifier-full-pass-stale", FULL_AGE, lambda: verifier("ok", "full"), other=[V_OK, lambda: verifier("tampered", "full"), S_OK])
     FAILED = lambda: export("failed", "store_unreachable")  # noqa: E731
     OKRUN = lambda: export("success", extra=ex_key("days_exported", 0))  # noqa: E731
     state("export-failed", LOOK_FAILED, [(FAILED, OKRUN)], other=[V_BAD("tampered"), OKRUN], keep=[V_OK])
@@ -184,12 +196,13 @@ try:
             other=[lambda: export("success", extra=ex_key("days_exported", 0)), FAILED])
     absence("export-verifier-stale", WITHIN, lambda: export("success", event=EV), other=[lambda: export("success"), V_OK])
 
+    CASES["chain-shorter"] = {"kind": "custom"}   # its own block below: it compares the heads of the lines, it has no bad line and clear line
     check(sorted(alerts) == sorted(CASES), f"every rendered Alert has a case, and every case an Alert: missing={sorted(set(alerts) - set(CASES))} extra={sorted(set(CASES) - set(alerts))}")
     for name, spec in alerts.items():
         check(spec["threshold"] == 1 and spec["interval"] == "15m", f"{name}: threshold 1, interval 15m ({spec['threshold']} {spec['thresholdType']} {spec['interval']})")
 
     for name, c in CASES.items():
-        if name not in alerts:
+        if name not in alerts or c["kind"] == "custom":
             continue
         print(f"\n== {name} ({alerts[name]['thresholdType']}) ==")
         look = c["look"]
@@ -198,7 +211,9 @@ try:
             check(not fires(name), f"{name}: no line at all, nothing at all in the table: quiet (max()/argMax of nothing)")
             reset()
             check(not fires(name), f"{name}: only another service's row: quiet")
-            for bad_fn, clear_fn in c["pairs"]:
+            for pair in c["pairs"]:
+                bad_fn, clear_fn = pair[0], pair[1]
+                look = pair[2] if len(pair) > 2 else c["look"]   # the full run's state is looked up over verify.full.maxAgeHours, not a day
                 b, ok_line = bad_fn(), clear_fn()
                 reset()   # each pair starts from a clean table: the other pair's leftover lines would keep an Alert with two parts (verifier OR sealer) firing
                 plant(100, b)
@@ -221,7 +236,7 @@ try:
                 reset()
                 plant(100, b, "another-service")
                 check(not fires(name), f"{name}: the same bad line from another service does not count")
-                for k in c["keep"]:
+                for k in c["keep"] + (list(pair[3]) if len(pair) > 3 else []):
                     reset()
                     plant(300, b)
                     plant(100, k())
@@ -255,6 +270,111 @@ try:
             plant(look + 600, g)
             plant(100, g)
             check(not fires(name), f"{name}: an old line and a new one: quiet; the way back after a fire")
+    # ---- after an upgrade from 0.2.1: its hourly line has no krateo.audit.verify.mode and checked the whole chain, so it counts as BOTH modes until a newer line of each
+    # exists; and the export's verify Job writes under the verifier's service name with no status at all, which must never be the line that clears or hides a state.
+    print("\n== lines of 0.2.1 (no mode) and of the export's verify Job (no status) ==")
+    legacy = lambda st: job_line("krateo-audit-verifier", st)  # noqa: E731
+    exv = lambda: real(". /export/export-lib.sh; EVENT_SERVICE=krateo-audit-verifier EVENT_NAME=krateo.audit.export.verify emit_line INFO success '' 't' ''")  # noqa: E731
+    reset()
+    plant(100, legacy("tampered"))
+    check(fires("chain-not-ok"), "an old tampered line (no mode) fires chain-not-ok")
+    plant(50, verifier("ok", "fast"))
+    check(fires("chain-not-ok"), "and a newer fast ok line does not clear it: the full state is still the old tampered line")
+    plant(20, verifier("ok", "full"))
+    check(not fires("chain-not-ok"), "a newer line of each mode clears it")
+    reset()
+    plant(100, legacy("ok"))
+    check(not fires("verifier-silent"), "an old ok line (no mode) keeps verifier-silent quiet")
+    check(not fires("verifier-full-pass-stale"), "and keeps verifier-full-pass-stale quiet")
+    check(not fires("chain-not-ok") and not fires("chain-unreadable"), "and fires nothing else")
+    reset()
+    plant(300, verifier("tampered", "fast"))
+    plant(100, exv())
+    check(fires("chain-not-ok"), "the export verifier's line (no status) does not hide a tampered fast line")
+    reset()
+    plant(300, verifier("checkpoint_invalid"))
+    plant(100, exv())
+    check(fires("checkpoint-invalid"), "nor a checkpoint_invalid line")
+    reset()
+    plant(100, exv())
+    check(fires("verifier-silent"), "and it does not count as a verifier line: verifier-silent still fires")
+
+    # ---- chain-shorter: the newest verifier line's head_seal_seq (absent or not a number = 0) against the highest one of the last seven days.
+    print("\n== chain-shorter ==")
+    WEEK = 7 * 86400
+
+    def hl(n, mode="fast", status="ok", service="krateo-audit-verifier"):
+        return job_line(service, status, extra=f",'krateo.audit.verify.mode','{mode}','krateo.audit.checked_seals','3','krateo.audit.head_seal_seq','{n}'")
+
+    nohead = lambda: job_line("krateo-audit-verifier", "ok", extra=",'krateo.audit.verify.mode','fast','krateo.audit.checked_seals','0','krateo.audit.verify.initializing','1'")  # noqa: E731
+    reset(heartbeat=False)
+    check(not fires("chain-shorter"), "chain-shorter: an empty table: quiet")
+    reset()
+    plant(7200, hl(10)); plant(3600, hl(11)); plant(100, hl(12))
+    check(not fires("chain-shorter"), "a chain that grows: quiet")
+    reset()
+    plant(100, hl(12)); plant(50, hl(12))
+    check(not fires("chain-shorter"), "the same head twice (nothing sealed): quiet")
+    reset()
+    plant(100, nohead())
+    check(not fires("chain-shorter"), "a new installation (only a line without a head): quiet")
+    reset()
+    plant(3600, nohead()); plant(100, hl(1))
+    check(not fires("chain-shorter"), "a new installation that starts to seal: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, nohead())
+    check(fires("chain-shorter"), "all three tables dropped (the head was 50, the newest line says not initialized yet): fires")
+    plant(50, hl(1))
+    check(fires("chain-shorter"), "...and goes on firing while the chain is shorter than 50")
+    plant(20, hl(51))
+    check(not fires("chain-shorter"), "...and is quiet again when the chain passes its old head")
+    reset()
+    plant(7200, hl(50)); plant(100, hl(40))
+    check(fires("chain-shorter"), "a copy restored to an earlier point (head 40 after 50): fires")
+    reset()
+    plant(7200, hl(50, "full")); plant(100, hl(40, "fast"))
+    check(fires("chain-shorter"), "...whichever mode wrote either line (full then fast)")
+    reset()
+    plant(7200, hl(50, "fast")); plant(100, hl(40, "full"))
+    check(fires("chain-shorter"), "...(fast then full)")
+    reset()
+    plant(7200, hl(10, "full")); plant(100, hl(10, "fast"))
+    check(not fires("chain-shorter"), "a full line and a fast line with the same head: quiet")
+    reset()
+    plant(WEEK - 600, hl(50)); plant(100, hl(3))
+    check(fires("chain-shorter"), "the higher head is just inside the seven days: fires")
+    reset()
+    plant(WEEK + 600, hl(50)); plant(100, hl(3))
+    check(not fires("chain-shorter"), "the higher head is just outside the seven days: forgotten, quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, job_line("krateo-audit-verifier", "unreadable", extra=",'krateo.audit.verify.mode','full'"))
+    check(not fires("chain-shorter"), "a newest line that says unreadable (no head) is not a shorter chain: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, local_line("krateo-audit-verifier", "unreadable"))
+    check(not fires("chain-shorter"), "...also the one written without the database: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, local_line("krateo-audit-verifier", "store_unreachable"))
+    check(not fires("chain-shorter"), "the database away at minute 7 (store_unreachable, no verdict): quiet")
+    plant(50, nohead())
+    check(fires("chain-shorter"), "...and a 'not initialized yet' line after it: fires")
+    reset()
+    plant(300, local_line("krateo-audit-verifier", "store_unreachable")); plant(100, local_line("krateo-audit-verifier", "store_unreachable"))
+    check(not fires("chain-shorter"), "only store_unreachable lines: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, hl("abc"))
+    check(fires("chain-shorter"), "a head that is not a number counts as 0 and never raises an error: fires")
+    reset()
+    plant(7200, hl("abc")); plant(100, hl(3))
+    check(not fires("chain-shorter"), "...an old line that is not a number does not raise either: quiet")
+    reset()
+    plant(3600, hl(50, service="krateo-audit-sealer")); plant(100, hl(3))
+    check(not fires("chain-shorter"), "only the verifier's lines count: a sealer line with a high number does not")
+    reset()
+    plant(3600, hl(50)); plant(100, hl(3), "another-service")
+    check(not fires("chain-shorter"), "...and another service's lines do not count either: quiet")
+    reset()
+    plant(3600, hl(50)); plant(100, exv())
+    check(not fires("chain-shorter"), "the export verifier's line (no status, no head) is not the newest line: quiet")
 finally:
     dk("rm", "-f", NAME, check_rc=False)
 

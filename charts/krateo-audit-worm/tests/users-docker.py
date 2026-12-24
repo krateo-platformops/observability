@@ -58,16 +58,25 @@ with tempfile.TemporaryDirectory() as tmp:
         env = c["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]
         return {e["valueFrom"]["secretKeyRef"]["name"] for e in env if e["name"] in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")}
 
+    def mounts_work(job):
+        c = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"].endswith("-" + job))
+        pod = c["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        return any(m["mountPath"] == "/work" for m in pod["containers"][0]["volumeMounts"]) and any(v["name"] == "work" and "emptyDir" in v for v in pod["volumes"])
+
+    # script() below gives a container /work only if the chart does, with the default values: a folder that only the test provides would hide a gap in the Job
+    work_mount = {j: ["--tmpfs", "/work:mode=1777,size=4m"] if mounts_work(j) else [] for j in ("seal", "verify")}
+    check(mounts_work("verify") and mounts_work("verify-full"), "both verify Jobs mount a writable /work by default (the error text of a failed query is kept there)")
     check(secret_of("seal") == {"clickhouse-audit-sealer-credentials"}, "the sealer reads audit_sealer's Secret", secret_of("seal"))
     check(secret_of("verify") == {"clickhouse-audit-verifier-credentials"}, "the verifier reads audit_verifier's Secret", secret_of("verify"))
     ON = ["--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=https://key-service.example:8200", "--set", "checkpoint.signer.transit.keyName=audit-checkpoint",
           "--set", "checkpoint.signer.transit.auth.sealRole=seal", "--set", "checkpoint.signer.transit.auth.verifyRole=verify", "--set", "checkpoint.signer.transit.auth.audience=audit-worm"]
     for label, extra in (("checkpoints off", []), ("checkpoints on", ON)):
         one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine", *extra).stdout
-        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
+        jobs = [d for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
+        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in jobs]   # seal, verify and (0.2.2) verify-full: three CronJobs, each reads the Secret
         db_secrets = {e["valueFrom"]["secretKeyRef"]["name"] for pod in pods for c in pod.get("initContainers", []) + pod["containers"] for e in c.get("env", [])
                       if e["name"] in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD") and "valueFrom" in e}
-        check(len(pods) == 2 and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
+        check(sorted(d["metadata"]["name"].rsplit("-", 1)[-1] for d in jobs if not d["metadata"]["name"].endswith("-verify-full")) == ["seal", "verify"] and len(pods) == 3 and any(d["metadata"]["name"].endswith("-verify-full") for d in jobs) and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
     users = {"audit_sealer": "sealer", "audit_verifier": "verifier"}
     (tmp / "users.yaml").write_text(yaml.safe_dump({
         "profiles": {p: PROFILES[p] for p in {USERS[u]["profile"] for u in users} if p in PROFILES},
@@ -83,9 +92,11 @@ with tempfile.TemporaryDirectory() as tmp:
             m = re.search(r"Code: (\d+)", r.stderr)
             return (r.stdout.strip() if r.returncode == 0 else "ERR " + (m.group(1) if m else r.stderr[:80]))
 
-        def script(name, user, pw):
-            r = sh("docker", "run", "--rm", "--network", net, "-v", f"{tmp}:/scripts:ro", "--entrypoint", "sh", "-e", f"CH_HOST={srv}", "-e", "CH_PORT=9000",
-                   "-e", "CH_DB=default", "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", "LAG_SECONDS=0", CLIENT, f"/scripts/{name}.sh", check=False)
+        def script(name, user, pw, env=()):
+            # As the chart's Job runs it: not root, a read-only root filesystem, and /work only when the chart mounts it for this script
+            r = sh("docker", "run", "--rm", "--network", net, "--user", "65534:65534", "--read-only", *work_mount[name], "-v", f"{tmp}:/scripts:ro", "--entrypoint", "sh", "-e", f"CH_HOST={srv}", "-e", "CH_PORT=9000",
+                   "-e", "CH_DB=default", "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", "LAG_SECONDS=0", *[x for e in env for x in ("-e", e)],
+                   CLIENT, f"/scripts/{name}.sh", check=False)
             return r.returncode, r.stdout + r.stderr
 
         def status(user="audit_verifier", pw="verifier"):
@@ -123,6 +134,9 @@ with tempfile.TemporaryDirectory() as tmp:
         check(creates() == "3", "three seals on a complete schema sent no DDL (still 3 CREATEs in the query log)", creates())
         check(ch("SELECT sum(row_count) FROM krateo_audit_seal") == "5", "the seals cover the 5 rows", ch("SELECT sum(row_count) FROM krateo_audit_seal"))
         check(status() == (0, "ok"), "audit_verifier: ok", status())
+        # 0.2.2: "not initialized yet" is decided from the age of the tables; the verifier's own login must see metadata_modification_time of the three of them
+        ages = ch("SELECT countIf(metadata_modification_time > toDateTime('2020-01-01 00:00:00')) FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit_worm', 'krateo_audit_worm_mv', 'krateo_audit_seal')", "audit_verifier", "verifier")
+        check(ages == "3", "audit_verifier sees the age of the log table, the view and the seal table (the 'not initialized yet' decision)", ages)
         # 0.2.0: the checkpoint tables and their steps, as the users that run them (the grants are krateo-observability 0.1.108's).
         # Every directory the steps need is made here, by this process, before the first container touches /work, and the containers run as
         # this process's uid: nothing in it is owned by a uid the host process cannot chmod, read or remove (on Linux a root-written directory
@@ -182,6 +196,51 @@ with tempfile.TemporaryDirectory() as tmp:
         check(rc != 0, "CONTROL the sealer script as audit_verifier fails", rc)
         rc, o = script("seal", "audit_sealer", "wrong")
         check(rc != 0, "CONTROL a wrong password fails", rc)
+        # 0.2.2, as audit_verifier with the platform's real grants (not as an administrator): the two decisions that read system.tables or probe a table.
+        def vattrs(env=()):
+            rc, o = script("verify", "audit_verifier", "verifier", env)
+            lines = [x for x in o.splitlines() if '"krateo.audit.status"' in x]
+            return rc, (json.loads(lines[-1])["attributes"] if lines else {"krateo.audit.status": "none: " + o[-200:]})
+
+        def fresh():
+            """Drop all three objects as the administrator and let the sealer create them again and seal five rows: young tables, one seal."""
+            for t in ("krateo_audit_worm_mv", "krateo_audit_worm", "krateo_audit_seal"):
+                ch(f"DROP TABLE IF EXISTS {t}")
+            ch("TRUNCATE TABLE krateo_audit")
+            script("seal", "audit_sealer", "sealer")
+            put(5)
+            time.sleep(1.1)
+            return script("seal", "audit_sealer", "sealer")
+
+        print("\n== not initialized yet, and the unreadable probe, as audit_verifier ==")
+        rc, o = fresh()
+        check(rc == 0 and vattrs()[0] == 0, "CONTROL a fresh chain of one seal: audit_verifier says ok, exit 0", (rc, vattrs()))
+        ch("DROP TABLE krateo_audit_seal")
+        rc, a = vattrs()
+        check((rc, a["krateo.audit.status"], a.get("krateo.audit.verify.initializing")) == (0, "ok", "1"),
+              "audit_verifier: the seal table not created yet, the other tables young, no seal: ok, initializing=1 (reads system.tables)", (rc, a.get("krateo.audit.status"), a.get("krateo.audit.verify.initializing")))
+        time.sleep(3)
+        rc, a = vattrs(("VERIFY_INIT_SECONDS=1",))
+        check(rc == 1 and a["krateo.audit.status"] == "tampered" and "seal_table:missing" in a.get("krateo.audit.problem_seals", ""),
+              "CONTROL the same with tables older than the limit: tampered at once, naming seal_table:missing", (rc, a.get("krateo.audit.status"), a.get("krateo.audit.problem_seals")))
+        # the unreadable probe: a damaged byte in the worm table's data
+        fresh()
+        ch("OPTIMIZE TABLE krateo_audit_worm FINAL")
+        check(vattrs()[1]["krateo.audit.status"] == "ok", "CONTROL before the damage: audit_verifier says ok", vattrs())
+        part = ch("SELECT path FROM system.parts WHERE database = 'default' AND table = 'krateo_audit_worm' AND active LIMIT 1")
+        check(part.startswith("/"), "the worm table has a part to damage", part)
+        sh("docker", "exec", "-u", "0", srv, "sh", "-c", 'for f in "$1"*.bin; do [ "$(wc -c < "$f")" -gt 40 ] && printf "\\377" | dd of="$f" bs=1 seek=30 conv=notrunc 2>/dev/null; done; true', "sh", part, check=False)
+        ch("SYSTEM DROP MARK CACHE")
+        ch("SYSTEM DROP UNCOMPRESSED CACHE")
+        rc, a = vattrs(("VERIFY_MODE=full",))
+        err = a.get("krateo.audit.store.error", "")
+        check(rc == 1 and a["krateo.audit.status"] == "unreadable" and "table=krateo_audit_worm" in err and "code=40" in err,
+              "audit_verifier: a damaged byte in the worm table is unreadable, exit 1, naming the worm table and error 40 (the probe reads one table as audit_verifier)", (rc, a.get("krateo.audit.status"), err))
+        keep_mount, work_mount["verify"] = work_mount["verify"], []
+        rc, a = vattrs(("VERIFY_MODE=full",))
+        check(rc == 1 and a["krateo.audit.status"] == "unreadable" and "table=none" in a.get("krateo.audit.store.error", ""),
+              "CONTROL the same without /work: still unreadable and exit 1, but no table is named (so the check above covers the mount)", (rc, a.get("krateo.audit.status"), a.get("krateo.audit.store.error")))
+        work_mount["verify"] = keep_mount
     finally:
         sh("docker", "rm", "-f", srv, check=False)
         sh("docker", "network", "rm", net, check=False)

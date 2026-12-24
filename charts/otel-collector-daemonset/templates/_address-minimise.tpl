@@ -13,8 +13,10 @@ HOW, WITH WHAT OTTL HAS (v0.158.0: IsInCIDR, replace_pattern, IsMatch; nothing p
 The statements are written so that a statement that fails (error_mode: ignore skips it, and whatever was there stays) can only
 leave the PLACEHOLDER behind, never the original:
   1. the result starts as the placeholder, set first and unconditionally;
-  2. it is overwritten only by a statement whose condition says "this is a well-formed internal address" (IsInCIDR, guarded by a
-     strict pattern) or "this has exactly this shape" (one regular expression per shape);
+  2. the cleaned text is rewritten, in place, only by a statement that says "this is a well-formed internal address" (IsInCIDR,
+     guarded by a strict pattern: "@@" in front of it) or "this has exactly this shape" (one regular expression per shape: "@@" and the
+     network). "@@" cannot start a shape, so a rewritten value is not rewritten again; a raw "@" is turned into "#" first, so
+     no input can pass for a marked value; only a value that starts with "@@" is copied into the result;
   3. the original value is deleted unconditionally afterwards, in a statement that cannot fail, and the result is written back.
 The IPv6 shapes are enumerated, because "::" stands for ONE OR MORE zero groups and the first n groups (n = prefix / 16) of an
 address are known only when the zero run covers every position up to n. With b groups before "::" and a after it, b + a <= 7:
@@ -82,51 +84,57 @@ The result is left in cache["<k>o"]; a JSON list of statements.
 {{- $k := .k }}
 {{- $T := printf "cache[\"%st\"]" $k }}
 {{- $O := printf "cache[\"%so\"]" $k }}
-{{- $D := printf "cache[\"%sd\"]" $k }}
 {{- $w := printf "(%s)" .w }}
+{{- $has := printf "%s != nil" $T }}
 {{- $v4 := include "otel-collector-daemonset.addr.v4" . }}
 {{- $lb := "\\\\x5b" }}
 {{- $rb := "\\\\x5d" }}
+{{- /* THE WORKING VALUE is the cleaned text itself, in cache[<k>t]. A shape that matches rewrites it to "@@" and the network (or, for an internal
+       address, "@@" in front of the whole address); "@@" cannot start a shape, so a later shape cannot match it again, which is what the
+       "first match wins" flag used to do. The long condition is tested once, in the first two statements; the rest test only that the working
+       value is there. Only a value that starts with "@@" is copied into the result at the end. */}}
 {{- $s := list }}
 {{- $s = append $s (printf "set(%s, String(%s)) where %s" $T .in $w) }}
 {{- $s = append $s (printf "set(%s, \"::/0\") where %s" $O $w) }}
-{{- $s = append $s (printf "set(%s, \"0.0.0.0/0\") where %s and IsMatch(%s, \"^[0-9.]+(?::[0-9]+)?$\")" $O $w $T) }}
+{{- $s = append $s (printf "set(%s, \"0.0.0.0/0\") where %s and IsMatch(%s, \"^[0-9.]+(?::[0-9]+)?$\")" $O $has $T) }}
+{{- /* a raw "@" would pass for our marker: the value that has one matches no shape, so it ends as the placeholder, as before */}}
+{{- $s = append $s (printf "replace_pattern(%s, \"@\", \"#\") where %s" $T $has) }}
 {{- /* clean: [v6]:port, [v6], v4:port, a zone id, upper case, the mapped form */}}
-{{- $s = append $s (printf "replace_pattern(%s, \"^%s([0-9a-fA-F:.]*)%s:[0-9]+$\", \"$$1\") where %s" $T $lb $rb $w) }}
-{{- $s = append $s (printf "replace_pattern(%s, \"^%s([0-9a-fA-F:.]*)%s$\", \"$$1\") where %s" $T $lb $rb $w) }}
-{{- $s = append $s (printf "replace_pattern(%s, \"^([0-9.]+):[0-9]+$\", \"$$1\") where %s" $T $w) }}
-{{- $s = append $s (print "replace_pattern(" $T ", \"%[^%]*$\", \"\") where " $w) }}
-{{- $s = append $s (printf "set(%s, ToLowerCase(%s)) where %s" $T $T $w) }}
-{{- $s = append $s (printf "replace_pattern(%s, \"^::ffff:([0-9.]+)$\", \"$$1\") where %s" $T $w) }}
-{{- /* internal: whole */}}
+{{- $s = append $s (printf "replace_pattern(%s, \"^%s([0-9a-fA-F:.]*)%s:[0-9]+$\", \"$$1\") where %s" $T $lb $rb $has) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"^%s([0-9a-fA-F:.]*)%s$\", \"$$1\") where %s" $T $lb $rb $has) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"^([0-9.]+):[0-9]+$\", \"$$1\") where %s" $T $has) }}
+{{- $s = append $s (print "replace_pattern(" $T ", \"%[^%]*$\", \"\") where " $has) }}
+{{- $s = append $s (printf "set(%s, ToLowerCase(%s)) where %s" $T $T $has) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"^::ffff:([0-9.]+)$\", \"$$1\") where %s" $T $has) }}
+{{- /* internal: whole. The result is set from the checked value itself (never through the marker), and only then is the working value marked, so
+       that no shape can touch it; a forged "@@" in the input cannot make an address pass as internal. */}}
 {{- if .internal }}
   {{- $list := toJson .internal }}
-  {{- $c4 := printf "%s and IsMatch(%s, \"%s\") and IsInCIDR(%s, %s)" $w $T $v4 $T $list }}
-  {{- $c6 := printf "%s and IsMatch(%s, \"^[0-9a-f]*:[0-9a-f:]*$\") and Len(%s) <= 39 and IsInCIDR(%s, %s)" $w $T $T $T $list }}
-  {{- range $c := list $c4 $c6 }}
-    {{- $s = append $s (printf "set(%s, %s) where %s" $O $T $c) }}
-    {{- $s = append $s (printf "set(%s, true) where %s" $D $c) }}
-  {{- end }}
+  {{- $s = append $s (printf "set(%s, %s) where %s and IsMatch(%s, \"%s\") and IsInCIDR(%s, %s)" $O $T $has $T $v4 $T $list) }}
+  {{- $s = append $s (printf "set(%s, %s) where %s and IsMatch(%s, \"^[0-9a-f]*:[0-9a-f:]*$\") and Len(%s) <= 39 and IsInCIDR(%s, %s)" $O $T $has $T $T $T $list) }}
+  {{- $s = append $s (printf "set(%s, Concat([\"@@\", %s], \"\")) where %s and %s == %s" $T $T $has $O $T) }}
 {{- end }}
-{{- /* public IPv4: its network */}}
-{{- $n4 := include "otel-collector-daemonset.addr.v4net" (dict "p" .ipv4Prefix) | fromYaml }}
-{{- $c := printf "%s and %s == nil and IsMatch(%s, \"%s\")" $w $D $T $v4 }}
-{{- $s = append $s (printf "set(%s, %s) where %s" $O $T $c) }}
-{{- $s = append $s (printf "replace_pattern(%s, \"%s\", \"%s\") where %s" $O $n4.re $n4.to $c) }}
-{{- $s = append $s (printf "set(%s, true) where %s" $D $c) }}
-{{- /* public IPv6: its network, one shape at a time */}}
+{{- /* public IPv4: its network, in one statement (the strict octets, the kept ones captured) */}}
+{{- $o := "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $p4 := .ipv4Prefix | int }}
+{{- if eq $p4 24 }}{{ $s = append $s (printf "replace_pattern(%s, \"^(%s[.]%s[.]%s)[.]%s$\", \"@@$$1.0/24\") where %s" $T $o $o $o $o $has) }}
+{{- else if eq $p4 16 }}{{ $s = append $s (printf "replace_pattern(%s, \"^(%s[.]%s)[.]%s[.]%s$\", \"@@$$1.0.0/16\") where %s" $T $o $o $o $o $has) }}
+{{- else if eq $p4 8 }}{{ $s = append $s (printf "replace_pattern(%s, \"^(%s)[.]%s[.]%s[.]%s$\", \"@@$$1.0.0.0/8\") where %s" $T $o $o $o $o $has) }}
+{{- else }}{{ fail (printf "config.addressMinimisation.ipv4Prefix is %d: 8, 16 or 24 (a prefix that is not on an octet boundary needs arithmetic OTTL does not have)." $p4) }}
+{{- end }}
+{{- /* public IPv6: its network, one shape at a time, one statement each */}}
 {{- $p6 := .ipv6Prefix | int }}
 {{- if or (lt $p6 16) (gt $p6 64) (ne (mod $p6 16) 0) }}{{ fail (printf "config.addressMinimisation.ipv6Prefix is %d: 16, 32, 48 or 64." $p6) }}{{ end }}
 {{- $n6 := div $p6 16 }}
 {{- range $cs := include "otel-collector-daemonset.addr.v6cases" (dict "n" $n6) | fromYamlArray }}
-  {{- $re := printf "^%s$" $cs.re }}
-  {{- $to := printf "::/%d" $p6 }}
-  {{- if $cs.grp }}{{ $to = printf "$$1::/%d" $p6 }}{{ end }}
-  {{- $c := printf "%s and %s == nil and IsMatch(%s, \"%s\")" $w $D $T $re }}
-  {{- $s = append $s (printf "set(%s, %s) where %s" $O $T $c) }}
-  {{- $s = append $s (printf "replace_pattern(%s, \"%s\", \"%s\") where %s" $O $re $to $c) }}
-  {{- $s = append $s (printf "set(%s, true) where %s" $D $c) }}
+  {{- $to := printf "@@::/%d" $p6 }}
+  {{- if $cs.grp }}{{ $to = printf "@@$$1::/%d" $p6 }}{{ end }}
+  {{- $s = append $s (printf "replace_pattern(%s, \"^%s$\", \"%s\") where %s" $T $cs.re $to $has) }}
 {{- end }}
+{{- /* the result: only a value that a shape marked */}}
+{{- /* the result of a shape: the marker AND the form of a network at the configured length (an address that is not whole), nothing else */}}
+{{- $s = append $s (printf "set(%s, %s) where %s and IsMatch(%s, \"^@@(?:[0-9.]+/%d|[0-9a-f:]*::/%d)$\")" $O $T $has $T $p4 $p6) }}
+{{- $s = append $s (printf "replace_pattern(%s, \"^@@\", \"\") where %s != nil" $O $O) }}
 {{- toJson $s }}
 {{- end }}
 
@@ -332,6 +340,11 @@ the public entries of krateo.request.source_ips written as a network (internal o
 source_ips: the first 8 entries, one by one; with more than 8, one placeholder for the middle ones and the last entry (the peer)
 on its own, found with ExtractPatterns on the list's JSON text.
 */}}
+{{/* A name as the text of an OTTL string literal that is a regular expression matching exactly that name: the metacharacters quoted, then the backslash and the double quote escaped for the literal. */}}
+{{- define "otel-collector-daemonset.addr.lit" -}}
+{{- . | toString | regexQuoteMeta | replace "\\" "\\\\" | replace "\"" "\\\"" -}}
+{{- end }}
+
 {{- define "otel-collector-daemonset.addr.auditStatements" -}}
 {{- $cfg := .cfg }}
 {{- $audit := $cfg.audit | default dict }}
@@ -341,9 +354,14 @@ on its own, found with ExtractPatterns on the list's JSON text.
 {{- /* 1. a refusal. krateo.audit.outcome ONLY: the old field `outcome` is not read. */}}
 {{- $s = append $s "set(cache[\"exact\"], true) where attributes[\"krateo.audit.outcome\"] == \"denied\"" }}
 {{- /* 2. an action of the list, by its exact name (no prefix matching: a new action errs on the side of less data) */}}
+{{- $acts := list }}
 {{- range $a := ($exact.actions | default list) }}
   {{- if or (contains "*" $a) (eq $a "") }}{{ fail (printf "config.addressMinimisation.audit.exactAddress.actions: %q is not an exact action name." $a) }}{{ end }}
-  {{- $s = append $s (printf "set(cache[\"exact\"], true) where attributes[\"krateo.action\"] == %s" (toJson $a)) }}
+  {{- $acts = append $acts (include "otel-collector-daemonset.addr.lit" $a) }}
+{{- end }}
+{{- /* one statement for all the names: an exact, anchored match (the attribute is read as text, so a missing or non-text value matches no name) */}}
+{{- if $acts }}
+  {{- $s = append $s (printf "set(cache[\"exact\"], true) where IsMatch(String(attributes[\"krateo.action\"]), \"^(?:%s)$\")" (join "|" $acts)) }}
 {{- end }}
 {{- /* 3. an entry of resources: group, resource, subresource (optional), verbs. A dry run never counts. */}}
 {{- $g := "attributes[\"krateo.audit.object_ref.api_group\"]" }}
@@ -362,10 +380,13 @@ on its own, found with ExtractPatterns on the list's JSON text.
   {{- if $e.namespace }}{{ $nc = printf " and attributes[\"k8s.namespace.name\"] == %s" (toJson $e.namespace) }}{{ end }}
   {{- $sc := printf "(%s == nil or %s == \"\")" $sub $sub }}
   {{- if $e.subresource }}{{ $sc = printf "%s == %s" $sub (toJson $e.subresource) }}{{ end }}
+  {{- $vs := list }}
   {{- range $v := $e.verbs }}
     {{- if or (contains "*" $v) (eq $v "") }}{{ fail (printf "config.addressMinimisation.audit.exactAddress.resources: verb %q is not an exact verb." $v) }}{{ end }}
-    {{- $s = append $s (printf "set(cache[\"exact\"], true) where attributes[\"krateo.audit.verb\"] == %s and attributes[\"krateo.audit.object_ref.resource\"] == %s and %s and %s%s and attributes[\"krateo.audit.dry_run\"] != true and attributes[\"krateo.audit.dry_run\"] != \"true\"" (toJson $v) (toJson $e.resource) $gc $sc $nc) }}
+    {{- $vs = append $vs (include "otel-collector-daemonset.addr.lit" $v) }}
   {{- end }}
+  {{- /* one statement per entry; the verbs are an exact, anchored alternation on the attribute read as text */}}
+  {{- $s = append $s (printf "set(cache[\"exact\"], true) where IsMatch(String(attributes[\"krateo.audit.verb\"]), \"^(?:%s)$\") and attributes[\"krateo.audit.object_ref.resource\"] == %s and %s and %s%s and attributes[\"krateo.audit.dry_run\"] != true and attributes[\"krateo.audit.dry_run\"] != \"true\"" (join "|" $vs) (toJson $e.resource) $gc $sc $nc) }}
 {{- end }}
 {{- $s = append $s "delete_key(attributes, \"krateo.request.client_address\") where cache[\"exact\"] == nil" }}
 {{- $base := "cache[\"exact\"] == nil and attributes[\"krateo.request.source_ips\"] != nil" }}

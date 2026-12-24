@@ -100,6 +100,8 @@ check([c["name"] for c in seal["initContainers"]] == want_init and [c["name"] fo
       "seal pod: keyinfo, seal, sign, check, put, copy, then finish, in that order")
 check(not violations(seal, SEAL), "seal pod: every step holds only what it needs", violations(seal, SEAL))
 check(not violations(verify, VERIFY), "verify pod: dump, crosscheck (the token only), sig, verify", violations(verify, VERIFY))
+vfull = pod_of(docs, "verify-full")
+check(not violations(vfull, VERIFY), "verify-full pod (the daily full pass): the same four steps with the same credentials apart", violations(vfull, VERIFY))
 check([c["name"] for c in verify["initContainers"]] == ["dump", "crosscheck", "sig"], "verify pod: dump, crosscheck, sig, then verify: the verifier always reads the key service itself")
 for pod, who in ((seal, "seal"), (verify, "verify")):
     check(pod.get("automountServiceAccountToken") is False and pod["serviceAccountName"].endswith("-" + who), f"{who} pod: its own ServiceAccount, nothing auto-mounted")

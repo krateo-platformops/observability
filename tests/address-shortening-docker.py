@@ -442,8 +442,8 @@ def admin_fixture_part(root, image):
     record without a namespace lose it."""
     entries = yaml.safe_load((pathlib.Path(__file__).resolve().parent / "fixtures" / "admin-actions-exact-address.yaml").read_text())
     relay, _ = render(root, "--set-json", "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(entries))
-    stmts = [x for g in relay["processors"][APROC]["log_statements"] for x in g["statements"] if x.startswith("set(cache[\"exact\"], true) where attributes[\"krateo.audit.verb\"]")]
-    check(len(stmts) == sum(len(e["verbs"]) for e in entries), f"the fixture list renders one statement per (entry, verb) ({len(stmts)})")
+    stmts = [x for g in relay["processors"][APROC]["log_statements"] for x in g["statements"] if x.startswith("set(cache[\"exact\"], true) where IsMatch(String(attributes[\"krateo.audit.verb\"])")]
+    check(len(stmts) == len(entries), f"the fixture list renders one statement per entry, the verbs an anchored alternation ({len(stmts)})")
 
     def rec(tid, e, verb, ns=None):
         extra = {"krateo.audit.verb": verb, OR + "resource": e["resource"]}

@@ -37,6 +37,7 @@ import yaml
 CHART = "charts/otel-collector-export"
 FIXTURE = "charts/otel-collector-export/ci/default-values.yaml"
 BASELINE_REF = "3803214"  # origin/main before externalSecrets: chart 0.1.2
+BASELINE_NO_SIGNALS = "8426a73"  # origin/main before scope.include[].signals: chart 0.1.6
 BASELINE_FIELDS = "0981306"  # origin/main before scope.include and fields: chart 0.1.3
 failures = []
 
@@ -520,6 +521,10 @@ def main():
         ("include: an entry without attribute", v6(scope={"include": [{"matches": "x"}]}), None),
         ("include: a pattern RE2 cannot parse", v6(scope={"include": [{"attribute": "a", "matches": "("}]}), "error parsing regexp"),
         ("include: an empty pattern", v6(scope={"include": [{"attribute": "a", "matches": ""}]}), "must be a non-empty full-match RE2 pattern"),
+        ("include: signals with an unknown kind", v6(scope={"include": [{"attribute": "a", "signals": ["audit"]}]}), None),
+        ("include: signals empty", v6(scope={"include": [{"attribute": "a", "signals": []}]}), "non-empty list"),
+        ("include: signals not a list", v6(scope={"include": [{"attribute": "a", "signals": "metrics"}]}), None),
+        ("include: a kind listed twice", v6(scope={"include": [{"attribute": "a", "signals": ["logs", "logs"]}]}), "twice"),
     ]
     for what, vals, needle in bad6:
         r = render(root, vals)
@@ -527,6 +532,15 @@ def main():
     check(render(root, v6(scope={"include": [{"attribute": "a"}]}, fields={"logs": {}})).returncode == 0,
           "CONTROL: an include entry with no pattern, and a listed kind with nothing allowed, render")
 
+    check(render(root, v6(scope={"include": [{"attribute": "a", "signals": ["metrics"]}, {"attribute": "b", "signals": ["logs", "traces"]}]})).returncode == 0,
+          "CONTROL: include entries with signals render")
+    rs6 = render(root, v6(scope={"include": [{"attribute": "a", "matches": "m", "signals": ["metrics"]}, {"attribute": "b"}]}))
+    cs = relay(docs_of(rs6))["processors"]["filter/scope"]
+    logs_c = [c for c in cs["logs"]["log_record"] if "error_full" not in c]   # logs also carry the built-in condition, once and last
+    check(len(cs["logs"]["log_record"]) == len(logs_c) + 1 and "error_full" in cs["logs"]["log_record"][-1]
+          and len(cs["metrics"]["metric"]) == len(logs_c) + 1 == len(cs["traces"]["span"]) + 1
+          and cs["metrics"]["metric"][-2].startswith('resource.attributes["a"] == nil') and logs_c[-1] == 'resource.attributes["b"] == nil',
+          "include: an entry with signals: [metrics] is a condition of the metrics section only, an entry without signals is in all three")
     cfg = relay(docs_of(r6))
     procs, pipes = cfg["processors"], cfg["service"]["pipelines"]
     conds = [c for c in procs["filter/scope"]["logs"]["log_record"] if "error_full" not in c]  # the built-in error_full condition is the last one, checked above
@@ -614,6 +628,43 @@ def main():
             ctl = subprocess.run(["helm", "template", "x", str(tmp / CHART), "-n", "krateo-system", "-f", str(root / FIXTURE)], capture_output=True, text=True)
             lst = render(root, {**fixture, "fields": {"logs": {"body": True}}})
             check(norm6(ctl.stdout, "0.1.3") != norm6(lst.stdout, "0.1.5"), "CONTROL: the identity comparison fails once a kind is listed")
+
+    print("== 6b. an older chart REFUSES scope.include[].signals (it must not ignore it and export more than intended)")
+    with tempfile.TemporaryDirectory() as tmp6b:
+        arch = subprocess.run(f"git -C {root} archive {BASELINE_NO_SIGNALS} charts/otel-collector-export | tar -x -C {tmp6b}", shell=True, capture_output=True, text=True)
+        if arch.returncode != 0:
+            check(False, f"the chart at {BASELINE_NO_SIGNALS} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
+        else:
+            vals6b = {"destinations": [dest()], "scope": {"include": [{"attribute": "service.name", "matches": "a", "signals": ["metrics"]}]}}
+            ctl6b = {"destinations": [dest()], "scope": {"include": [{"attribute": "service.name", "matches": "a"}]}}
+            outs = []
+            for v in (ctl6b, vals6b):
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+                    yaml.safe_dump(v, f)
+                outs.append(subprocess.run(["helm", "template", "x", str(pathlib.Path(tmp6b) / CHART), "-n", "krateo-system", "-f", f.name], capture_output=True, text=True))
+            check(outs[0].returncode == 0, f"CONTROL: the chart at {BASELINE_NO_SIGNALS} renders scope.include without signals")
+            check(outs[1].returncode != 0 and "signals" in outs[1].stderr and "not allowed" in outs[1].stderr,
+                  f"the chart at {BASELINE_NO_SIGNALS} refuses scope.include[].signals with the schema's own message" + ("" if outs[1].returncode != 0 else " (IT RENDERED)"))
+
+    print("== 7. separateUnverifiedFilter")
+    off7 = relay(docs_of(render(root, {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])]})))
+    check("filter/unverified" not in off7["processors"] and all("filter/unverified" not in p["processors"] for p in off7["service"]["pipelines"].values()),
+          "separateUnverifiedFilter off (default): no filter/unverified processor, in no pipeline")
+    on7r = render(root, {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])], "separateUnverifiedFilter": True})
+    check(on7r.returncode == 0, "CONTROL: separateUnverifiedFilter true renders" + ("" if on7r.returncode == 0 else f": {on7r.stderr[-300:]}"))
+    on7 = relay(docs_of(on7r))
+    UNV7 = 'resource.attributes["krateo.identity.unverified"] != nil'
+    fu = on7["processors"]["filter/unverified"]
+    check(fu["logs"]["log_record"] == [UNV7] and fu["metrics"]["metric"] == [UNV7] and fu["traces"]["span"] == [UNV7],
+          "filter/unverified holds exactly the marker rule, for logs, metrics and traces")
+    check(all(p["processors"][:2] == ["memory_limiter", "filter/unverified"] and p["processors"][2] == "filter/scope" for p in on7["service"]["pipelines"].values())
+          and len(on7["service"]["pipelines"]) == 4, "every pipeline, audit included, runs memory_limiter, filter/unverified, filter/scope in that order")
+    check(on7["processors"]["filter/scope"]["logs"]["log_record"][0] == UNV7, "the rule stays first inside filter/scope too (nothing is weakened)")
+    on7f = relay(docs_of(render(root, {"destinations": [dest(signals=["logs", "metrics", "traces", "audit"])], "separateUnverifiedFilter": True,
+                                        "fields": {"logs": {"body": True}}})))
+    check(on7f["service"]["pipelines"]["logs"]["processors"] == ["memory_limiter", "filter/unverified", "filter/scope", "transform/fields-logs", "batch"],
+          "with a field list the order is marker count, scope, fields, batch")
+    check(render(root, {"destinations": [dest()], "separateUnverifiedFilter": "yes"}).returncode != 0, "separateUnverifiedFilter must be a boolean (the schema refuses a string)")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0

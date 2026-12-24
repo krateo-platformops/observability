@@ -110,7 +110,7 @@ TTL **is** configured and is not the gap. Measured on both a production cluster 
 otel_logs                           TTL TimestampTime        + toIntervalDay(7)
 otel_traces                         TTL toDateTime(Timestamp) + toIntervalDay(7)
 otel_metrics_*  (5 tables)          TTL toDateTime(TimeUnix)  + toIntervalDay(7)
-krateo_audit                        TTL toDateTime(Timestamp) + toIntervalDay(365)   (730 for a table created by otel-collector-daemonset 0.1.56 or later)
+krateo_audit                        TTL toDateTime(Timestamp) + toIntervalDay(365)   (730 for a table created by otel-collector-daemonset 0.1.56 to 0.1.61, 732 for 0.1.62 or later)
 
 all with  ttl_only_drop_parts = 1
 ```
@@ -179,7 +179,7 @@ ALTER TABLE default.otel_logs DROP PARTITION '<oldest>';
 
 **Never drop a partition of `krateo_audit`, `krateo_audit_seal` or `krateo_audit_worm`.** The audit
 trail is sealed and tamper-evident; removing rows is indistinguishable from tampering and destroys
-the property the trail exists to provide. Its TTL is long deliberately (730 days for a table created by otel-collector-daemonset 0.1.56 or later; 365 for an older one until it is altered, see docs/configuration.md). If the audit tables are
+the property the trail exists to provide. Its TTL is long deliberately (730 days for a table created by otel-collector-daemonset 0.1.56 to 0.1.61, 732 for 0.1.62 or later; 365 for an older one until it is altered, see docs/configuration.md). If the audit tables are
 what filled the disk, that is an incident to escalate, not to reclaim.
 
 `DROP PARTITION` on a MergeTree table frees space immediately without needing scratch space, which

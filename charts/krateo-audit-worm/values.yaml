@@ -127,7 +127,8 @@ seal:
 # every run (status ok|tampered|unprotected|unsealed|stale). The line is collected
 # into otel_logs, and the Alerts below read it.
 verify:
-  schedule: "0 * * * *"
+  # Minute 7: the sealer runs at 0, 15, 30 and 45, and a verifier that starts in the same minute on a new installation looks while the first seal run is still creating its tables.
+  schedule: "7 * * * *"
   # Flag the chain stale if the newest seal is older than this (a stopped or
   # erroring sealer leaves rows unsealed — invisible without this check).
   staleAfterSeconds: 5400
@@ -135,6 +136,30 @@ verify:
   silentAfterSeconds: 5400
   # ClickHouse user audit_verifier (krateo-observability 0.1.42 and later): reads the three audit tables.
   credentialsSecret: clickhouse-audit-verifier-credentials
+  # THE TWO SPEEDS. The schedule above is the FAST run: the seals of the last fastWindowHours, from the stored hash of the seal before them, plus the signed head's seal
+  # (with checkpoints), every time. A row that was changed before that window is found by the FULL run (below), once a day, which recomputes the whole chain in batches
+  # of batchSeals seals so that its memory is bounded by one batch, not by the table. "ok" on an hourly line therefore means "ok since the last clean full pass", and a
+  # changed old row is found within the full schedule (a day), not within the hour. fastWindowHours must be longer than the longest gap the full schedule can leave
+  # (the chart refuses a daily schedule with less than 25); with a schedule it cannot judge, it is yours to keep above that gap.
+  fastWindowHours: 26
+  # Seals a batch of the full run covers. Measured on 4 CPUs with generated rows, 1000 rows a seal: 4 million rows take 5 s with a server peak of 169 MB per query at 1000 seals,
+  # 4 s and 796 MB at 5000. So 1000 keeps the memory flat as the table grows; on your table the duration is on the full run's line.
+  batchSeals: 1000
+  # Seconds to wait between two batches (0 = none): a throttle for a server that is busy at that hour.
+  batchSleepSeconds: 0
+  # Expiry of the oldest sealed windows. The chart removes nothing itself; this tells the verifier that SOMETHING (a policy of yours) does. 0 = there is no expiry: a chain
+  # that does not begin with seal 1 is then `tampered` (front_missing), because the only way for the oldest seals to go is somebody deleting the oldest evidence. With a
+  # number of days, a missing front is accepted only when EVERY missing window ended longer ago than that, by the database's clock and by the time of the newest signed head
+  # (a clock set forward does not open it); a window removed earlier is still front_missing. Must be the retention your own expiry uses (see krateo-audit-worm's retention).
+  expiry:
+    retentionDays: 0
+  full:
+    # UTC, away from the backups (03:00) and from the sealer's minutes (0, 15, 30, 45).
+    schedule: "37 4 * * *"
+    # Its own deadline: a full pass takes minutes, not the fast run's 300 s. A pass that is killed writes no ok line, and the Alert below says so.
+    activeDeadlineSeconds: 14400
+    # An Alert fires when there has been no full pass with a clean chain for this long (an absence Alert, a gate over this many hours: on a fresh install it holds until the first full pass has run).
+    maxAgeHours: 48
 
 # One Alert on a status other than ok, and one on an hour with no ok, which covers a verifier that
 # stopped or timed out. Needs the Alert CRD from alert-provider-crd, so install this chart after it.
