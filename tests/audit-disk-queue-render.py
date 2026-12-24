@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""The audit collector's queue on disk (otel-collector-daemonset 0.1.65): what the render must say. On `helm template` output (no cluster):
+  1. OFF (the default, and auditCollector.enabled alone): the workload is the Deployment, no claim, no file_storage, no storage key, no headless Service.
+  2. ON: the SAME Service name and ports (<release>-audit, 4317 and 4318), plus a headless one; a StatefulSet with a claim `queue` of the size asked,
+     fsGroup 10001, the root file system read-only, no hostPath; every ClickHouse exporter has a byte queue that REFUSES when full, batches, and keeps it on
+     file_storage; the extension is in service.extensions; its directory is 0700, fsync is on and recreate is off (a damaged file stops the start, never a silent empty queue), max_size is above the queue.
+  3. The refusals: a volume too small for the queues, a queue below the schema's minimum (above the batch size), a size that is not Mi/Gi/Ti.
+  4. CONTROL: with the disk queue on, a ClickHouse exporter without `storage` would be found by the same check (it is applied to a copy with the key removed).
+Run: python3 tests/audit-disk-queue-render.py [repo-root]    Needs helm and PyYAML."""
+import copy
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+CH = "charts/otel-collector-daemonset"
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def render(root, *sets):
+    args = ["helm", "template", "x", str(root / CH), "-n", "krateo-system", "--set", "auditCollector.enabled=true"]
+    for s in sets:
+        args += ["--set", s]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def docs(r):
+    return [d for d in yaml.safe_load_all(r.stdout) if d]
+
+
+def audit(ds):
+    return {(d["kind"], d["metadata"]["name"]): d for d in ds if d["metadata"]["name"].startswith("x-audit") or d["metadata"]["name"] == "x-otel-collector-daemonset-audit"}
+
+
+def relay(ds):
+    cm = [d for d in ds if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-audit")][0]
+    return yaml.safe_load(cm["data"]["relay"])
+
+
+def ch_exporters(cfg):
+    return {k: v for k, v in cfg["exporters"].items() if k == "clickhouse" or k.startswith("clickhouse/")}
+
+
+def main():
+    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+    off = render(root)
+    check(off.returncode == 0, "off: renders")
+    od = docs(off)
+    kinds = sorted((d["kind"], d["metadata"]["name"]) for d in od if d["metadata"]["name"].endswith("-audit") or d["metadata"]["name"].endswith("-audit-headless"))
+    wl = [d for d in od if d["kind"] in ("Deployment", "StatefulSet") and d["metadata"]["name"].endswith("-audit")]
+    check(len(wl) == 1 and wl[0]["kind"] == "Deployment", "off: the workload is the Deployment")
+    check(not any(d["kind"] == "StatefulSet" for d in od), "off: no StatefulSet")
+    check("volumeClaimTemplates" not in wl[0]["spec"] and not any("headless" in n for _, n in kinds), "off: no claim, no headless Service")
+    rc = relay(od)
+    check("file_storage" not in rc.get("extensions", {}) and all("storage" not in (e.get("sending_queue") or {}) for e in ch_exporters(rc).values()),
+          "off: no file_storage, no exporter queue on storage")
+    pod = wl[0]["spec"]["template"]["spec"]
+    check("securityContext" not in pod and all(v.get("name") == "config" for v in pod["volumes"]), "off: no pod securityContext, only the config volume")
+
+    on = render(root, "auditCollector.queue.disk.enabled=true")
+    check(on.returncode == 0, "on: renders" + ("" if on.returncode == 0 else " " + on.stderr[-300:]))
+    nd = docs(on)
+    svc = [d for d in nd if d["kind"] == "Service" and d["metadata"]["name"].endswith("-audit")]
+    check(len(svc) == 1 and svc[0]["metadata"]["name"] == [d for d in od if d["kind"] == "Service" and d["metadata"]["name"].endswith("-audit")][0]["metadata"]["name"]
+          and svc[0]["spec"] == [d for d in od if d["kind"] == "Service" and d["metadata"]["name"].endswith("-audit")][0]["spec"],
+          "on: the Service keeps its name, ports and selector, byte for byte")
+    head = [d for d in nd if d["kind"] == "Service" and d["metadata"]["name"].endswith("-audit-headless")]
+    check(len(head) == 1 and head[0]["spec"]["clusterIP"] == "None" and head[0]["spec"]["selector"] == svc[0]["spec"]["selector"], "on: a headless Service with the same selector")
+    sts = [d for d in nd if d["kind"] == "StatefulSet"]
+    check(len(sts) == 1 and not any(d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-audit") for d in nd), "on: a StatefulSet and no audit Deployment")
+    sp = sts[0]["spec"]
+    check(sp["serviceName"].endswith("-audit-headless") and sp["podManagementPolicy"] == "Parallel", "on: serviceName and Parallel start")
+    claim = sp["volumeClaimTemplates"][0]
+    check(claim["metadata"]["name"] == "queue" and claim["spec"]["resources"]["requests"]["storage"] == "20Gi" and claim["spec"]["accessModes"] == ["ReadWriteOnce"],
+          "on: one claim `queue`, 20Gi, ReadWriteOnce")
+    pod = sp["template"]["spec"]
+    c = pod["containers"][0]
+    check(pod["securityContext"]["fsGroup"] == 10001 and c["securityContext"]["readOnlyRootFilesystem"] is True and c["securityContext"]["runAsUser"] == 10001
+          and c["securityContext"]["runAsNonRoot"] is True, "on: fsGroup 10001, own user, read-only root file system")
+    check(not any("hostPath" in v for v in pod["volumes"]), "on: no hostPath")
+    check(any(m["name"] == "queue" and m["mountPath"] == "/var/lib/otelcol" and not m.get("readOnly") for m in c["volumeMounts"]), "on: the claim is mounted at /var/lib/otelcol")
+    cfg = relay(nd)
+    ex = ch_exporters(cfg)
+    check(len(ex) >= 2, f"on: the audit pod has ClickHouse exporters ({', '.join(sorted(ex))})")
+    fs = cfg["extensions"]["file_storage"]
+    check("file_storage" in cfg["service"]["extensions"] and "health_check" in cfg["service"]["extensions"], "on: file_storage is in service.extensions")
+    check(fs["directory"].startswith("/var/lib/otelcol/") and fs["directory_permissions"] == "0700" and fs["recreate"] is False and fs["fsync"] is True
+          and fs["create_directory"] is True and fs["compaction"]["directory"].startswith("/var/lib/otelcol/"), "on: directory 0700 on the volume, no recreate, fsync, compaction on the volume")
+    for name, e in sorted(ex.items()):
+        q = e["sending_queue"]
+        b = q["batch"]
+        check(q["storage"] == "file_storage" and q["sizer"] == "bytes" and q["block_on_overflow"] is False and q["enabled"] is True
+              and int(b["max_size"]) < int(q["queue_size"]) < int(fs["max_size"]), f"on: {name}: queue on file_storage, bytes, refuses when full, batch < queue < file max_size")
+    vol = 20 * 1024 ** 3
+    check(3 * len(ex) * int(fs["max_size"]) <= vol, f"on: 3 x {len(ex)} files x max_size {fs['max_size']} fits the 20Gi volume")
+    # CONTROL: the per-exporter check would see a missing storage key
+    bad = copy.deepcopy(ex)
+    next(iter(bad.values()))["sending_queue"].pop("storage")
+    check(not all(e["sending_queue"].get("storage") == "file_storage" for e in bad.values()), "control: an exporter without storage is found by the same check")
+
+    for what, sets, needle in (
+        ("a volume too small for the queues", ["auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.size=2Gi"], "more than the volume"),
+        ("a size that is not Mi, Gi or Ti", ["auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.size=10G"], "size"),
+    ):
+        r = render(root, *sets)
+        check(r.returncode != 0 and needle in r.stderr, f"refused: {what}")
+    r = render(root, "auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.queueBytes=1048576")
+    check(r.returncode != 0, "refused: queueBytes below the schema's minimum (32 MiB), which keeps it above the 10 MiB batch max_size")
+    # compaction thresholds follow the file's size; the collector refuses to start when the rebound threshold is above max_size
+    def thresholds(*extra):
+        r = render(root, "auditCollector.queue.disk.enabled=true", *extra)
+        check(r.returncode == 0, f"renders: {extra}")
+        f = relay(docs(r))["extensions"]["file_storage"]
+        return int(f["max_size"]) // 1048576, f["compaction"]["rebound_needed_threshold_mib"], f["compaction"]["rebound_trigger_threshold_mib"]
+    mx, need, trig = thresholds()
+    check((need, trig) == (100, 10) and need <= mx and mx == 1536, f"default 512 MiB queue, file 3 x = 1536 MiB: thresholds 100/10 MiB inside the {mx} MiB file")
+    mx, need, trig = thresholds("auditCollector.queue.disk.queueBytes=419430400")
+    check((need, trig) == (100, 10) and need <= mx, f"400 MiB queue (file 1200 MiB): thresholds {need}/{trig} MiB inside the {mx} MiB file")
+    mx, need, trig = thresholds("auditCollector.queue.disk.queueBytes=33554432")
+    check((need, trig) == (9, 1) and need <= mx, f"32 MiB queue (the schema's limit): thresholds {need}/{trig} MiB inside the {mx} MiB file")
+    r = render(root, "auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.queueBytes=33554431")
+    check(r.returncode != 0, "refused: one byte below the limit")
+    sys.exit(1 if failures else 0)
+
+
+main()

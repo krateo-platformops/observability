@@ -14,6 +14,8 @@ Renders the three collector charts that own ClickHouse exporters and asserts, pe
      record larger than max_size is dropped when a batch is cut, so every record of an accepted request must fit it; a request larger than a
      whole queue is refused for ever; and the limit is at most half the smallest queue (what a request may grow inside the collector). The
      filelog receiver's worst batch (100 entries of the recombine cap) is at most half of the smallest queue it feeds;
+  7. the audit collector with its queue ON DISK (otel-collector-daemonset auditCollector.queue.disk.enabled): every ClickHouse exporter of the audit pod keeps its
+     byte queue on file_storage, and the sum of the exporters' files (max_size) x 3 (the live file, compaction's copy, one set of files a person moved aside after damage) is at most the volume's size;
   6. the sum of the byte queues of one pod, counted at HEAP_FACTOR times their size and added to BASE_MIB, stays under 90 % of the container
      memory limit (no out-of-memory kill). HEAP_FACTOR and BASE_MIB are estimates: the flood test of the release measures them.
 Needs helm. Run from the repository root."""
@@ -45,6 +47,23 @@ def render(root, chart):
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     wl = next(d for d in docs if d["kind"] in ("Deployment", "DaemonSet"))
     return yaml.safe_load(cm["data"]["relay"]), wl["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+
+
+def audit_disk(root):
+    out = subprocess.run(["helm", "template", "t", str(root / "charts" / "otel-collector-daemonset"), "--set", "auditCollector.enabled=true",
+                          "--set", "auditCollector.queue.disk.enabled=true"], capture_output=True, text=True, check=True).stdout
+    docs = [d for d in yaml.safe_load_all(out) if d]
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-audit"))
+    sts = next(d for d in docs if d["kind"] == "StatefulSet")
+    cfg = yaml.safe_load(cm["data"]["relay"])
+    ch = {k: v for k, v in cfg["exporters"].items() if k == "clickhouse" or k.startswith("clickhouse/")}
+    fs = cfg["extensions"]["file_storage"]
+    size = mib(sts["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"]) * 1048576
+    check(bool(ch) and all((e.get("sending_queue") or {}).get("storage") == "file_storage" for e in ch.values()),
+          f"audit disk queue: every ClickHouse exporter of the audit pod ({', '.join(sorted(ch))}) keeps its queue on file_storage")
+    files = len(ch) * int(fs["max_size"])
+    check(all(int(e["sending_queue"]["queue_size"]) < int(fs["max_size"]) for e in ch.values()), "audit disk queue: each queue is below the file's max_size")
+    check(3 * files <= size, f"audit disk queue: the sum of the files x 3 ({3 * files / 1048576:.0f} MiB) is at most the volume ({size / 1048576:.0f} MiB)")
 
 
 def main():
@@ -120,6 +139,7 @@ def main():
             heap = BASE_MIB + HEAP_FACTOR * total
             print(f"     {chart}: queues {total:.0f} MiB, estimated heap when full {heap:.0f} MiB, soft limit {soft:.0f} MiB, container {lim:.0f} MiB")
             check(heap <= 0.9 * lim, f"{chart}: the full queues leave the pod under 90 % of its limit")
+    audit_disk(root)
     sys.exit(1 if fails else 0)
 
 

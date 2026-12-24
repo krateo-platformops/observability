@@ -139,6 +139,7 @@ about whether your cluster has that problem.
 | `sre-collector-audit-records-lost` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_audit_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
 | `sre-collector-losing-data` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` rose in the last 24 h | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.60) |
 | `sre-collector-queue-filling` | core | logs, a gate on `otel_metrics_gauge`: an exporter's `otelcol_exporter_queue_size` / `queue_capacity` stayed above 0.5 for 15 minutes (12 of 15 readings) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.64; cannot be evaluated while ClickHouse is away) |
+| `sre-collector-audit-queue-copy-gone` | core | logs, a gate on `otel_metrics_gauge`: a `...-audit-<n>` pod whose last `otelcol_exporter_queue_size` reading was above 0 and that has been silent for 15 minutes (last 24 h) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.65 with the disk queue) |
 | `sre-collector-export-copies-dropped` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` of an export exporter rose in the last hour | above 1 | 15m | n/a (0.1.117) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
@@ -248,6 +249,7 @@ in `values.yaml` and in this table:
 | `sre-gateway-config-skipped-metric` | core | Medium | the same skip, from the controller's counter. |
 | `sre-collector-audit-records-lost` | core | Critical | audit records were refused or lost by a collector (an audit exporter failed, or its queue was full and the sender was told to repeat); a refused record is repeated by its sender, a failed send is gone. |
 | `sre-collector-losing-data` | core | High | a collector failed to send, queue or accept telemetry; ClickHouse or the memory limit is the usual cause. |
+| `sre-collector-audit-queue-copy-gone` | core | High | a copy of the audit collector left records in its queue on its volume and stopped reporting (scaled down, or its node or zone is lost); the volume waits for a pod of the same name. |
 | `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
 | `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |

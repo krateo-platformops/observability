@@ -47,12 +47,63 @@
 {{- if hasKey $used.processors "k8sattributes" }}
   {{- $_ := set $used.processors "k8sattributes" (omit (index $used.processors "k8sattributes") "filter") }}
 {{- end }}
+{{- $ac := .Values.auditCollector }}
+{{- $disk := (($ac.queue | default dict).disk | default dict) }}
+{{- $extensions := pick $full.extensions "health_check" }}
+{{- $extList := list "health_check" }}
+{{- if $disk.enabled }}
+{{- /* THE QUEUE ON DISK. Every ClickHouse exporter of this pod keeps its sending queue in a file on the pod's own volume, so a record that
+       the receiver accepted (the answer to the sender is sent after the queue took it) is still there after the pod is replaced or killed.
+       NOT after the loss of the volume itself: there is no second copy. At-least-once: a batch that was being sent when the pod died is
+       sent again, so a record can be stored twice (krateo_audit has no id to drop it by). A full queue or a full file REFUSES (the sender
+       gets Unavailable and repeats); nothing accepted is dropped. */}}
+{{- $mult := dict "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 }}
+{{- $num := regexFind "^[0-9]+" (toString $disk.size) }}
+{{- $unit := regexFind "(Mi|Gi|Ti)$" (toString $disk.size) }}
+{{- if or (not $num) (not $unit) }}{{ fail (printf "auditCollector.queue.disk.size %q must be a whole number of Mi, Gi or Ti" (toString $disk.size)) }}{{ end }}
+{{- $volume := mul (int64 $num) (int64 (index $mult $unit)) }}
+{{- $qb := int64 $disk.queueBytes }}
+{{- /* The file's limit is 3 x the queue: bbolt works in 4 KiB pages (a request of 2,100 to 4,000 bytes takes a page of its own) and every read of the queue ALSO writes (collector 0.158.0 exporterhelper/internal/queue/persistent_queue.go: getNextItem, line 371, writes the read index; if that write fails because the file is full, the item is skipped and deleted at line 379-524 without being sent). So the FILE must never be full before the queue is. */}}
+{{- $fileMax := mul $qb 3 }}
+{{- /* The collector refuses to start when compaction's rebound threshold is above the file's max_size ("compaction rebound needed threshold cannot be greater than max size"), and the pod would loop. So the thresholds follow the size: a tenth of the file (at most 100 MiB) to rebound, a tenth of that (at least 1 MiB) to trigger. */}}
+{{- $fileMaxMiB := div $fileMax 1048576 }}
+{{- if lt $fileMaxMiB 10 }}{{ fail (printf "auditCollector.queue.disk.queueBytes %d gives a file of at most %d MiB: at least 4 MiB of queue are needed (the compaction thresholds are derived from the file's size, and the collector refuses to start when its threshold is above the file's max size)" $qb $fileMaxMiB) }}{{ end }}
+{{- $reboundNeeded := min 100 (max 1 (div $fileMaxMiB 10)) }}
+{{- $reboundTrigger := max 1 (div $reboundNeeded 10) }}
+{{- $chNames := list }}
+{{- range $k, $e := $used.exporters }}{{ if regexMatch "^clickhouse(/.*)?$" $k }}{{ $chNames = append $chNames $k }}{{ end }}{{ end }}
+{{- if not $chNames }}{{ fail "auditCollector.queue.disk: the audit pod has no ClickHouse exporter to give a queue on disk" }}{{ end }}
+{{- if gt (mul 3 (mul (len $chNames) $fileMax)) $volume }}
+{{- fail (printf "auditCollector.queue.disk: %d ClickHouse exporters x %d bytes of file (three times queueBytes %d) x 3 (the live file, the copy compaction writes, and one set of files a person moved aside after damage) is more than the volume (%d bytes): raise size or lower queueBytes" (len $chNames) $fileMax $qb $volume) }}
+{{- end }}
+{{- range $k := $chNames }}
+  {{- $e := index $used.exporters $k }}
+  {{- $q := $e.sending_queue | default dict }}
+  {{- $b := $q.batch | default dict }}
+  {{- if and $b.max_size (ge (int64 $b.max_size) $qb) }}{{ fail (printf "auditCollector.queue.disk.queueBytes %d must be above the exporter %s batch max_size %v" $qb $k $b.max_size) }}{{ end }}
+  {{- $_ := set $q "enabled" true }}
+  {{- $_ := set $q "sizer" "bytes" }}
+  {{- $_ := set $q "queue_size" $qb }}
+  {{- $_ := set $q "block_on_overflow" false }}
+  {{- $_ := set $q "storage" "file_storage" }}
+  {{- $_ := set $e "sending_queue" $q }}
+{{- end }}
+{{- $_ := set $extensions "file_storage" (dict
+      "directory" "/var/lib/otelcol/queue"
+      "create_directory" true
+      "directory_permissions" "0700"
+      "fsync" (ne (toString $disk.fsync) "false")
+      "recreate" false
+      "max_size" $fileMax
+      "compaction" (dict "on_start" true "on_rebound" true "directory" "/var/lib/otelcol/queue" "cleanup_on_start" true
+                         "rebound_needed_threshold_mib" $reboundNeeded "rebound_trigger_threshold_mib" $reboundTrigger "check_interval" "5s")) }}
+{{- $extList = append $extList "file_storage" }}
+{{- end }}
 {{- $config := dict "receivers" $used.receivers "processors" $used.processors "exporters" $used.exporters "connectors" $used.connectors
-      "extensions" (pick $full.extensions "health_check")
-      "service" (dict "extensions" (list "health_check") "pipelines" $pipelines "telemetry" ($full.service.telemetry | default dict)) }}
+      "extensions" $extensions
+      "service" (dict "extensions" $extList "pipelines" $pipelines "telemetry" ($full.service.telemetry | default dict)) }}
 {{- $relay := toYaml $config }}
 {{- $name := printf "%s-audit" .Release.Name }}
-{{- $ac := .Values.auditCollector }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -87,17 +138,44 @@ spec:
   selector:
     matchLabels: {{- include "otel-collector-daemonset.auditSelector" . | nindent 6 }}
 ---
+{{- if $disk.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-headless
+  namespace: {{ include "otel-collector-daemonset.namespace" . }}
+  labels: {{- include "otel-collector-daemonset.auditLabels" . | nindent 4 }}
+spec:
+  # Only the StatefulSet's own identity (pod names). Senders use {{ $name }}, never this one.
+  clusterIP: None
+  selector: {{- include "otel-collector-daemonset.auditSelector" . | nindent 4 }}
+  ports:
+    - {name: otlp, port: 4317, targetPort: otlp, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+{{- else }}
 apiVersion: apps/v1
 kind: Deployment
+{{- end }}
 metadata:
   name: {{ $name }}
   namespace: {{ include "otel-collector-daemonset.namespace" . }}
   labels: {{- include "otel-collector-daemonset.auditLabels" . | nindent 4 }}
 spec:
   replicas: {{ $ac.replicas }}
+  {{- if $disk.enabled }}
+  serviceName: {{ $name }}-headless
+  # All pods start at once (each has its own volume and nothing to wait for); a change replaces them one at a time, waiting for ready.
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  # The claims stay when the set is scaled down or deleted: they hold accepted records. Only a pod with the same name drains one (see NOTES.txt).
+  {{- else }}
   strategy:
     type: RollingUpdate
     rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  {{- end }}
   selector:
     matchLabels: {{- include "otel-collector-daemonset.auditSelector" . | nindent 6 }}
   template:
@@ -109,6 +187,10 @@ spec:
         checksum/clickhouse-credentials: {{ include "otel-collector-daemonset.credentialFingerprint" $sub | quote }}
     spec:
       serviceAccountName: {{ include "opentelemetry-collector.serviceAccountName" $sub }}
+      {{- if $disk.enabled }}
+      # The volume is group-writable for this group only; the files the collector makes are 0600, its directory 0700.
+      securityContext: {fsGroup: 10001, fsGroupChangePolicy: OnRootMismatch}
+      {{- end }}
       # preStop, then the collector's own drain of its queues.
       terminationGracePeriodSeconds: 60
       topologySpreadConstraints:
@@ -159,7 +241,24 @@ spec:
           resources: {{- toYaml $ac.resources | nindent 12 }}
           volumeMounts:
             - {name: config, mountPath: /conf, readOnly: true}
+            {{- if $disk.enabled }}
+            - {name: queue, mountPath: /var/lib/otelcol}
+            {{- end }}
       volumes:
         - name: config
           configMap: {name: {{ $name }}, items: [{key: relay, path: relay.yaml}]}
+  {{- if $disk.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: queue
+        labels: {{- include "otel-collector-daemonset.auditLabels" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $disk.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $disk.size | quote }}
+  {{- end }}
 {{- end }}

@@ -40,6 +40,7 @@ sre-gateway-config-rejected-metric: 'reads an increase of a counter: OK means no
 sre-gateway-config-skipped-metric: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-collector-audit-records-lost: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-collector-losing-data: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-collector-audit-queue-copy-gone: 'goes quiet 24 hours after the last reading whether or not the volume was drained: OK is no proof that the records were delivered'
 sre-collector-export-copies-dropped: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-jwt-in-telemetry: 'a leak happened: OK is no recovery, a person must close it'
 sre-jwt-in-traces: 'a leak happened: OK is no recovery, a person must close it'

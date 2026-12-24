@@ -38,6 +38,7 @@ CONTAINER_LOG = {
     "sre-certificate-not-served", "sre-certificate-probe-not-running", "sre-collector-export-copies-dropped",
     "sre-postgres-backup-bad", "sre-postgres-backup-check-silent", "sre-session-relay-permissions-unhealthy",
     "sre-maintenance-window-open-too-long", "sre-collector-queue-filling",
+    "sre-collector-audit-queue-copy-gone",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []

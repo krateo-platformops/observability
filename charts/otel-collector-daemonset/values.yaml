@@ -67,6 +67,35 @@ auditCollector:
     requests:
       cpu: 50m
       memory: 128Mi
+  # THE QUEUE ON DISK (0.1.65, off by default; off, the render is 0.1.64's, a Deployment). On: a StatefulSet with one volume per copy, and every
+  # ClickHouse exporter of this pod keeps its sending queue in a file on it. A record that was accepted is still there after the pod is replaced,
+  # killed or moved. Not after the loss of the VOLUME (a node's disk, a zone): there is no second copy, and the records on a volume that cannot be
+  # attached wait for it. At-least-once: a batch being sent when the pod dies is sent again, so a record can be stored twice (krateo_audit has no
+  # id to drop one by). A full queue or a full file REFUSES: the sender gets Unavailable and repeats, nothing accepted is dropped. A damaged file
+  # (a storage fault: with fsync on a killed pod leaves a readable file) STOPS the collector at start, loudly: it never starts a new empty queue by itself
+  # and never deletes the file. Senders are refused and repeat meanwhile. A person looks at the volume, moves the file aside (never deletes it),
+  # starts the pod and keeps the file as evidence; the records in it are not in the table (templates/NOTES.txt has the steps).
+  # An accepted record survives a node crash only with fsync on (the default); that is tested with a device that drops writes (tests/audit-disk-queue-docker.py NODECRASH).
+  # SWITCHING ON: do it while ClickHouse is healthy. The new pods are ready before the Deployment is removed, and the old ones flush the records in
+  # their memory while they stop (60 s); a ClickHouse that is away then keeps them from flushing, and what is in their memory is lost.
+  # SWITCHING OFF or scaling down: the volumes stay (they hold accepted records) and nothing drains them by itself. See templates/NOTES.txt.
+  queue:
+    disk:
+      enabled: false
+      # One volume per copy. At least 3 x (ClickHouse exporters in the pod) x file limit (3 x queueBytes): the file may grow to its limit,
+      # compaction writes a copy next to it, and a file a person moved aside after damage stays on the volume until they remove it, so room for one
+      # such set. The render refuses a smaller volume. A whole number of Mi, Gi or Ti.
+      size: 20Gi
+      # Empty: the cluster's default class. Name one that can be expanded and that binds late (volumeBindingMode WaitForFirstConsumer), so the
+      # volume is made in the zone where the pod can run.
+      storageClassName: ""
+      # The size of EACH exporter's queue, in bytes (the audit exporter, the gateway's, the metrics one: each has its own file). Above the
+      # exporters' batch max_size (10 MiB); safely smaller than a third of the volume.
+      # The file's size limit is THREE TIMES this (4 KiB pages, and every read of the queue also writes: a full file loses accepted records, a full queue only refuses), and compaction's thresholds follow it (a tenth of the file, at most 100 MiB, to rebound; a tenth of that to trigger): the collector
+      # refuses to start when the rebound threshold is above the file's max size, so the render refuses a queueBytes under 4 MiB (the schema's minimum is 32 MiB).
+      queueBytes: 536870912
+      # fsync after every write: an accepted record survives a node crash, not only the end of the process. Costs time per request.
+      fsync: true
 
 # THE NODE AGENT'S PRIORITY (templates/priorityclass.yaml). A node agent has to land on every node, so
 # it runs above ordinary workloads: when a node is full, the scheduler preempts a normal pod to place it
