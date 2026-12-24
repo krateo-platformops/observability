@@ -623,7 +623,11 @@ opentelemetry-collector:
       # also pins the node (the agentgateway job does the same): only the agent on ClickHouse's own
       # node scrapes it, once, instead of every agent writing the same sample. A child's single
       # collector has no node variable, so the template drops that field (templates/_collector-config.tpl).
-      # If ClickHouse stops answering the metric stops, and the alert fires on that too.
+      # If ClickHouse stops answering the metric stops, and sre-clickhouse-disk-headroom stays SILENT: a
+      # window without points does not fire a `below` alert (alert-provider 0.2.90, HyperDX 2.46.0:
+      # silent = no row). A ClickHouse pod that is down or not ready is announced by the generic pod
+      # alerts (sre-pod-crashloop, sre-container-not-ready); no alert reports a ClickHouse pod that
+      # runs but does not answer.
       prometheus/clickhouse:
         config:
           scrape_configs:
