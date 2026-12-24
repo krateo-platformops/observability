@@ -84,9 +84,10 @@ with tempfile.TemporaryDirectory() as tmp:
             m = re.search(r"Code: (\d+)", r.stderr)
             return (r.stdout.strip() if r.returncode == 0 else "ERR " + (m.group(1) if m else r.stderr[:80]))
 
-        def script(name, user, pw):
+        def script(name, user, pw, env=()):
             r = sh("docker", "run", "--rm", "--network", net, "-v", f"{tmp}:/scripts:ro", "--entrypoint", "sh", "-e", f"CH_HOST={srv}", "-e", "CH_PORT=9000",
-                   "-e", "CH_DB=default", "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", "LAG_SECONDS=0", CLIENT, f"/scripts/{name}.sh", check=False)
+                   "-e", "CH_DB=default", "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", "-e", "LAG_SECONDS=0", *[x for e in env for x in ("-e", e)],
+                   CLIENT, f"/scripts/{name}.sh", check=False)
             return r.returncode, r.stdout + r.stderr
 
         def status(user="audit_verifier", pw="verifier"):
@@ -186,6 +187,46 @@ with tempfile.TemporaryDirectory() as tmp:
         check(rc != 0, "CONTROL the sealer script as audit_verifier fails", rc)
         rc, o = script("seal", "audit_sealer", "wrong")
         check(rc != 0, "CONTROL a wrong password fails", rc)
+        # 0.2.2, as audit_verifier with the platform's real grants (not as an administrator): the two decisions that read system.tables or probe a table.
+        def vattrs(env=()):
+            rc, o = script("verify", "audit_verifier", "verifier", env)
+            lines = [x for x in o.splitlines() if '"krateo.audit.status"' in x]
+            return rc, (json.loads(lines[-1])["attributes"] if lines else {"krateo.audit.status": "none: " + o[-200:]})
+
+        def fresh():
+            """Drop all three objects as the administrator and let the sealer create them again and seal five rows: young tables, one seal."""
+            for t in ("krateo_audit_worm_mv", "krateo_audit_worm", "krateo_audit_seal"):
+                ch(f"DROP TABLE IF EXISTS {t}")
+            ch("TRUNCATE TABLE krateo_audit")
+            script("seal", "audit_sealer", "sealer")
+            put(5)
+            time.sleep(1.1)
+            return script("seal", "audit_sealer", "sealer")
+
+        print("\n== not initialized yet, and the unreadable probe, as audit_verifier ==")
+        rc, o = fresh()
+        check(rc == 0 and vattrs()[0] == 0, "CONTROL a fresh chain of one seal: audit_verifier says ok, exit 0", (rc, vattrs()))
+        ch("DROP TABLE krateo_audit_seal")
+        rc, a = vattrs()
+        check((rc, a["krateo.audit.status"], a.get("krateo.audit.verify.initializing")) == (0, "ok", "1"),
+              "audit_verifier: the seal table not created yet, the other tables young, no seal: ok, initializing=1 (reads system.tables)", (rc, a.get("krateo.audit.status"), a.get("krateo.audit.verify.initializing")))
+        time.sleep(3)
+        rc, a = vattrs(("VERIFY_INIT_SECONDS=1",))
+        check(rc == 1 and a["krateo.audit.status"] == "tampered" and "seal_table:missing" in a.get("krateo.audit.problem_seals", ""),
+              "CONTROL the same with tables older than the limit: tampered at once, naming seal_table:missing", (rc, a.get("krateo.audit.status"), a.get("krateo.audit.problem_seals")))
+        # the unreadable probe: a damaged byte in the worm table's data
+        fresh()
+        ch("OPTIMIZE TABLE krateo_audit_worm FINAL")
+        check(vattrs()[1]["krateo.audit.status"] == "ok", "CONTROL before the damage: audit_verifier says ok", vattrs())
+        part = ch("SELECT path FROM system.parts WHERE database = 'default' AND table = 'krateo_audit_worm' AND active LIMIT 1")
+        check(part.startswith("/"), "the worm table has a part to damage", part)
+        sh("docker", "exec", "-u", "0", srv, "sh", "-c", 'for f in "$1"*.bin; do [ "$(wc -c < "$f")" -gt 40 ] && printf "\\377" | dd of="$f" bs=1 seek=30 conv=notrunc 2>/dev/null; done; true', "sh", part, check=False)
+        ch("SYSTEM DROP MARK CACHE")
+        ch("SYSTEM DROP UNCOMPRESSED CACHE")
+        rc, a = vattrs(("VERIFY_MODE=full",))
+        err = a.get("krateo.audit.store.error", "")
+        check(rc == 1 and a["krateo.audit.status"] == "unreadable" and "table=krateo_audit_worm" in err and "code=40" in err,
+              "audit_verifier: a damaged byte in the worm table is unreadable, exit 1, naming the worm table and error 40 (the probe reads one table as audit_verifier)", (rc, a.get("krateo.audit.status"), err))
     finally:
         sh("docker", "rm", "-f", srv, check=False)
         sh("docker", "network", "rm", net, check=False)
