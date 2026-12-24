@@ -82,6 +82,9 @@ tests:
           pattern: '"graceHours":null'
       - matchRegex:
           path: spec.jobTemplate.spec.template.spec.containers[0].env[0].value
+          pattern: '"archivingGraceMinutes":60'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[0].value
           pattern: '"reason":"throwaway"'
       - matchRegex:
           path: spec.jobTemplate.spec.template.spec.containers[0].env[0].value

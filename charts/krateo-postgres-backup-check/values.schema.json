@@ -257,6 +257,11 @@
     },
     "fullnameOverride": {
       "type": "string"
+    },
+    "archivingGraceMinutes": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Minutes after which failing WAL archiving (or a Cluster that never reports the ContinuousArchiving condition) is bad even if the database is still young or has no backup. Counted from the condition's lastTransitionTime or the Cluster's creation, whichever is later."
     }
   }
 }

@@ -15,6 +15,13 @@ maxAgeHours: 26
 # says until when. null uses maxAgeHours.
 graceHours: null
 
+# WAL archiving that has been failing for longer than this many minutes is archiving_failed, EVEN IF the database is still young (inside graceHours) or
+# has no backup at all: a new database whose storage login cannot write would otherwise read "young" for the whole of graceHours although its archiving
+# failed from the first minute. Counted from the ContinuousArchiving condition's lastTransitionTime, or the Cluster's creation if that is later or
+# missing. The same number is how long a Cluster may go without reporting the condition at all (archiving_not_reported). 60 leaves a new database time
+# to start its first base backup; 0 judges at once.
+archivingGraceMinutes: 60
+
 # Databases that are not to be judged (a test database, a database restored from elsewhere). Each entry names ONE Cluster and
 # says why: all three fields are required, no patterns. Their lines stay, with result "excluded" and the reason. Empty by default.
 exclude: []

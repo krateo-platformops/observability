@@ -8,7 +8,10 @@ type: application
 # No appVersion: this chart ships no first-party image. The logic is a shell script and a jq program in the chart's own ConfigMap, run
 # on an upstream image that has kubectl and jq (alpine/k8s, pinned by digest, the one krateo-certificate-probe uses).
 # 0.1.0: first release.
-version: 0.1.0
+# 0.1.1: failing WAL archiving beats "young" and "never" once it has lasted longer than the new value archivingGraceMinutes (60), counted from the
+# ContinuousArchiving condition's lastTransitionTime or the Cluster's creation if later; a Cluster that does not report the condition is unknown after the
+# same time, young or not (before: after graceHours, and only when it had a backup); the line carries archiving_since. Added value path: archivingGraceMinutes.
+version: 0.1.1
 keywords:
   - postgres
   - cloudnativepg
