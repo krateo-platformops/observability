@@ -136,6 +136,11 @@ After the upgrade it checks:
                      Name it BEFORE audit-immutability: it puts the item back to the 0.1.108 statement (old statement plus the checkpoint tables), which
                      audit-immutability then expects. It is refused when the old spec's item already has the setting right, or is neither the 0.1.108
                      statement nor the statement before it.
+       assistants-login-grant
+                     ClickHouse (0.1.119, from any release with mcp_reader, 0.1.42 and later): mcp_reader's ONE grants item loses exactly
+                     ", SELECT ON default.krateo_audit" (the five telemetry tables stay), nothing else of the user changes. It adds no variable and
+                     users.d is reloaded live, so it rides another named change's restart. It is refused when the old item is not the six-table
+                     statement, when the new one is not the five-table statement, or when the user differs beyond its grants;
        audit-immutability
                      ClickHouse (0.1.108, from any older release that has audit_sealer and audit_verifier, 0.1.42 and later): the env variable
                      CLICKHOUSE_USER_AUDIT_EXPORTER_SHA256 (Secret clickhouse-audit-exporter-credentials) and the user audit_exporter are added
@@ -1592,6 +1597,32 @@ def _strip_audit_sealer_setting(old, new):
     return problems
 
 
+MCP_READER_TELEMETRY = ("GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, "
+                        "SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram")
+MCP_READER_AUDIT = ", SELECT ON default.krateo_audit"
+
+
+def _strip_assistants_login_grant(old, new):
+    """0.1.119 (from a release with mcp_reader). mcp_reader's ONE grants item loses exactly SELECT ON default.krateo_audit and nothing else of
+    the user changes. The new spec's item is put back to the six-table statement, so the rest of the comparison sees no difference. No variable
+    changes and users.d is reloaded live, so it rides another named change's restart."""
+    problems = []
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get("mcp_reader"), new_users.get("mcp_reader")
+    if o is None or n is None:
+        return [f"user mcp_reader missing (old {o is not None}, new {n is not None})"]
+    if o.get("grants") != [{"query": MCP_READER_TELEMETRY + MCP_READER_AUDIT}]:
+        problems.append(f"the old mcp_reader.grants is {json.dumps(o.get('grants'))[:300]}, want one item: {MCP_READER_TELEMETRY + MCP_READER_AUDIT}")
+    if n.get("grants") != [{"query": MCP_READER_TELEMETRY}]:
+        problems.append(f"mcp_reader.grants is {json.dumps(n.get('grants'))[:300]}, want one item: {MCP_READER_TELEMETRY}")
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append("mcp_reader differs beyond its grants")
+    if not problems:
+        n["grants"] = [{"query": MCP_READER_TELEMETRY + MCP_READER_AUDIT}]
+    return problems
+
+
 AEU = {"audit_export_verifier": ("CLICKHOUSE_USER_AUDIT_EXPORT_VERIFIER_SHA256", "clickhouse-audit-export-verifier-credentials", "default"),
        "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly")}
 
@@ -1885,6 +1916,7 @@ CHANGES = {
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
     "crash-reports": ("clickhouse", _strip_crash_reports),
     "audit-sealer-setting": ("clickhouse", _strip_audit_sealer_setting),
+    "assistants-login-grant": ("clickhouse", _strip_assistants_login_grant),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
@@ -2149,6 +2181,16 @@ def self_test():
     def with_ass(fn=lambda n: None, base=None):
         n = copy.deepcopy(base or ass_old)
         ai_users(n)["audit_sealer"]["grants"][0]["query"] = ass_stmt + AUDIT_SEALER_SETTING
+        fn(n)
+        return n
+    ALG = ["assistants-login-grant"]
+    alg_old = copy.deepcopy(ch47)
+    ai_users(alg_old)["mcp_reader"] = {"password_sha256_hex": {"@from_env": "M"}, "profile": "mcp_reader",
+                                       "grants": [{"query": MCP_READER_TELEMETRY + MCP_READER_AUDIT}]}
+
+    def with_alg(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or alg_old)
+        ai_users(n)["mcp_reader"]["grants"][0]["query"] = MCP_READER_TELEMETRY
         fn(n)
         return n
     MW = ["maintenance-windows"]
@@ -2644,6 +2686,15 @@ def self_test():
         ("audit-sealer-setting: a second grants item", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"]["grants"].append({"query": "GRANT SELECT ON default.otel_traces"})), ASS, False),
         ("audit-sealer-setting: the sealer changed beyond its grants", "clickhouse", ass_old, with_ass(lambda n: ai_users(n)["audit_sealer"].update({"profile": "ingest"})), ASS, False),
         ("audit-sealer-setting: the old spec has no audit_sealer", "clickhouse", ch47, with_ass(), ASS, False),
+        ("assistants-login-grant: exactly the new statement", "clickhouse", alg_old, with_alg(), ALG, True),
+        ("assistants-login-grant: beside gateway-writer", "clickhouse", alg_old, with_gateway(with_alg()), ALG + GW, True),
+        ("assistants-login-grant: changed, not named", "clickhouse", alg_old, with_alg(), [], False),
+        ("assistants-login-grant: named, no change", "clickhouse", alg_old, alg_old, ALG, False),
+        ("assistants-login-grant: the old spec already lacks it", "clickhouse", with_alg(), with_alg(), ALG, False),
+        ("assistants-login-grant: a table dropped too (otel_traces)", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"]["grants"][0].update({"query": MCP_READER_TELEMETRY.replace(", SELECT ON default.otel_traces", "")})), ALG, False),
+        ("assistants-login-grant: a second grants item", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"]["grants"].append({"query": "GRANT SELECT ON default.krateo_audit"})), ALG, False),
+        ("assistants-login-grant: the user changed beyond its grants", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"].update({"profile": "analyst"})), ALG, False),
+        ("assistants-login-grant: the old spec has no mcp_reader", "clickhouse", ch47, with_alg(base=alg_old), ALG, False),
         ("audit-immutability: exactly its changes", "clickhouse", ai_old, with_ai(), AI, True),
         ("audit-immutability: beside gateway-writer", "clickhouse", ai_old, with_gateway(with_ai()), AI + GW, True),
         ("audit-immutability: beside showback-user and llm-usage-writer", "clickhouse", ai_old, with_sb(with_llm(with_ai())), AI + SBK + LU, True),

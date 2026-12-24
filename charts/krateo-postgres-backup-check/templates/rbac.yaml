@@ -1,0 +1,48 @@
+{{- if .Values.enabled }}
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "krateo-postgres-backup-check.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-postgres-backup-check.labels" . | nindent 4 }}
+{{- end }}
+{{- if .Values.rbac.create }}
+---
+# Read only, on exactly two kinds. Not "list secrets", not "*": the check reads what the operator and the plugin report, never what
+# they store.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "krateo-postgres-backup-check.fullname" . }}
+  labels:
+    {{- include "krateo-postgres-backup-check.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters]
+    verbs: [get, list]
+  - apiGroups: [barmancloud.cnpg.io]
+    resources: [objectstores]
+    verbs: [get, list]
+  # The discovery documents check.sh reads. system:discovery grants these to every authenticated user by default; they are named
+  # here so the chart does not depend on that.
+  - nonResourceURLs: [/apis, /apis/postgresql.cnpg.io/*, /apis/barmancloud.cnpg.io/*]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "krateo-postgres-backup-check.fullname" . }}
+  labels:
+    {{- include "krateo-postgres-backup-check.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "krateo-postgres-backup-check.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "krateo-postgres-backup-check.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

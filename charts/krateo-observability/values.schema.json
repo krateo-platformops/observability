@@ -496,9 +496,24 @@
               "type": "boolean",
               "description": "Ship sre-gateway-config-rejected-metric. Off until the counter name agentgateway_xds_rejects_total is read from a live /metrics page."
             },
+            "postgresBackupCheck": {
+              "type": "boolean",
+              "description": "Ship sre-postgres-backup-bad and sre-postgres-backup-check-silent, over the lines of the krateo-postgres-backup-check chart. Turn it on together with that chart: without it the second alert would fire for ever."
+            },
             "gatewayWarningsMetric": {
               "type": "boolean",
               "description": "Ship sre-gateway-config-skipped-metric. Off because the counter cannot say which object a warning was about, and it rises for a new customer's TLS certificate; the log alert sre-gateway-config-skipped reads the key."
+            }
+          }
+        },
+        "postgresBackupCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "description": "The namespace the krateo-postgres-backup-check CronJob of this platform runs in; sre-postgres-backup-check-silent counts only run lines from it, so a run line of a customer platform's copy cannot keep it green. Empty = the release's namespace."
             }
           }
         },
@@ -773,6 +788,7 @@
           "enum": [
             "sessionRelay",
             "gates.gatewayRejectsMetric",
+            "gates.postgresBackupCheck",
             "gates.gatewayWarningsMetric"
           ],
           "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>. Without the switch the entry is not rendered. Absent: not gated."
@@ -821,6 +837,13 @@
             "type": "string"
           },
           "description": "Extra labels on the Alert resource, e.g. observability.krateo.io/analysis: human."
+        },
+        "metadataAnnotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra annotations on the Alert resource. On an extraAlerts entry they are the only annotations it gets; on a shipped alert they win over the chart's own observability.krateo.io/about-composition."
         },
         "source": {
           "type": "string",
