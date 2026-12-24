@@ -706,8 +706,10 @@ def main():
               and cr_spec["threshold"] == 1 and cr_spec["thresholdType"] == "above" and cr_spec["interval"] == "15m",
               f"(j) {CR}: extended, containerLogs, above 1 in 15m (above is >=; 0 is refused by alert-provider as true for every window)")
         check(CR not in alerts, f"(j) {CR} is not in the default (core) render")
-        want_where = ("ServiceName = 'snowplow' AND JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) "
-                      "AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'work_origin') != 'customer'")
+        want_where = ("ServiceName = 'snowplow' AND ((JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) "
+                      "AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'msg') != 'prewarm.engine.seed.expected_deny') "
+                      "OR (JSONExtractString(Body, 'msg') = 'prewarm.seed_loopback_token_unavailable' AND (startsWith(JSONExtractString(Body, 'err'), 'authn returned 401: ') "
+                      "OR startsWith(JSONExtractString(Body, 'err'), 'authn returned 403: ')))) AND JSONExtractString(Body, 'work_origin') != 'customer'")
         check(cr == want_where, f"(j) the where is the one specified ({cr[:80]}...)")
         check("snowplow" in cr_spec["description"] and "deny_by" in cr_spec["description"], "(j) the description says what it means and names the owner")
 
@@ -740,6 +742,25 @@ def main():
             cr_case(f"refresher status {st} deny_by apiserver", deny_line("refresher", st), False)
         cr_case("a refresher deny_by apiserver line from another service", deny_line("refresher"), False, service="some-other-service")
         cr_case("a refresher deny_by apiserver line with err a string", {"level": "WARN", "msg": "x", "work_origin": "refresher", "err": "forbidden"}, False)
+        # 0.1.120: what snowplow's code writes. (a) the expected refusal of the prewarm seed: err is a group, 401 or 403, deny_by apiserver, and it is
+        # NORMAL; (b) authn refused snowplow's service account: err is TEXT beginning "authn returned 401: " / "authn returned 403: ", work_origin unknown.
+        def seed_line(msg, err, origin="prewarm-engine-boot"):
+            return {"level": "WARN", "msg": msg, "work_origin": origin, "err": err}
+
+        expected_deny = seed_line("prewarm.engine.seed.expected_deny", {"status": 403, "reason": "Forbidden", "msg_sha256": "3f7a91c04b2e", "deny_by": "apiserver"})
+        cr_case("the normal prewarm seed refusal (err a group, deny_by apiserver, message expected_deny) does not count", expected_deny, False)
+        cr_case("the same group, another message, counts", {**expected_deny, "msg": "prewarm.engine.seed.failed"}, True)
+        for code in (401, 403):
+            cr_case(f"authn refused the service account: err text 'authn returned {code}: ...', work_origin unknown", seed_line(
+                "prewarm.seed_loopback_token_unavailable", f"authn returned {code}: token rejected", "unknown"), True)
+        cr_case("authn text, a customer origin: not counted", seed_line("prewarm.seed_loopback_token_unavailable", "authn returned 401: x", "customer"), False)
+        for label, text in (("the word 'answered'", "authn answered 401: x"), ("a 500", "authn returned 500: x"), ("capital A", "Authn returned 401: x"),
+                            ("no colon and space", "authn returned 401"), ("text in front", "error: authn returned 401: x"), ("empty", "")):
+            cr_case(f"a changed beginning of the authn text ({label}) is not counted, so a rename shows up in review",
+                    seed_line("prewarm.seed_loopback_token_unavailable", text, "unknown"), False)
+        cr_case("the authn text under another message is not counted", seed_line("prewarm.something_else", "authn returned 401: x", "unknown"), False)
+        cr_case("the authn message with err as a group is not counted", seed_line("prewarm.seed_loopback_token_unavailable", {"status": 401}, "unknown"), False)
+        cr_case("the authn text from another service is not counted", seed_line("prewarm.seed_loopback_token_unavailable", "authn returned 401: x", "unknown"), False, service="some-other-service")
         # threshold above 1 (>=, so one line is enough), and a flood of by-design denials is not
         db.load([log_row(now - dt.timedelta(minutes=1), deny_line("refresher"))])
         check(db.count(cr) == 1 and db.count(cr) >= cr_spec["threshold"], "(j) one apiserver refusal reaches the threshold of 1 (above is >=)")
@@ -760,11 +781,19 @@ def main():
                 + [log_row(now - dt.timedelta(minutes=1), deny_line("refresher", 403, "snowplow"))])
         q = re.search(r"SELECT .*? ORDER BY lines DESC", rbk).group(0)
         out = [l.split("\t") for l in ch(db.port, q + " FORMAT TSV").strip().splitlines()]
-        check(out == [["refresher", "403", "krateo-system", "widgets-list", "/call", "3"],
-                      ["prewarm-reseed", "401", "krateo-system", "other-list", "/call", "1"]],
-              f"(j) the runbook query names origin, status, restaction namespace, name and path, and counts: {out}")
-        check("msg_sha256" in rbk and not re.search(r"JSONExtractString\(Body, '(error|msg)'", rbk) and "'msg_sha256'" not in q,
-              "(j) the runbook selects no error text (the lines carry only msg_sha256)")
+        check(out == [["restaction failed", "refresher", "403", "", "krateo-system", "widgets-list", "/call", "3"],
+                      ["restaction failed", "prewarm-reseed", "401", "", "krateo-system", "other-list", "/call", "1"]],
+              f"(j) the runbook query names message, origin, status, restaction namespace, name and path, and counts: {out}")
+        # 0.1.120: the authn text shows only its first 20 characters, in its own column, and the message is a column
+        db.load([log_row(now - dt.timedelta(minutes=1), seed_line("prewarm.seed_loopback_token_unavailable",
+                                                                 "authn returned 403: a long text that must not be printed whole", "unknown"))])
+        out2 = [l.split("\t") for l in ch(db.port, q + " FORMAT TSV").strip().splitlines()]
+        check(len(out2) == 1 and out2[0][0] == "prewarm.seed_loopback_token_unavailable" and out2[0][3] == "authn returned 403: "
+              and "must not be printed" not in "".join(out2[0]),
+              f"(j) the runbook names the authn message and prints the first 20 characters of its text only: {out2}")
+        check("msg_sha256" in rbk and not re.search(r"JSONExtractString\(Body, 'error'", rbk) and "'msg_sha256'" not in q
+              and "substring(JSONExtractString(Body, 'err'), 1, 20)" in rbk,
+              "(j) the runbook selects no error text beyond the first 20 characters of the authn text (the other lines carry only msg_sha256)")
     print(f"\n{FAILS} failure(s)")
     sys.exit(1 if FAILS else 0)
 
