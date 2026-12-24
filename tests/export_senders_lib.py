@@ -523,3 +523,21 @@ def undo_collector_statistics(relay):
                             out.append(OLD_ROLES if x == NEW_ROLES else x)
                         block["statements"] = out
     return cfg
+
+
+def undo_start_without_clickhouse(relay):
+    """0.1.64 (otel-collector-daemonset), 0.3.36 (deployment), 0.1.29 (tailsampling): the collectors start without ClickHouse. Applied to BOTH
+    sides, so a base that has the change loses the same lines: every ClickHouse exporter loses create_schema, ttl, the retry's max_elapsed_time and
+    the sending_queue, the memory limiter loses check_interval, and the processor transform/event-name leaves the config and the pipelines."""
+    cfg = copy.deepcopy(relay)
+    for name, ex in (cfg.get("exporters") or {}).items():
+        if isinstance(ex, dict) and (name == "clickhouse" or name.startswith("clickhouse/")):
+            for k in ("create_schema", "ttl", "sending_queue"):
+                ex.pop(k, None)
+            (ex.get("retry_on_failure") or {}).pop("max_elapsed_time", None)
+    ((cfg.get("processors") or {}).get("memory_limiter") or {}).pop("check_interval", None)
+    (cfg.get("processors") or {}).pop("transform/event-name", None)
+    ((cfg.get("receivers") or {}).get("filelog") or {}).get("retry_on_failure", {}).pop("max_elapsed_time", None)
+    for pipe in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        pipe["processors"] = [x for x in pipe.get("processors", []) if x != "transform/event-name"]
+    return cfg

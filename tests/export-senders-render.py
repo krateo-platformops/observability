@@ -183,7 +183,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))  # 0.1.61, 0.1.62 and 0.1.63, declared; a base that has them loses the same lines
+            d["data"]["relay"] = L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"]))))  # 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)

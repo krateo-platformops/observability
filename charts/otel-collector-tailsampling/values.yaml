@@ -129,7 +129,7 @@ opentelemetry-collector:
             endpoint: ${env:MY_POD_IP}:4317
     processors:
       memory_limiter:
-        check_interval: 5s
+        check_interval: 1s
         limit_percentage: 80
         spike_limit_percentage: 25
       tail_sampling:
@@ -328,21 +328,29 @@ opentelemetry-collector:
         password: "${env:CH_PASSWORD}"
         database: default
         traces_table_name: otel_traces
-        # THIS tier owns otel_traces once the daemonset routes traces here (observability#118,
-        # step 2). The exporter creates a signal's tables only when that signal's exporter starts
-        # (contrib v0.158.0 exporter_traces.go:49-54), so after step 2 the daemonset no longer
-        # creates otel_traces and a fresh install would have none. Same settings as the daemonset
-        # used, so the CREATE is identical: CREATE ... IF NOT EXISTS, and the 7-day TTL.
-        # RETENTION, DO NOT REMOVE: with no TTL the otel_* tables filled the ClickHouse volume in
-        # 8 days (incident 2026-07, see otel-collector-daemonset's clickhouse exporter).
-        create_schema: true
-        ttl: 168h
+        # NO TABLE IS CREATED HERE (krateo-observability >= 0.1.122 makes them): create_schema false, so this collector starts and
+        # stays ready while ClickHouse is away. The tables, their TTL (global.otelRetention) and the trace-id lookup table and view
+        # come from krateo-observability's schema Job. Install or upgrade krateo-observability BEFORE this chart: until the tables
+        # exist every insert fails and waits for them (6 h, see retry_on_failure).
+        create_schema: false
         timeout: 10s
         retry_on_failure:
           enabled: true
           initial_interval: 5s
           max_interval: 30s
-          max_elapsed_time: 300s
+          # 6 h, bounded: a request waits while ClickHouse is away, and one ClickHouse always refuses cannot hold a consumer
+          # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
+          # 6 h, a log file rotated away before it was read.
+          max_elapsed_time: 6h
+        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
+        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
+        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
+        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        sending_queue:
+          enabled: true
+          sizer: bytes
+          queue_size: 67108864
+          block_on_overflow: true
     service:
       # Traces only: upstream's default logs and metrics pipelines are left out
       # (templates/_collector-config.tpl).

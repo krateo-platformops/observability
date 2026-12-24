@@ -225,8 +225,65 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-INTENDED_ADDED = {"default values": FP_ADD, "auditCollector on": FP_ADD * 2, "child mode": FP_ADD}
-INTENDED_REMOVED = {"default values": FP_DEL, "auditCollector on": FP_DEL * 2, "child mode": FP_DEL}
+# 0.1.64 (collectors start without ClickHouse): per ClickHouse exporter create_schema false, no ttl, retry 6 h, a blocking byte queue; the memory limiter's
+# check_interval 1s; and the processor transform/event-name with its place in the pipelines that write otel_logs. Read from the diff, dead text once the base has it.
+_NS = {'auditCollector on': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824',
+                                 '          sizer: bytes', '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore',
+                                 '        log_statements:', '        - conditions:', '          - event_name != ""',
+                                 '          - attributes["event.name"] == nil', '          context: log', '          statements:',
+                                 '          - set(attributes["event.name"], event_name)', '          - transform/event-name',
+                                 '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216',
+                                 '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                                 '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824',
+                                 '          sizer: bytes', '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore',
+                                 '        log_statements:', '        - conditions:', '          - event_name != ""',
+                                 '          - attributes["event.name"] == nil', '          context: log', '          statements:',
+                                 '          - set(attributes["event.name"], event_name)', '          max_elapsed_time: 0',
+                                 '          - transform/event-name', '          - transform/event-name'],
+                       'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
+                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17520h',
+                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
+                                   '        check_interval: 5s', '        create_schema: true', '          max_elapsed_time: 300s',
+                                   '        ttl: 168h', '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 17520h',
+                                   '        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h',
+                                   '        check_interval: 5s']},
+ 'child mode': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                          '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040', '          sizer: bytes',
+                          '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                          '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216', '          sizer: bytes',
+                          '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                          '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824', '          sizer: bytes',
+                          '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore', '        log_statements:',
+                          '        - conditions:', '          - event_name != ""', '          - attributes["event.name"] == nil',
+                          '          context: log', '          statements:', '          - set(attributes["event.name"], event_name)',
+                          '          - transform/event-name', '          - transform/event-name'],
+                'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h', '        create_schema: true',
+                            '          max_elapsed_time: 300s', '        ttl: 17520h', '        create_schema: true',
+                            '          max_elapsed_time: 300s', '        ttl: 168h', '        check_interval: 5s']},
+ 'default values': {'added': ['        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                              '          block_on_overflow: true', '          enabled: true', '          queue_size: 41943040',
+                              '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                              '          block_on_overflow: true', '          enabled: true', '          queue_size: 16777216',
+                              '          sizer: bytes', '        create_schema: false', '          max_elapsed_time: 6h', '        sending_queue:',
+                              '          block_on_overflow: true', '          enabled: true', '          queue_size: 25165824',
+                              '          sizer: bytes', '        check_interval: 1s', '      transform/event-name:', '        error_mode: ignore',
+                              '        log_statements:', '        - conditions:', '          - event_name != ""',
+                              '          - attributes["event.name"] == nil', '          context: log', '          statements:',
+                              '          - set(attributes["event.name"], event_name)', '          max_elapsed_time: 0',
+                              '          - transform/event-name', '          - transform/event-name'],
+                    'removed': ['        create_schema: true', '          max_elapsed_time: 300s', '        ttl: 168h', '        create_schema: true',
+                                '          max_elapsed_time: 300s', '        ttl: 17520h', '        create_schema: true',
+                                '          max_elapsed_time: 300s', '        ttl: 168h', '        check_interval: 5s']}}
+INTENDED_ADDED = {"default values": FP_ADD + _NS["default values"]["added"], "auditCollector on": FP_ADD * 2 + _NS["auditCollector on"]["added"], "child mode": FP_ADD + _NS["child mode"]["added"]}
+INTENDED_REMOVED = {"default values": FP_DEL + _NS["default values"]["removed"], "auditCollector on": FP_DEL * 2 + _NS["auditCollector on"]["removed"], "child mode": FP_DEL + _NS["child mode"]["removed"]}
 
 
 def without_url_masking(text):

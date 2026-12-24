@@ -93,7 +93,8 @@ type: application
 # 0.1.27: the collector's own statistics. config.selfTelemetry (default on) makes the SDK push the collector's own metrics over OTLP to a receiver of its own (otlp/self on 127.0.0.1:4327, loopback only) and adds three pipelines that keep only the loss counters (send_failed, enqueue_failed, receiver_refused) as krateo_collector_records_lost{reason} and the exporter queue's size and capacity, written to the ClickHouse exporter. Until now a collector that dropped records said nothing. The pods roll once (the ConfigMap changes). templates/_self-telemetry.tpl is the one definition the collector charts share.
 # 0.1.28: a NetworkPolicy for the sampler's OTLP port 4317 (networkPolicy, templates/networkpolicy.yaml), OFF by default: with it on only pods labelled app.kubernetes.io/name=opentelemetry-collector in the namespace (plus networkPolicy.additionalPeers) may send. Nothing renders while it is off.
 # 0.1.28 also: a configuration that isn't valid YAML is refused by name: the render failure names the setting (opentelemetry-collector.config). Nothing else changes: the render with default values is byte-identical to the previous version.
-version: 0.1.28
+# 0.1.29: the ClickHouse exporter creates no table (create_schema false, no ttl: krateo-observability 0.1.122 creates otel_traces and its trace-id lookup table and view), so the sampler starts and stays ready while ClickHouse is away. While it is away: retry_on_failure.max_elapsed_time 6h (was 300s), a sending_queue of 64 MiB sized in bytes that blocks when full, and the memory limiter checks every second (was 5). Install krateo-observability >= 0.1.122 first.
+version: 0.1.29
 # The collector this chart renders: the upstream chart's own appVersion picks the image tag.
 # Keep equal to otel-collector-daemonset's appVersion, so both tiers run the same build.
 appVersion: "0.158.0"

@@ -387,6 +387,13 @@ opentelemetry-collector:
     # otlp-http above. A receiver added here that listens needs its port enabled there.
     receivers:
       filelog:
+        # While ClickHouse is away the exporters' queues fill and the memory limiter refuses; the receiver then WAITS and reads
+        # nothing more, and the log files on the node are the buffer (its read position is kept in file_storage). With the
+        # default (5 minutes) it threw the batch away and went on, which loses lines. 0 = no end. Lost only when the kubelet
+        # rotates a file away before it was read (5 files of 10 MiB per container by default).
+        retry_on_failure:
+          enabled: true
+          max_elapsed_time: 0
         operators:
           - id: container-parser
             max_log_size: 102400
@@ -902,6 +909,20 @@ opentelemetry-collector:
       # somehow unevaluable stays in krateo_audit rather than being silently dropped. Silent
       # loss from an audit trail is the one failure mode worth biasing against; a gateway record
       # duplicated into otel_logs is harmless.
+      # THE RECORD'S event_name, KEPT AS AN ATTRIBUTE. The ClickHouse logs exporter writes the EventName column only when it found that column
+      # at its start; a collector that started while ClickHouse was away did not find it and leaves the column empty until it restarts. The same
+      # name as an attribute (event.name, which the audit library sets itself) loses nothing. ONLY in the pipelines that write otel_logs, never
+      # in front of filter/audit-only: that filter keeps what carries event.name = "audit", so a record could otherwise reach krateo_audit through
+      # its event name alone. Not set when the attribute is there.
+      transform/event-name:
+        error_mode: ignore
+        log_statements:
+          - context: log
+            conditions:
+              - 'event_name != ""'
+              - 'attributes["event.name"] == nil'
+            statements:
+              - 'set(attributes["event.name"], event_name)'
       filter/audit-only:
         error_mode: ignore
         logs:
@@ -1432,7 +1453,7 @@ opentelemetry-collector:
         send_batch_size: 10000
         timeout: 5s
       memory_limiter:
-        check_interval: 5s
+        check_interval: 1s
         limit_percentage: 80
         spike_limit_percentage: 25
 
@@ -1445,29 +1466,29 @@ opentelemetry-collector:
         logs_table_name: otel_logs
         traces_table_name: otel_traces
         metrics_table_name: otel_metrics
-        # create_schema:true creates otel_logs and otel_metrics_* (idempotent CREATE IF NOT
-        # EXISTS). NOT otel_traces any more: traces leave this agent through `loadbalancing`
-        # below, and the exporter creates a signal's tables only when that signal's exporter
-        # starts, so otel-collector-tailsampling (>= 0.1.1) owns otel_traces now, with the same
-        # 168h ttl. traces_table_name stays set but unused.
-        create_schema: true
-        # RETENTION — DO NOT REMOVE. Incident 2026-07: with no TTL the otel_* tables grew
-        # unbounded and filled the 10Gi ClickHouse volume in 8 days → every insert failed
-        # with code 243 (NOT_ENOUGH_SPACE) → this collector buffered and OOM-crash-looped →
-        # telemetry dead. ttl: 168h stamps a native 7-day TTL into the CREATE TABLE the
-        # exporter issues, so FRESH installs are bounded from day one. NOTE: create_schema
-        # is CREATE ... IF NOT EXISTS — this ttl only applies at table CREATION; tables that
-        # already exist (e.g. the live bench) were fixed with a live
-        # `ALTER TABLE ... MODIFY TTL` (7 days) and are untouched by this setting.
-        # Disk-size sibling fixes: krateo-observability 0.1.9 (15Gi volume + 3-day
-        # system-log ttl via cluster.spec.settings.extraConfig).
-        ttl: 168h
+        # NO TABLE IS CREATED HERE (krateo-observability >= 0.1.122 makes them): create_schema false, so this collector starts and
+        # stays ready while ClickHouse is away. The tables, their TTL (global.otelRetention) and the trace-id lookup table and view
+        # come from krateo-observability's schema Job. Install or upgrade krateo-observability BEFORE this chart: until the tables
+        # exist every insert fails and waits for them (6 h, see retry_on_failure).
+        create_schema: false
         timeout: 10s
         retry_on_failure:
           enabled: true
           initial_interval: 5s
           max_interval: 30s
-          max_elapsed_time: 300s
+          # 6 h, bounded: a request waits while ClickHouse is away, and one ClickHouse always refuses cannot hold a consumer
+          # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
+          # 6 h, a log file rotated away before it was read.
+          max_elapsed_time: 6h
+        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
+        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
+        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
+        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        sending_queue:
+          enabled: true
+          sizer: bytes
+          queue_size: 41943040
+          block_on_overflow: true
       # METRICS ONLY, a named instance of the exporter above with ONE extra setting on its connection:
       # materialized_views_ignore_errors=1 (connection_params, which the exporter adds to the DSN as ClickHouse
       # settings). A metric insert must not fail because a materialized view hanging off a metric table broke
@@ -1482,10 +1503,11 @@ opentelemetry-collector:
         password: "${env:CH_PASSWORD}"
         database: default
         metrics_table_name: otel_metrics
-        create_schema: true
-        # The same RETENTION as `clickhouse` above, for the metric tables this instance creates (the exporter
-        # creates only its own signal's tables at start): DO NOT REMOVE, see the 2026-07 incident there.
-        ttl: 168h
+        # NO TABLE IS CREATED HERE (krateo-observability >= 0.1.122 makes them): create_schema false, so this collector starts and
+        # stays ready while ClickHouse is away. The tables, their TTL (global.otelRetention) and the trace-id lookup table and view
+        # come from krateo-observability's schema Job. Install or upgrade krateo-observability BEFORE this chart: until the tables
+        # exist every insert fails and waits for them (6 h, see retry_on_failure).
+        create_schema: false
         timeout: 10s
         connection_params:
           materialized_views_ignore_errors: "1"
@@ -1493,7 +1515,19 @@ opentelemetry-collector:
           enabled: true
           initial_interval: 5s
           max_interval: 30s
-          max_elapsed_time: 300s
+          # 6 h, bounded: a request waits while ClickHouse is away, and one ClickHouse always refuses cannot hold a consumer
+          # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
+          # 6 h, a log file rotated away before it was read.
+          max_elapsed_time: 6h
+        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
+        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
+        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
+        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        sending_queue:
+          enabled: true
+          sizer: bytes
+          queue_size: 25165824
+          block_on_overflow: true
       # A SECOND, NAMED instance for the Krateo audit record, so audit gets its OWN table and its
       # OWN retention instead of inheriting the 168h above, which is shared with every pod log on
       # the cluster. A 7-day audit trail that LOOKS like a working one is worse than none
@@ -1510,22 +1544,29 @@ opentelemetry-collector:
         password: "${env:CH_PASSWORD}"
         database: default
         logs_table_name: krateo_audit
-        create_schema: true
-        # 17568h = 732 days: 24 months always fit, across 29 February 2028 (two years, a common minimum for security logs;
-        # 17520h = 730 days from 0.1.56 to 0.1.61, 8760h = 365 days before). Cost is not a factor: the non-preview trail measures ~1.5 MiB/year. SAME CAVEAT as
-        # the sibling ttl above -- create_schema is CREATE ... IF NOT EXISTS, so this applies at table
-        # CREATION only. A krateo_audit that already exists keeps the TTL it was created with (365 days
-        # before 0.1.56) until someone runs, once, as a user allowed ALTER MODIFY TTL:
-        #   ALTER TABLE krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalMonth(24);
-        # Nothing in this chart alters a table. Keep it equal to the TTL the WORM copy and any native
-        # backup retention are sized to.
-        ttl: 17568h
+        # NO TABLE IS CREATED HERE (krateo-observability >= 0.1.122 makes them): create_schema false, so this collector starts and
+        # stays ready while ClickHouse is away. The tables, their TTL (global.otelRetention) and the trace-id lookup table and view
+        # come from krateo-observability's schema Job. Install or upgrade krateo-observability BEFORE this chart: until the tables
+        # exist every insert fails and waits for them (6 h, see retry_on_failure).
+        create_schema: false
         timeout: 10s
         retry_on_failure:
           enabled: true
           initial_interval: 5s
           max_interval: 30s
-          max_elapsed_time: 300s
+          # 6 h, bounded: a request waits while ClickHouse is away, and one ClickHouse always refuses cannot hold a consumer
+          # for ever. Still lost: what a pod's memory holds when the pod is deleted during an outage, an outage longer than
+          # 6 h, a log file rotated away before it was read.
+          max_elapsed_time: 6h
+        # SIZED IN BYTES, and the last resort, not the limit: the memory limiter must refuse first, so a sender gets a clean,
+        # retryable refusal. The sum over this pod's ClickHouse exporters is checked by hack/check-queue-budget.py. A full queue
+        # blocks (block_on_overflow) instead of dropping; the batch processor ignores a caller's deadline, so a blocked call
+        # hangs and its sender's resend could store a record twice. That is why the budget keeps the refusal first.
+        sending_queue:
+          enabled: true
+          sizer: bytes
+          queue_size: 16777216
+          block_on_overflow: true
 
       # TRACES LEAVE THIS AGENT FOR THE TAIL SAMPLER (installer#402, observability#118 step 2).
       # Tail sampling decides per FINISHED trace, so every span of a trace must reach the same
@@ -1693,7 +1734,7 @@ opentelemetry-collector:
         # `otlp` all along and run clean, which is the empirical proof the receiver resolves.
         logs:
           receivers: [filelog]
-          processors: [memory_limiter, k8sattributes, transform, batch]
+          processors: [memory_limiter, k8sattributes, transform, transform/event-name, batch]
           exporters: [clickhouse]
         # THE AUDIT PIPELINE, deliberately SEPARATE from `logs` above rather than adding `otlp`
         # to it. Without an otlp-fed logs pipeline somewhere, an OTLP log export has NO CONSUMER
@@ -1735,7 +1776,7 @@ opentelemetry-collector:
         # as harmless.
         logs/gateway:
           receivers: [otlp]
-          processors: [memory_limiter, k8sattributes, transform, filter/gateway-access-log, batch]
+          processors: [memory_limiter, k8sattributes, transform, transform/event-name, filter/gateway-access-log, batch]
           exporters: [clickhouse]
         # THE GATEWAY'S AUDIT COPY (#138). A third consumer of the same otlp receiver, so
         # logs/gateway still writes every access-log record to otel_logs unchanged. This one keeps

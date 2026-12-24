@@ -226,7 +226,7 @@ Empty or unset: this template is not called and the config is the one built befo
       "(instrumentation_scope.name == \"request\" or instrumentation_scope.name == \"agentgateway.access\") and attributes[\"gateway\"] != nil"))) }}
 {{- $_ := set $cfg "processors" $processors }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
-{{- $_ := set $pipelines "logs/otlp-sources" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "k8sattributes" "transform" "filter/otlp-sources" "batch") "exporters" (list "clickhouse")) }}
+{{- $_ := set $pipelines "logs/otlp-sources" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "k8sattributes" "transform" "transform/event-name" "filter/otlp-sources" "batch") "exporters" (list "clickhouse")) }}
 {{- toYaml $cfg }}
 {{- end }}
 
@@ -547,7 +547,7 @@ clickhouse/audit exporter, which is what creates krateo_audit in the child.
       "attributes[\"event.name\"] == \"audit\""
       "(instrumentation_scope.name == \"request\" or instrumentation_scope.name == \"agentgateway.access\") and attributes[\"gateway\"] != nil"))) }}
 {{- $_ := set $cfg "processors" $processors }}
-{{- $_ := set $pipelines "logs/otlp-pods" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "filter/otlp-pods" "k8sattributes" "transform" "batch") "exporters" (list "clickhouse")) }}
+{{- $_ := set $pipelines "logs/otlp-pods" (dict "receivers" (list "otlp") "processors" (list "memory_limiter" "filter/otlp-pods" "k8sattributes" "transform" "transform/event-name" "batch") "exporters" (list "clickhouse")) }}
 {{- $out := toYaml $cfg }}
 {{- if regexMatch "\\$\\{env:K8S_NODE_(NAME|IP)\\}" $out }}
 {{- fail "child mode: the collector config still references ${env:K8S_NODE_NAME} or ${env:K8S_NODE_IP}, which only the daemonset sets. Remove the reference (a node-scoped selector or endpoint) from the values." }}

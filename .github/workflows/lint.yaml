@@ -118,6 +118,11 @@ jobs:
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
         run: python3 hack/check-config-parse-message.py .
 
+      # The collectors that write to ClickHouse start without it, wait for it and stay inside their memory.
+      - name: The collectors' ClickHouse exporters create no table, wait 6 h and block last
+        if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
+        run: python3 hack/check-queue-budget.py .
+
       - name: Lint, validate schema, render
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
         run: |
