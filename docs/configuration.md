@@ -121,8 +121,10 @@ top-level `global` propagates into clickstack and all its subcharts
   two kinds of password on one user, so the key is kept and made a reference; the variable carries the PLAIN password (every other user's
   carries a hash). (2) `clickstack.hyperdx.secrets.CLICKHOUSE_PASSWORD` and `CLICKHOUSE_APP_PASSWORD` are empty: nothing reads them
   (HyperDX gets its connection from Secret `hyperdx-clickhouse-connections`, the bundled collector is disabled, the check-alerts CronJob is
-  refused). `HYPERDX_API_KEY` stays upstream's placeholder: it is the key HyperDX's own telemetry SENDS in an OTLP header, no server in this stack
-  checks it, and it opens nothing. (3) HyperDX's default connection is that Secret (`DEFAULT_CONNECTIONS` from a Secret, `defaultConnections`
+  refused). `HYPERDX_API_KEY` is `not-a-secret-enables-own-telemetry` (0.1.123; upstream's placeholder was a row of x's in the shape of a key, which
+  scanners report): it is the value HyperDX's own telemetry SENDS in an OTLP header, no server in this stack checks it, and it opens nothing. It must NOT be empty:
+  HyperDX starts its own traces and metrics only when it is not empty (`api/build/telemetry.js`, `decideSelfTelemetry`). It stays letters and dashes, a valid
+  header value. `tests/no-published-passwords.py` holds that it is not empty, not upstream's value and not in the shape of a key. (3) HyperDX's default connection is that Secret (`DEFAULT_CONNECTIONS` from a Secret, `defaultConnections`
   empty, because upstream renders it with the password into the pod spec). HyperDX creates connections only for a team that has none, so an
   install that predates `0.1.112` stored `app`'s published password in MongoDB: the HyperDX pod's init container `wait-for-clickhouse-connection`
   waits until ClickHouse accepts the generated password, then rewrites every stored connection that logs in as `app` to this ClickHouse service
@@ -1446,3 +1448,14 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   CrashLoopBackOff (why it is nulled, not gated).
 - **The composition types are generated, not authored.** Change the chart values /
   `values.schema.json` surface and let `core-provider` re-derive the CRD ([api](./api.md)).
+
+## HyperDX may notify alert-provider inside the cluster (0.1.123)
+
+HyperDX 2.46 refuses a notification whose host resolves to a private or reserved address ("Webhook URL resolves to a private or reserved address"), which
+includes every service in the cluster, unless the host is listed in `WEBHOOK_HOSTNAME_ALLOWLIST`. The chart sets it in `clickstack.hyperdx.deployment.env`
+to exactly `krateo-alert-provider.krateo-system.svc`: the host alert-provider writes into its webhook. Its chart fixes the Service name and the namespace
+(`krateo-alert-provider` in `krateo-system`, whatever the release name) and sets no `WEBHOOK_TARGET_URL`, so the entry does not follow the namespace of this release.
+HyperDX matches a name exactly or as a suffix with a dot, so `...svc.cluster.local` is a different name: whoever installs alert-provider another way names
+that host here. `templates/hyperdx-webhook-guard.yaml` refuses an own value that is too wide: a wildcard, an empty entry, fewer than three labels, a bare
+suffix (`svc`, `cluster.local`, `svc.cluster.local`) or a whole namespace (`<ns>.svc`). A componentValues override of `env` replaces the whole list; without the
+entry HyperDX refuses the notification as before, and NOTES.txt says so.

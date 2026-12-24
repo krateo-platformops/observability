@@ -236,6 +236,9 @@ def main():
           and "HOST_IP" in app_env and app_env.index("HOST_IP") < app_env.index("OTEL_EXPORTER_OTLP_ENDPOINT"),
           f"the endpoint is {effective(docs, 'OTEL_EXPORTER_OTLP_ENDPOINT')!r}, HOST_IP declared before it")
     check(effective(docs, "OTEL_SERVICE_NAME") == "krateo-observability", f"the service name is {effective(docs, 'OTEL_SERVICE_NAME')!r}")
+    # 0.1.123: HyperDX may notify alert-provider inside the cluster: the one host alert-provider writes into its webhook (fixed Service name and namespace), nothing wider.
+    check(effective(docs, "WEBHOOK_HOSTNAME_ALLOWLIST") == "krateo-alert-provider.krateo-system.svc",
+          f"the notification allow-list is {effective(docs, 'WEBHOOK_HOSTNAME_ALLOWLIST')!r}")
     sec = next(d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "clickstack-secret")
     check(bool((sec.get("stringData") or {}).get("HYPERDX_API_KEY") or (sec.get("data") or {}).get("HYPERDX_API_KEY")),
           "clickstack-secret carries HYPERDX_API_KEY (the key that starts the API's telemetry; the value is not printed)")

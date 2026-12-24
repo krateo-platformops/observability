@@ -14,8 +14,9 @@ A hit is a published value found as:
   - the password of a URL's userinfo (scheme://user:VALUE@host) or of a JSON/YAML text field ("password": "VALUE") in any string.
 Substrings are never compared. Output carries only kind, name and key, never a value.
 
-The one exception is written below with its reason and is checked to still exist and to still hold the published value, so it
-cannot cover a different leak: HYPERDX_API_KEY in clickstack-secret.
+There is no exception any more (0.1.123): HYPERDX_API_KEY in clickstack-secret, upstream's row of x's in the shape of a key, is replaced by a
+word that says what it is. The last check holds that: not empty (HyperDX starts its own telemetry only when it is not empty), not the
+published value, not in the shape of a key.
 
 Controls first: values planted into copies of the rendered objects, each in a different place, must be found, and an untouched
 render of a planted object must not; a test that finds nothing proves nothing.
@@ -38,12 +39,7 @@ from vendored import default_values, published_secrets  # noqa: E402
 
 CRED_KEY = re.compile(r"(pass(word|wd)?|pwd|secret|token|api[-_]?key)", re.I)
 NOT_A_PASSWORD_KEYS = {"username", "user", "name", "db", "profile", "role", "roles"}
-# (kind, object name, key): why a published value may stay. Verified below, not trusted.
-EXCEPTIONS = {
-    ("Secret", "clickstack-secret", "HYPERDX_API_KEY"):
-        "the key HyperDX's own telemetry SENDS in an OTLP Authorization header (packages/api/src/telemetry.ts); no server in this "
-        "stack checks it (the node agent's OTLP receiver has no authentication), so it opens nothing",
-}
+EXCEPTIONS = {}   # none: see the module docstring
 # Charts that refuse to render without a value the caller must give, and the message that proves that is why.
 REFUSES = {"otel-collector-export": "destinations is empty", "krateo-page-monitor": "portalUrl is required"}
 
@@ -174,11 +170,14 @@ def main():
             print(f"HIT  {chart}: {kind} {name} key {key}")
         check(not bad, f"{chart}: {len(docs)} objects, no published credential" + (f" ({len(allowed)} documented exception)" if allowed else ""))
     check(rendered >= 10, f"{rendered} charts rendered with their defaults")
-    # The exception is still what it says: present, and the published value (else the entry is stale and must go).
+    # HYPERDX_API_KEY: a word that says what it is, never empty, never upstream's value, never in the shape of a key.
     _, docs = render(root, "krateo-observability")
     hx = next((d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "clickstack-secret"), {})
     got = (hx.get("stringData") or {}).get("HYPERDX_API_KEY") or base64.b64decode((hx.get("data") or {}).get("HYPERDX_API_KEY", "") or "").decode()
-    check(got == secrets_.get("HYPERDX_API_KEY"), "the documented exception still exists and is still upstream's published value: " + EXCEPTIONS[("Secret", "clickstack-secret", "HYPERDX_API_KEY")][:60] + "...")
+    check(bool(got), "HYPERDX_API_KEY is not empty (HyperDX starts its own telemetry only when it is)")
+    check(got != secrets_.get("HYPERDX_API_KEY"), "HYPERDX_API_KEY is not upstream's published placeholder")
+    check(re.fullmatch(r"[A-Za-z]+(-[A-Za-z]+)*", got or "") is not None and not re.search(r"(.)\1{5,}", got or ""),
+          "HYPERDX_API_KEY is words and dashes only (a valid header value), no repeated run, not in the shape of a key")
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 

@@ -15,6 +15,10 @@ containers:
     env:
       - name: CH_HOST
         value: {{ .host | quote }}
+      - name: CH_CONNECT_TIMEOUT
+        value: {{ .connect | quote }}
+      - name: CH_QUERY_TIMEOUT
+        value: {{ .query | quote }}
       - name: CH_USER
         valueFrom:
           secretKeyRef:
