@@ -475,6 +475,31 @@ expect "${R%% *}" "ok" "...and the verifier after the sealer's run says ok"
 rebuild; mini
 original_back "the missing-table cases"
 
+# A row that is not in the seal, inside a window that IS sealed, is the forgery this chain exists to find. Three windows sealed by the chart's own sealer on the real view; then
+# (b) one more row with a CORRECT row_hash (computed as the view does) placed in the middle of window 2: the segment of that window no longer matches, so tampered, exit 1, "2:segment";
+# (d) removed again: ok; (c) the same content arriving the way a genuine late record does, through krateo_audit with an old Timestamp: the view stamps ingested_at with the time of
+# arrival, so it lies after the last seal, outside every sealed window, and the chain stays ok (the next seal then covers it). That is why a late record never turns the chain red.
+echo "== a row added inside a sealed window =="
+rebuild
+insert 2; seal; insert 2; seal; insert 2; seal
+expect "$(CH -q "SELECT count() FROM krateo_audit_seal")" "3" "three windows sealed by the sealer on the real view (read back)"
+expect "$(verify | cut -d' ' -f1,2)" "0 ok" "(a) CONTROL: three sealed windows, untouched: ok, exit 0"
+ROWHASH="lower(hex(SHA256(concat(toString(Timestamp), '|', TraceId, '|', SpanId, '|', toString(SeverityText), '|', toString(ServiceName), '|', Body, '|', toString(mapSort(ResourceAttributes)), '|', toString(mapSort(LogAttributes))))))"
+MID2=$(CH -q "SELECT toString(fromUnixTimestamp64Nano(intDiv(toUnixTimestamp64Nano(window_start) + toUnixTimestamp64Nano(window_end), 2))) FROM krateo_audit_seal WHERE seal_seq = 2")
+CH -q "INSERT INTO krateo_audit_worm SELECT toDateTime64('$MID2', 9), Timestamp, TraceId, SpanId, SeverityText, ServiceName, Body, ResourceAttributes, LogAttributes, $ROWHASH FROM (SELECT now64(9) AS Timestamp, 'forged' AS TraceId, 'forged' AS SpanId, 'INFO' AS SeverityText, 'audit' AS ServiceName, 'forged row' AS Body, map('a','1') AS ResourceAttributes, map('b','2') AS LogAttributes)"
+expect "$(CH -q "SELECT count() FROM krateo_audit_worm WHERE TraceId = 'forged' AND ingested_at = toDateTime64('$MID2', 9)")" "1" "the added row is in the worm table, in the middle of window 2 (read back)"
+R=$(verify); echo "INFO  (b) a valid row added inside sealed window 2: '$R'"
+expect "${R%% *}" "1" "(b) exit 1"
+case "$R" in "1 tampered "*2:segment*) pass "(b) tampered, naming 2:segment" ;; *) fail "(b) tampered with 2:segment: '$R'" ;; esac
+CH -q "ALTER TABLE krateo_audit_worm DELETE WHERE TraceId = 'forged' SETTINGS mutations_sync = 2"
+expect "$(verify | cut -d' ' -f1,2)" "0 ok" "(d) the row removed again: ok, exit 0"
+CH -q "INSERT INTO krateo_audit SELECT toDateTime64('2026-01-01 00:00:00', 9), 'late', 'late', 'INFO', 'audit', 'late record', map('a','1'), map('b','2')"
+R=$(verify); echo "INFO  (c) a genuine late record (old Timestamp) through the source and the view: '$R'"
+expect "$(echo "$R" | cut -d' ' -f1,2)" "0 ok" "(c) a late record arrives after the last seal: ok, exit 0 (it is not a forged row)"
+seal
+expect "$(verify | cut -d' ' -f1,2)" "0 ok" "(c) and after the next seal has covered it: still ok"
+original_back "the sealed-window case"
+
 # A full run can take hours. The newest seal and the database's clock are read together at its START, and every "how old is this" question of the run is asked against that
 # instant: rows that were sealed by seals written WHILE it ran (above the newest seal it read, so not loaded) must not read as "old and outside every seal". staleAfterSeconds is
 # turned down to 8 s here (the number is rendered into the script) and the run is slowed to about 12 s by a sleep between batches.

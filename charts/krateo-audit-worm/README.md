@@ -475,8 +475,10 @@ tamper-resistance:
 - **A user who drops all three objects (WORM table, MV, seal table) resets to a
   fresh install.** A chain cannot detect its own complete erasure. Every verifier
   line carries `krateo.audit.head_seal_seq` / `head_seal_hash`, so this shows up
-  as the head going backwards in the integrity-line history. Alert on that in
-  HyperDX, together with ClickHouse's own query log of who ran the `DROP`.
+  as the head going backwards in the integrity-line history, which the
+  `chain-shorter` Alert reads. The verifier itself says `ok` ("not initialized yet") and the sealer
+  reports no reset, so that Alert is the only trace in the log stream; add ClickHouse's own query
+  log of who ran the `DROP`.
 - Physical prevention needs an external WORM anchor (object-lock storage), which
   this chart does not write to (the signed head, above, makes a rewrite detectable).
 
