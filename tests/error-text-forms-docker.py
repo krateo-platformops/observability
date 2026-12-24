@@ -57,6 +57,11 @@ NEW = {
     "other": f"get {OBJ} failed: 422 Invalid, widgets",
     "x509": f"get {OBJ} failed: TLS certificate is not valid",
     "unknown_authority": f"get {OBJ} failed: TLS certificate signed by an unknown authority",
+    "wrong_host": f"get {OBJ} failed: TLS certificate does not match the host name",
+    "verify_failed": f"get {OBJ} failed: TLS certificate verification failed",
+    "not_tls": f"get {OBJ} failed: the peer does not speak TLS",
+    "dns": f"get {OBJ} failed: DNS lookup failed",
+    "tls_harmless": f"get {OBJ} succeeded: TLS handshake took 3 ms, the peer speaks TLS 1.3",
 }
 
 
@@ -128,6 +133,9 @@ def main():
         for key in ("deadline", "iotimeout", "refused"):
             fires(TIMEOUTS, f"old form: {key}", OLD[key], True)
             fires(TIMEOUTS, f"new form: {key}", NEW[key], True)
+        fires(TIMEOUTS, "new form: DNS lookup failed", NEW["dns"], True)
+        fires(TIMEOUTS, "control: a harmless line with TLS in it", NEW["tls_harmless"], False)
+        fires(TIMEOUTS, "control: a certificate problem is not a timeout", NEW["not_tls"], False)
         fires(TIMEOUTS, "old form of a conflict", OLD["conflict"], False)
         fires(TIMEOUTS, "new form of a conflict", NEW["conflict"], False)
         fires(TIMEOUTS, "new form of another refusal (422 Invalid)", NEW["other"], False)
@@ -136,6 +144,12 @@ def main():
         fires(CERT, "old form: x509: certificate", OLD["x509"], True)
         fires(CERT, "new form: TLS certificate is not valid", NEW["x509"], True)
         fires(CERT, "new form: TLS certificate signed by an unknown authority", NEW["unknown_authority"], True)
+        fires(CERT, "new form: TLS certificate does not match the host name", NEW["wrong_host"], True)
+        fires(CERT, "new form: TLS certificate verification failed", NEW["verify_failed"], True)
+        fires(CERT, "new form: the peer does not speak TLS", NEW["not_tls"], True)
+        fires(CERT, "control: a harmless line with TLS in it", NEW["tls_harmless"], False)
+        fires(CERT, "control: DNS lookup failed is not a certificate", NEW["dns"], False)
+        fires(CERT, "control: the peer-does-not-speak-TLS words in running prose", "the notes say the peer does not speak TLS here", False)
         fires(CERT, "new form of a conflict", NEW["conflict"], False)
         fires(CERT, "new form of a refusal", NEW["forbidden"], False)
         fires(CERT, "control: the words in running prose are not the class", "the TLS certificate is not valid for made-up-host, says the notes", False)
