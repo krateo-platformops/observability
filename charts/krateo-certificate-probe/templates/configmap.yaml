@@ -14,4 +14,10 @@ data:
     {{- .Files.Get "files/probe.sh" | nindent 4 }}
   targets.jq: |
     {{- .Files.Get "files/targets.jq" | nindent 4 }}
+  {{- if .Values.jwksDuplicates.enabled }}
+  jwks-duplicates.sh: |
+    {{- .Files.Get "files/jwks-duplicates.sh" | nindent 4 }}
+  jwks-targets.jq: |
+    {{- .Files.Get "files/jwks-targets.jq" | nindent 4 }}
+  {{- end }}
 {{- end }}

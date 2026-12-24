@@ -21,6 +21,12 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways, httproutes]
     verbs: [get, list]
+  {{- if .Values.jwksDuplicates.enabled }}
+  # Only for the signing-key check: which Service a route's backend is (its labels and selector). Metadata of Services, nothing on Secrets.
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list]
+  {{- end }}
   # The two discovery documents discover.sh reads. system:discovery grants these to every authenticated user by default; they are
   # named here so the chart does not depend on that.
   - nonResourceURLs: [/apis, /apis/gateway.networking.k8s.io/*]

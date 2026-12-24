@@ -42,7 +42,7 @@ An alert on silence is the point of the run line: no run line in a day means the
 
 ## Limits and what it can reach
 
-- It connects only to the **port of a listener**, makes one TLS handshake and sends no HTTP request: no redirect is followed and
+- The certificate probe connects only to the **port of a listener**, makes one TLS handshake and sends no HTTP request (the signing-key check below does send one bounded GET, as it says): no redirect is followed and
   no body is read. A route that points at an odd hostname can make it open a connection to whatever that name resolves to, on
   that port, nowhere else; the network policy excepts private, link-local and metadata ranges by default (`networkPolicy.except`)
   and opens only `networkPolicy.ports`. If your gateways sit on a private address, remove that range from `except`, or use
@@ -72,6 +72,32 @@ An alert on silence is the point of the run line: no run line in a day means the
   false` switches it off.
 - Can the pod reach the public address from inside the cluster? Not always (no hairpin). `connectVia: gateway-status` connects
   to the address in the Gateway's status with the name as SNI; the price is that DNS is not tested.
+
+## A check that every platform has a signing key of its own (`jwksDuplicates`, off by default)
+
+A second CronJob, installed on the **main** platform only. It reads each platform's public key document and writes what it found.
+
+- **Which platforms:** every Gateway with an HTTPS or TLS listener is a platform (the main platform's own Gateway too).
+  Its address is the first concrete hostname of an HTTPRoute attached to it whose backend Service is an authn: a Service whose label or
+  selector `app.kubernetes.io/name` is `jwksDuplicates.authnAppName` (default `authn`). A Gateway with no such route is **unknown** (`no_authn_route`),
+  never skipped. `jwksDuplicates.extraPlatforms` adds platforms that have no route in this cluster (a name without a slash and an https URL),
+  the main platform's own authn among them when it is not behind a Gateway of this cluster. There is no list kept by hand.
+- **What it sends:** ONE `GET /.well-known/jwks.json` per platform, over https only, on the port of the Gateway's listener; no redirect is
+  followed, no credential or cookie is sent, the body is read up to `jwksDuplicates.maxBytes`, one platform after the other, `totalTimeoutSeconds`
+  each. It reads a public document. The same private-range block and ports as the probe's apply (`networkPolicy`).
+- **Rights:** the probe's role plus `get` and `list` on `services` (only with this check on). The Services are cut down to namespace, name, labels and
+  selector the moment they are read. Nothing on Secrets.
+- **What it reads:** the sha256 of the decoded `n` of each RSA key; a document with a byte outside printable ASCII (this covers invalid UTF-8),
+  not JSON, with no RSA key or with a bad `n`, is unknown. A platform seen twice (two Gateways with one hostname, one extra name twice) is refused,
+  both times, as unknown (`same_hostname`, `same_name`), because it would be compared with itself.
+- **The lines** (flat JSON, no free text, no key, no hostname): `krateo.jwks.duplicates.shared` (`fingerprint` of 16 characters, `platforms`, `ids`: a Gateway
+  as `namespace/name`, or the extra name), `krateo.jwks.duplicates.unknown` (`id`, `reason`: dns, connect, timeout, tls, status, too_large, not_ascii, not_json,
+  no_rsa_key, bad_key, no_authn_route, same_hostname, same_name, over_cap), and once per run, last, `krateo.jwks.duplicates.run` (`result`, `platforms`, `read`,
+  `unknown`, `shared`; `read` + `unknown` = `platforms`). `result` is `failed` when it could not list Gateways, routes or Services (the Job then fails too).
+- **Tests:** `helm unittest`, and `tests/jwks-docker.py` runs the real script in the probe image against HTTPS servers it starts (a good document, 404, a
+  redirect, not JSON, an EC key only, invalid UTF-8, a body over the cap, silence, a wrong certificate, a closed port, no DNS record, one key in two
+  documents, a second key shared, the same key twice in one document, a route to a Service that is not an authn, two Gateways with one hostname, an extra
+  address twice, the cap), then against twenty-four mutants.
 
 ## Tests
 

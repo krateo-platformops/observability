@@ -9,7 +9,13 @@ type: application
 # two upstream images pinned by digest: alpine/k8s (kubectl, to list the Gateways and routes; it has no openssl binary) and
 # nicolaka/netshoot (openssl, jq, bash, to read the certificates; it has no kubectl).
 # 0.1.0: first release.
-version: 0.1.1
+# 0.1.2: a second CronJob, jwksDuplicates (off by default): a check that every platform has a signing key of its own. It finds the platforms
+# from the Gateways, routes and Services of the cluster (a route whose backend Service is an authn), reads each one's public document
+# /.well-known/jwks.json with ONE bounded https GET (no redirect, nothing sent, a body of at most maxBytes), and writes a run line
+# (krateo.jwks.duplicates.run: platforms, read, unknown, shared), a line per finding (a fingerprint of 16 characters, never a key) and a
+# line per platform it could not read. The role also reads Services (labels and selector only) when it is on; nothing on Secrets.
+# The probe's own CronJob and its README sentence "no HTTP request is sent" are unchanged for the certificate probe itself.
+version: 0.1.2
 keywords:
   - certificate
   - tls

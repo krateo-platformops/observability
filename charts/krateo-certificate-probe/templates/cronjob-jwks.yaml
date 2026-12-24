@@ -1,0 +1,130 @@
+{{- if and .Values.enabled .Values.jwksDuplicates.enabled }}
+{{- include "krateo-certificate-probe.guard" . }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "krateo-certificate-probe.fullname" . }}-jwks
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-certificate-probe.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.jwksDuplicates.schedule | quote }}
+  suspend: {{ .Values.suspend }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.jwksDuplicates.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "krateo-certificate-probe.labels" . | nindent 12 }}
+          annotations:
+            # The node collector takes service.name from this annotation (see krateo-store-backup): the lines carry the chart's name.
+            resource.opentelemetry.io/service.name: {{ include "krateo-certificate-probe.name" . | quote }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "krateo-certificate-probe.serviceAccountName" . }}
+          automountServiceAccountToken: true
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          initContainers:
+            - name: discover
+              image: "{{ .Values.image.discover.repository }}:{{ .Values.image.discover.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [sh, /scripts/discover.sh]
+              env:
+                - name: WORK_DIR
+                  value: /work
+                - name: WITH_SERVICES
+                  value: "1"
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          containers:
+            - name: jwks
+              image: "{{ .Values.image.probe.repository }}:{{ .Values.image.probe.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [bash, /scripts/jwks-duplicates.sh]
+              env:
+                - name: CONNECT_TIMEOUT
+                  value: {{ .Values.connectTimeoutSeconds | quote }}
+                - name: TOTAL_TIMEOUT
+                  value: {{ .Values.jwksDuplicates.totalTimeoutSeconds | quote }}
+                - name: MAX_BYTES
+                  value: {{ .Values.jwksDuplicates.maxBytes | quote }}
+                - name: MAX_PLATFORMS
+                  value: {{ .Values.jwksDuplicates.maxPlatforms | quote }}
+                - name: CONNECT_VIA
+                  value: {{ .Values.connectVia | quote }}
+                - name: AUTHN_APP_NAME
+                  value: {{ .Values.jwksDuplicates.authnAppName | quote }}
+                - name: TARGETS_JQ
+                  value: /scripts/jwks-targets.jq
+                - name: WORK_DIR
+                  value: /work
+                {{- if .Values.jwksDuplicates.extraPlatforms }}
+                - name: EXTRA_URLS
+                  value: |
+                    {{- range .Values.jwksDuplicates.extraPlatforms }}
+                    {{ printf "%s %s" .name .url }}
+                    {{- end }}
+                {{- end }}
+                {{- if .Values.trust.caConfigMap.name }}
+                - name: CA_FILE
+                  value: /trust/{{ .Values.trust.caConfigMap.key }}
+                {{- end }}
+                - name: TMPDIR
+                  value: /tmp
+                - name: HOME
+                  value: /tmp
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+                - name: work
+                  mountPath: /work
+                  readOnly: true
+                {{- if .Values.trust.caConfigMap.name }}
+                - name: trust
+                  mountPath: /trust
+                  readOnly: true
+                {{- end }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ include "krateo-certificate-probe.fullname" . }}
+                defaultMode: 0555
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi
+            - name: work
+              emptyDir:
+                sizeLimit: 64Mi
+            {{- if .Values.trust.caConfigMap.name }}
+            - name: trust
+              configMap:
+                name: {{ .Values.trust.caConfigMap.name | quote }}
+            {{- end }}
+{{- end }}

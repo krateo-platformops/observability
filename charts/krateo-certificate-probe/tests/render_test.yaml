@@ -2,6 +2,7 @@ suite: krateo-certificate-probe render, guards and schema
 templates:
   - configmap.yaml
   - cronjob.yaml
+  - cronjob-jwks.yaml
   - rbac.yaml
   - networkpolicy.yaml
 tests:
@@ -300,3 +301,183 @@ tests:
       - notMatchRegex:
           path: data["probe.sh"]
           pattern: (?i)amazonaws|googleapis|azure|ovh|krateo\.io|\.krateo\.
+  # ---- the signing-key check (jwksDuplicates), a second CronJob -------------------------------------------------------
+  - it: the signing-key check renders nothing by default, and nothing when only the probe is on
+    set:
+      enabled: true
+    template: cronjob-jwks.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: the signing-key check is a CronJob of its own, hourly, whose init container also lists the Services
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+    template: cronjob-jwks.yaml
+    asserts:
+      - isKind:
+          of: CronJob
+      - equal:
+          path: metadata.name
+          value: krateo-certificate-probe-jwks
+      - equal:
+          path: spec.schedule
+          value: "17 * * * *"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command
+          value: [bash, /scripts/jwks-duplicates.sh]
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: WITH_SERVICES
+            value: "1"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken
+          value: true
+  - it: the probe's own CronJob does not list the Services
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+    template: cronjob.yaml
+    asserts:
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env
+          content:
+            name: WITH_SERVICES
+            value: "1"
+  - it: the right to read Services is given only with the signing-key check, and nothing on Secrets either way
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+    template: rbac.yaml
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [services]
+            verbs: [get, list]
+      - notMatchRegex:
+          path: rules[0].resources[0]
+          pattern: secrets
+  - it: without the signing-key check the role has no right on Services
+    set:
+      enabled: true
+    template: rbac.yaml
+    documentIndex: 1
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [services]
+            verbs: [get, list]
+  - it: the ConfigMap carries the signing-key scripts only when the check is on
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["jwks-duplicates.sh"]
+          pattern: krateo.jwks.duplicates.run
+      - matchRegex:
+          path: data["jwks-targets.jq"]
+          pattern: app.kubernetes.io/name
+  - it: the ConfigMap has no signing-key script when the check is off
+    set:
+      enabled: true
+    template: configmap.yaml
+    asserts:
+      - notExists:
+          path: data["jwks-duplicates.sh"]
+  - it: extra platforms are passed to the script as "name url" lines
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+      jwksDuplicates.extraPlatforms:
+        - {name: main, url: "https://authn.example.com/.well-known/jwks.json"}
+    template: cronjob-jwks.yaml
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[8].value
+          pattern: 'main https://authn.example.com/.well-known/jwks.json'
+  - it: the same platform listed twice is refused (it would be compared with itself)
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+      jwksDuplicates.extraPlatforms:
+        - {name: main, url: "https://authn.example.com/.well-known/jwks.json"}
+        - {name: main, url: "https://authn2.example.com/.well-known/jwks.json"}
+    # The guard's error is reported on the template Helm renders first (the longest name: networkpolicy.yaml), as in the limits test above.
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: names "main" twice
+  - it: a cap that cannot fit in the deadline is refused
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+      jwksDuplicates.maxPlatforms: 500
+      jwksDuplicates.totalTimeoutSeconds: 10
+      jwksDuplicates.activeDeadlineSeconds: 1800
+    # The guard's error is reported on the template Helm renders first (the longest name: networkpolicy.yaml), as in the limits test above.
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: does not fit in jwksDuplicates.activeDeadlineSeconds
+  - it: an extra platform that is not an https address is refused by the schema
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+      jwksDuplicates.extraPlatforms:
+        - {name: main, url: "http://authn.example.com/.well-known/jwks.json"}
+    template: cronjob-jwks.yaml
+    asserts:
+      - failedTemplate: {}
+  - it: the signing-key scripts name no vendor and no key
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+    template: configmap.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["jwks-duplicates.sh"]
+          pattern: (?i)amazonaws|googleapis|azure|ovh|\.krateo\.
+  - it: the policy selects the pods of the signing-key check and of the certificate probe by the same two labels (a label change in either turns this red)
+    release:
+      name: probe-rel
+    set:
+      enabled: true
+      jwksDuplicates.enabled: true
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/name: krateo-certificate-probe
+            app.kubernetes.io/instance: probe-rel
+        template: networkpolicy.yaml
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: krateo-certificate-probe
+        template: cronjob-jwks.yaml
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: probe-rel
+        template: cronjob-jwks.yaml
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: krateo-certificate-probe
+        template: cronjob.yaml
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: probe-rel
+        template: cronjob.yaml
+      - contains:
+          path: spec.policyTypes
+          content: Egress
+        template: networkpolicy.yaml
