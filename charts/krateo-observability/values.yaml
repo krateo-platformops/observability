@@ -716,6 +716,8 @@ defaultAlerts:
       interval: 15m
       description: Kubernetes cannot create, update or delete a cloud load balancer.
     - name: sre-telemetry-pipeline-stalled
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # ingestion has stopped, so telemetry is being lost and the other alerts are blind.
       severity: Critical
       tier: core
@@ -737,6 +739,8 @@ defaultAlerts:
     # A below alert also fires when these rows stop arriving for any reason, the log pipeline included;
     # sre-telemetry-pipeline-stalled fires with it then, and the runbook says how to tell them apart.
     - name: sre-alert-provider-stalled
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # no Alert is evaluated while it holds, so every other alert is blind.
       severity: Critical
       tier: core
@@ -877,6 +881,8 @@ defaultAlerts:
     # (CRD rule `!has(self.groupBy) || has(self.metricRef)`), so this is one series and its rows name
     # the definition (the runbook's query lists them). On a production cluster on 2026-11-28 all 79 are Ready=True.
     - name: sre-krateo-definition-not-ready
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # a CompositionDefinition is not Ready for a reason outside start-up, so its compositions cannot be created or updated.
       severity: High
       tier: core
@@ -903,6 +909,8 @@ defaultAlerts:
     # subquery needs the table unqualified, as `otel_logs`, which the default database resolves.
     # threshold 1: the rows that count are already the held ones, 3 per 15 minutes each.
     - name: sre-krateo-definition-stuck-converging
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # a spec change older than 30 minutes is not acted on; the old version keeps serving.
       severity: Medium
       tier: core
@@ -927,6 +935,8 @@ defaultAlerts:
     # that is then edited is counted by neither for the few pulls until the stuck alert's 25 minutes.
     # One row per pull is old enough, so threshold 1: the age is already the filter.
     - name: sre-krateo-definition-converging-too-long
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # a definition stays creating or deleting past its bound; the existing one keeps serving.
       severity: Medium
       tier: core
@@ -1073,6 +1083,8 @@ defaultAlerts:
       description: "krateo-postgres-backup-check found a database whose newest good backup is too old, missing, failed after the last success, or whose WAL archiving stopped, or it could not read what it needed (result unknown, never read as fine)."
       runbook: "The lines name the database: SELECT Timestamp, JSONExtractString(Body, 'namespace') AS ns, JSONExtractString(Body, 'cluster') AS cluster, JSONExtractString(Body, 'result') AS result, JSONExtractString(Body, 'detail') AS detail, JSONExtractFloat(Body, 'age_hours') AS age_hours, JSONExtractFloat(Body, 'limit_hours') AS limit_hours, JSONExtractString(Body, 'archiving') AS archiving, ResourceAttributes['k8s.namespace.name'] AS pod_namespace FROM otel_logs WHERE ServiceName = 'krateo-postgres-backup-check' AND JSONExtractString(Body, 'event') = 'krateo.postgres.backup.check' AND JSONExtractString(Body, 'result') NOT IN ('ok', 'young', 'excluded') AND Timestamp >= now() - INTERVAL 2 HOUR ORDER BY Timestamp DESC. stale: the newest good backup is older than limit_hours (a weekly base backup needs an override in the check's values); never: the plugin's ObjectStore has no success time for that server name; last_failed: a backup failed after the last success, see the backup job's events; archiving_failed: the Cluster condition ContinuousArchiving is not True; not_configured: no backup setup (list the database in the check's exclude with a reason if that is intended); unknown: detail says what could not be read (object_store_not_found, no_object_store_name, time_unreadable, time_in_future, archiving_not_reported). pod_namespace is where the check runs: a customer platform's check is a copy in its own namespace."
     - name: sre-postgres-backup-check-silent
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # the check that watches the backups is not running, so nobody knows; look within the day.
       severity: Medium
       tier: core
@@ -1753,6 +1765,8 @@ defaultAlerts:
     # days had 718 events; an idle child Krateo without CronJobs had 36 in 28 minutes, 32 of them from one
     # looping composition, so without it an idle cluster would fire this with nothing wrong. A row count below 1 is an empty window, which HyperDX does fire on.
     - name: sre-kubernetes-events-missing
+      metadataAnnotations:
+        observability.krateo.io/ok-means-recovered: "true"
       # no event has been stored for 30 minutes, so every event-based alert is blind.
       severity: Medium
       tier: extended

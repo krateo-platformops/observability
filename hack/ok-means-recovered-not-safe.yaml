@@ -1,0 +1,67 @@
+# Default alerts whose OK is NOT proof of recovery, with the reason. Every default alert in charts/krateo-observability/values.yaml is EITHER
+# marked with the annotation observability.krateo.io/ok-means-recovered: "true" (alert-provider's recoveredAfter may then close its incident as
+# recovered) OR named here with why not. hack/check-ok-means-recovered.py fails on an alert that is neither, on both, and on a name that no longer
+# exists, so a new alert cannot be forgotten. An alert that is not marked is never closed by the program; a person closes it.
+# Moving one to the marked side takes a measurement of what its rows do while the fault stands (evidence/ovh-2026-12-24-pull25 for image pull).
+sre-pod-crashloop: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (BackOff rows back off up to 5 minutes)
+sre-pod-oomkilled: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
+sre-image-pull-failure: 'the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (measured: 0.1.120 widens the where for that)'
+sre-pod-unschedulable: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (FailedScheduling is retried with growing delay)
+sre-pod-evicted: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
+sre-pod-sandbox-failure: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
+sre-probe-failing: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-container-not-ready: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-job-failed: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
+sre-volume-filling: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-volume-almost-full: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-volume-attach-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-pvc-provisioning-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-node-not-ready: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came (the condition change is written once)'
+sre-node-resource-pressure: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came (written at the transition)'
+sre-node-preempted: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
+sre-loadbalancer-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-krateo-composition-reconcile-error: not measured yet, treated as a one-off event (controller back-off up to about 16 minutes)
+sre-krateo-composition-observe-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-krateo-provider-connection-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-rest-controller-vendor-5xx: not measured yet, treated as a one-off event
+sre-rest-controller-vendor-5xx-persistent: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-app-panic: 'a one-off log row: OK says only that no new row came'
+sre-app-out-of-memory: 'a one-off log row: OK says only that no new row came'
+sre-certificate-expiry-warning: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-postgres-backup-bad: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-expires-soon: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-expires-very-soon: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-wrong-name-or-chain: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-not-served: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-probe-not-running: not measured yet, treated as a one-off event
+sre-gateway-config-rejected: 'a log line written once per config push with a 24 hour look-back: OK comes a day late and says nothing about the config'
+sre-gateway-config-skipped: 'a log line written once per config push with a 24 hour look-back: OK comes a day late and says nothing about the config'
+sre-gateway-config-rejected-metric: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-gateway-config-skipped-metric: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-collector-audit-records-lost: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-collector-losing-data: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-collector-export-copies-dropped: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-jwt-in-telemetry: 'a leak happened: OK is no recovery, a person must close it'
+sre-jwt-in-traces: 'a leak happened: OK is no recovery, a person must close it'
+sre-credential-header-in-traces: 'a leak happened: OK is no recovery, a person must close it'
+sre-widget-request-loop: 'a one-off log row: OK says only that no new row came'
+sre-incident-checks-unknown: 'a one-off log row: OK says only that no new row came'
+sre-alert-refused: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-audit-export-failing: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-clickhouse-disk-headroom: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-session-relay-metering-dropped: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-session-relay-creditstate-missing: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-session-relay-creditstate-corrupt: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-session-relay-creditstate-unhealthy: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-session-relay-silent: 'an absence alert over a heartbeat of several relay replicas: one replica''s heartbeat makes it OK while another is silent'
+sre-session-relay-permissions-unhealthy: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-session-relay-permissions-corrupt: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+cmp-slo-api-p95: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+cmp-slo-api-error-ratio: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series; also a one-hour window'
+cmp-slo-metrics-overflow: 'a metric alert whose recovery evidence is label-blind: the metric of another node still arrives when this series has vanished (alert-provider evidence.go); until recovery is judged per series'
+sre-rbac-denied-burst: not measured yet, treated as a one-off event (a burst)
+sre-snowplow-credential-refused: not measured yet, treated as a one-off event
+sre-upstream-timeouts: not measured yet, treated as a one-off event (a burst)
+sre-volume-resize-issue: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
+sre-krateo-external-resource-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-kubernetes-warning-burst: not measured yet, treated as a one-off event (a burst by design)

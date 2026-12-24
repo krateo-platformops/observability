@@ -92,6 +92,13 @@ jobs:
           python3 hack/check-alert-thresholds.py --self-test
           python3 hack/check-alert-thresholds.py
 
+      # An OK alert is no proof of recovery for most of them: every default alert is marked ok-means-recovered or listed with the reason it is not.
+      - name: Every default alert is marked or listed as not safe to close
+        if: ${{ !cancelled() }}
+        run: |
+          python3 hack/check-ok-means-recovered.py --self-test
+          python3 hack/check-ok-means-recovered.py
+
       - name: Install Helm
         id: helm
         if: ${{ !cancelled() }}
