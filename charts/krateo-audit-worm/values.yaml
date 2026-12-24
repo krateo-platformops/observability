@@ -283,8 +283,6 @@ export:
     # The retention in days after the covered instant (manifest covers_until_ns). The program refuses to send a date outside
     # retentionDays-1 .. retentionDays+2 days after it. A retention below 30 days needs allowShortRetention (a test switch).
     # Raising it later extends the lock of EVERY day already exported (the catch-up); in COMPLIANCE that cannot be taken back.
-    # The value this must match is krateo-observability's global.otelRetention.auditDays (default 732 days), the TTL its schema Job puts on
-    # krateo_audit when it creates the table: a WORM copy and its source row that expire at different times break the audit retention.
     retentionDays: 730
     # COMPLIANCE only: the same number again, typed a second time on purpose; the render fails when it differs or is missing (0).
     confirmRetentionDays: 0
