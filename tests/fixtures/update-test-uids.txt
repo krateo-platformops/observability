@@ -1,0 +1,59 @@
+# Objects whose uid must be the same after an update of krateo-observability (read by tests/update-fixture.sh, namespace krateo-system).
+# One per line, as `kubectl get` takes it: resource/name. A new uid means the object was deleted and made again, and for a volume or a login
+# that is the data (or the password) gone, even when everything is Ready afterwards. A line starting with ~ is checked only when the object
+# existed when the data was written (made by an operator, not by the chart). Every PersistentVolumeClaim here also has its PersistentVolume's
+# uid noted and compared: the claim can keep its uid and be bound to a new, empty volume.
+# Names are those of the chart with fullnameOverride krateo-clickstack (values.yaml) and of the operators' naming; the 0.1.120 to 0.1.121 update
+# keeps them. Add a line when a release adds an object that holds data or a login.
+
+# Custom resources: one ClickHouse, its Keeper, one MongoDB
+clickhouseclusters.clickhouse.com/krateo-clickstack-clickhouse
+keeperclusters.clickhouse.com/krateo-clickstack-keeper
+mongodbcommunity.mongodbcommunity.mongodb.com/krateo-clickstack-mongodb
+
+# StatefulSets the operators make from them (the arbiter one has no pod with one member, but it is made and kept)
+statefulset.apps/krateo-clickstack-clickhouse-clickhouse-0-0
+statefulset.apps/krateo-clickstack-keeper-keeper-0
+statefulset.apps/krateo-clickstack-mongodb
+~statefulset.apps/krateo-clickstack-mongodb-arb
+
+# The four volumes (ClickHouse data, Keeper data, MongoDB data and logs)
+persistentvolumeclaim/clickhouse-storage-volume-krateo-clickstack-clickhouse-clickhouse-0-0-0
+persistentvolumeclaim/clickhouse-storage-volume-krateo-clickstack-keeper-keeper-0-0
+persistentvolumeclaim/data-volume-krateo-clickstack-mongodb-0
+persistentvolumeclaim/logs-volume-krateo-clickstack-mongodb-0
+
+# Secrets that hold a login: generated once by the chart and kept (templates/clickhouse-user-credentials.yaml, mongodb-hyperdx-credentials.yaml).
+# A Secret made again is a new password; the server still knows the old one until it restarts, or the other way round.
+secret/clickhouse-default-password
+secret/clickhouse-app-credentials
+secret/otel-clickhouse-credentials
+secret/clickhouse-hyperdx-credentials
+secret/clickhouse-analyst-credentials
+secret/clickhouse-sse-proxy-credentials
+secret/clickhouse-snowplow-reader-credentials
+secret/clickhouse-mcp-reader-credentials
+secret/clickhouse-nightly-reader-credentials
+secret/clickhouse-audit-sealer-credentials
+secret/clickhouse-audit-verifier-credentials
+secret/clickhouse-audit-exporter-credentials
+secret/clickhouse-audit-export-verifier-credentials
+secret/clickhouse-audit-export-reader-credentials
+secret/clickhouse-backup-credentials
+secret/clickhouse-otel-writer-credentials
+secret/clickhouse-slo-rollup-credentials
+secret/clickhouse-portal-rollup-credentials
+secret/clickhouse-llm-usage-writer-credentials
+secret/clickhouse-llm-usage-ddl-credentials
+secret/clickhouse-showback-credentials
+secret/clickhouse-usage-collector-credentials
+secret/clickhouse-chops-credentials
+secret/clickhouse-chart-ddl-credentials
+secret/clickhouse-maintenance-sync-credentials
+secret/chlog-writer
+secret/gateway-writer
+secret/sandbox-reader
+secret/billing-mv-definer
+secret/mongodb-hyperdx-credentials
+secret/hyperdx-clickhouse-connections
+~secret/krateo-clickstack-mongodb-scram
