@@ -225,7 +225,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))  # the signal attribute of the loss counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
+            d["data"]["relay"] = L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"]))))))))  # the wait for the list of pods on the audit copies (0.1.66), the signal attribute of the collector's own counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -508,6 +508,24 @@ def a2a_undo_controls():
     check(L.undo_a2a_empty_method(third) != old, "(control) a different change to that same condition is still a difference")
 
 
+def wait_for_pods_undo_controls():
+    """The declared 0.1.66 difference (the audit copies wait for the list of pods) is undone on the processor without a node filter only."""
+    print("--- the wait-for-pods undo: the audit copies' k8sattributes only")
+    audit_new = {"processors": {"k8sattributes": {"passthrough": False, "wait_for_metadata": True, "wait_for_metadata_timeout": "30s"}}}
+    audit_old = {"processors": {"k8sattributes": {"passthrough": False}}}
+    check(L.undo_wait_for_pods(audit_new) == audit_old, "the two wait keys are undone on a k8sattributes without a node filter")
+    check(L.undo_wait_for_pods(audit_old) == audit_old, "a base without them is unchanged")
+    agent = {"processors": {"k8sattributes": {"filter": {"node_from_env_var": "K8S_NODE_NAME"}, "wait_for_metadata": True}}}
+    check(L.undo_wait_for_pods(agent) == agent, "(control) a wait added to the node agent's k8sattributes (it has a node filter) is still a difference")
+    other = copy.deepcopy(audit_new)
+    other["processors"]["k8sattributes"]["passthrough"] = True
+    check(L.undo_wait_for_pods(other) != audit_old, "(control) another difference in the same processor is still a difference")
+    third = copy.deepcopy(audit_new)
+    third["processors"]["k8sattributes"]["wait_for_metadata_timeout"] = "30s"
+    third["processors"]["other"] = {"wait_for_metadata": True}
+    check(L.undo_wait_for_pods(third)["processors"]["other"] == {"wait_for_metadata": True}, "(control) the same key on another processor is left alone")
+
+
 def signal_undo_controls():
     """The declared 0.1.65 difference (the `signal` attribute of the loss counters) is undone as exactly those statements."""
     print("--- the signal attribute undo: exactly the three statements")
@@ -553,6 +571,7 @@ def main():
         a2a_undo_controls()
         release_3_1_203_undo_controls()
         signal_undo_controls()
+        wait_for_pods_undo_controls()
         identity()
         if base is not None:
             off_by_default(base)

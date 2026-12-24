@@ -681,3 +681,15 @@ def undo_signal_attribute(relay):
             if isinstance(block, dict) and isinstance(block.get("statements"), list):
                 block["statements"] = [x for x in block["statements"] if not (isinstance(x, str) and x.startswith('set(attributes["signal"], '))]
     return cfg
+
+
+def undo_wait_for_pods(relay):
+    """0.1.66 (otel-collector-daemonset): the audit collector's k8sattributes waits for the list of pods (wait_for_metadata and its time limit). Applied
+    to BOTH sides, so a base that has the change loses the same two keys. Only the k8sattributes processor WITHOUT a node filter is touched (the audit
+    copies' is the one that has none; the node agent's has its filter), so a wait added to the node agent stays a difference."""
+    cfg = copy.deepcopy(relay)
+    ka = (cfg.get("processors") or {}).get("k8sattributes")
+    if isinstance(ka, dict) and "filter" not in ka:
+        ka.pop("wait_for_metadata", None)
+        ka.pop("wait_for_metadata_timeout", None)
+    return cfg
