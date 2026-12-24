@@ -1,0 +1,24 @@
+suite: schema applier time limits
+templates:
+  - clickhouse-schema.yaml
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: the Job carries the connect and query limits
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: CH_QUERY_TIMEOUT, value: "300"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: CH_CONNECT_TIMEOUT, value: "30"}
+  - it: refuses a limit the CronJob's deadline cannot hold
+    set:
+      schemaApplier.queryTimeoutSeconds: 900
+    asserts:
+      - failedTemplate:
+          errorPattern: twice each must stay below 1800

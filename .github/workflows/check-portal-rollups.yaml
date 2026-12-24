@@ -5,6 +5,11 @@
 # docs/portal-rollups.md to the original portal stage's result, for every range and several now().
 # Docker only, no cluster; about 6 minutes (the cutover waits for a minute boundary, twice).
 #
+# It also runs tests/clickhouse-client-limits-docker.sh: the time limits of every clickhouse-client call in the Jobs of krateo-slo-rollup,
+# krateo-portal-rollup, krateo-llm-usage-writer, krateo-store-backup and the schema applier of krateo-observability (a silent listener, a
+# real server, a paused server, a stub client, and the applier's wait for a grant that arrives late). It is here and not in a workflow of its
+# own because the number of workflows a release run may call is capped at 50 (hack/check-release-candidate-coverage.py).
+#
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
 
@@ -14,6 +19,11 @@ on:
   pull_request:
     paths:
       - "charts/krateo-portal-rollup/**"
+      - "charts/krateo-slo-rollup/**"
+      - "charts/krateo-llm-usage-writer/**"
+      - "charts/krateo-store-backup/**"
+      - "charts/krateo-observability/files/clickhouse-schema-apply.sh"
+      - "tests/clickhouse-client-limits-docker.sh"
       - "docs/portal-rollups.md"
       - "tests/portal-rollups-docker.py"
       - "tests/fixtures/otel_logs.sql"
@@ -25,6 +35,11 @@ on:
     branches: [main]
     paths:
       - "charts/krateo-portal-rollup/**"
+      - "charts/krateo-slo-rollup/**"
+      - "charts/krateo-llm-usage-writer/**"
+      - "charts/krateo-store-backup/**"
+      - "charts/krateo-observability/files/clickhouse-schema-apply.sh"
+      - "tests/clickhouse-client-limits-docker.sh"
       - "docs/portal-rollups.md"
       - "tests/portal-rollups-docker.py"
       - "charts/krateo-observability/values.yaml"
@@ -91,3 +106,5 @@ jobs:
       - run: pip install pyyaml
       - name: Original stages against the rollups, on fixture rows
         run: python3 tests/portal-rollups-docker.py .
+      - name: Time limits of every clickhouse-client call in the Jobs
+        run: bash tests/clickhouse-client-limits-docker.sh

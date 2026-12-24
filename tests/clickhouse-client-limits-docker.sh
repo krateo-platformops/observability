@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Time limits of the clickhouse-client calls in the Jobs of krateo-slo-rollup, krateo-portal-rollup, krateo-llm-usage-writer
-# and krateo-store-backup (krateo-observability follows on top of its own pending release).
+# krateo-store-backup and the schema applier of krateo-observability.
 #
 # The scripts are rendered by helm; the limit block of each (CH_QUERY_TIMEOUT= .. the closing brace of the function) is cut out of the
 # rendered script and run, as the Job runs it, in the ClickHouse image:
@@ -46,7 +46,9 @@ add krateo-slo-rollup slo CHQ
 add krateo-portal-rollup portal CHQ
 add krateo-llm-usage-writer llm CHQ --set enabled=true
 add krateo-store-backup backup CHQ --set 's3.endpoint=http://store.example:9000' --set s3.bucket=bk --set credentials.existingSecret.name=s3keys --set clickhouse.credentialsSecret.name=chcreds --set networkPolicy.enabled=false --set 'sets[0].name=audit' --set 'sets[0].databases={db1}' --set 'sets[0].schedule=0 * * * *' --set sets[0].retentionDays=30
-[ "${#CASES[@]}" -ge 5 ] || fail "only ${#CASES[@]} limit blocks found (expected at least 5: slo, portal, llm ddl+run, backup)"
+# the schema applier's function is `ch`, in the ConfigMap's apply.sh
+add krateo-observability schema ch
+[ "${#CASES[@]}" -ge 6 ] || fail "only ${#CASES[@]} limit blocks found (expected at least 6: slo, portal, llm ddl+run, backup, schema)"
 printf 'cases: %s\nimage: %s\n' "${CASES[*]}" "$IMAGE"
 
 # --- 2. the in-container runner: sources a block, calls the function once, prints rc and elapsed
@@ -102,7 +104,7 @@ import sys, subprocess, yaml, os
 chart, out = sys.argv[1], sys.argv[2]
 os.makedirs(out, exist_ok=True)
 for d in yaml.safe_load_all(subprocess.check_output(["helm", "template", "t", chart], stderr=subprocess.DEVNULL)):
-    if d and d.get("kind") == "ConfigMap" and d["metadata"]["name"].endswith("-scripts"):
+    if d and d.get("kind") == "ConfigMap" and (d["metadata"]["name"].endswith("-scripts") or "apply.sh" in (d.get("data") or {})):
         for k, v in d["data"].items(): open(os.path.join(out, k), "w").write(v)
 PY
 chmod -R a+rX "$W"
@@ -116,6 +118,61 @@ for spec in "krateo-slo-rollup slo" "krateo-portal-rollup portal"; do
   if [ -n "$tot" ] && [ "$tot" -le 30 ] && [ "$n" = "1" ] && ! printf '%s' "$out" | grep -q 'RC=0 '; then ok "whole run: $chart ends after ${tot}s against a silent server, one wait (a call per wait would be 11 or 12 x 18 s)"
   else fail "whole run: $chart total=${tot:-?}s waits=$n: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
 done
+
+# --- 3c. the schema applier against the silent listener: a hung call is retried (its own loop), each attempt ends at its cap, the run ends red
+python3 -I "$W/dump.py" "$REPO/charts/krateo-observability" "$W/run-schema"
+mkdir -p "$W/schema-dir"; echo "SELECT 1" > "$W/schema-dir/1-x.guard.sql"; echo "SELECT 1" > "$W/schema-dir/1-x.sql"; chmod -R a+rX "$W"
+docker exec chl-listen sh -c 'rm -f /work/ch-timeout; pkill nc; sleep 1; (sleep 600 | nc -l -p 9997 >/dev/null 2>&1 &)' >/dev/null 2>&1 </dev/null; sleep 2
+if [ -f "$W/run-schema/apply.sh" ]; then
+  out=$(timeout 150 docker exec -e CH_HOST=127.0.0.1 -e CH_PORT=9997 -e CH_USER=default -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-dir -e SCHEMA_ATTEMPTS=2 -e SCHEMA_BACKOFF=1 -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 chl-listen sh -c 'a=$(date +%s); sh /w/run-schema/apply.sh; echo "RC=$? TOTAL=$(( $(date +%s) - a ))"' 2>&1 </dev/null)
+  tot=$(printf '%s\n' "$out" | sed -n 's/.*TOTAL=\([0-9]*\)$/\1/p'); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\) .*/\1/p')
+  if printf '%s' "$out" | grep -q 'attempt 1/2 failed' && printf '%s' "$out" | grep -q 'attempt 2/2 failed' && [ "${rcv:-0}" != "0" ] && [ "${tot:-99}" -le 60 ]; then ok "schema applier: both attempts end at their cap (total ${tot}s), the run ends red"
+  else fail "schema applier: total=${tot:-?}s rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+else fail "render the schema applier's script"; fi
+
+# --- 3d. the schema applier and a grant that arrives late (code 497 for a bounded time): users.d is reloaded a little after the Job starts.
+# A stub client answers "Code: 497" until GRANT_AFTER seconds after its first call, then answers 1. The applier must repeat on 497 (every
+# SCHEMA_ACCESS_STEP seconds, for at most SCHEMA_ACCESS_WAIT seconds after it started), log the refusal once and the end once, and fail with
+# the server's own message when the grant never comes. The mutant (the repeat removed) must turn the first case red.
+mkdir -p "$W/stub497"
+cat > "$W/stub497/clickhouse-client" <<'SH'
+#!/bin/sh
+t0=/tmp/stub497.t0; [ -f "$t0" ] || date +%s > "$t0"
+if [ $(( $(date +%s) - $(cat "$t0") )) -ge "${GRANT_AFTER:-20}" ]; then echo 1; exit 0; fi
+echo "Code: 497. DB::Exception: chart_ddl: Not enough privileges. To execute this query, it's necessary to have the grant CREATE TABLE ON default.x. (ACCESS_DENIED)" >&2
+exit 1
+SH
+chmod 755 "$W/stub497/clickhouse-client"
+if [ -f "$W/run-schema/apply.sh" ]; then
+  mkdir -p "$W/run-schema-mut"
+  python3 -I - "$W/run-schema/apply.sh" "$W/run-schema-mut/apply.sh" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+a = '        sleep "$ACCESS_STEP"\n        continue ;;'
+assert s.count(a) == 1, "the repeat on 497 is not where the mutant expects it"
+open(sys.argv[2], "w").write(s.replace(a, '        return 1 ;;'))
+PY
+  chmod -R a+rX "$W"
+  run497() { # apply.sh, seconds until the grant, SCHEMA_ACCESS_WAIT
+    docker exec chl-listen rm -f /tmp/stub497.t0 >/dev/null 2>&1 </dev/null
+    timeout 150 docker exec -e PATH="/w/stub497:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-dir -e SCHEMA_ATTEMPTS=2 -e SCHEMA_BACKOFF=1 \
+      -e SCHEMA_ACCESS_WAIT="$3" -e SCHEMA_ACCESS_STEP=5 -e GRANT_AFTER="$2" chl-listen sh -c 'a=$(date +%s); sh '"$1"'; echo "RC=$? TOTAL=$(( $(date +%s) - a ))"' 2>&1 </dev/null; }
+  out=$(run497 /w/run-schema/apply.sh 20 120)
+  rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\) .*/\1/p'); tot=$(printf '%s\n' "$out" | sed -n 's/.*TOTAL=\([0-9]*\)$/\1/p')
+  n1=$(printf '%s\n' "$out" | grep -c 'not enough privileges (Code 497); a grant of this release may still be loading')
+  if [ "${rcv:-9}" = 0 ] && [ "${tot:-0}" -ge 18 ] && [ "${tot:-99}" -le 60 ] && [ "$n1" = 1 ] && printf '%s' "$out" | grep -q 'applied 1'; then ok "schema applier: a grant that arrives after 20 s is waited for (total ${tot}s, one refusal line), the step is applied"
+  else fail "schema applier, late grant: rc=${rcv:-?} total=${tot:-?}s refusal lines=$n1: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; GREEN497=0; fi
+  out=$(run497 /w/run-schema/apply.sh 100000 20)
+  rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\) .*/\1/p'); tot=$(printf '%s\n' "$out" | sed -n 's/.*TOTAL=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-0}" != 0 ] && [ "${tot:-0}" -ge 18 ] && [ "${tot:-99}" -le 40 ] && [ "$(printf '%s\n' "$out" | grep -c 'giving up')" = 1 ] && printf '%s' "$out" | grep -q 'Code: 497. DB::Exception: chart_ddl: Not enough privileges'; then ok "schema applier: a grant that never arrives: red after the limit (${tot}s), the server's own message (Code 497) in the log"
+  else fail "schema applier, no grant: rc=${rcv:-?} total=${tot:-?}s: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
+  if [ "${GREEN497:-1}" = 1 ]; then
+    out=$(run497 /w/run-schema-mut/apply.sh 20 120)
+    rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\) .*/\1/p')
+    if printf '%s' "$out" | grep -q '^RC=' && [ "${rcv:-0}" != 0 ] && printf '%s' "$out" | grep -q 'Code: 497'; then ok "mutant (no repeat on 497): the late-grant case ends red with the 497 message, as predicted"
+    else fail "mutant (no repeat on 497) did not go red as predicted: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"; fi
+  else fail "mutant not counted: the unmutated late-grant case was not green"; fi
+else fail "schema applier's script not rendered: the late-grant cases did not run"; fi
 
 # --- 4. a real server: the server's own limit, then a paused server
 docker rm -f chl-server >/dev/null 2>&1 </dev/null

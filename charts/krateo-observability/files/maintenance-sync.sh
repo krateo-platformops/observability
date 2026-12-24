@@ -55,7 +55,7 @@ soft_left() { echo $((START + DEADLINE - MARGIN - $(date +%s))); }
 hard_left() { _h=$((START + DEADLINE - MARGIN / 2 - $(date +%s))); [ "$_h" -lt 1 ] && _h=1; echo "$_h"; }
 # ATT: the longest one clickhouse-client call may run: 30 s, and never past the deadline.
 ATT() { _a=$(hard_left); [ "$_a" -gt 30 ] && _a=30; echo "$_a"; }
-ch() { timeout "$(ATT)" clickhouse-client --connect_timeout=5 --host "$CH_HOST" --port "${CH_PORT:-9000}" --user "$CH_USER" "$@"; }
+ch() { _a=$(ATT); timeout "$_a" clickhouse-client --connect_timeout=5 --handshake_timeout_ms=5000 --max_execution_time="$_a" --host "$CH_HOST" --port "${CH_PORT:-9000}" --user "$CH_USER" "$@"; }
 # errnames ERRFILE: the ClickHouse error codes and names in a client's stderr (it can open with a line that has none).
 errnames() { grep -o 'Code: [0-9]*\|([A-Z_0-9]*)' "$1" 2>/dev/null | head -4 | tr '\n' ' '; }
 # retryable ERRFILE STATUS: 0 when the failure is a connection error or a table that is not there yet (see the header). A timeout kill (124) is one.

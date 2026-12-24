@@ -1,0 +1,9 @@
+{{- $_ := include "clickstack.normalizeValues" (dict "Values" .Values.clickstack) }}
+{{- $env := default (list) (default (dict) .Values.clickstack.clickstack.deployment).env }}
+{{- $has := false }}
+{{- range $e := $env }}{{ if eq (toString $e.name) "WEBHOOK_HOSTNAME_ALLOWLIST" }}{{ $has = true }}{{ end }}{{ end }}
+{{- if not $has }}
+HyperDX has no WEBHOOK_HOSTNAME_ALLOWLIST in clickstack.hyperdx.deployment.env (a componentValues override of env replaces the whole list), so it refuses to
+notify alert-provider inside the cluster ("Webhook URL resolves to a private or reserved address"). Repeat the chart's entry WEBHOOK_HOSTNAME_ALLOWLIST in your env list. The host name must be spelled the way alert-provider's WEBHOOK_TARGET_URL spells it (HyperDX compares names; the
+.svc and the .svc.cluster.local form are two different names).
+{{- end }}

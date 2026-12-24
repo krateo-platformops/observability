@@ -1,0 +1,32 @@
+{{- /*
+  The hosts HyperDX may send a notification to (WEBHOOK_HOSTNAME_ALLOWLIST in clickstack.hyperdx.deployment.env, 0.1.123).
+
+  HyperDX 2.46 refuses a webhook whose host resolves to a private or reserved address, which includes every service in the cluster, unless the host name is
+  on this list. A name allows itself and its subdomains. The list is protection against a notification aimed at something it must not reach, so it stays as
+  narrow as the one service: this refuses, naming the value, an entry that is empty, holds a wildcard, has fewer than three labels, or is a bare cluster
+  suffix or a whole namespace (svc, cluster.local, svc.cluster.local, <namespace>.svc, <namespace>.svc.cluster.local).
+
+  A missing entry is not an error (HyperDX then refuses the notification, as before 0.1.123); NOTES.txt says so. Both value spellings are read, as in
+  hyperdx-dashboards-guard.yaml. Renders nothing.
+*/}}
+{{- $_ := include "clickstack.normalizeValues" (dict "Values" .Values.clickstack) }}
+{{- $sub := .Values.clickstack.clickstack }}
+{{- range $e := (default (list) (default (dict) $sub.deployment).env) }}
+{{- if eq (toString $e.name) "WEBHOOK_HOSTNAME_ALLOWLIST" }}
+{{- if not $e.value }}
+{{- fail "clickstack.hyperdx.deployment.env: WEBHOOK_HOSTNAME_ALLOWLIST needs a plain value (a comma list of host names), not a reference." }}
+{{- end }}
+{{- range $h := splitList "," (toString $e.value) }}
+{{- $h = trim $h }}
+{{- if eq $h "" }}
+{{- fail "clickstack.hyperdx.deployment.env: WEBHOOK_HOSTNAME_ALLOWLIST has an empty entry (a stray comma)." }}
+{{- end }}
+{{- if or (contains "*" $h) (hasPrefix "." $h) (hasSuffix "." $h) }}
+{{- fail (printf "clickstack.hyperdx.deployment.env: WEBHOOK_HOSTNAME_ALLOWLIST entry %q must be a plain host name: no wildcard and no leading or trailing dot (a name already allows its subdomains)." $h) }}
+{{- end }}
+{{- if or (lt (len (splitList "." $h)) 3) (regexMatch "^(svc|cluster[.]local|svc[.]cluster[.]local|[^.]+[.]svc|[^.]+[.]svc[.]cluster[.]local)$" $h) }}
+{{- fail (printf "clickstack.hyperdx.deployment.env: WEBHOOK_HOSTNAME_ALLOWLIST entry %q is too wide. Name the one service (for example krateo-alert-provider.<namespace>.svc), never a whole namespace or a suffix such as svc or cluster.local: HyperDX allows every subdomain of a name, and the list is what keeps its notifications from reaching other services." $h) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
