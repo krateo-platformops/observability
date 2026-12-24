@@ -98,7 +98,7 @@
         },
         "sessionCheckUrl": {
           "type": "string",
-          "description": "Optional sign-in check (sse-proxy 1.11.0). Absolute http(s) URL, with a host and no user info, query or fragment, that the person's own token is shown to. Empty = off."
+          "description": "Optional sign-in check (sse-proxy 1.11.1). Absolute http(s) URL, with a host and no user info, query or fragment, that the person's own token is shown to. Empty = off."
         },
         "sessionCheckInterval": {
           "type": "string",
@@ -109,6 +109,11 @@
           "type": "string",
           "pattern": "^$|^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$",
           "description": "An open stream ends after this long without a clear answer. Empty = 5m."
+        },
+        "sessionCheckEndingCauses": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9]{1,64}(,[A-Za-z0-9]{1,64})*$",
+          "description": "The causes of a 401 that mean the token no longer counts: a comma list of names (letters and digits). Empty = SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished."
         }
       }
     },
