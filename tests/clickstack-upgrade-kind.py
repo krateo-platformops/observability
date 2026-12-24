@@ -1867,11 +1867,19 @@ ANALYST_SLO_GRANTS = {"analyst": ANALYST_SLO_SUFFIX}
 
 def _granted(text):
     """{(privilege, table)} of a GRANT statement or of a part of one: "SELECT, INSERT ON a, CREATE TABLE ON b" is three pairs. A privilege is
-    compared together with its table: a bare "SELECT" stands in every statement."""
-    out = set()
-    for privs, table in re.findall(r"((?:[A-Z][A-Z ]*(?:\([^)]*\))?\s*,\s*)*[A-Z][A-Z ]*(?:\([^)]*\))?)\s+ON\s+([\w.*]+)", text):
-        for priv in re.split(r",(?![^(]*\))", privs):
-            out.add((re.sub(r"^GRANT\s+", "", priv.strip()), table))
+    compared together with its table: a bare "SELECT" stands in every statement. Read piece by piece between the commas outside of brackets:
+    the privileges collected so far belong to the next table named."""
+    out, waiting = set(), []
+    for piece in re.split(r",(?![^(]*\))", text):
+        privilege, on, table = piece.strip().partition(" ON ")
+        privilege = privilege.strip()
+        if privilege.startswith("GRANT "):
+            privilege = privilege[len("GRANT "):].strip()
+        if privilege:
+            waiting.append(privilege)
+        if on and table.split():
+            out.update((w, table.split()[0]) for w in waiting)
+            waiting = []
     return out
 
 
