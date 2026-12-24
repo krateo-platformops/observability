@@ -152,7 +152,7 @@ and only the export copy is lost.
 */}}
 {{- define "otel-collector-tailsampling.withExportCollector" -}}
 {{- $cfg := .config | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "exportCollector: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "exportCollector: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $ec := .ec }}
 {{- $exporters := $cfg.exporters | default dict }}
 {{- $_ := set $exporters "otlp_grpc/export" (dict

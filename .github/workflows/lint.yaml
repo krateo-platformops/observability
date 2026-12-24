@@ -113,6 +113,11 @@ jobs:
         with:
           version: v3.19.0
 
+      # A configuration that is not valid YAML is refused by name.
+      - name: A collector config that is not valid YAML is refused by name
+        if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
+        run: python3 hack/check-config-parse-message.py .
+
       - name: Lint, validate schema, render
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
         run: |

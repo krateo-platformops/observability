@@ -61,6 +61,17 @@
           }
         }
       }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ingress to the sampler's OTLP port 4317, from the node collectors only by default. Off by default.",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "peers": {"type": "array", "description": "NetworkPolicyPeers (podSelector and namespaceSelector together); ORed.", "items": {"type": "object", "additionalProperties": true}},
+        "additionalPeers": {"type": "array", "description": "NetworkPolicyPeers added to peers, ORed.", "items": {"type": "object", "additionalProperties": true}},
+        "extraIngress": {"type": "array", "items": {"type": "object", "additionalProperties": true}}
+      }
     }
   }
 }

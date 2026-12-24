@@ -27,7 +27,7 @@ auditReceivers (default []), toExportCollector (copy the three pipelines to expo
 {{- .config }}
 {{- else }}
 {{- $cfg := .config | fromYaml }}
-{{- if hasKey $cfg "Error" }}{{ fail (printf "selfTelemetry: the collector config does not parse: %s" $cfg.Error) }}{{ end }}
+{{- if hasKey $cfg "Error" }}{{ fail "selfTelemetry: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $exporters := $cfg.exporters | default dict }}
 {{- $sink := $st.sink | default "" }}
 {{- if not $sink }}
