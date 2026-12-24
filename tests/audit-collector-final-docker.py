@@ -35,7 +35,7 @@ sh, check, post, body, NETERR = adq.sh, adq.check, adq.post, adq.body, adq.NETER
 # section, every case, 5 rounds. SECTION=... picks sections in either form.
 LONG = os.environ.get("LONG") == "1"
 SECTIONS = [s for s in os.environ.get("SECTION", "1,2,3,4,5,6,7" if LONG else "1,3").split(",") if s]
-ROUNDS_FINAL = 5 if LONG else 2
+ROUNDS_FINAL = 5
 ROUNDS_MUTANT = 8  # at most: the control stops at its first death (one round in five survives, so a fixed few rounds would be red by chance about 1 run in 125)
 MUTANT_SETS = ("--set", "auditCollector.queue.disk.memory.limit=512Mi", "--set", "auditCollector.queue.disk.memory.goMemLimit=", "--set", "auditCollector.queue.disk.memory.limiterCheckInterval=1s")
 RELAY0 = adq.render(True)[0]
@@ -149,7 +149,7 @@ def sec1(name):
     try:
         if not st.start_ch():
             return
-        cases = [(7.5, 20)] if (mutant or not LONG) else [(7.5, 20), (7.5, 40), (4, 40)]
+        cases = [(7.5, int(os.environ["CONC"]))]
         died = 0
         for size, conc in cases:
             for rep in range(1, (ROUNDS_MUTANT if mutant else ROUNDS_FINAL) + 1):
@@ -169,8 +169,7 @@ def sec1(name):
                 if not mutant:
                     check(ok, f"{name} {size} MB x {conc} #{rep}: nobody dies, a small request is accepted within 10 s (OOM {oom}, running {running}, back {back})")
                     check(not bad, f"{name} {size} MB x {conc} #{rep}: every answer is 200, 503 or 429 ({bad})")
-                if mutant and died:
-                    break  # the fault was produced: the test can see it
+        print(f"MEASURED {name} 7.5 MB x {cases[0][1]}: died in {died} rounds", flush=True)
         if mutant:
             check(died >= 1, f"{name}: the MUTANT (the memory block set back) dies within {ROUNDS_MUTANT} rounds of 20 x 7.5 MB, stopping at the first death" + (f" (it died in round {rep})" if died else f": ALL {ROUNDS_MUTANT} rounds survived, the fault could no longer be produced, so this test proves nothing about the remedy"))
     finally:

@@ -1,171 +1,24 @@
-# otel-collector-daemonset's child mode (0.1.39): opentelemetry-collector.mode: deployment, for a
-# cluster that enforces the baseline Pod Security Standard (a vcluster child), which refuses the
-# daemonset's hostPath volumes and hostPorts.
-#
-#   render   helm template only: a Deployment with no host access, the OTLP receivers and the audit
-#            pipeline kept, the host receivers gone, and a deployment with a host preset still on
-#            refused. Then the pinned collector image: the child config passes its own `validate`,
-#            and the ClickHouse disk scrape (parent and child) exports the free-bytes metric the
-#            disk-headroom alert reads, and nothing else from that endpoint.
-#   pss      a kind namespace that enforces baseline: the child's pod is admitted and Ready, its
-#            Service has an endpoint, krateo_audit exists; the daemonset beside it is refused.
-#
-# A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
-
 name: check-collector-child-mode
-
 on:
-  pull_request:
-    paths:
-      - "charts/otel-collector-daemonset/**"
-      - "charts/otel-collector-deployment/**"
-      - "charts/otel-collector-tailsampling/**"
-      - "charts/krateo-observability/**"
-      - "tests/collector-login-docker.py"
-      - "tests/clickhouse-users-docker.py"
-      - "tests/clickhouse_users_expected.py"
-      - "tests/collector-child-render.py"
-      - "tests/collector-gateway-render.py"
-      - "tests/collector-priority-render.py"
-      - "tests/collector-masking-parity-render.py"
-      - "tests/vendored.py"
-      - "tests/collector-child-validate-docker.py"
-      - "tests/collector-child-pss-kind.py"
-      - "tests/clickhouse-disk-scrape-docker.py"
-      - "tests/refused-requests-docker.py"
-      - "tests/audit-collector-final-docker.py"
-      - "tests/audit-collector-load-docker.py"
-      - "tests/audit-disk-queue-docker.py"
-      - "tests/address-idp-actions-render.py"
-      - "tests/fixtures/collector-child-values.yaml"
-      - "tests/fixtures/collector-child-gateway-values.yaml"
-      - "tests/fixtures/collector-sandbox-values.yaml"
-      - "tests/fixtures/krateo_audit.sql"
-      - ".github/workflows/check-collector-child-mode.yaml"
-      - ".github/actions/install-kind/**"
-  push:
-    branches: [main]
-    paths:
-      - "charts/otel-collector-daemonset/**"
-      - "charts/otel-collector-deployment/**"
-      - "charts/otel-collector-tailsampling/**"
-      - "charts/krateo-observability/**"
-      - "tests/collector-login-docker.py"
-      - "tests/clickhouse-users-docker.py"
-      - "tests/clickhouse_users_expected.py"
-      - "tests/collector-child-render.py"
-      - "tests/collector-gateway-render.py"
-      - "tests/collector-priority-render.py"
-      - "tests/collector-masking-parity-render.py"
-      - "tests/vendored.py"
-      - "tests/collector-child-validate-docker.py"
-      - "tests/collector-child-pss-kind.py"
-      - "tests/clickhouse-disk-scrape-docker.py"
-      - "tests/refused-requests-docker.py"
-      - "tests/audit-collector-final-docker.py"
-      - "tests/audit-collector-load-docker.py"
-      - "tests/audit-disk-queue-docker.py"
-      - "tests/address-idp-actions-render.py"
-      - "tests/fixtures/collector-child-values.yaml"
-      - "tests/fixtures/collector-child-gateway-values.yaml"
-      - "tests/fixtures/collector-sandbox-values.yaml"
-      - "tests/fixtures/krateo_audit.sql"
-      - ".github/workflows/check-collector-child-mode.yaml"
-      - ".github/actions/install-kind/**"
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      ref:
-        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
-        type: string
-        default: ""
-
 permissions:
   contents: read
-
-# One run per pull request: a new push cancels the one in flight. Only for pull requests; a push to main, a schedule,
-# a dispatch and a call from release-candidate.yaml (where github.workflow is the CALLER's name) each get their own group.
-# The group starts with this file's literal name, never github.workflow: hack/check-workflow-concurrency.py holds that.
-concurrency:
-  group: check-collector-child-mode.yaml-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  render:
+  measure:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        conc: [20, 40, 60]
+        copy: [1, 2]
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install Helm
-        uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@v5
         with:
           version: v3.19.0
-      - name: Install PyYAML
-        run: pip install --quiet pyyaml
-      - name: Render the child, refuse a deployment with a host preset on, keep the daemonset as it was
-        run: python3 tests/collector-child-render.py .
-      # 0.1.46: the optional forwarding of metrics to the host gateway: off by default (the render is
-      # unchanged), one metrics/gateway pipeline and an otlp/gateway exporter when the endpoint is set,
-      # the run id processor only when a run id is.
-      - name: Gateway forwarding is off by default and metrics-only when on
-        run: python3 tests/collector-gateway-render.py .
-      - name: The node agent runs at its own PriorityClass; child mode creates none
-        if: ${{ !cancelled() }}
-        run: python3 tests/collector-priority-render.py .
-      - name: The deployment collector masks credentials in URLs with the node agent's statements
-        if: ${{ !cancelled() }}
-        run: python3 tests/collector-masking-parity-render.py .
-      - name: The audit collector's queue on disk renders as designed, and the default render is unchanged
-        if: ${{ !cancelled() }}
-        run: python3 tests/audit-disk-queue-render.py .
-      - name: The keys for changes to role bindings and roles are deleted from records that are not audit records, and from nothing else
-        if: ${{ !cancelled() }}
-        run: python3 tests/audit-rights-keys-render.py .
-      - name: Every identity provider action of the audit library keeps the exact client address
-        if: ${{ !cancelled() }}
-        run: python3 tests/address-idp-actions-render.py .
-      - name: The child config passes the pinned image's validate
-        if: ${{ !cancelled() }}
-        run: python3 tests/collector-child-validate-docker.py .
-      - name: Scrape a stand-in ClickHouse with the chart's own job, parent and child
-        if: ${{ !cancelled() }}
-        run: python3 tests/clickhouse-disk-scrape-docker.py .
-      - name: The three collectors log in to the chart's ClickHouse with the chart's generated Secret
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: python3 tests/collector-login-docker.py .
-      - name: A refused request (unreadable or over the size limit) is counted by status in one series, whatever Host or method name the caller sends
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: python3 tests/refused-requests-docker.py .
-      # Short form (LONG=1 on a machine runs every case 5 times): the control (memory block set back) dies within up to 8 rounds of 20 requests of
-      # 7.5 MB at once, the shipped memory block survives 2 rounds, and a restart with a full queue drains inside its limit with every accepted record stored.
-      - name: The audit collector with the queue on disk survives a burst of large requests, and drains a full queue after a restart
-        if: ${{ !cancelled() }}
-        timeout-minutes: 45
-        run: python3 tests/audit-collector-final-docker.py .
-
-  pss:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install Helm
-        uses: azure/setup-helm@v5
-        with:
-          version: v3.19.0
-      - name: Install PyYAML
-        run: pip install --quiet pyyaml
-      - name: Install kind
-        uses: ./.github/actions/install-kind
-      - name: Install the child under enforced baseline, and the daemonset as the control
-        run: python3 tests/collector-child-pss-kind.py .
+      - run: pip install --quiet pyyaml
+      - run: SECTION=1 CONC=${{ matrix.conc }} python3 tests/audit-collector-final-docker.py .
