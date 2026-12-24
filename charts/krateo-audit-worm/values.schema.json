@@ -38,6 +38,10 @@
           "type": "string",
           "minLength": 1
         },
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
         "credentialsSecret": {
           "type": "object",
           "additionalProperties": false,
@@ -123,6 +127,10 @@
         "lagSeconds": {
           "type": "integer",
           "minimum": 0
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
@@ -141,6 +149,10 @@
         "credentialsSecret": {
           "type": "string",
           "minLength": 1
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
         },
         "staleAfterSeconds": {
           "type": "integer",

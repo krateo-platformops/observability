@@ -16,6 +16,10 @@
 {{- $sched := ternary $.Values.verify.schedule $.Values.verify.full.schedule (eq $mode "fast") }}
 {{- $deadline := ternary $.Values.activeDeadlineSeconds $.Values.verify.full.activeDeadlineSeconds (eq $mode "fast") }}
 {{- $concurrency := ternary $.Values.concurrencyPolicy "Forbid" (eq $mode "fast") }}
+{{- $budget := sub (int $deadline) (add (int $.Values.verify.queryTimeoutSeconds) 30) }}
+{{- if lt $budget 30 }}
+{{- fail (printf "verify.queryTimeoutSeconds is %d, but the %s run's deadline is %d s: a query may run that long, the Job's own clock starts before the script's (scheduling, image pull) and the run needs 30 s to say what happened, which leaves %d s of budget; the budget must be at least 30 s, so the deadline must be at least the limit plus 60" (int $.Values.verify.queryTimeoutSeconds) $mode (int $deadline) $budget) }}
+{{- end }}
 ---
 {{- $name := include "krateo-audit-worm.fullname" $ }}
 {{- $image := printf "%s:%s" $.Values.image.repository $.Values.image.tag }}
@@ -68,7 +72,7 @@ spec:
               command: [sh, /scripts/dump.sh]
               env:
                 {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.verify.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.verify.credentialsSecret "qt" $.Values.verify.queryTimeoutSeconds) | nindent 16 }}
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts
@@ -126,6 +130,10 @@ spec:
               env:
                 - name: VERIFY_MODE
                   value: {{ $mode | quote }}
+                # The pass starts no new batch after this many seconds and says so (status unknown, reason budget): a pass that the deadline kills writes no line at all. It is the deadline less
+                # the longest a query may run (one may begin just before the budget ends) less 30 s for the Job's own start-up and the line.
+                - name: VERIFY_BUDGET_SECONDS
+                  value: {{ $budget | quote }}
                 - name: VERIFY_BATCH_SEALS
                   value: {{ $.Values.verify.batchSeals | quote }}
                 - name: VERIFY_BATCH_SLEEP_SECONDS
@@ -135,7 +143,7 @@ spec:
                 - name: VERIFY_FAST_WINDOW_HOURS
                   value: {{ $.Values.verify.fastWindowHours | quote }}
                 {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
-                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.verify.credentialsSecret) | nindent 16 }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.verify.credentialsSecret "qt" $.Values.verify.queryTimeoutSeconds) | nindent 16 }}
                 {{- with $.Values.status.labels.database }}
                 - name: LABEL_DATABASE
                   value: {{ . | quote }}

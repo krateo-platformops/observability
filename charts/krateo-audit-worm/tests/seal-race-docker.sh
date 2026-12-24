@@ -27,6 +27,7 @@ w = sys.argv[1]
 for name, body in yaml.safe_load(open(f"{w}/cm.yaml"))["data"].items():
     open(f"{w}/scripts/{name}", "w").write(body)
 PY
+python3 "$HERE/images.py" pull "$IMAGE" || { echo "FAIL  the image $IMAGE could not be pulled"; exit 1; }   # one place for the second source (tests/images.py)
 docker run -d --name "$NAME" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -v "$W/scripts:/scripts:ro" "$IMAGE" >/dev/null
 CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done

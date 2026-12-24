@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -23,6 +24,9 @@ import urllib.request
 import uuid
 
 import yaml
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import images as images_lib  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 CHART = pathlib.Path(os.environ.get("AUDIT_CHART", ROOT / "charts/krateo-audit-worm"))
@@ -47,11 +51,14 @@ S3CLI_DIGESTS = {"2.44.2": "sha256:8e55a5c3781f1955396e0192a05385a2f654796a17f77
 def pull_images(images, attempts=6):
     """Every image of a scenario, pulled ONCE, before anything else, with a limited retry. A refusal stops the run here, naming the image and the registry's own words,
     not in the middle of a test. An image already present is not pulled. The AWS CLI image is the one with a second source: ONLY for a data-limit refusal the same image is
-    pulled from its Docker Hub mirror and tagged with the chart's name, after both manifests are shown to have the same digest.
-    Which registries limit anonymous pulls, and which images have no second source: public.ecr.aws (the AWS CLI: mirror above); Docker Hub (the ClickHouse server and
-    client image, which is one repository, and the OpenSSL image: no second source); quay.io (the key service image) and cgr.dev (MinIO, mc: pinned by digest): none known."""
+    pulled from its Docker Hub mirror and tagged with the chart's name, after both manifests are shown to have the same digest. The images of Docker Hub that mirror.gcr.io holds
+    too (the ClickHouse server and client image, the OpenSSL image) are pulled by tests/images.py, which takes them from the mirror BY a pinned digest when Docker Hub refuses
+    this runner. quay.io (the key service image) and cgr.dev (MinIO, mc: pinned by digest): no second source known."""
     for img in images:
         if subprocess.run(["docker", "image", "inspect", img], capture_output=True).returncode == 0:
+            continue
+        if img != S3CLI:
+            images_lib.pull_image(img, attempts=attempts)   # the one place that knows a second source (tests/images.py): the ClickHouse images and the OpenSSL image have one
             continue
         err = ""
         for attempt in range(attempts):
