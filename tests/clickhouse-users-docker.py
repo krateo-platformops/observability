@@ -1437,13 +1437,18 @@ def check_assistants_login(port, pws, usersd):
 
 
 def portal_get(port, user, key, sql, **params):
-    """One statement the way snowplow sends it: HTTP GET, the statement in the URL, the login in the headers. Returns (status, body)."""
+    """One statement the way snowplow sends it: HTTP GET, the statement in the URL, the login in the headers. Returns (status, body);
+    an answer that the server breaks off (no final chunk) comes back as far as it arrived."""
+    import http.client
     import urllib.parse
     url = f"http://127.0.0.1:{port}/?" + urllib.parse.urlencode({"query": sql, **params})
     req = urllib.request.Request(url, method="GET", headers={"X-ClickHouse-User": user, "X-ClickHouse-Key": key})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return r.status, r.read().decode(errors="replace")
+            try:
+                return r.status, r.read().decode(errors="replace")
+            except http.client.IncompleteRead as e:
+                return r.status, e.partial.decode(errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode(errors="replace")
 
@@ -1473,7 +1478,7 @@ def check_portal_wait_end(port, pws):
             return True
         except ValueError:
             return False
-    check(st == 200 and not whole(body) and ("__exception__" in body or "Code: 159" in body),
+    check(st == 200 and not whole(body) and len(body) > 1024 ** 2 and '"data"' in body,
           f"[ch] control: the same login with both settings off in the URL gives a 200 whose body breaks off ({st}, whole JSON {whole(body)}, {len(body)} bytes)")
     # The profile's own limit, no URL parameter: 9 s (snowplow's page step waits 10), so the same slow query ends in a clean 408 after 9 to 10 s;
     # and the constraint holds the number: a URL parameter asking for 15 is refused (Code 452, SETTING_CONSTRAINT_VIOLATION).
