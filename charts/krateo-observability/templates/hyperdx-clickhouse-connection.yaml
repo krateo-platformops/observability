@@ -34,6 +34,48 @@
 {{- $syncs = true }}
 {{- end }}
 {{- end }}
+{{- /* The CA (hyperdxClickhouse.tls): in the pod whatever the switch says, so that switching changes the Secret and the stored address and does not roll the pod. A list you set
+       REPLACES the chart's list, so a values file that repeats volumes, volumeMounts, env or initContainers without these entries would roll the pod at the switch, and a pod without the CA
+       cannot verify the certificate. Refused here, switch on or off. */}}
+{{- $htls := dig "tls" (dict) (.Values.hyperdxClickhouse | default dict) }}
+{{- $caName := dig "caConfigMap" "name" "" $htls }}
+{{- $caKey := dig "caConfigMap" "key" "ca.crt" $htls }}
+{{- $caDir := $htls.mountPath | default "/etc/clickhouse-ca" }}
+{{- $caFile := printf "%s/%s" $caDir $caKey }}
+{{- if and $htls.enabled (not $caName) }}{{ fail "hyperdxClickhouse.tls.enabled is true but hyperdxClickhouse.tls.caConfigMap.name is not set: name the ConfigMap that holds the CA of the ClickHouse certificate" }}{{ end }}
+{{- /* The pod reads the address only when it STARTS (DEFAULT_CONNECTIONS from the Secret, and the init container that rewrites the stored connection), and a change of the Secret alone
+       starts no pod. So the switch must change the pod template in the same upgrade: the entry krateo.io/clickhouse-tls in clickstack.hyperdx.deployment.podAnnotations, whose value is
+       the port ("8443"), is there while the switch is on and absent while it is off; a port change then restarts the pod too. Upstream's podAnnotations are not templated, so the
+       entry is asked for, not written. (A new CA behind the same file name is not watched: docs/clickhouse-tls.md, "Changing the CA"; a renewed certificate of the same CA needs nothing.) */}}
+{{- $tlsKey := "krateo.io/clickhouse-tls" }}
+{{- $ann := default (dict) $hx.deployment.podAnnotations }}
+{{- $tlsPort := toString ($htls.port | default 8443) }}
+{{- if and $htls.enabled (ne (toString (get $ann $tlsKey)) $tlsPort) }}
+{{- fail (printf "hyperdxClickhouse.tls.enabled is true: add %s: \"%s\" to clickstack.hyperdx.deployment.podAnnotations (the entry's value is the tls port). HyperDX reads the address only when its pod starts, and the entry is what makes this upgrade start a new pod." $tlsKey $tlsPort) }}
+{{- end }}
+{{- if and (not $htls.enabled) (hasKey $ann $tlsKey) }}
+{{- fail (printf "hyperdxClickhouse.tls.enabled is false: remove %s from clickstack.hyperdx.deployment.podAnnotations. HyperDX reads the address only when its pod starts, and removing the entry is what makes this upgrade start a new pod on the plain address." $tlsKey) }}
+{{- end }}
+{{- if $caName }}
+{{- $vol := false }}
+{{- range $v := (default (list) $hx.deployment.volumes) }}{{ if and (eq (toString $v.name) "clickhouse-ca") $v.configMap (eq (toString $v.configMap.name) $caName) }}{{ $vol = true }}{{ end }}{{ end }}
+{{- if not $vol }}{{ fail (printf "clickstack.hyperdx.deployment.volumes must contain {name: clickhouse-ca, configMap: {name: %s, optional: true}}: the pod carries the CA of the ClickHouse certificate whether hyperdxClickhouse.tls is on or not (a list you set REPLACES the chart's list: repeat the entry)" $caName) }}{{ end }}
+{{- $mnt := false }}
+{{- range $m := (default (list) $hx.deployment.volumeMounts) }}{{ if and (eq (toString $m.name) "clickhouse-ca") (eq (toString $m.mountPath) $caDir) }}{{ $mnt = true }}{{ end }}{{ end }}
+{{- if not $mnt }}{{ fail (printf "clickstack.hyperdx.deployment.volumeMounts must contain {name: clickhouse-ca, mountPath: %s, readOnly: true} (a list you set REPLACES the chart's list: repeat the entry)" $caDir) }}{{ end }}
+{{- $env := false }}
+{{- range $e := (default (list) $hx.deployment.env) }}{{ if and (eq (toString $e.name) "NODE_EXTRA_CA_CERTS") (eq (toString $e.value) $caFile) }}{{ $env = true }}{{ end }}{{ end }}
+{{- if not $env }}{{ fail (printf "clickstack.hyperdx.deployment.env must contain NODE_EXTRA_CA_CERTS=%s (a list you set REPLACES the chart's list: repeat the entry)" $caFile) }}{{ end }}
+{{- range $c := (default (list) $hx.deployment.initContainers) }}
+{{- if eq (toString $c.name) "wait-for-clickhouse-connection" }}
+{{- $ienv := false }}
+{{- range $e := (default (list) $c.env) }}{{ if and (eq (toString $e.name) "NODE_EXTRA_CA_CERTS") (eq (toString $e.value) $caFile) }}{{ $ienv = true }}{{ end }}{{ end }}
+{{- $imnt := false }}
+{{- range $m := (default (list) $c.volumeMounts) }}{{ if and (eq (toString $m.name) "clickhouse-ca") (eq (toString $m.mountPath) $caDir) }}{{ $imnt = true }}{{ end }}{{ end }}
+{{- if not (and $ienv $imnt) }}{{ fail (printf "the init container wait-for-clickhouse-connection must carry env NODE_EXTRA_CA_CERTS=%s and a volumeMount {name: clickhouse-ca, mountPath: %s}: it proves the new address with that CA before it writes the stored connection" $caFile $caDir) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if not $syncs }}
 {{- fail "clickstack.hyperdx.deployment.initContainers must contain wait-for-clickhouse-connection: a HyperDX that stored its ClickHouse connection before 0.1.112 holds the public default password for `app`, and nothing else rewrites it. A componentValues override of initContainers replaces the whole list, so repeat the chart's entries in it." }}
 {{- end }}

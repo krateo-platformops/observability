@@ -34,6 +34,8 @@ on:
       - "charts/krateo-sse-proxy/**"
       - "tests/clickhouse-client-tls-render.py"
       - "tests/clickhouse-client-tls-docker.py"
+      - "tests/hyperdx-tls-render.py"
+      - "tests/hyperdx-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
@@ -61,6 +63,8 @@ on:
       - "charts/krateo-sse-proxy/**"
       - "tests/clickhouse-client-tls-render.py"
       - "tests/clickhouse-client-tls-docker.py"
+      - "tests/hyperdx-tls-render.py"
+      - "tests/hyperdx-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
@@ -144,6 +148,9 @@ jobs:
       - name: clickhouse.tls of every chart that runs clickhouse-client (off = nothing, on = every container, no CA name = refused)
         if: ${{ !cancelled() }}
         run: python3 tests/clickhouse-client-tls-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
+      - name: HyperDX over the encrypted ClickHouse port (the CA is in the pod with the switch off, the Secret says http or https, refusals)
+        if: ${{ !cancelled() }}
+        run: python3 tests/hyperdx-tls-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
       - name: Render the tenant shipper under both and compare
         if: ${{ !cancelled() }}
         run: >-
@@ -191,3 +198,24 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The clients over the encrypted port, wrong CA as the control
         run: python3 tests/clickhouse-client-tls-docker.py . --results "$RUNNER_TEMP/clients"
+
+  # HyperDX over the encrypted port: the chart's own pod (init containers, then the app) against a ClickHouse with the encrypted ports, queries through HyperDX's own API
+  # counted in the server (is_secure), changed over off, on (wrong CA first), off, on, then the plain ports closed, an alert counted too.
+  hyperdx-counted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: HyperDX through the change-over, counted in the server
+        run: python3 -u tests/hyperdx-tls-docker.py . --results "$RUNNER_TEMP/hyperdx"
