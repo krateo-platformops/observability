@@ -66,6 +66,11 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- if .Values.serverAddresses -}}
+{{- if not .Values.authorities -}}
+{{- fail "krateo-certificate-probe: serverAddresses needs authorities: the chain of a server is judged against the certificates of the CA files named there" -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.jwksDuplicates.enabled -}}
 {{- $j := .Values.jwksDuplicates -}}
 {{- if gt (mul (int $j.maxPlatforms) (int $j.totalTimeoutSeconds)) (int $j.activeDeadlineSeconds) -}}

@@ -40,6 +40,38 @@ One flat JSON object per line on stdout, nothing else on stdout. Unknown fields 
 
 An alert on silence is the point of the run line: no run line in a day means the program did not run.
 
+## The platform's own servers and the CA files (0.1.3)
+
+Both lists are empty by default; with neither set the render and the run line are those of 0.1.2. The lines of Gateway listeners change in one way, below ("The shortest certificate decides").
+
+- `serverAddresses` (name and port): servers of the platform itself, for example ClickHouse's HTTPS (8443) and native secure (9440) ports and
+  Keeper's TLS port. The connection is one TLS handshake, as for the Gateways. The name is the one asked for (SNI and name check): use a name
+  the server's certificate carries, such as the headless Service name. Their chain is judged against the certificates of the files in
+  `authorities`, not the system's roots; their lines carry `"kind":"server"` and no `gateway`. Needs `authorities`.
+- `authorities` (ConfigMap name and key): a CA as PEM, one or more certificates in the file. The ConfigMap must be in the release's namespace
+  (a volume cannot cross namespaces), is mounted read-only and optional, and is never a Secret. Every certificate in each file is a line:
+
+```json
+{"event":"krateo.certificate.probe.authority","configmap":"krateo-internal-ca","key":"ca.crt","fingerprint":"3f9a1c0b7d2e","subject":"CN=Example CA","days_left":412,"not_after":"2028-02-10T12:00:00Z","used":true,"result":"ok"}
+{"event":"krateo.certificate.probe.authority","configmap":"krateo-internal-ca","key":"ca.crt","result":"failed","reason":"missing"}
+```
+
+  `used` is true when a server probed in the same run sends a chain that this certificate verifies (the intermediates a server sends count: a
+  file that holds only the root is `used`), false when servers were probed and none does, and left out when no server was read in the run
+  (unknown). Two certificates in one file is a normal state while a CA is being changed (see docs/clickhouse-tls.md): the old one
+  is `used: false` once the servers have the new one, and that is a line, not an alarm. `reason` of a failed line is `missing` (the ConfigMap or
+  key is not there although it is configured), `empty` (the file has no content) or `unreadable` (no certificate could be read from it). The
+  run line gains `authorities` (certificates read) and `authorities_failed` only when the list is set.
+- The shortest certificate decides (this also applies to Gateway listeners, whether or not either list is set): for a server (and for a Gateway) that sends an intermediate, `days_left` is the least of the leaf and the
+  intermediates it sent, and the line has `"limited_by":"intermediate"` when an intermediate is the one. A root that a server sends is not counted
+  here: it is the matter of `authorities`.
+- `networkPolicy.extraEgress` (default none): the general egress rule excepts the private address ranges, which is where these servers' pods
+  are, so name them: each entry a `to` (the standard NetworkPolicy peers) and `ports`. For ClickHouse and Keeper the peers are the pods of the
+  operator's custom resources, selected by the labels the operator puts on them: `clickhouse.com/role` is `clickhouse-server` or
+  `clickhouse-keeper`, and `clickhouse.com/cluster` is the name of the ClickHouseCluster (read in the operator's source,
+  `internal/controllerutil/labels.go` and the templates of its two controllers, not on a running pod of the version we pin: check with
+  `kubectl get pods -n <namespace> --show-labels`). The example is in `values.yaml` under `networkPolicy.extraEgress`.
+
 ## Limits and what it can reach
 
 - The certificate probe connects only to the **port of a listener**, makes one TLS handshake and sends no HTTP request (the signing-key check below does send one bounded GET, as it says): no redirect is followed and

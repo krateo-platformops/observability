@@ -481,3 +481,106 @@ tests:
           path: spec.policyTypes
           content: Egress
         template: networkpolicy.yaml
+  - it: with no authorities and no serverAddresses the pod has exactly the environment, mounts and volumes of 0.1.2
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          count: 7
+      - lengthEqual:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          count: 3
+      - lengthEqual:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          count: 3
+  - it: authorities are named in AUTHORITIES and mounted read-only, from optional ConfigMaps, one key each
+    set:
+      enabled: true
+      authorities:
+        - {name: krateo-internal-ca, key: ca.crt}
+        - {name: other-ca, key: bundle.pem}
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: AUTHORITIES
+            value: |
+              krateo-internal-ca|ca.crt|/authorities/0/ca.crt
+              other-ca|bundle.pem|/authorities/1/bundle.pem
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content:
+            name: authority-1
+            mountPath: /authorities/1
+            readOnly: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content:
+            name: authority-0
+            configMap:
+              name: krateo-internal-ca
+              optional: true
+              items:
+                - key: ca.crt
+                  path: ca.crt
+  - it: serverAddresses without authorities is refused (their chain would be judged against nothing)
+    set:
+      enabled: true
+      serverAddresses:
+        - {name: ch.ns.svc, port: 9440}
+    template: networkpolicy.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: serverAddresses needs authorities
+  - it: serverAddresses are named in SERVER_ADDRESSES, one name and port per line
+    set:
+      enabled: true
+      authorities:
+        - {name: krateo-internal-ca, key: ca.crt}
+      serverAddresses:
+        - {name: ch.ns.svc, port: 9440}
+        - {name: ch.ns.svc, port: 8443}
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: SERVER_ADDRESSES
+            value: |
+              ch.ns.svc:9440
+              ch.ns.svc:8443
+  - it: extraEgress adds a rule by peers and TCP ports after the general rule, and nothing else
+    set:
+      enabled: true
+      networkPolicy.extraEgress:
+        - to:
+            - podSelector: {matchLabels: {app: ch}}
+          ports: [8443, 9440]
+    template: networkpolicy.yaml
+    asserts:
+      - equal:
+          path: spec.egress[3]
+          value:
+            to:
+              - podSelector:
+                  matchLabels:
+                    app: ch
+            ports:
+              - protocol: TCP
+                port: 8443
+              - protocol: TCP
+                port: 9440
+      - lengthEqual:
+          path: spec.egress
+          count: 4
+  - it: with no extraEgress the policy has the three rules of 0.1.2
+    set:
+      enabled: true
+    template: networkpolicy.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.egress
+          count: 3

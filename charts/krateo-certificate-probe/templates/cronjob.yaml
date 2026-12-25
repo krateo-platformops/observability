@@ -75,6 +75,20 @@ spec:
                     {{ printf "%s:%d" .name (int (.port | default 443)) }}
                     {{- end }}
                 {{- end }}
+                {{- if .Values.serverAddresses }}
+                - name: SERVER_ADDRESSES
+                  value: |
+                    {{- range .Values.serverAddresses }}
+                    {{ printf "%s:%d" .name (int .port) }}
+                    {{- end }}
+                {{- end }}
+                {{- if .Values.authorities }}
+                - name: AUTHORITIES
+                  value: |
+                    {{- range $i, $a := .Values.authorities }}
+                    {{ printf "%s|%s|/authorities/%d/%s" $a.name $a.key $i $a.key }}
+                    {{- end }}
+                {{- end }}
                 {{- if .Values.trust.caConfigMap.name }}
                 - name: CA_FILE
                   value: /trust/{{ .Values.trust.caConfigMap.key }}
@@ -98,6 +112,11 @@ spec:
                   mountPath: /trust
                   readOnly: true
                 {{- end }}
+                {{- range $i, $a := .Values.authorities }}
+                - name: authority-{{ $i }}
+                  mountPath: /authorities/{{ $i }}
+                  readOnly: true
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -119,5 +138,14 @@ spec:
             - name: trust
               configMap:
                 name: {{ .Values.trust.caConfigMap.name | quote }}
+            {{- end }}
+            {{- range $i, $a := .Values.authorities }}
+            - name: authority-{{ $i }}
+              configMap:
+                name: {{ $a.name | quote }}
+                optional: true
+                items:
+                  - key: {{ $a.key | quote }}
+                    path: {{ $a.key | quote }}
             {{- end }}
 {{- end }}
