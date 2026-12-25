@@ -197,16 +197,8 @@ def build_requests():
 
 
 # ------------------------------------------------------------------------------------- run --
-_PORTS = set()
-
-
 def free_port():
-    """A free port that was not handed out before by this program (the system may give the same one twice once it is closed)."""
-    while True:
-        s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close()
-        if p not in _PORTS:
-            _PORTS.add(p)
-            return p
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 
 def post(port, req):
