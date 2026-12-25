@@ -82,3 +82,6 @@ sre-volume-resize-issue: {policy: Suppress, why: "a resize waits for a pod resta
 sre-krateo-external-resource-failure: {policy: Suppress, why: "operations fail while their targets restart"}
 sre-kubernetes-warning-burst: {policy: Suppress, why: "a roll writes many warnings"}
 sre-kubernetes-events-missing: {policy: Suppress, why: "no data is what a restart gives"}
+sre-audit-page-table-behind: {policy: Ignore, why: "it reads the page's own check table: a stopped refresh makes the Audit page stale whether or not a window is open, and a window hides nothing the page's users should not be told"}
+sre-audit-page-table-doubled: {policy: Ignore, why: "rows copied twice never heal and are not caused by planned downtime"}
+sre-audit-page-check-stopped: {policy: Ignore, why: "the check not running leaves the table unwatched; a restart of ClickHouse gives a gap of minutes, not ten intervals"}

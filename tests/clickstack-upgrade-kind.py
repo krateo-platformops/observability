@@ -188,6 +188,10 @@ After the upgrade it checks:
                     CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256 (Secrets clickhouse-audit-export-verifier-credentials and
                     clickhouse-audit-export-reader-credentials) and the users audit_export_verifier and audit_export_reader (`@from_env`, each ONE grants
                     item that is exactly the fixture's statement) are added; nothing else changes. The new variables roll ClickHouse once.
+      audit-comparer-user
+                    ClickHouse: the variable CLICKHOUSE_USER_AUDIT_COMPARER_SHA256 (Secret clickhouse-audit-comparer-credentials) and the user audit_comparer
+                    (`@from_env`, profile audit_readonly, ONE grants item that is exactly the fixture's statement) are added; nothing else changes. The new
+                    variable rolls ClickHouse once;
       backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
                      user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
                      holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 8 queries) are added; nothing else changes. The new
@@ -1731,6 +1735,34 @@ def _strip_audit_export_users(old, new):
     return problems
 
 
+ACU = {"audit_comparer": ("CLICKHOUSE_USER_AUDIT_COMPARER_SHA256", "clickhouse-audit-comparer-credentials", "audit_readonly")}
+
+
+def _strip_audit_comparer_user(old, new):
+    """The user audit_comparer (krateo-audit-worm's compare job; profile audit_readonly): ClickHouse gains its password variable (Secret
+    clickhouse-audit-comparer-credentials, key password_sha256_hex), `@from_env`, and ONE grants item that is exactly the statement
+    tests/fixtures/clickhouse-users-grants.json holds for it (SELECT on the source, the copy and the seal table). Nothing else changes. The new
+    variable rolls ClickHouse once."""
+    problems = []
+    for user, (env, secret, profile) in ACU.items():
+        for e in (new.get("containerTemplate") or {}).get("env") or []:
+            ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+            if e.get("name") == env and (ref.get("name"), ref.get("key")) != (secret, "password_sha256_hex"):
+                problems.append(f"{env} reads {ref.get('name')}/{ref.get('key')}, want {secret}/password_sha256_hex")
+        _strip_env(old, new, [env], problems)
+        u = (((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}).get(user)
+        if u is not None and not any(env in p for p in problems):
+            if u.get("password_sha256_hex") != {"@from_env": env} or u.get("profile") != profile:
+                problems.append(f"users.{user} password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}, want {profile}")
+            want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"].get(user)
+            if u.get("grants") != want or not want or len(want) != 1:
+                problems.append(f"users.{user}.grants is {json.dumps(u.get('grants'))[:300]}, want the fixture's one item")
+            if set(u) - {"password_sha256_hex", "profile", "grants"}:
+                problems.append(f"users.{user} has other keys: {sorted(set(u) - {'password_sha256_hex', 'profile', 'grants'})}")
+        _strip_users(old, new, [user], problems)
+    return problems
+
+
 PP_APP_ENV, PP_APP_SECRET = "CLICKHOUSE_USER_APP_PASSWORD", "clickhouse-app-credentials"
 PP_OTEL_ENV, PP_OTEL_SECRET = "CLICKHOUSE_USER_OTELCOLLECTOR_PASSWORD", "otel-clickhouse-credentials"
 PP_DEFAULT_CLOSED = {"@replace": "replace", "password_sha256_hex": {"@from_env": "CLICKHOUSE_USER_DEFAULT_SHA256"}, "networks": {"ip": ["::1", "127.0.0.1"]},
@@ -1845,6 +1877,48 @@ def _strip_maintenance_windows(old, new):
     _appended_grants(old, new, "hyperdx", MW_HYPERDX_SUFFIX, problems)
     if "chart_ddl" in old_users:
         _appended_grants(old, new, "chart_ddl", MW_DDL_SUFFIX, problems)
+    return problems
+
+
+PAGE_USERS = {"page_feed": ("CLICKHOUSE_USER_PAGE_FEED_SHA256", "clickhouse-page-feed-credentials", True),
+              "page_view": ("CLICKHOUSE_USER_PAGE_VIEW_SHA256", "clickhouse-page-view-credentials", True),
+              "page_ddl": ("CLICKHOUSE_USER_PAGE_DDL_SHA256", "clickhouse-page-ddl-credentials", False)}
+PAGE_SNOWPLOW_SUFFIX = ", SELECT ON default.krateo_audit_page, SELECT ON default.page_check"
+PAGE_HYPERDX_SUFFIX = ", SELECT ON default.page_check"
+
+
+def _strip_audit_page_table(old, new):
+    """0.1.129 (from any release with snowplow_reader and hyperdx). ClickHouse gains the users page_feed, page_view (the two DEFINERs of the audit
+    page's views: localhost only, as billing-mv-definer) and page_ddl (the schema Job's second login) with their three password variables (Secrets
+    clickhouse-page-feed-credentials, clickhouse-page-view-credentials, clickhouse-page-ddl-credentials, key password_sha256_hex); snowplow_reader's
+    ONE grants item gains SELECT on the page's view and its check table at its end, hyperdx's gains SELECT on the check table; nothing else of any user
+    changes, and chart_ddl is NOT touched (it has no right on krateo_audit). The new variables roll ClickHouse once. Name this change BEFORE
+    slo-maintenance-grants, maintenance-windows, portal-rollup and ops-users: its two suffixes are the outermost."""
+    problems = []
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        for user, (env_name, secret, _local) in PAGE_USERS.items():
+            if e.get("name") == env_name and (ref.get("name"), ref.get("key")) != (secret, "password_sha256_hex"):
+                problems.append(f"{env_name} reads {ref.get('name')}/{ref.get('key')}, want {secret}/password_sha256_hex")
+    _strip_env(old, new, [v[0] for v in PAGE_USERS.values()], problems)
+    users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    fixture = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]
+    for user, (env_name, _secret, local) in PAGE_USERS.items():
+        u = users.get(user)
+        if u is None or any(env_name in p for p in problems):
+            continue
+        if u.get("password_sha256_hex") != {"@from_env": env_name} or u.get("profile") != "default":
+            problems.append(f"users.{user} password/profile is {json.dumps({k: u.get(k) for k in ('password_sha256_hex', 'profile')})}")
+        want = fixture.get(user)
+        if u.get("grants") != want or not want or len(want) != 1:
+            problems.append(f"users.{user}.grants is {json.dumps(u.get('grants'))[:240]}, want the fixture's one item")
+        if local and u.get("networks") != {"ip": ["::1", "127.0.0.1"]}:
+            problems.append(f"users.{user}.networks is {json.dumps(u.get('networks'))}, want {{\"ip\": [\"::1\", \"127.0.0.1\"]}} (it never logs in)")
+        extra = set(u) - {"password_sha256_hex", "profile", "grants"} - ({"networks"} if local else set())
+        if extra:
+            problems.append(f"users.{user} has other keys: {sorted(extra)}")
+    _strip_users(old, new, list(PAGE_USERS), problems)
+    problems += _strip_end_suffix_grants(old, new, {"snowplow_reader": PAGE_SNOWPLOW_SUFFIX, "hyperdx": PAGE_HYPERDX_SUFFIX})
     return problems
 
 
@@ -2047,11 +2121,13 @@ CHANGES = {
     "portal-wait-end": ("clickhouse", _strip_portal_wait_end),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
+    "audit-page-table": ("clickhouse", _strip_audit_page_table),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
     "collector-tables": ("clickhouse", _strip_collector_tables),
     "backup-user": ("clickhouse", _strip_backup_user),
     "audit-export-users": ("clickhouse", _strip_audit_export_users),
+    "audit-comparer-user": ("clickhouse", _strip_audit_comparer_user),
     "published-passwords": ("clickhouse", _strip_published_passwords),
     "usage-collector": ("clickhouse", _strip_usage_collector),
     "ops-users": ("clickhouse", _strip_ops_users),
@@ -2357,6 +2433,30 @@ def self_test():
                 mw_users(n)["chart_ddl"]["grants"][0]["query"] += MW_DDL_SUFFIX
         fn(n)
         return n
+    APT = ["audit-page-table"]
+    apt_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+    apt_fixture = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]
+    apt_old = copy.deepcopy(ch47)
+    apt_users(apt_old).update({"hyperdx": {"password_sha256_hex": {"@from_env": "H"}, "profile": "hyperdx", "grants": [{"query": HYPERDX_OLD}]},
+                               "snowplow_reader": {"password_sha256_hex": {"@from_env": "P"}, "profile": "portal_reader_snowplow",
+                                                   "grants": [{"query": "GRANT SELECT ON default.otel_logs"}]},
+                               "chart_ddl": {"password_sha256_hex": {"@from_env": "D"}, "profile": "default", "grants": [{"query": "GRANT CREATE DATABASE ON cmp.*"}]}})
+
+    def with_apt(fn=lambda n: None, base=None, env=True, users=True, grants=True):
+        n = copy.deepcopy(base or apt_old)
+        for user, (env_name, secret, local) in PAGE_USERS.items():
+            if env:
+                n["containerTemplate"]["env"].append({"name": env_name, "valueFrom": {"secretKeyRef": {"name": secret, "key": "password_sha256_hex"}}})
+            if users:
+                u = {"password_sha256_hex": {"@from_env": env_name}, "profile": "default", "grants": copy.deepcopy(apt_fixture[user])}
+                if local:
+                    u["networks"] = {"ip": ["::1", "127.0.0.1"]}
+                apt_users(n)[user] = u
+        if grants:
+            apt_users(n)["hyperdx"]["grants"][0]["query"] += PAGE_HYPERDX_SUFFIX
+            apt_users(n)["snowplow_reader"]["grants"][0]["query"] += PAGE_SNOWPLOW_SUFFIX
+        fn(n)
+        return n
     PP = ["published-passwords"]
     pp_euc = lambda n: n["settings"]["extraUsersConfig"]
 
@@ -2403,6 +2503,17 @@ def self_test():
         for who, (e_, s_, p_) in AEU.items():
             if only and who != only:
                 continue
+            if env:
+                n["containerTemplate"]["env"].append({"name": e_, "valueFrom": {"secretKeyRef": {"name": s_, "key": "password_sha256_hex"}}})
+            if user:
+                aex_users(n)[who] = {"password_sha256_hex": {"@from_env": e_}, "profile": p_, "grants": copy.deepcopy(aex_fx[who])}
+        fn(n)
+        return n
+    ACUX = ["audit-comparer-user"]
+
+    def with_acu(fn=lambda n: None, base=None, env=True, user=True):
+        n = copy.deepcopy(base or ch47)
+        for who, (e_, s_, p_) in ACU.items():
             if env:
                 n["containerTemplate"]["env"].append({"name": e_, "valueFrom": {"secretKeyRef": {"name": s_, "key": "password_sha256_hex"}}})
             if user:
@@ -2767,6 +2878,19 @@ def self_test():
         ("published-passwords: otelcollector's profile changed as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"]["otelcollector"].update({"profile": "ingest"})), PP, False),
         ("published-passwords: another user as well", "clickhouse", pp_old, with_pp(fn=lambda n: pp_euc(n)["users"].update({"evil": {}})), PP, False),
         ("published-passwords: an unrelated field changed", "clickhouse", pp_old, with_pp(fn=lambda n: n.update({"replicas": 2})), PP, False),
+        ("audit-comparer-user: exactly its changes", "clickhouse", ch47, with_acu(), ACUX, True),
+        ("audit-comparer-user: beside audit-export-users", "clickhouse", ch47, with_acu(base=with_aex()), AEX + ACUX, True),
+        ("audit-comparer-user: changed, not named", "clickhouse", ch47, with_acu(), [], False),
+        ("audit-comparer-user: named, no change", "clickhouse", ch47, ch47, ACUX, False),
+        ("audit-comparer-user: the old spec already has it", "clickhouse", with_acu(), with_acu(), ACUX, False),
+        ("audit-comparer-user: no env entry", "clickhouse", ch47, with_acu(env=False), ACUX, False),
+        ("audit-comparer-user: no user", "clickhouse", ch47, with_acu(user=False), ACUX, False),
+        ("audit-comparer-user: the env entry reads another Secret", "clickhouse", ch47, with_acu(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-audit-verifier-credentials"})), ACUX, False),
+        ("audit-comparer-user: it may also write the copy", "clickhouse", ch47, with_acu(fn=lambda n: aex_users(n)["audit_comparer"]["grants"][0].update({"query": aex_fx["audit_comparer"][0]["query"] + ", INSERT ON default.krateo_audit_worm"})), ACUX, False),
+        ("audit-comparer-user: it may also alter the source", "clickhouse", ch47, with_acu(fn=lambda n: aex_users(n)["audit_comparer"]["grants"][0].update({"query": aex_fx["audit_comparer"][0]["query"] + ", ALTER UPDATE ON default.krateo_audit"})), ACUX, False),
+        ("audit-comparer-user: a second grants item", "clickhouse", ch47, with_acu(fn=lambda n: aex_users(n)["audit_comparer"]["grants"].append({"query": "GRANT SELECT ON default.krateo_audit_checkpoint"})), ACUX, False),
+        ("audit-comparer-user: another profile", "clickhouse", ch47, with_acu(fn=lambda n: aex_users(n)["audit_comparer"].update({"profile": "default"})), ACUX, False),
+        ("audit-comparer-user: an inline hash instead of @from_env", "clickhouse", ch47, with_acu(fn=lambda n: aex_users(n)["audit_comparer"].update({"password_sha256_hex": "abc"})), ACUX, False),
         ("audit-export-users: exactly its changes", "clickhouse", ch47, with_aex(), AEX, True),
         ("audit-export-users: beside backup-user", "clickhouse", ch47, with_bk(base=with_aex()), AEX + BK, True),
         ("audit-export-users: changed, not named", "clickhouse", ch47, with_aex(), [], False),
@@ -2942,6 +3066,31 @@ def self_test():
         ("maintenance-windows: another user as well", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n).update({"evil": {}})), MW, False),
         ("maintenance-windows: an unrelated field changed", "clickhouse", mw_old, with_mw(fn=lambda n: n.update({"replicas": 2})), MW, False),
         ("maintenance-windows: the old spec has no hyperdx", "clickhouse", ch47, with_mw(base=ch47, grants=False), MW, False),
+        ("audit-page-table: exactly its changes", "clickhouse", apt_old, with_apt(), APT, True),
+        ("audit-page-table: changed, not named", "clickhouse", apt_old, with_apt(), [], False),
+        ("audit-page-table: named, no change", "clickhouse", apt_old, apt_old, APT, False),
+        ("audit-page-table: the old spec already has page_ddl", "clickhouse", with_apt(), with_apt(), APT, False),
+        ("audit-page-table: no env variable", "clickhouse", apt_old, with_apt(env=False), APT, False),
+        ("audit-page-table: no users", "clickhouse", apt_old, with_apt(users=False), APT, False),
+        ("audit-page-table: grants of the readers not widened", "clickhouse", apt_old, with_apt(grants=False), APT, False),
+        ("audit-page-table: a variable reads another Secret", "clickhouse", apt_old,
+         with_apt(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-chart-ddl-credentials"})), APT, False),
+        ("audit-page-table: an inline hash instead of @from_env", "clickhouse", apt_old,
+         with_apt(fn=lambda n: apt_users(n)["page_ddl"].update({"password_sha256_hex": "abc"})), APT, False),
+        ("audit-page-table: a definer reachable from the network", "clickhouse", apt_old,
+         with_apt(fn=lambda n: apt_users(n)["page_feed"].update({"networks": {"ip": ["::/0"]}})), APT, False),
+        ("audit-page-table: a definer without networks", "clickhouse", apt_old, with_apt(fn=lambda n: apt_users(n)["page_view"].pop("networks")), APT, False),
+        ("audit-page-table: page_ddl gains DROP TABLE", "clickhouse", apt_old,
+         with_apt(fn=lambda n: apt_users(n)["page_ddl"]["grants"][0].update({"query": apt_fixture["page_ddl"][0]["query"] + ", DROP TABLE ON default.krateo_audit_page_data"})), APT, False),
+        ("audit-page-table: page_feed gains a second grants item", "clickhouse", apt_old,
+         with_apt(fn=lambda n: apt_users(n)["page_feed"]["grants"].append({"query": "GRANT SELECT ON default.otel_logs"})), APT, False),
+        ("audit-page-table: chart_ddl gains SELECT on krateo_audit", "clickhouse", apt_old,
+         with_apt(fn=lambda n: apt_users(n)["chart_ddl"]["grants"][0].update({"query": "GRANT CREATE DATABASE ON cmp.*, SELECT ON default.krateo_audit"})), APT, False),
+        ("audit-page-table: snowplow_reader gains more than the two tables", "clickhouse", apt_old,
+         with_apt(fn=lambda n: apt_users(n)["snowplow_reader"]["grants"][0].update({"query": apt_users(n)["snowplow_reader"]["grants"][0]["query"] + ", SELECT ON default.otel_traces_trace_id_ts"})), APT, False),
+        ("audit-page-table: hyperdx changed beyond its grants", "clickhouse", apt_old, with_apt(fn=lambda n: apt_users(n)["hyperdx"].update({"profile": "analyst"})), APT, False),
+        ("audit-page-table: another user as well", "clickhouse", apt_old, with_apt(fn=lambda n: apt_users(n).update({"evil": {}})), APT, False),
+        ("audit-page-table: an unrelated field changed", "clickhouse", apt_old, with_apt(fn=lambda n: n.update({"replicas": 2})), APT, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),

@@ -39,6 +39,7 @@ secret/clickhouse-audit-verifier-credentials
 secret/clickhouse-audit-exporter-credentials
 secret/clickhouse-audit-export-verifier-credentials
 secret/clickhouse-audit-export-reader-credentials
+secret/clickhouse-audit-comparer-credentials
 secret/clickhouse-backup-credentials
 secret/clickhouse-otel-writer-credentials
 secret/clickhouse-slo-rollup-credentials

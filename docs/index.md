@@ -44,6 +44,7 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [sandbox-verdict](./sandbox-verdict.md) — `GET /sandbox-verdict`, the ClickHouse HTTP handler that judges a
   sandbox run: parameters, the verdict set and reasons, the `sandbox-reader` user and its limits, the OpenAPI document.
 - [billing-views](./billing-views.md) — the three ClickHouse materialized views that copy production usage and health rows
+- [audit-page-table](./audit-page-table.md) — the narrow copy of krateo_audit that the Audit page reads, its two refreshable views, the switch, the rights and the three alerts
   into `showback.usage_records` and `cmp.health_records`: sources, exclusions, idempotence, the definer, ingestion safety, no backfill.
 - [log](./log.md) — curated history (incidents, renames, version-bump lessons).
 - [clickhouse-tls](./clickhouse-tls.md) — TLS between ClickHouse (and Keeper) and their clients, as an option, off by default: the values, the

@@ -33,6 +33,18 @@ containers:
           secretKeyRef:
             name: clickhouse-chart-ddl-credentials
             key: password
+      {{- if .pageDdl }}
+      - name: PAGE_DDL_USER
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-page-ddl-credentials
+            key: username
+      - name: PAGE_DDL_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-page-ddl-credentials
+            key: password
+      {{- end }}
     securityContext:
       allowPrivilegeEscalation: false
       capabilities:
@@ -58,4 +70,10 @@ volumes:
   {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" (dict "tls" .tls) "cmName" "krateo-observability-clickhouse-client")) }}
   {{- . | nindent 2 }}
   {{- end }}
+{{- end }}
+{{- /* `needs` of a step: tables of `default` that must exist before the step can run, as a SQL condition. */}}
+{{- define "krateo-observability.schemaNeeds" }}
+{{- $c := list "1 = 1" }}
+{{- range $n := . }}{{ $c = append $c (printf "(SELECT count() FROM system.tables WHERE database = 'default' AND name = '%s') = 1" $n) }}{{ end }}
+{{- join " AND " $c }}
 {{- end }}

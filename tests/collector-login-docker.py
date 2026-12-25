@@ -303,7 +303,7 @@ def main():
            "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", chusers.IMAGE)
         if not check(chusers.wait_ready(port), "ClickHouse answers"):
             return
-        rc, log = chusers.apply_schema(CH_NAME, schema, "chart_ddl", pws["chart_ddl"])
+        rc, log = chusers.apply_schema(CH_NAME, schema, "chart_ddl", pws["chart_ddl"], page_ddl_password=pws.get("page_ddl"))
         check(rc == 0, f"the schema applier (the schema Job) exits 0, so the collector tables exist as in a cluster ({log.strip().splitlines()[-1:] if rc else 'ok'})")
         ok, grants = chusers.ch(port, "SHOW GRANTS FOR otelcollector")
         print(f"FINDING otelcollector SHOW GRANTS: {grants.replace(chr(10), ' | ')}", flush=True)

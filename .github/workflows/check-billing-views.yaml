@@ -7,6 +7,8 @@
 # materialized_views_ignore_errors, with controls that fail without it); an audit view's source insert still fails while its
 # target is broken; billing-mv-definer holds exactly its four grants, logs in from localhost only, and the views are SQL
 # SECURITY DEFINER; no backfill.
+# The same job also runs tests/audit-page-table-docker.py (0.1.129, docs/audit-page-table.md): the Audit page's prepared table, its views and its
+# alerts on the same server image (a step of this workflow, not a workflow of its own: GitHub allows 50 referenced workflows).
 #
 # A separate workflow, like check-sandbox-verdict: lint.yaml is the org-wide canonical chart lint.
 
@@ -17,15 +19,18 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/billing-views-docker.py"
+      - "tests/audit-page-table-docker.py"
       - "tests/vendored.py"
       - "tests/sandbox-verdict-docker.py"
       - "docs/billing-views.md"
+      - "docs/audit-page-table.md"
       - ".github/workflows/check-billing-views.yaml"
   push:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
       - "tests/billing-views-docker.py"
+      - "tests/audit-page-table-docker.py"
       - "tests/vendored.py"
   workflow_dispatch:
   workflow_call:
@@ -48,7 +53,7 @@ concurrency:
 jobs:
   views:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,3 +71,7 @@ jobs:
         run: python3 -I tests/billing-views-docker.py --self-test
       - name: The views on ClickHouse 26.10.3.7
         run: python3 tests/billing-views-docker.py .
+      - name: The audit page's own helpers
+        run: python3 -I tests/audit-page-table-docker.py --self-test
+      - name: The audit page's table, views and alerts on ClickHouse 26.10.3.7
+        run: python3 tests/audit-page-table-docker.py .

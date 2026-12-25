@@ -171,7 +171,7 @@ class Env:
         ok = wait_ready(port)
         if ok and startup is not None:
             # The schema Job, as the first thing that runs against a new server: the chart's applier as chart_ddl.
-            self.applied[name] = chusers.apply_schema(name, startup["cm"], "chart_ddl", self.pws["chart_ddl"])[0]
+            self.applied[name] = chusers.apply_schema(name, startup["cm"], "chart_ddl", self.pws["chart_ddl"], page_ddl_password=self.pws.get("page_ddl"))[0]
         return port if check(ok, f"[{name}] ClickHouse answers") else None
 
     def collector(self, name, alias, otlp_port=None, create_schema=True):

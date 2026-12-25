@@ -41,6 +41,7 @@ CONTAINER_LOG = {
     "sre-collector-audit-queue-copy-gone",
     "sre-collector-requests-refused",
     "sre-certificate-authority-expires-soon", "sre-certificate-authority-expires-very-soon", "sre-certificate-authority-not-readable",
+    "sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-audit-page-check-stopped",
 }
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []

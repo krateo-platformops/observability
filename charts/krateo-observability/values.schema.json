@@ -823,6 +823,34 @@
         }
       }
     },
+    "auditPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The prepared table behind the portal's Audit page (docs/audit-page-table.md): table, view, check table and two refreshable views, made by the schema applier.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "false renders none of it and the page reads krateo_audit as before. Needs schemaApplier.enabled."
+        },
+        "read": {
+          "type": "string",
+          "enum": ["auto", "source", "table"],
+          "description": "auto: the view reads krateo_audit until the table is complete and the newest three checks show no difference, then the table. source: the view reads krateo_audit again (the way back). table: switch as soon as the table is complete, without waiting for the checks (tests)."
+        },
+        "depthDays": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 365,
+          "description": "How many days back the table is filled: the page's longest range plus five days. The table's TTL is two days longer."
+        },
+        "refreshSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600,
+          "description": "How often the two refreshable views run. The alerts' thresholds scale with it (ten runs)."
+        }
+      }
+    },
     "clickhouseTls": {
       "type": "object",
       "additionalProperties": false,
@@ -1083,9 +1111,10 @@
             "gates.postgresBackupCheck",
             "gates.gatewayWarningsMetric",
             "gates.certificateAuthorities",
-            "maintenanceSync"
+            "maintenanceSync",
+            "auditPage"
           ],
-          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists). Without the switch the entry is not rendered. Absent: not gated."
+          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists); auditPage = ClickHouse, the schema applier and auditPage all enabled (the page's check table exists). Without the switch the entry is not rendered. Absent: not gated."
         },
         "metricRef": {
           "type": "string",

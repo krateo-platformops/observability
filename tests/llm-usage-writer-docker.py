@@ -347,7 +347,7 @@ def main():
         started.append(("ctr", FAKE_NAME))
         if not check(wait_ready(port), "ClickHouse answers"):
             return
-        schema_rc = chusers.apply_schema(CH_NAME, schema, "chart_ddl", pws["chart_ddl"])[0]  # the schema Job
+        schema_rc = chusers.apply_schema(CH_NAME, schema, "chart_ddl", pws["chart_ddl"], page_ddl_password=pws.get("page_ddl"))[0]  # the schema Job
         for _ in range(30):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/healthz", timeout=2)

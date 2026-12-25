@@ -1,0 +1,102 @@
+---
+type: Documentation
+title: The Audit page's prepared table
+description: A narrow copy of krateo_audit that the portal's Audit page reads, kept current by two refreshable views, with a view that switches by itself, three alerts and a way back.
+resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
+tags: [audit, clickhouse, schema, alerts]
+timestamp: 2026-12-25T00:00:00Z
+---
+
+# The Audit page's prepared table
+
+`krateo_audit` holds every audit record with all its attributes in maps. The Audit page needs about forty of them, for a range of up to thirty
+days, for several people at once. Since 0.1.129 the schema applier also makes a narrow copy,
+about a tenth of the size, and a view that the page reads.
+
+The table is a **copy**. `krateo_audit` is not changed by this. The audit log stays `krateo_audit`, and the page can read it again at any time, whatever state the table is in.
+
+## What is made
+
+All of it in the database `default`, by the schema Job and CronJob (`templates/clickhouse-schema.yaml`), with `auditPage.enabled` (default true).
+
+| Object | What it is |
+|---|---|
+| `krateo_audit_page_data` | the copy: `Timestamp`, `ScopeName`, `TraceId`, the 41 columns the page's statements read (named `c_<name>`), and `c_hash` / `c_rn`, a row's identity (so that identical records without a request id keep distinct rows). Partitioned by day. TTL `auditPage.depthDays` + 2 days. |
+| `krateo_audit_page` | the view the page reads. `DEFINER = page_view`, so the portal's login needs no right on the table behind it. It reads `krateo_audit` until the table is complete and checked, then the table. |
+| `page_check` | one row per day and per check: the rows of the source, the rows of the table, the difference. TTL 3 days. |
+| `rv_page` | refreshable materialized view (`REFRESH EVERY auditPage.refreshSeconds SECOND APPEND`, definer `page_feed`): copies what is new, and heals a day that has differed in three checks in a row (a late record). |
+| `rv_check` | refreshable materialized view (same interval, definer `page_feed`): counts the rows per day of the last eight days in the source and in the table, leaving out records younger than two minutes, into `page_check`. |
+
+The copy is a refresh, never part of an insert into `krateo_audit`: a broken table, a dropped target or a poison record can only make the page stale. An
+audit insert is not slowed, refused or written twice because of it.
+
+## The order of the steps, and why
+
+1. the table and `page_check` (login `page_ddl`);
+2. the view, over `krateo_audit`: from here the page's statements work;
+3. the newest nine days are filled, one INSERT per day, newest first. A row already in the table is not copied again, so a repeat is harmless. This runs
+   only while `rv_page` does not exist: afterwards the refresh heals those days itself and a second writer would copy rows twice;
+4. `rv_page` and `rv_check` are created, only when step 3 left no differing day, so `page_check` shows real differences from its first row and the alerts
+   are quiet during the roll;
+5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day (nobody else writes those days);
+6. the switch: `CREATE OR REPLACE VIEW krateo_audit_page ... FROM krateo_audit_page_data`, atomic. With `auditPage.read: auto` only when every day is filled,
+   both refreshable views exist and the newest three checks show no difference.
+
+Every step has a guard (a SELECT that says whether it still has to run), so a run against a complete schema issues no DDL. The CronJob repeats the run, so a
+stopped fill resumes by itself and the switch happens by itself, at most one schedule interval after the table is complete. A fill that times out is not
+repeated within the same run (the server may still be running it); the statements are idempotent and the next run starts from the days that still differ.
+
+A server restarted onto an empty volume starts again at step 1 and the view returns to `krateo_audit`: the page never reads an empty table.
+
+While the view reads `krateo_audit`, records that are identical in all their values and in the nanosecond, with no request id, have the same row identity and
+`c_rn = 0`: the page cannot tell them apart. The table numbers them.
+
+## Values
+
+| Value | Default | Meaning |
+|---|---|---|
+| `auditPage.enabled` | `true` | `false` renders none of it; the page reads `krateo_audit` as before. Needs `schemaApplier.enabled`. |
+| `auditPage.read` | `auto` | `auto`: switch when the table is complete and checked. `source`: the view reads `krateo_audit` (the way back). `table`: switch as soon as the table is complete, without the checks (tests). |
+| `auditPage.depthDays` | `35` | how many days back the table is filled: the page's longest range (30) plus five. |
+| `auditPage.refreshSeconds` | `30` | how often the two views run. The alerts' times scale with it (ten runs). |
+
+## Logins and rights
+
+One roll of ClickHouse (four new password variables with the read-only comparer login that rides the same release: `page_ddl`, `page_feed`, `page_view`, `audit_comparer`). The four logins and their Secrets exist also with `auditPage.enabled: false`, because they are part of the ClickHouse spec, not of the page's objects. All grants are one statement per login, by table name, with no wildcard and no grant option.
+
+| Login | Rights |
+|---|---|
+| `page_ddl` | the schema Job's second login, for the page's steps only: SELECT on `krateo_audit`; SELECT, INSERT and CREATE TABLE on the table and `page_check`; CREATE VIEW, ALTER VIEW MODIFY QUERY and ALTER MODIFY COMMENT on the three views, ALTER VIEW MODIFY REFRESH on the two refreshable views; DROP VIEW on `krateo_audit_page` only (ClickHouse demands it for `CREATE OR REPLACE VIEW`, the atomic switch of the view's definition); SET DEFINER on `page_feed` and `page_view`. No DROP on any other object, no TRUNCATE, ALTER DELETE or UPDATE; nothing on `system`. If the view were ever dropped, the page's statements fail until the next run of the schema CronJob (at most 15 minutes), which creates the view again over `krateo_audit` and, when the table is complete and checked, switches it back. |
+| `page_feed` | the definer of `rv_page` and `rv_check`: SELECT on `krateo_audit`; SELECT and INSERT on the table and `page_check`. Localhost only, never logs in. |
+| `page_view` | the definer of the view: SELECT on `krateo_audit` and the table. Localhost only, never logs in. |
+| `chart_ddl` | unchanged: it still has no right on `krateo_audit` other than CREATE TABLE. |
+| `snowplow_reader` | gains SELECT on `krateo_audit_page` and `page_check` (the page's "as of" line). SELECT on `krateo_audit` stays: it is the portal's way back. |
+| `hyperdx` | gains SELECT on `page_check`, for the three alerts. |
+
+## Alerts
+
+All three read `page_check` only, return one row whichever state the table is in, and set `maintenancePolicy: Ignore`. They render with the page (gate `auditPage`).
+
+| Alert | Fires when |
+|---|---|
+| `sre-audit-page-table-behind` | a day differs between the source and the table in each of the newest ten checks. A stopped refresh makes the difference grow, so this also covers a stopped `rv_page`. Healing of a late record needs about three checks, so ten leave room. |
+| `sre-audit-page-table-doubled` | in a check of the last ten intervals the table holds more rows than the source for some day. Nothing heals this. |
+| `sre-audit-page-check-stopped` | there is no check, or the newest is older than ten intervals. |
+
+Never repair a difference by deleting rows from `krateo_audit`. Only the table is rebuilt: stop `rv_page` (`SYSTEM STOP VIEW`), drop the day's partition of
+`krateo_audit_page_data`, start the view again; the refresh compares whole days that differ and copies the day back.
+
+## The way back, piece by piece
+
+Each alone; `krateo_audit` is not changed by any of them.
+
+- the page reads `krateo_audit` again: `auditPage.read: source`. The schema CronJob replaces the view within its schedule; the page keeps working;
+- stop the feed: `SYSTEM STOP VIEW rv_page` and `rv_check`, as an operator (`page_ddl` has no right to). The first two alerts fire: read from the source first;
+- remove everything: a chart version without the page, then DROP by an operator. `helm uninstall` does not remove the objects (they are made by SQL, not by
+  the manifest); a reinstall finds them in place.
+
+## Tests
+
+`tests/audit-page-table-docker.py` (a step of the `check-billing-views` workflow) renders the chart, runs its schema on ClickHouse 26.10.3.7 and proves: the
+fill and the switch, equality with the source row for row, a late and a new record, no DDL on a complete schema, the way back and forth, the rights, and
+the three alerts as rendered, healthy and broken. `tests/clickstack-upgrade-kind.py` names the one roll as the change `audit-page-table`.

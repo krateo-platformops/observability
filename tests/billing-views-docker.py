@@ -196,7 +196,8 @@ def check_render(root, docs):
     # 0.1.87's collector tables and their ALTERs (tests/otel-dedup-window-docker.py) are not this test's subject.
     # The collector tables (otel_*, krateo_audit, the trace-id lookup table and its view, their window and column steps) come from the same Job
     # since 0.1.122; tests/otel-dedup-window-docker.py holds their DDL. This test is about the billing and health objects.
-    COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_")
+    COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_",
+                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
     q = [s for s in scripts if not re.sub(r"^\d+-", "", s["name"]).startswith(COLLECTOR) and "non_replicated_deduplication_window" not in s["query"]
          and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"] and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
@@ -326,6 +327,8 @@ class Server:
         """Run the Job's script inside the server container, as the Job does (clickhouse-client, CLICKHOUSE_PASSWORD from env)."""
         env = ["-e", "CH_HOST=127.0.0.1", "-e", f"CH_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={self.pws[user]}",
                "-e", "SCHEMA_BACKOFF=1", "-e", f"SCHEMA_ATTEMPTS={attempts}"]
+        if self.pws.get("page_ddl"):
+            env += ["-e", "PAGE_DDL_USER=page_ddl", "-e", f"PAGE_DDL_PASSWORD={self.pws['page_ddl']}"]
         if path:
             env += ["-e", f"PATH={path}"]
         p = subprocess.run(["docker", "exec", *env, self.name, "sh", "/schema/apply.sh"], capture_output=True, text=True)
