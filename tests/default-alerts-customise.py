@@ -64,7 +64,7 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     values = yaml.safe_load((root / CHART / "values.yaml").read_text())
     da = values["defaultAlerts"]
-    core = [a["name"] for a in da["alerts"] if a.get("tier", "core") != "extended" and a.get("gate", "maintenanceSync") == "maintenanceSync"]  # a gated entry waits for its off-by-default switch; maintenanceSync is on by default (0.1.121)
+    core = [a["name"] for a in da["alerts"] if a.get("tier", "core") != "extended" and a.get("gate", "maintenanceSync") in ("maintenanceSync", "auditPage")]  # a gated entry waits for its off-by-default switch; these two are on by default
     paused = next(a["name"] for a in da["alerts"]
                   if "%NOT_PAUSED%" in (a.get("where") or "") and a.get("tier", "core") != "extended")
     victim = core[0]
