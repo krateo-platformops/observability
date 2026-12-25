@@ -74,7 +74,7 @@ def render(root):
 
 def bounds_blocks(tr):
     """The blocks of the bounds: the texts of the row and mcp.session.id, and the cut of the stored console line (the bench and the control take out both)."""
-    return [b for b in tr.get("log_statements") or [] if any("mcp.session.id" in s or "16384" in s for s in b.get("statements", []))]
+    return [b for b in tr.get("log_statements") or [] if any("mcp.session.id" in s or "16384" in s or ("FFFD" in s and "body.string" in s) for s in b.get("statements", []))]
 
 
 def build_config(relay, drop, cut_first=False):
