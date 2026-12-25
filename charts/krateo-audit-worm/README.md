@@ -434,6 +434,7 @@ version is restored with `bao kv undelete`. A restore is a new version in the ke
   tamper read as `ok`, `anchor_pending`, `signer_unavailable` or `store_unreachable`, and a row they add to the copy table that does not verify changes no
   status (it is counted as ignored). Rows that do verify must agree with the chain, so a genuine copy that no longer matches is itself the alarm. They can
   delete every copy; the key service's record is enough, and the next run puts one back. With the shipped sealer credential they can only insert.
+- **`sealed_at`** is the moment of the seal, up to 1 ms after it (a random part below one millisecond that a sealing run uses to recognise its own seal; nothing recomputes it). It is stored and exported as found.
 - **`stale` still reads `sealed_at`** (the 0.1.x rule): a writer who bumps it hides a stopped sealer from `stale` only; `unsealed` (rows past the last
   `window_end`) still fires. No checkpoint status reads it. `window_end` is in the hash chain only through the rows it holds.
 - **Whoever controls the key service** can sign anything and **replace or roll back the head**; a rolled-back record is seen only against an independent

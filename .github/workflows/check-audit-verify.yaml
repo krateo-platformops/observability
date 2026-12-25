@@ -103,12 +103,6 @@ jobs:
       - name: The key service's JSON is read fail-closed
         if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/keyread-parse.sh
-      - name: Does the AWS CLI image the export already uses contain openssl
-        if: ${{ !cancelled() }}
-        run: |
-          img="$(awk '/public.ecr.aws\/aws-cli/{print $1}' charts/krateo-audit-worm/Chart.yaml | head -1)"
-          echo "image: $img"
-          docker run --rm --entrypoint sh "$img" -c 'command -v openssl && openssl version' || echo "no openssl in $img"
       - name: The auditors' script on good days and on tampered ones
         if: ${{ !cancelled() }}
         run: charts/krateo-audit-worm/tests/export-auditor.sh

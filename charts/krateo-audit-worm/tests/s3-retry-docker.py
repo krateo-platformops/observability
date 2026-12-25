@@ -26,6 +26,9 @@ import time
 
 import yaml
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import exportlab  # noqa: E402  (pull_images: the AWS CLI image from its second source when the first refuses)
+
 ROOT = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[3]
 CHART = ROOT / "charts/krateo-audit-worm"
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
@@ -140,6 +143,12 @@ def header_of_script(tmp):
     return p
 
 
+def started(r):
+    """Exit code 125 is docker's own: the container never started (an image that could not be pulled, a refused option). It is not a result of the product and never counts as a case."""
+    if r.returncode == 125:
+        raise RuntimeError("the container did not start: " + ((r.stderr or "") + (r.stdout or "")).strip()[-400:])
+
+
 def put_once(store, env, tmp, size=100):
     """One put-object through the script's S3(); returns (returncode, seconds, stderr)."""
     body = tmp / "body.bin"
@@ -158,10 +167,19 @@ def put_once(store, env, tmp, size=100):
             f"source /t/header.sh; S3 s3api put-object --bucket b --key p/k --body /t/body.bin --checksum-algorithm SHA256 --checksum-sha256 {b64}"]
     t = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True)
+    started(r)
     return r.returncode, time.time() - t, r.stderr
 
 
 def main():
+    # ---- the image first, from its second source when the first refuses (a refusal here is a failed start, not eight failed cases)
+    exportlab.pull_images([IMAGE])
+    # control: a planted refusal (docker's own exit code 125 with the registry's words) must stop the test, never read as a case
+    try:
+        started(subprocess.CompletedProcess([], 125, "", "docker: Error response from daemon: Data limit exceeded."))
+        check(False, "control: a planted exit code 125 stops the test")
+    except RuntimeError as e:
+        check("did not start" in str(e) and "Data limit exceeded" in str(e), "control: a planted exit code 125 stops the test and carries docker's words")
     # ---- rendered defaults, schema, guard
     r = render()
     check(r.returncode == 0, "the chart renders with the export on" + ("" if r.returncode == 0 else ": " + r.stderr[-300:]))
