@@ -7,3 +7,10 @@ HyperDX has no WEBHOOK_HOSTNAME_ALLOWLIST in clickstack.hyperdx.deployment.env (
 notify alert-provider inside the cluster ("Webhook URL resolves to a private or reserved address"). Repeat the chart's entry WEBHOOK_HOSTNAME_ALLOWLIST in your env list. The host name must be spelled the way alert-provider's WEBHOOK_TARGET_URL spells it (HyperDX compares names; the
 .svc and the .svc.cluster.local form are two different names).
 {{- end }}
+{{- /* TLS on for ClickHouse and the CA alerts off: one line, no refusal (the probe is its own chart). Nil-safe reads, as in clickhouse-tls.yaml. */}}
+{{- $nsCs := .Values.clickstack | default dict }}
+{{- $nsSet := get (get (get (get $nsCs "clickhouse" | default dict) "cluster" | default dict) "spec" | default dict) "settings" | default dict }}
+{{- $nsTls := get $nsSet "tls" | default dict }}
+{{- if and $nsTls.enabled (not (dig "gates" "certificateAuthorities" false (.Values.defaultAlerts | default dict))) }}
+TLS is on for ClickHouse and defaultAlerts.gates.certificateAuthorities is off: nothing watches the end of the CA that every client trusts. See docs/clickhouse-tls.md, step 0.
+{{- end }}

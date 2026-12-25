@@ -622,6 +622,10 @@
             "gatewayWarningsMetric": {
               "type": "boolean",
               "description": "Ship sre-gateway-config-skipped-metric. Off because the counter cannot say which object a warning was about, and it rises for a new customer's TLS certificate; the log alert sre-gateway-config-skipped reads the key."
+            },
+            "certificateAuthorities": {
+              "type": "boolean",
+              "description": "Ship sre-certificate-authority-expires-soon, sre-certificate-authority-expires-very-soon and sre-certificate-authority-not-readable, over the lines krateo-certificate-probe writes about the CA files in its authorities list. Turn it on together with that list, before TLS is switched on for ClickHouse."
             }
           }
         },
@@ -1078,6 +1082,7 @@
             "gates.gatewayRejectsMetric",
             "gates.postgresBackupCheck",
             "gates.gatewayWarningsMetric",
+            "gates.certificateAuthorities",
             "maintenanceSync"
           ],
           "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists). Without the switch the entry is not rendered. Absent: not gated."

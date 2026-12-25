@@ -79,6 +79,11 @@ within about a minute). A client trusts the CA, not the certificate, so a renewa
 
 ## Order, and the way back
 
+0. **Before the first upgrade, let the CA be watched.** The CA is the certificate that every client trusts, and when it ends every client refuses the
+   server at the same moment. Put it in a ConfigMap in the namespace of `krateo-certificate-probe`, list it under that chart's `authorities` with the servers under
+   `serverAddresses` (and `networkPolicy.extraEgress` where the policy needs it), and set `defaultAlerts.gates.certificateAuthorities: true` in this chart. Three
+   alerts then watch it: `sre-certificate-authority-expires-soon` (60 days), `sre-certificate-authority-expires-very-soon` (21 days or already ended) and
+   `sre-certificate-authority-not-readable`. Their runbooks send you to "Changing the CA" below.
 1. **Upgrade 1, the certificate only.** Name the Secret (`serverCertSecret.name`) and set `clickhouseTls.certificate.enabled`, leaving
    `tls.enabled` unset. Wait until the Certificate is `Ready` and the Secret exists (`kubectl get certificate`). A wrong issuer name then
    shows as a Certificate that does not become Ready, with the server untouched.

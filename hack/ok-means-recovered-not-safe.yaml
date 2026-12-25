@@ -35,6 +35,9 @@ sre-certificate-expires-very-soon: 'a probe or log alert read from container log
 sre-certificate-wrong-name-or-chain: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
 sre-certificate-not-served: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
 sre-certificate-probe-not-running: not measured yet, treated as a one-off event
+sre-certificate-authority-expires-soon: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-authority-expires-very-soon: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-authority-not-readable: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
 sre-gateway-config-rejected: 'a log line written once per config push with a 24 hour look-back: OK comes a day late and says nothing about the config'
 sre-gateway-config-skipped: 'a log line written once per config push with a 24 hour look-back: OK comes a day late and says nothing about the config'
 sre-gateway-config-rejected-metric: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
