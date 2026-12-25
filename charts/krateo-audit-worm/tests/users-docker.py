@@ -173,7 +173,7 @@ with tempfile.TemporaryDirectory() as tmp:
         rc, o = step("copy", "audit_sealer", "sealer", **cp)
         check(rc == 0 and ch("SELECT count() FROM krateo_audit_checkpoint") == "1", "audit_sealer copies a signed head", o[-300:])
         rc, o = step("dump", "audit_verifier", "verifier", **cp)
-        check(rc == 0 and "dump: 1 copies" in o, "audit_verifier reads the copies and the seals it rebuilds their messages from", o[-300:])
+        check(rc == 0 and "dump: batch 0 of 1: mode=full total=1 selected=1 over=0 batches=1; 1 copies to check" in o, "audit_verifier reads the copies and the seals it rebuilds their messages from", o[-300:])
         # What each must NOT be able to do.
         for u, pw, q in (("audit_sealer", "sealer", "ALTER TABLE krateo_audit_seal DELETE WHERE 1"), ("audit_sealer", "sealer", "TRUNCATE TABLE krateo_audit_worm"),
                          ("audit_sealer", "sealer", "DROP TABLE krateo_audit_seal"), ("audit_sealer", "sealer", "INSERT INTO krateo_audit (Body) VALUES ('x')"),
