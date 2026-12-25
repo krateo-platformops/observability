@@ -99,9 +99,16 @@ def violations(pod, expect):
     return bad
 
 
+def optional_refs(pod):
+    """(container, variable) of every Secret reference that may be missing."""
+    return sorted((c["name"], e["name"]) for c in pod.get("initContainers", []) + pod["containers"] for e in c.get("env", [])
+                  if (e.get("valueFrom") or {}).get("secretKeyRef", {}).get("optional"))
+
+
 SEAL = {"keyinfo": (KEY_IMAGE, "token"), "seal": (CH_IMAGE, "db"), "sign": (KEY_IMAGE, "token"), "check": (SSL_IMAGE, "none"), "put": (KEY_IMAGE, "token"),
         "copy": (CH_IMAGE, "db"), "finish": (CH_IMAGE, "db")}
 VERIFY = {"dump": (CH_IMAGE, "db"), "crosscheck": (KEY_IMAGE, "token"), "sig": (SSL_IMAGE, "none"), "verify": (CH_IMAGE, "db")}
+COMPARE = {"compare": (CH_IMAGE, "db")}
 BATCHES = int(VALUES["verify"]["copyBatches"])
 
 
@@ -131,6 +138,13 @@ docs_b3 = render("--set", "verify.copyBatches=3")
 vfull3 = pod_of(docs_b3, "verify-full")
 check(not violations(vfull3, with_batches(3)) and sorted(c["name"] for c in vfull3["initContainers"] + vfull3["containers"]) == sorted(with_batches(3)), "verify-full pod with 3 batches: dump-b1, dump-b2, sig-b1, sig-b2 and the four steps", violations(vfull3, with_batches(3)))
 check(not violations(pod_of(render("--set", "verify.copyBatches=1"), "verify-full"), VERIFY), "verify-full pod with 1 batch: the four steps and no batch step")
+# a Secret reference that may be missing is for the compare's login only: the seal and verify pods must not start without theirs
+check(not optional_refs(seal) and not optional_refs(verify) and not optional_refs(vfull), "seal, verify and verify-full pods: no Secret reference may be missing", [optional_refs(seal), optional_refs(verify), optional_refs(vfull)])
+for cj in ("compare", "compare-night", "compare-full"):
+    cpod = pod_of(docs, cj)
+    check(not violations(cpod, COMPARE), f"{cj} pod: one container with its own login only, no token, no key-service setting, no Secret volume, read-only root", violations(cpod, COMPARE))
+    check(cpod.get("automountServiceAccountToken") is False and cpod["serviceAccountName"] == "krateo-audit-worm-compare", f"{cj} pod: its own ServiceAccount, nothing auto-mounted")
+    check(optional_refs(cpod) == [("compare", "CLICKHOUSE_PASSWORD"), ("compare", "CLICKHOUSE_USER")], f"{cj} pod: its login (user and password) may be missing, nothing else may", optional_refs(cpod))
 check([c["name"] for c in verify["initContainers"]] == ["dump", "crosscheck", "sig"], "verify pod: dump, crosscheck, sig, then verify: the verifier always reads the key service itself")
 for pod, who in ((seal, "seal"), (verify, "verify")):
     check(pod.get("automountServiceAccountToken") is False and pod["serviceAccountName"].endswith("-" + who), f"{who} pod: its own ServiceAccount, nothing auto-mounted")
@@ -142,8 +156,8 @@ check(tok["expirationSeconds"] == 600 and tok["path"] == "token", "the token is 
 work = next(v for v in seal["volumes"] if v["name"] == "work")
 check(work["emptyDir"]["medium"] == "Memory" and work["emptyDir"].get("sizeLimit"), "the shared volume is in memory and bounded", work)
 sas = [d for d in docs if d["kind"] == "ServiceAccount"]
-check(sorted(d["metadata"]["name"] for d in sas) == ["krateo-audit-worm-seal", "krateo-audit-worm-verify"] and all(d["automountServiceAccountToken"] is False for d in sas),
-      "two ServiceAccounts, none auto-mounting")
+check(sorted(d["metadata"]["name"] for d in sas) == ["krateo-audit-worm-compare", "krateo-audit-worm-seal", "krateo-audit-worm-verify"] and all(d["automountServiceAccountToken"] is False for d in sas),
+      "three ServiceAccounts (the sealer's, the verifier's, the comparer's), none auto-mounting")
 check(not [d for d in docs if d["kind"] in ("Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")], "no RBAC at all")
 
 print("== with an audience and a CA ==")
@@ -159,10 +173,10 @@ docs3 = render(on=False)
 seal3 = pod_of(docs3, "seal")
 check(not seal3.get("initContainers") and [c["name"] for c in seal3["containers"]] == ["seal"], "off: the seal pod is the single seal container")
 sas3 = [d for d in docs3 if d["kind"] == "ServiceAccount"]
-check(sorted(d["metadata"]["name"] for d in sas3) == ["krateo-audit-worm-seal", "krateo-audit-worm-verify"] and all(d["automountServiceAccountToken"] is False for d in sas3)
+check(sorted(d["metadata"]["name"] for d in sas3) == ["krateo-audit-worm-compare", "krateo-audit-worm-seal", "krateo-audit-worm-verify"] and all(d["automountServiceAccountToken"] is False for d in sas3)
       and seal3.get("serviceAccountName") == "krateo-audit-worm-seal" and not any(v["name"] == "token" for v in seal3.get("volumes", [])),
-      "off: both ServiceAccounts are still rendered and the seal pod still names its own, with no token volume (switching the signature off must not remove what a live CronJob points to)")
-for who in ("seal", "verify"):
+      "off: all three ServiceAccounts are still rendered and the seal pod still names its own, with no token volume (switching the signature off must not remove what a live CronJob points to)")
+for who in ("seal", "verify", "compare"):
     check(pod_of(docs3, who).get("serviceAccountName") == f"krateo-audit-worm-{who}", f"off: the {who} CronJob names krateo-audit-worm-{who}")
 check(not any(i for d in docs3 for i in [d] if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("checkpoint-keys")), "off: no checkpoint-keys ConfigMap")
 
@@ -198,14 +212,14 @@ def plant(label, fn, want_in, pod=None, expect=None):
 
 def add_env(cname, env):
     def f(p):
-        c = next(c for c in p["initContainers"] + p["containers"] if c["name"] == cname)
+        c = next(c for c in p.get("initContainers", []) + p["containers"] if c["name"] == cname)
         c.setdefault("env", []).append(env)
     return f
 
 
 def add_mount(cname):
     def f(p):
-        c = next(c for c in p["initContainers"] + p["containers"] if c["name"] == cname)
+        c = next(c for c in p.get("initContainers", []) + p["containers"] if c["name"] == cname)
         c["volumeMounts"].append({"name": "token", "mountPath": "/t"})
     return f
 
@@ -220,6 +234,17 @@ plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].
 plant("a Secret volume in the pod", lambda p: p["volumes"].append({"name": "s", "secret": {"secretName": "x"}}), "Secret volumes")
 plant("a writable root in a step", lambda p: p["initContainers"][0]["securityContext"].update({"readOnlyRootFilesystem": False}), "keyinfo: not read-only")
 plant("a step in the wrong image", lambda p: p["initContainers"][3].update({"image": CH_IMAGE}), "check: image")
+
+# the compare pod (all three CronJobs): each rule, planted, is seen
+cmp_pod = pod_of(docs, "compare")
+plant("the token in the compare container", add_mount("compare"), "compare: a database step", cmp_pod, COMPARE)
+plant("a key-service setting in the compare container", add_env("compare", {"name": "BAO_ADDR", "value": "x"}), "compare: a database step", cmp_pod, COMPARE)
+plant("no database credential at all in the compare container", lambda p: p["containers"][0].update({"env": [e for e in p["containers"][0]["env"] if e["name"] not in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD")]}), "compare: a database step", cmp_pod, COMPARE)
+plant("an envFrom Secret in the compare container", lambda p: p["containers"][0].update({"envFrom": [{"secretRef": {"name": "x"}}]}), "compare: envFrom", cmp_pod, COMPARE)
+plant("a Secret volume in the compare pod", lambda p: p["volumes"].append({"name": "s", "secret": {"secretName": "x"}}), "Secret volumes", cmp_pod, COMPARE)
+plant("a writable root in the compare container", lambda p: p["containers"][0]["securityContext"].update({"readOnlyRootFilesystem": False}), "compare: not read-only", cmp_pod, COMPARE)
+plant("the compare container in the wrong image", lambda p: p["containers"][0].update({"image": KEY_IMAGE}), "compare: image", cmp_pod, COMPARE)
+plant("an init step in the compare pod", lambda p: p.setdefault("initContainers", []).append({**copy.deepcopy(p["containers"][0]), "name": "extra"}), "extra", cmp_pod, COMPARE)
 
 # the batch steps of the full run: each rule of dump and of sig, planted in ONE batch step (the first and the last), is seen
 LAST = BATCHES - 1
@@ -236,6 +261,16 @@ for tag in (1, LAST):
 plant("a batch step that is not in the list of this many batches", lambda p: p["initContainers"].append({**copy.deepcopy(next(c for c in p["initContainers"] if c["name"] == "dump-b1")), "name": f"dump-b{BATCHES}"}), f"dump-b{BATCHES}", vfull, VERIFY_FULL)
 plant("a batch step with an unknown name", lambda p: next(c for c in p["initContainers"] if c["name"] == "sig-b1").update({"name": "sidecar"}), "sidecar", vfull, VERIFY_FULL)
 plant("a batch step missing", lambda p: p["initContainers"].remove(next(c for c in p["initContainers"] if c["name"] == f"sig-b{LAST}")), f"sig-b{LAST}", vfull, VERIFY_FULL)
+
+def plant_optional(label, pod, cname, var):
+    p = copy.deepcopy(pod)
+    c = next(c for c in p.get("initContainers", []) + p["containers"] if c["name"] == cname)
+    next(e for e in c["env"] if e["name"] == var)["valueFrom"]["secretKeyRef"]["optional"] = True
+    check(optional_refs(p) == [(cname, var)], f"CONTROL {label}", optional_refs(p))
+
+
+plant_optional("an optional Secret reference on the sealer's password is seen", seal, "seal", "CLICKHOUSE_PASSWORD")
+plant_optional("an optional Secret reference on the verifier's user is seen", verify, "dump", "CLICKHOUSE_USER")
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

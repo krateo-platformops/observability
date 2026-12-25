@@ -1,0 +1,100 @@
+suite: the compare's Alerts
+templates:
+  - templates/alerts-compare.yaml
+tests:
+  - it: renders exactly three Alerts, and each carries a severity
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: spec.severity
+          value: Critical
+        documentIndex: 0
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 1
+      - equal:
+          path: spec.severity
+          value: High
+        documentIndex: 2
+  - it: the mismatch Alert is Critical, reads only the compare's line, and looks back a whole cycle and a day
+    asserts:
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-compare-mismatch
+        documentIndex: 0
+      - equal:
+          path: spec.maintenancePolicy
+          value: Ignore
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: "event.name'\\) = 'krateo.audit.compare'"
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: "= 'compare_mismatch'"
+        documentIndex: 0
+      - matchRegex:
+          path: spec.where
+          pattern: "INTERVAL 2678400 SECOND"
+        documentIndex: 0
+  - it: the mismatch Alert counts only lines newer than the last line of the full run that said ok
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "Timestamp > \\(SELECT maxIf\\(Timestamp, .*= 'ok' AND .*compare.mode'\\) = 'full'\\)"
+        documentIndex: 0
+  - it: the look-back follows the cycle
+    set:
+      compare.cycleDays: 7
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "INTERVAL 691200 SECOND"
+        documentIndex: 0
+  - it: the second Alert reads the three could-not-compare statuses and the lines that did compare
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "'compare_not_permitted', 'compare_timeout', 'compare_unreadable'"
+        documentIndex: 1
+      - matchRegex:
+          path: spec.where
+          pattern: "INTERVAL 86400 SECOND"
+        documentIndex: 1
+  - it: the second Alert also needs the oldest line of the compare, within the look-back, to be a window old
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "\\(SELECT min\\(Timestamp\\) FROM otel_logs WHERE .* AND Timestamp >= now\\(\\) - INTERVAL 604800 SECOND\\) <= now\\(\\) - INTERVAL 86400 SECOND"
+        documentIndex: 1
+  - it: the look-back and the window follow their values
+    set:
+      compare.unhealthyAfterSeconds: 7200
+      compare.unhealthyLookbackSeconds: 20000
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "INTERVAL 20000 SECOND\\) <= now\\(\\) - INTERVAL 7200 SECOND"
+        documentIndex: 1
+  - it: a look-back shorter than twice the window is refused at render
+    set:
+      compare.unhealthyAfterSeconds: 86400
+      compare.unhealthyLookbackSeconds: 100000
+    asserts:
+      - failedTemplate:
+          errorPattern: "unhealthyLookbackSeconds is 100000: it must be at least twice"
+  - it: the description of the mismatch Alert names the rows the copy holds and the source no longer has first
+    asserts:
+      - matchRegex:
+          path: spec.description
+          pattern: "^Rows the sealed copy holds and the source no longer has"
+        documentIndex: 0
+  - it: renders nothing when the alerts are off, or the compare is
+    set:
+      alerts.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

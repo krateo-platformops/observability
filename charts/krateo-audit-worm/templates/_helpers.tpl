@@ -19,7 +19,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
-{{/* ClickHouse connection env of one job: (dict "root" $ "secret" <the job's Secret>). */}}
+{{/* ClickHouse connection env of one job: (dict "root" $ "secret" <the job's Secret> "qt" <query timeout> "optional" <true: the Secret reference may be missing; only the compare says so>). */}}
 {{- define "krateo-audit-worm.chEnv" -}}
 - name: CH_HOST
   value: {{ .root.Values.clickhouse.host | quote }}
@@ -38,11 +38,17 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
     secretKeyRef:
       name: {{ .root.Values.clickhouse.credentialsSecret.name | default .secret | quote }}
       key: {{ .root.Values.clickhouse.credentialsSecret.usernameKey | quote }}
+      {{- if .optional }}
+      optional: true
+      {{- end }}
 - name: CLICKHOUSE_PASSWORD
   valueFrom:
     secretKeyRef:
       name: {{ .root.Values.clickhouse.credentialsSecret.name | default .secret | quote }}
       key: {{ .root.Values.clickhouse.credentialsSecret.passwordKey | quote }}
+      {{- if .optional }}
+      optional: true
+      {{- end }}
 {{- end -}}
 
 {{/*

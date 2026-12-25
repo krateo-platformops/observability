@@ -76,10 +76,11 @@ with tempfile.TemporaryDirectory() as tmp:
     for label, extra in (("checkpoints off", []), ("checkpoints on", ON)):
         one = sh("helm", "template", "t", str(CHART), "--set", "clickhouse.credentialsSecret.name=mine", *extra).stdout
         jobs = [d for d in yaml.safe_load_all(one) if d and d["kind"] == "CronJob"]
-        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in jobs]   # seal, verify and (0.2.2) verify-full: three CronJobs, each reads the Secret
+        pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in jobs]   # seal, verify, verify-full and (0.2.8) the three compare CronJobs: each reads the Secret
+        sv = [d for d in jobs if "-compare" not in d["metadata"]["name"]]
         db_secrets = {e["valueFrom"]["secretKeyRef"]["name"] for pod in pods for c in pod.get("initContainers", []) + pod["containers"] for e in c.get("env", [])
                       if e["name"] in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD") and "valueFrom" in e}
-        check(sorted(d["metadata"]["name"].rsplit("-", 1)[-1] for d in jobs if not d["metadata"]["name"].endswith("-verify-full")) == ["seal", "verify"] and len(pods) == 3 and any(d["metadata"]["name"].endswith("-verify-full") for d in jobs) and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
+        check(sorted(d["metadata"]["name"].rsplit("-", 1)[-1] for d in sv if not d["metadata"]["name"].endswith("-verify-full")) == ["seal", "verify"] and len(sv) == 3 and len(jobs) == 6 and any(d["metadata"]["name"].endswith("-verify-full") for d in sv) and sorted(d["metadata"]["name"].split("-compare")[-1] for d in jobs if "-compare" in d["metadata"]["name"]) == ["", "-full", "-night"] and db_secrets == {"mine"} and "clickhouse-audit-" not in one, f"a named clickhouse.credentialsSecret overrides both jobs, every database step ({label})", db_secrets)
     users = {"audit_sealer": "sealer", "audit_verifier": "verifier"}
     (tmp / "users.yaml").write_text(yaml.safe_dump({
         "profiles": {p: PROFILES[p] for p in {USERS[u]["profile"] for u in users} if p in PROFILES},

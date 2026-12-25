@@ -1,0 +1,170 @@
+suite: the compare of the source table with the sealed copy
+templates:
+  - templates/cronjob-compare.yaml
+tests:
+  - it: renders three CronJobs, the fast run, the night run and the full run, each with one container and no init step
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-compare
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-compare-night
+        documentIndex: 1
+      - notExists:
+          path: spec.jobTemplate.spec.template.spec.initContainers
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_MODE")].value
+          value: fast
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_MODE")].value
+          value: night
+        documentIndex: 1
+      - equal:
+          path: spec.schedule
+          value: "13 * * * *"
+        documentIndex: 0
+      - equal:
+          path: spec.schedule
+          value: "41 2 * * *"
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-compare-full
+        documentIndex: 2
+      - equal:
+          path: spec.suspend
+          value: true
+        documentIndex: 2
+      - equal:
+          path: spec.suspend
+          value: false
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_MODE")].value
+          value: full
+        documentIndex: 2
+      - equal:
+          path: spec.jobTemplate.spec.activeDeadlineSeconds
+          value: 86400
+        documentIndex: 2
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CH_QUERY_TIMEOUT")].value
+          value: "1800"
+        documentIndex: 2
+  - it: logs in as audit_comparer's own Secret, and no other
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CLICKHOUSE_USER")].valueFrom.secretKeyRef.name
+          value: clickhouse-audit-comparer-credentials
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CLICKHOUSE_PASSWORD")].valueFrom.secretKeyRef.name
+          value: clickhouse-audit-comparer-credentials
+        documentIndex: 1
+  - it: carries the values the script reads
+    set:
+      compare.fastDays: 3
+      compare.cycleDays: 20
+      compare.marginMinutes: 90
+      compare.sourceRetentionDays: 700
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_FAST_DAYS")].value
+          value: "3"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_CYCLE_DAYS")].value
+          value: "20"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_MARGIN_MINUTES")].value
+          value: "90"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_SOURCE_RETENTION_DAYS")].value
+          value: "700"
+  - it: turns an acknowledged gap into seconds and its caps
+    set:
+      compare.acknowledgedGaps:
+        - from: "2027-02-01T00:00:00Z"
+          to: "2027-02-02T00:00:00Z"
+          reason: "source restored from a backup"
+          maxMissingInSource: 0
+          maxOnlyInSource: 1200
+          maxDifferent: 3
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "COMPARE_ACKS")].value
+          value: "1801440000:1801526400:0:1200:3"
+  - it: refuses a gap that ends before it begins
+    set:
+      compare.acknowledgedGaps:
+        - from: "2027-02-02T00:00:00Z"
+          to: "2027-02-01T00:00:00Z"
+          reason: "backwards"
+          maxMissingInSource: 0
+          maxOnlyInSource: 0
+          maxDifferent: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be after"
+  - it: refuses a gap that has no limit for one kind of difference
+    set:
+      compare.acknowledgedGaps:
+        - from: "2027-02-01T00:00:00Z"
+          to: "2027-02-02T00:00:00Z"
+          reason: "no caps"
+    asserts:
+      - failedTemplate: {}
+  - it: refuses a deadline too short for the longest query and the recheck
+    set:
+      compare.fast.activeDeadlineSeconds: 300
+    asserts:
+      - failedTemplate:
+          errorPattern: "compare.fast.activeDeadlineSeconds"
+  - it: refuses a full run deadline too short for its longest query
+    set:
+      compare.full.activeDeadlineSeconds: 1000
+    asserts:
+      - failedTemplate:
+          errorPattern: "compare.full.activeDeadlineSeconds"
+  - it: renders nothing when the compare is off
+    set:
+      compare.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: the compare's pod mounts a small work volume, the scripts, and nothing else of the chart's
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.volumes[1].name
+          value: work
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.volumes[1].emptyDir.sizeLimit
+          value: 16Mi
+        documentIndex: 0
+      - notExists:
+          path: spec.jobTemplate.spec.template.spec.volumes[?(@.name == "keys")]
+        documentIndex: 0
+  - it: the compare's login may be missing (the run says so), in all three Jobs
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CLICKHOUSE_USER")].valueFrom.secretKeyRef.optional
+          value: true
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CLICKHOUSE_PASSWORD")].valueFrom.secretKeyRef.optional
+          value: true
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CLICKHOUSE_USER")].valueFrom.secretKeyRef.optional
+          value: true
+        documentIndex: 1
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "CLICKHOUSE_PASSWORD")].valueFrom.secretKeyRef.optional
+          value: true
+        documentIndex: 2

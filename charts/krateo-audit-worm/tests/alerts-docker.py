@@ -216,6 +216,40 @@ try:
             other=[lambda: export("success", extra=ex_key("days_exported", 0)), FAILED])
     absence("export-verifier-stale", WITHIN, lambda: export("success", event=EV), other=[lambda: export("success"), V_OK])
 
+    # ---- the compare's Alerts (0.2.8). The lines are the scripts' own: emit (the database's line, with the event name) for the statuses, and compare.sh ITSELF run in the image for the
+    # two lines a missing and a refused login leave (no login: user and password empty; refused: a password the server does not know).
+    CMP = values["compare"]
+    EVC = "krateo.audit.compare"
+    CYC = (int(CMP["cycleDays"]) + 1) * DAY
+    UH = int(CMP["unhealthyAfterSeconds"])
+    cmp_line = lambda status, mode="fast": job_line("krateo-audit-comparer", status, event=EVC, extra=f",'krateo.audit.compare.mode','{mode}'")  # noqa: E731
+
+    def cmp_run(mode, user, pw):
+        key = ("compare.sh", mode, user, pw)
+        if key not in CACHE:
+            out = dk("exec", "-e", "CH_HOST=127.0.0.1", "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", "CH_QUERY_TIMEOUT=60", "-e", f"COMPARE_MODE={mode}",
+                     "-e", f"CLICKHOUSE_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={pw}", NAME, "sh", "-c", "mkdir -p /work && sh /scripts/compare.sh; true")
+            assert out.startswith("{") and "\n" not in out, out
+            CACHE[key] = out
+        return CACHE[key]
+
+    NOLOGIN = lambda mode="fast": cmp_run(mode, "", "")  # noqa: E731
+    REFUSED = lambda mode="fast": cmp_run(mode, "e2e", "not-the-password")  # noqa: E731
+    CM_OK = lambda mode: (lambda: cmp_line("ok", mode))  # noqa: E731
+    QUOTE_TEXT = lambda: "the status compare_mismatch of the event krateo.audit.compare, only quoted in a plain text row"  # noqa: E731
+    OTHER_EVENT = lambda status, mode="fast": job_line("krateo-audit-verifier", status, extra=f",'krateo.audit.compare.mode','{mode}'")  # noqa: E731
+    for what, line, status in (("no login", NOLOGIN(), "compare_not_permitted"), ("a refused login", REFUSED(), "compare_not_permitted"), ("a mismatch line", cmp_line("compare_mismatch"), "compare_mismatch")):
+        a = json.loads(line)["attributes"]
+        check(a.get("event.name") == EVC and a.get("krateo.audit.status") == status and a.get("krateo.audit.compare.mode") == "fast" and a.get("service.name") == "krateo-audit-comparer",
+              f"the real line of {what}: event, status, mode and service as the compare Alerts read them: {a}")
+    check(json.loads(REFUSED())["attributes"].get("krateo.audit.compare.code") == "516" and "refused" in json.loads(REFUSED())["body"], "the real line of a refused login says so (code 516)")
+    state("compare-mismatch", CYC,
+          [(lambda: cmp_line("compare_mismatch", "fast"), CM_OK("full")), (lambda: cmp_line("compare_mismatch", "night"), CM_OK("full")), (lambda: cmp_line("compare_mismatch", "full"), CM_OK("full"))],
+          other=[CM_OK("full"), CM_OK("fast"), lambda: NOLOGIN(), lambda: cmp_line("compare_duplicates"), QUOTE_TEXT, lambda: OTHER_EVENT("compare_mismatch")],
+          keep=[CM_OK("fast"), CM_OK("night"), lambda: NOLOGIN("night"), lambda: cmp_line("compare_nothing_to_compare", "full"), lambda: cmp_line("compare_timeout", "full"), lambda: OTHER_EVENT("ok", "full")])
+    absence("compare-silent", int(CMP["silentAfterSeconds"]), CM_OK("fast"),
+            other=[CM_OK("night"), CM_OK("full"), QUOTE_TEXT, lambda: OTHER_EVENT("ok", "fast"), V_OK, lambda: NOLOGIN("night"), lambda: REFUSED("full")])
+    CASES["compare-unhealthy"] = {"kind": "custom"}   # its own block below: it is quiet while ANY line that compared came within the window, not by the newest line
     CASES["chain-shorter"] = {"kind": "custom"}   # its own block below: it compares the heads of the lines, it has no bad line and clear line
     check(sorted(alerts) == sorted(CASES), f"every rendered Alert has a case, and every case an Alert: missing={sorted(set(alerts) - set(CASES))} extra={sorted(set(CASES) - set(alerts))}")
     for name, spec in alerts.items():
@@ -400,6 +434,115 @@ try:
     reset()
     plant(3600, hl(50)); plant(100, exv())
     check(not fires("chain-shorter"), "the export verifier's line (no status, no head) is not the newest line: quiet")
+
+    # ---- compare-silent: a line of the FAST run, of any status, is a sign of life; the night run's is not
+    print("\n== compare-silent: which lines are a sign of life ==")
+    SL = int(CMP["silentAfterSeconds"])
+    for what, fn, quiet in (("no login, fast run", lambda: NOLOGIN("fast"), True), ("a refused login, fast run", lambda: REFUSED("fast"), True), ("no login, night run", lambda: NOLOGIN("night"), False),
+                            ("a mismatch of the fast run", lambda: cmp_line("compare_mismatch", "fast"), True), ("a mismatch of the full run", lambda: cmp_line("compare_mismatch", "full"), False)):
+        reset()
+        plant(100, fn())
+        check(fires("compare-silent") != quiet, f"compare-silent: the line of {what}, 100 s ago: {'quiet (a sign of life)' if quiet else 'not a sign of life, fires'}")
+        reset()
+        plant(SL + 600, fn())
+        check(fires("compare-silent"), f"compare-silent: the same line {SL + 600} s ago, outside the window: fires")
+
+    # ---- compare-unhealthy: a compare_not_permitted / compare_timeout / compare_unreadable line within unhealthyAfterSeconds, no line that compared within it, AND the oldest line of the
+    # compare within the look-back at least unhealthyAfterSeconds old ("bad for a day"; the first hours of a new installation open nothing).
+    print("\n== compare-unhealthy ==")
+    LB = int(CMP["unhealthyLookbackSeconds"])
+    HIST = lambda: plant(UH + 600, cmp_line("ok", "fast"))   # a compare that worked, a little more than a window ago: the compare has been running for longer than the window  # noqa: E731
+    BADS = (("no login", lambda: NOLOGIN()), ("a refused login", lambda: REFUSED()), ("a night run without a login", lambda: NOLOGIN("night")), ("a timeout", lambda: cmp_line("compare_timeout")),
+            ("an unreadable table", lambda: cmp_line("compare_unreadable", "full")), ("not permitted", lambda: cmp_line("compare_not_permitted")))
+    GOODS = (("ok", "ok"), ("a mismatch", "compare_mismatch"), ("duplicates", "compare_duplicates"), ("nothing to compare", "compare_nothing_to_compare"))
+    check(LB >= 2 * UH, f"the look-back ({LB} s) is at least twice the window ({UH} s)")
+    reset(heartbeat=False)
+    check(not fires("compare-unhealthy"), "compare-unhealthy: nothing at all in the table: quiet")
+    reset()
+    check(not fires("compare-unhealthy"), "compare-unhealthy: only another service's row: quiet")
+    for what, fn in BADS:
+        reset()
+        HIST()
+        plant(100, fn())
+        check(fires("compare-unhealthy"), f"compare-unhealthy: {what}, 100 s ago, nothing that compared in the window, the compare running longer than the window: fires")
+        reset()
+        HIST()
+        plant(UH - 600, fn())
+        check(fires("compare-unhealthy"), f"compare-unhealthy: {what}, just inside the window: fires")
+        reset()
+        HIST()
+        plant(UH + 600, fn())
+        check(not fires("compare-unhealthy"), f"compare-unhealthy: {what}, just outside the window: quiet")
+        reset()
+        HIST()
+        plant(100, fn(), "another-service")
+        check(not fires("compare-unhealthy"), f"compare-unhealthy: {what} from another service: quiet")
+        reset()
+        plant(100, fn())
+        check(not fires("compare-unhealthy"), f"compare-unhealthy: {what} as the first line there is, 100 s ago (a new installation): quiet")
+    # the first line of the compare, a bad one: bad for a day only once that line is a day old
+    for ago, want in ((3600, False), (UH - 600, False), (UH + 600, True), (3 * DAY, True), (6 * DAY, True)):
+        reset()
+        plant(ago, NOLOGIN())
+        plant(100, NOLOGIN())
+        check(fires("compare-unhealthy") == want, f"compare-unhealthy: the first line (no login) {ago} s ago, and another 100 s ago: {'fires' if want else 'quiet'}")
+    for gname, gstatus in GOODS:
+        reset()
+        HIST()
+        plant(100, NOLOGIN())
+        plant(50, cmp_line(gstatus, "night"))
+        check(not fires("compare-unhealthy"), f"compare-unhealthy: a line that compared ({gname}, night run) 50 s ago puts it back to quiet")
+    reset()
+    HIST()
+    plant(100, NOLOGIN())
+    plant(50, cmp_line("ok", "fast"))
+    plant(20, NOLOGIN())
+    check(not fires("compare-unhealthy"), "compare-unhealthy: a login that goes missing again after an ok line stays quiet until that line is a day old")
+    reset()
+    plant(UH - 600, cmp_line("ok", "fast"))
+    plant(100, NOLOGIN())
+    check(not fires("compare-unhealthy"), "compare-unhealthy: the last ok line is a day less ten minutes old: quiet")
+    # a compared line long ago and since then only refusals: fires, on day 3 and on day 6 of it, and on day 8 (a line older than the look-back is not needed: the refusals themselves are old enough)
+    for days in (3, 6, 8):
+        reset()
+        plant(days * DAY, cmp_line("ok", "fast"))
+        for k in range(days * 2 - 1, -1, -1):
+            plant(k * 43200 + 100, REFUSED())
+        check(fires("compare-unhealthy"), f"compare-unhealthy: the last ok line {days} days ago and only refusals every 12 hours since: fires")
+    reset()
+    for k in range(8 * 2, -1, -1):
+        plant(k * 43200 + 100, NOLOGIN())
+    check(fires("compare-unhealthy"), "compare-unhealthy: a log of only refusals every 12 hours for 8 days (older than the look-back): fires")
+    # the edge: one line is the oldest within the look-back; a first line just inside the look-back and nothing between, and the same just outside
+    reset()
+    plant(LB - 600, NOLOGIN())
+    plant(100, NOLOGIN())
+    check(fires("compare-unhealthy"), "compare-unhealthy: the oldest line just inside the look-back: fires")
+    reset()
+    plant(LB + 600, NOLOGIN())
+    plant(100, NOLOGIN())
+    check(not fires("compare-unhealthy"), "compare-unhealthy: the only older line is outside the look-back (the log has nothing between): quiet. This is the edge: the compare's lines must reach back a window within the look-back")
+    # a run that stops entirely is compare-silent's: no line at all, however old the history, does not fire this one
+    reset()
+    HIST()
+    check(not fires("compare-unhealthy") and fires("compare-silent"), "compare-unhealthy: the compare stopped (only an old ok line): quiet here, and compare-silent fires")
+    for what, fn in (("a plain text row that quotes the status", lambda: "the status compare_not_permitted of krateo.audit.compare, only quoted"),
+                     ("a verifier line with the status", lambda: OTHER_EVENT("compare_not_permitted")), ("a verifier line with the status unreadable", lambda: OTHER_EVENT("compare_unreadable"))):
+        reset()
+        HIST()
+        plant(100, fn())
+        check(not fires("compare-unhealthy"), f"compare-unhealthy: {what} does not count as the compare's line: quiet")
+    reset()
+    plant(2 * DAY, "the status ok of krateo.audit.compare, only quoted in a plain text row, long ago")
+    plant(2 * DAY, OTHER_EVENT("ok"))
+    plant(100, NOLOGIN())
+    check(not fires("compare-unhealthy"), "compare-unhealthy: quoted old lines (text, another event) are not the compare's first line: still quiet (a new installation)")
+    reset()
+    HIST()
+    plant(100, NOLOGIN())
+    plant(50, "the status ok of krateo.audit.compare, only quoted in a plain text row")
+    plant(40, OTHER_EVENT("ok"))
+    check(fires("compare-unhealthy"), "compare-unhealthy: a quoted ok line, in text or from another event, is not a compare: still fires")
 finally:
     dk("rm", "-f", NAME, check_rc=False)
 
