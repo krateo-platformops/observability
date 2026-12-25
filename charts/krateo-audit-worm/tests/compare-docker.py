@@ -6,8 +6,9 @@ thing, runs the script as the read-only login of the compare, and reads the one 
 scenarios that cover it: a property whose scenario stays green under its mutant is not tested.
 
 Run: python3 charts/krateo-audit-worm/tests/compare-docker.py [repo-root]       Needs docker, helm, PyYAML. Exit 0 = every check passed.
-Environment: COMPARE_ONLY=name,name (scenarios), COMPARE_NO_MUTANTS=1.
+Environment: COMPARE_ONLY=name,name (scenarios), COMPARE_NO_MUTANTS=1, SERVER_TZ=Europe/Rome (the server's time zone; UTC by default).
 """
+import datetime
 import json
 import os
 import pathlib
@@ -37,6 +38,7 @@ COMPARER = USERS.get("audit_comparer") or {"profile": "audit_readonly", "grants"
 DDL = ("CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String),"
        " ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String),"
        " LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
+TZ = os.environ.get("SERVER_TZ", "UTC")
 ONLY = [x for x in os.environ.get("COMPARE_ONLY", "").split(",") if x]
 results = []   # (ok, what) of the run in progress
 fails = 0
@@ -487,6 +489,69 @@ with tempfile.TemporaryDirectory() as tmp:
         check(r["rc"] == 0 and r["status"] == "ok", "CONTROL the right login afterwards: ok again (the Alert's all-clear)", (r["rc"], r["status"], r["attrs"]))
 
     @scenario
+    def time_zone():
+        # Rows at absolute instants around midnight UTC, midnight in Rome, and the two clock changes of Europe/Rome (the last Sunday of March and of October, 01:00 UTC): the hours and
+        # the days are cut on the epoch, and the hash holds the time as text in the server's zone, so the same results must come out on a server on UTC and on one that is not. In
+        # Rome the hour after the autumn change exists twice (the two instants below have the same text) and the hour after the spring change not at all.
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+
+        def last_sunday(y, m):
+            d = datetime.date(y, m, 31)
+            while d.weekday() != 6:
+                d -= datetime.timedelta(days=1)
+            return d
+
+        def change(m):
+            d = last_sunday(today.year, m)
+            return d if d + datetime.timedelta(days=2) < today else last_sunday(today.year - 1, m)
+
+        oct_d, mar_d = change(10), change(3)
+        first = min(oct_d, mar_d)
+
+        def at(d, days, hhmm):
+            return (d + datetime.timedelta(days=days)).isoformat() + " " + hhmm + ":00"
+
+        spots = [(-1, "22:30"), (-1, "23:30"), (0, "00:30"), (0, "01:30"), (0, "02:30"), (0, "22:30"), (0, "23:30"), (1, "00:30")]
+        T = lambda iso: f"toDateTime64('{iso}', 9, 'UTC')"  # noqa: E731
+        PAIR = ("00", "01")   # the two instants that have one text in Rome after the autumn change; made with the same body, trace and span
+
+        def row(iso, body, copy=True, source=True, ingest=None):
+            ch(f"INSERT INTO krateo_audit SELECT {T(iso)}, 'aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb', 'INFO', 'svc', '{body}', map('a', '1'), map('b', '2')")
+            if copy:
+                ch(f"INSERT INTO krateo_audit_worm SELECT {ingest or T(at(first, -3, '00:00'))}, Timestamp, TraceId, SpanId, SeverityText, ServiceName, Body, ResourceAttributes, LogAttributes, {ROWHASH} "
+                   f"FROM krateo_audit WHERE Timestamp = {T(iso)} AND Body = '{body}'")
+            if not source:
+                ch(f"ALTER TABLE krateo_audit DELETE WHERE Timestamp = {T(iso)} AND Body = '{body}' SETTINGS mutations_sync = 2")
+
+        fresh()
+        n = 0
+        for ev, d in (("oct", oct_d), ("mar", mar_d)):
+            for days, hhmm in spots:
+                same = ev == "oct" and days == 0 and hhmm[:2] in PAIR
+                row(at(d, days, hhmm), "rep" if same else f"{ev}-{n}")
+                n += 1
+        seal(start=T(at(first, -5, "00:00")))
+        check(count("krateo_audit") == "16" and count("krateo_audit_worm") == "16", "(setup) NOT JUDGED unless both tables hold the 16 rows", (count("krateo_audit"), count("krateo_audit_worm")))
+        ret_all, ret_oct = (today - first).days + 6, (today - oct_d).days + 6
+        r = run_compare(mode="full", retention=ret_all, margin=0)
+        check(r["rc"] == 0 and r["status"] == "ok" and f(r, "hours_compared") == "16" and f(r, "rows_source") == "16" and f(r, "rows_copy") == "16" and f(r, "days_checked") == "6"
+              and all(f(r, k) == "0" for k in ("rows_missing_in_source", "rows_only_in_source", "rows_different", "rows_duplicates")) and f(r, "column_types_differ") == "none",
+              f"{TZ}: rows around both midnights and both clock changes: ok, 16 hours, 6 days, nothing different (the full run)", (r["rc"], r["status"], r["attrs"]))
+        # a change of one of the two rows that have one text in Rome: found, as on UTC
+        ch(f"ALTER TABLE krateo_audit UPDATE Body = 'rep-changed' WHERE Timestamp = {T(at(oct_d, 0, '01:30'))} SETTINGS mutations_sync = 2")
+        r = run_compare(mode="full", retention=ret_oct, margin=0)
+        check(r["status"] == "compare_mismatch" and f(r, "rows_different") == "1" and f(r, "rows_missing_in_source") == "0" and f(r, "rows_only_in_source") == "0",
+              f"{TZ}: the second row of the repeated hour changed: found as one different row", (r["rc"], r["status"], r["attrs"]))
+        ch(f"ALTER TABLE krateo_audit UPDATE Body = 'rep' WHERE Timestamp = {T(at(oct_d, 0, '01:30'))} SETTINGS mutations_sync = 2")
+        r = run_compare(mode="full", retention=ret_oct, margin=0)
+        check(r["status"] == "ok" and f(r, "hours_compared") == "8", f"{TZ}: put back: ok again (the Oct rows only)", (r["rc"], r["status"], r["attrs"]))
+        # a row that moved by one hour inside the repeated hour: out of one hour of the copy, into another of the source
+        ch(f"ALTER TABLE krateo_audit DELETE WHERE Timestamp = {T(at(oct_d, 0, '00:30'))} SETTINGS mutations_sync = 2")
+        row(at(oct_d, 0, "01:30"), "rep", copy=False)
+        r = run_compare(mode="full", retention=ret_oct, margin=0)
+        check(r["status"] == "compare_mismatch" and f(r, "rows_missing_in_source") == "1", f"{TZ}: a row moved one hour (the text of its time the same in Rome): found, missing from the hour it left", (r["rc"], r["status"], r["attrs"]))
+
+    @scenario
     def slices():
         # the night run takes the days whose number leaves the same remainder: a change on that day is found, one on another day is not, and the line says which slice it was
         fresh()
@@ -535,12 +600,13 @@ with tempfile.TemporaryDirectory() as tmp:
     try:
         images.pull_images([SERVER, CLIENT])
         sh("docker", "network", "create", net)
-        sh("docker", "run", "-d", "--name", srv, "--network", net, "-v", f"{tmp}/users.yaml:/etc/clickhouse-server/users.d/t.yaml:ro", SERVER)
+        sh("docker", "run", "-d", "--name", srv, "--network", net, "-e", f"TZ={TZ}", "-v", f"{tmp}/users.yaml:/etc/clickhouse-server/users.d/t.yaml:ro", SERVER)
         for _ in range(90):
             if ch("SELECT 1") == "1":
                 break
             time.sleep(1)
-        print(f"server {SERVER}, client {CLIENT}")
+        check(ch("SELECT timezone()") == TZ, f"the server runs in the time zone asked for ({TZ})", ch("SELECT timezone()"))
+        print(f"server {SERVER} in {TZ}, client {CLIENT}")
         for u, pw in users.items():
             check(ch("SELECT currentUser()", u, pw) == u, f"{u} logs in", ch("SELECT currentUser()", u, pw))
         for name, fn in S.items():

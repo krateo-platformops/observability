@@ -151,9 +151,17 @@ jobs:
   # The compare of the source table with the sealed copy (0.2.8): compare.sh as the read-only login, against the server version krateo-observability pins and the client image the
   # chart's Jobs run, one scenario for every kind of difference, then each mutant of the script must turn its scenario red. Its own job: it takes about as long as `verify`.
   # The login's grants are read from krateo-observability's values when that tree has them, and are the same statement otherwise.
+  # The row hash holds the time as text in the server's time zone, so it runs twice: on UTC and on Europe/Rome (the hour after the autumn change exists twice there).
   compare:
+    name: compare (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "server on UTC", tz: ""}
+          - {name: "server not on UTC", tz: "Europe/Rome"}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -168,7 +176,11 @@ jobs:
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: Compare the source table with the sealed copy, through each kind of difference, and the mutants
-        run: python3 -u charts/krateo-audit-worm/tests/compare-docker.py
+        run: |
+          if [ -n "$M_TZ" ]; then export SERVER_TZ="$M_TZ"; fi
+          python3 -u charts/krateo-audit-worm/tests/compare-docker.py
+        env:
+          M_TZ: ${{ matrix.tz }}
   # Two sealers at once: each starts from the same seal number, and the server must let exactly one insert stand (the version the platform runs, then the chart's client version).
   # The suites read SELECT version() and fail if it is not the image's tag. One job a server, beside `verify`: in one row with it they passed its time limit.
   seal-race:
