@@ -91,8 +91,8 @@ def main():
 
     print("\n== 3. render")
     # an entry with `gate` waits for a values switch: all are off by default (sre-session-relay-silent),
-    # except maintenanceSync, which is on
-    on_by_default = {"maintenanceSync"} if values["maintenanceSync"]["enabled"] else set()
+    # except maintenanceSync and auditPage, which are on
+    on_by_default = {g for g in ("maintenanceSync", "auditPage") if values[g]["enabled"]}
     waiting = {a["name"] for a in alerts if a.get("gate") and a["gate"] not in on_by_default}
     alerts = [a for a in alerts if a["name"] not in waiting]
     core = {a["name"] for a in alerts if a.get("tier", "core") != "extended"}
