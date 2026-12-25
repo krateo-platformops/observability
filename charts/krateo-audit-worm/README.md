@@ -873,3 +873,10 @@ Turning it on needs `checkpoint.signer.transit.{address,keyName,auth.sealRole,au
 Stored records are sealed, so later changes would be noticed; the seal does not prevent them.
 An object-lock/retention-lock cold tier would add physical prevention, but needs a
 WORM-capable bucket and credentials this chart does not hold yet.
+
+## ClickHouse over TLS
+
+`clickhouse.tls` (default `enabled: false`; the render is then exactly what it was without it). When enabled, the jobs of this chart (seal, verify, export, export-verify) connect to `clickhouse.tls.port` (9440) instead of `clickhouse.port`,
+with `secure` on and the CA from the ConfigMap `clickhouse.tls.caConfigMap.name` (key `ca.crt`, in the release's namespace) mounted at `clickhouse.tls.mountPath`. The chart renders a client config
+(`/etc/clickhouse-client/config.xml`) that is secure, `verificationMode: strict` and trusts no other CA; the scripts are not changed, they already pass `--port "$CH_PORT"`. The server's certificate must come from that CA; its name is not checked by clickhouse-client (measured, also with strict), so any server of that CA is accepted.
+The export's network policy allows the encrypted port instead of `clickhouse.port` while it is on. An enabled switch with no CA name is refused at render. The server must listen on the encrypted port first (the platform chart's ClickHouse settings.tls).

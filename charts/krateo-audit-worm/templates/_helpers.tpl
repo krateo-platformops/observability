@@ -24,7 +24,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 - name: CH_HOST
   value: {{ .root.Values.clickhouse.host | quote }}
 - name: CH_PORT
-  value: {{ .root.Values.clickhouse.port | quote }}
+  value: {{ include "krateo-clickhouse-client.port" .root.Values.clickhouse | quote }}
 - name: CH_DB
   value: {{ .root.Values.clickhouse.database | quote }}
 - name: CH_CONNECT_TIMEOUT

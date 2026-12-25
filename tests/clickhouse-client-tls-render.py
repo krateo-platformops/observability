@@ -111,4 +111,42 @@ for chart, (key, extra) in CHARTS.items():
     bad[key] = {**(extra.get(key, {})), "tls": {"enabled": True}}
     rc, _, err = render(chart, bad)
     check(rc != 0 and "caConfigMap.name is empty" in err, f"{chart}: on without a CA name is refused")
+
+
+# krateo-audit-worm beyond the generic loop above: the seal pod WITHOUT signing (the loop renders the ci values, which sign), and the export's network policy,
+# which names the server's port and so must follow the switch.
+def audit_worm_extras():
+    chart = "krateo-audit-worm"
+    if not (ROOT / "charts" / chart / "templates/_clickhouse-client-tls.tpl").is_file():
+        return
+
+    def run(values, with_ci):
+        cmd = [HELM, "template", "t", str(ROOT / "charts" / chart), "-n", "ns"]
+        if with_ci:
+            cmd += ["-f", str(ROOT / "charts" / chart / "ci" / "enabled-values.yaml")]
+        f = pathlib.Path(EMPTY) / f"aw-{len(values)}-{with_ci}.yaml"
+        f.write_text(yaml.safe_dump(values))
+        p = subprocess.run(cmd + ["-f", str(f)], capture_output=True, text=True, cwd=EMPTY)
+        return p.returncode, [d for d in yaml.safe_load_all(p.stdout) if d], p.stderr
+
+    on = {"clickhouse": {"tls": {"enabled": True, "caConfigMap": {"name": "internal-ca"}}}}
+    for label, vals, ci in (("without signing", on, False), ("export enabled", on, True)):
+        rc, docs, err = run(vals, ci)
+        check(rc == 0, f"{chart} {label}: on renders {err[:160] if rc else ''}")
+        for d, pod in pods(docs):
+            vols = {v["name"] for v in pod.get("volumes", [])}
+            for c in (pod.get("initContainers") or []) + (pod.get("containers") or []):
+                if any(e["name"] == "CH_HOST" for e in c.get("env", [])):
+                    mounts = {m["name"] for m in c.get("volumeMounts", [])}
+                    check({"clickhouse-ca", "clickhouse-client"} <= mounts and {"clickhouse-ca", "clickhouse-client"} <= vols,
+                          f"{chart} {label}: {d['metadata']['name']} container {c['name']} has the CA and the client config in the pod")
+    rc, docs, err = run(on, True)
+    ports = [pt["port"] for d in docs if d["kind"] == "NetworkPolicy" for r in d["spec"].get("egress", []) for pt in r.get("ports", []) if pt.get("port") not in (53,)]
+    check(9440 in ports and 9000 not in ports, f"{chart}: the export's network policy allows the encrypted port and not the plain one with the switch on ({ports})")
+    rc, docs, err = run({}, True)
+    ports = [pt["port"] for d in docs if d["kind"] == "NetworkPolicy" for r in d["spec"].get("egress", []) for pt in r.get("ports", []) if pt.get("port") not in (53,)]
+    check(9000 in ports and 9440 not in ports, f"{chart}: the export's network policy allows the plain port with the switch off ({ports})")
+
+
+audit_worm_extras()
 sys.exit(1 if BAD else 0)

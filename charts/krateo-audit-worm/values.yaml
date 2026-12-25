@@ -21,6 +21,17 @@ clickhouse:
     name: ""
     usernameKey: username
     passwordKey: password
+  # CLICKHOUSE OVER TLS (value shared by every chart that runs clickhouse-client, hack/templates/_clickhouse-client-tls.tpl). false = the render is exactly what it was without this key.
+  # true = the seal, verify, export and export-verify jobs connect to `tls.port` with `secure` on, the CA from the ConfigMap caConfigMap.name (in this release's namespace, key caConfigMap.key)
+  # mounted at mountPath, verificationMode strict and no other CA trusted; clickhouse.port is not used while it is on (the export's network policy follows it). The server must listen on
+  # tls.port (krateo-observability's ClickHouse CR: settings.tls) before this is turned on.
+  tls:
+    enabled: false
+    port: 9440
+    mountPath: /etc/clickhouse-ca
+    caConfigMap:
+      name: ""
+      key: ca.crt
 
 # Table names. sourceTable is created by the collector; the other two by this chart.
 sourceTable: krateo_audit

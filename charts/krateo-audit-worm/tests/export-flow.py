@@ -1067,7 +1067,7 @@ def ensure_cp_table(lab):
     lab.ch("DROP TABLE IF EXISTS krateo_audit_checkpoint SYNC")
     docs = lab.render({})
     schema = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-scripts") and "checkpoint-schema.sql" in d["data"])["data"]["checkpoint-schema.sql"]
-    r = subprocess.run(["docker", "exec", "-i", lab.srv, "clickhouse-client", "--user", "admin", "--password", lab.admin_pw, "--multiquery"], input=schema, capture_output=True, text=True)
+    r = subprocess.run(["docker", "exec", "-i", lab.srv, *lab.cli(), "--user", "admin", "--password", lab.admin_pw, "--multiquery"], input=schema, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("checkpoint-schema.sql: " + r.stderr[-300:])
 
@@ -1417,7 +1417,92 @@ def s_deadline(lab, chk):
         lab.mutate["export-ship.sh"] = before
 
 
-SCENARIOS = {"deadline": s_deadline, "boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
+# ONE rule for what counts as a client's query when the server's query log is read by is_secure (s_tls and tls_final): left out are exactly two things, the server's own async-insert
+# flush (query_kind AsyncInsertFlush, empty client_name; the log shows it under the caller's login) and an empty user (the server's own work, such as a refreshable view's insert).
+# Never by client_name alone, which a client sets itself.
+OWN_WORK = "((query_kind = 'AsyncInsertFlush' AND client_name = '') OR user = '')"
+CLIENT_QUERIES = f"type != 'QueryStart' AND NOT {OWN_WORK}"
+
+
+def print_own_work(lab):
+    """The rows the rule leaves out, named (query_kind, client_name, user, is_secure, count): nobody has to guess what is not counted."""
+    own = lab.ch(f"SELECT query_kind, client_name, if(user = '', '(empty user)', user), is_secure, count() FROM system.query_log WHERE type != 'QueryStart' AND {OWN_WORK} "
+                 "GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4 FORMAT TSV")
+    print("INFO  left out of the rule (the server's own work; query_kind, client_name, user, is_secure, count): " + (own.replace("\t", " | ").replace("\n", "; ") or "none"), flush=True)
+
+
+def s_tls(lab, chk):
+    """The export and its verifier over the encrypted ports only (run with --tls: the server has no plain port, the chart is rendered with clickhouse.tls.enabled): the real
+    scripts do the whole day-by-day export and the verification; the SERVER's query log counts their queries by is_secure; a wrong CA ends the run with a line that names the
+    certificate and leaves no trace in the store or the bookkeeping; the right CA again, the same run completes."""
+    chk(lab.tls, "CONTROL the lab is a TLS lab (--tls)")
+    if not lab.tls:
+        return
+    plain = sh("docker", "exec", lab.srv, "clickhouse-client", "--port", "9000", "--user", "admin", f"--password={lab.admin_pw}", "-q", "SELECT 1", check=False)
+    chk(plain.returncode != 0, "CONTROL the plain port does not exist in the server (a client on 9000 is refused)", (plain.stdout, plain.stderr[-200:]))
+    seals = fresh(lab, chain_lock())   # the chain s_verifier uses: its days are the ones the verifier counts
+    exp = expect(seals)
+    # as s_verifier: write-only upload with the writer's key, the separate verifier with the reader's key (each a store user with exactly those actions)
+    bucket = lab.bucket(lock=True)
+    wk, ws, _ = lab.user("writer", WRITER, bucket)
+    rk, rs, _ = lab.user("reader", READER, bucket)
+    # 1. a wrong CA first: the run fails, says why, writes nothing, records nothing
+    lab.ca_dir = lab.tmp / "ca-wrong"
+    bad = run(lab, bucket, "audit", key=wk, secret=ws, **WO)
+    said = " ".join(bad.err.values()) + " " + " ".join(bad.out.values())
+    chk(any(rc not in (0, None) for rc in bad.rc.values()) and bad.result() != "success", "a wrong CA: the export fails", (bad.rc, bad.line))
+    chk(re.search(r"certificate|CERTIFICATE|SSL|handshake", said) is not None, "and its output names the certificate / the handshake", said[-600:])
+    chk(bad.reason().startswith("clickhouse") and re.search(r"certificate|SSL|handshake", bad.attr("text"), re.I) is not None,
+        "the run's own last line carries the class (a clickhouse_* reason) and the client's words about the certificate", (bad.reason(), bad.attr("text")))
+    chk("audit_exporter" not in bad.attr("text"), "and the login's name is not in that text")
+    chk(lab.exporter_pw not in said, "and prints no password")
+    chk(lab.keys(bucket, "audit") == [], "nothing is written to the store")
+    tab = lab.ch("SELECT count() FROM krateo_audit_export", check=False)
+    chk(tab in ("0",) or tab.startswith("ERR"), "and nothing is recorded in the bookkeeping table", tab)
+    # 2. the right CA: the whole export, the auditors' script, the verifier
+    lab.ca_dir = lab.tmp / "ca-good"
+    lab.reset_export()
+    r = run(lab, bucket, "audit", key=wk, secret=ws, **WO)
+    chk(r.rc.get("produce") == 0 and r.rc.get("ship") == 0 and r.result() == "success" and r.attr("days_exported") == str(len(exp)), f"the right CA: the export succeeds, {len(exp)} days", (r.rc, r.line, r.err))
+    dirs = lab.download(bucket, "audit")
+    rc, out = verify_dirs(dirs)
+    chk(rc == 0 and out.strip().splitlines()[-1].startswith("ok"), "and the auditors' script says ok on the days it wrote", out[-400:])
+    v = verify_run(lab, bucket, "audit", rk, rs, **WO)
+    chk(v.rc.get("verify") == 0 and v.result() == "success" and v.attr("verify.verified") == str(len(exp)), "the verifier marks every day verified over the same encrypted port", (v.line, v.err))
+    r2 = run(lab, bucket, "audit", key=wk, secret=ws, **WO)
+    chk(r2.rc.get("produce") == 0 and quiet(r2), "a second export run has nothing to do", r2.line)
+    # 3. counted in the server
+    lab.ch("SYSTEM FLUSH LOGS")
+    print_own_work(lab)
+    rows = lab.ch(f"SELECT user, is_secure, count() FROM system.query_log WHERE {CLIENT_QUERIES} AND user IN ('audit_exporter', 'audit_export_verifier') GROUP BY user, is_secure ORDER BY user, is_secure FORMAT TSV")
+    got = {tuple(l.split("\t")[:2]): int(l.split("\t")[2]) for l in rows.splitlines()}
+    print(f"INFO  the server's count of the two logins' queries by (user, is_secure): {got}", flush=True)
+    for u in ("audit_exporter", "audit_export_verifier"):
+        chk(got.get((u, "1"), 0) > 0, f"the server saw queries of {u} with is_secure = 1", got)
+        chk(got.get((u, "0"), 0) == 0, f"and none of {u} with is_secure = 0", got)
+    chk(len(table_days(lab)) == len(exp), "one bookkeeping row per day", table_days(lab))
+
+
+def tls_final(lab, chk):
+    """At the end of a --tls run: every login that appears in the server's query log over the WHOLE run, counted by is_secure. None may have a query with is_secure = 0 except the
+    test's own `admin` login (which the lab's own client uses, over the encrypted port too: its count is printed all the same)."""
+    lab.ch("SYSTEM FLUSH LOGS")
+    print_own_work(lab)
+    rows = lab.ch(f"SELECT user, is_secure, count() FROM system.query_log WHERE {CLIENT_QUERIES} GROUP BY user, is_secure ORDER BY user, is_secure FORMAT TSV")
+    got = {}
+    for line in rows.splitlines():
+        u, sec, n = line.split("\t")
+        got.setdefault(u, {})[sec] = int(n)
+    print(f"INFO  the server's query log over the whole run, by login: {got}", flush=True)
+    chk(len(got) > 1, "the query log holds queries of more than one login", got)
+    for u, c in sorted(got.items()):
+        if u == "admin":
+            print(f"INFO  the test's own admin login: is_secure=1 {c.get('1', 0)}, is_secure=0 {c.get('0', 0)} (exempt from the rule, named here)", flush=True)
+            continue
+        chk(c.get("0", 0) == 0 and c.get("1", 0) > 0, f"{u}: {c.get('1', 0)} queries over the encrypted port, {c.get('0', 0)} over a plain one", c)
+
+
+SCENARIOS = {"tls": s_tls, "deadline": s_deadline, "boundaries": s_boundaries, "blocked": s_blocked, "resume": s_resume, "concurrent": s_concurrent, "storedown": s_storedown,
              "differs": s_differs, "lock": s_lock, "locklater": s_locklater, "restricted": s_restricted, "denied": s_denied_is_error, "verifier": s_verifier, "squat": s_squat, "future": s_future, "helperbound": s_helper_bound, "restore": s_restore, "ceiling": s_ceiling, "ignored": s_ignored, "nolock": s_nolock, "rangeguard": s_rangeguard,
              "versions": s_versions, "lifecycle": s_lifecycle, "secrets": s_secrets, "large": s_large,
              "chaintamper": s_chaintamper, "signed": s_signed, "signdown": s_signdown, "signrefused": s_signrefused}
@@ -1440,9 +1525,10 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--mutant", default="")
     ap.add_argument("--tz", default="UTC")
+    ap.add_argument("--tls", action="store_true", help="ClickHouse with only the encrypted ports; the chart rendered with clickhouse.tls.enabled (every scenario then runs over TLS)")
     ap.add_argument("--dash", action="store_true", help="store secrets and database passwords that start with a dash")
     a = ap.parse_args()
-    lab, chk = Lab(tz=a.tz, dash=a.dash), Checks()
+    lab, chk = Lab(tz=a.tz, dash=a.dash, tls=a.tls), Checks()
     try:
         wants = [a.mutant] if a.mutant else [n for n in a.only.split(",") if n] or list(SCENARIOS)
         lab.start(keyservice=any(n in ("signed", "signdown", "signrefused", "sigcheck", "sigorigin", "check") for n in wants))
@@ -1467,10 +1553,14 @@ def main():
             caught = chk.fails > 0
             print(f"{'PASS' if clean_fails == 0 and caught else 'FAIL'}  mutant {a.mutant}: unmutated failures {clean_fails}, mutated failures {chk.fails} ({'caught' if caught else 'NOT caught'})")
             return 0 if clean_fails == 0 and caught else 1
-        names = [n for n in a.only.split(",") if n] or list(SCENARIOS)
+        names = [n for n in a.only.split(",") if n] or [n for n in SCENARIOS if n != "tls" or a.tls]
         for n in names:
             print(f"==== {n} ====", flush=True)
             SCENARIOS[n](lab, chk)
+        if a.tls:
+            print("==== tls: the whole run's query log ====", flush=True)
+            tls_final(lab, chk)
+        print(f"scenarios run: {','.join(names)}", flush=True)
         print(f"{chk.passes} passed, {chk.fails} failed")
         return 1 if chk.fails else 0
     finally:
