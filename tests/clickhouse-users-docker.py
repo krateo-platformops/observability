@@ -106,7 +106,8 @@ USERS = {
     "sse_proxy": ("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials",
                   "portal_reader", d("otel_logs", "krateo_audit")),
     "snowplow_reader": ("CLICKHOUSE_USER_SNOWPLOW_READER_SHA256", "clickhouse-snowplow-reader-credentials",
-                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", "krateo_maintenance_windows", *PORTAL_ROLLUPS)),
+                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", "krateo_maintenance_windows", *PORTAL_ROLLUPS,
+                          "krateo_audit_page", "page_check")),   # 0.1.129: the Audit page's view and its check table
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
@@ -148,7 +149,7 @@ USERS = {
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
-                {**d(*TELEMETRY6, "krateo_maintenance_windows"), "system.data_skipping_indices": "SELECT"}),
+                {**d(*TELEMETRY6, "krateo_maintenance_windows", "page_check"), "system.data_skipping_indices": "SELECT"}),   # page_check: the page alerts
     "slo_rollup": ("CLICKHOUSE_USER_SLO_ROLLUP_SHA256", "clickhouse-slo-rollup-credentials", "default",
                    {**d("otel_metrics_sum", "otel_metrics_histogram", "krateo_maintenance_windows"),
                     "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY",
@@ -407,8 +408,12 @@ def check_render(root, docs):
         check("GRANT OPTION" not in stmt.upper(), f"{user}: no WITH GRANT OPTION")
         audit_bad = [(o, p) for o, ps in got.items() if o.startswith("default.krateo_audit")
                      for p in ps if re.match(r"(ALTER|DROP|TRUNCATE|ALL)", p)
-                     and not (user == "audit_sealer" and o == "default.krateo_audit_seal" and p == "ALTER MODIFY SETTING")]
-        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING on the seal table)")
+                     and not (user == "audit_sealer" and o == "default.krateo_audit_seal" and p == "ALTER MODIFY SETTING")
+                     # the one exception besides: page_ddl keeps the page's VIEW (krateo_audit_page, named exactly) in step with the chart: no table of the audit
+                     # log (krateo_audit, krateo_audit_worm, krateo_audit_seal, ...) and not krateo_audit_page_data
+                     and not (user == "page_ddl" and o == "default.krateo_audit_page"
+                              and p in ("DROP VIEW", "ALTER VIEW MODIFY QUERY", "ALTER MODIFY COMMENT"))]
+        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING on the seal table and page_ddl's DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT on the view krateo_audit_page)")
         if user != "audit_sealer":
             check("INSERT" not in got.get("default.krateo_audit_seal", set())
                   and "INSERT" not in got.get("default.krateo_audit_worm", set()),

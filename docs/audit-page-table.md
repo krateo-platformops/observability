@@ -77,6 +77,8 @@ One roll of ClickHouse (four new password variables with the read-only comparer 
 
 All three read `page_check` only, return one row whichever state the table is in, and set `maintenancePolicy: Ignore`. They render with the page (gate `auditPage`).
 
+Like the other alerts that gate on a table or a counter (the maintenance-window reminder, the collectors' counter alerts), each is a log alert: HyperDX counts the log rows of the container-log source while the gate over `page_check` holds, so the three carry `signal: containerLogs` and are not rendered where `defaultAlerts.containerLogs` is false (a collector that collects no container logs has no such rows and the alert could only be blind). Before an incident of these alerts closes, container-log rows must be present in the judged window, which on a platform that collects them always holds.
+
 | Alert | Fires when |
 |---|---|
 | `sre-audit-page-table-behind` | a day differs between the source and the table in each of the newest ten checks. A stopped refresh makes the difference grow, so this also covers a stopped `rv_page`. Healing of a late record needs about three checks, so ten leave room. |

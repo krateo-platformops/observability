@@ -208,10 +208,30 @@ def view_reads(srv):
     return "table" if "krateo_audit_page_data" in q else "source"
 
 
+def mark(srv):
+    """The server's own clock, in microseconds, taken right before the apply under test: the DDL of an EARLIER apply is older than this, however
+    close in time (a whole-second clock from this process counted the first apply's DDL into the same second)."""
+    return srv.s("SELECT toString(now64(6))")
+
+
 def ddl_since(srv, t):
     srv.s("SYSTEM FLUSH LOGS")
     return srv.s(f"SELECT count() FROM system.query_log WHERE user IN ('chart_ddl', 'page_ddl') AND type = 'QueryFinish' "
-                 f"AND query_kind IN ('Create', 'Alter', 'Drop', 'Rename') AND event_time >= toDateTime({t})")
+                 f"AND query_kind IN ('Create', 'Alter', 'Drop', 'Rename') AND event_time_microseconds >= toDateTime64('{t}', 6)")
+
+
+def ddl_what(srv, t):
+    """The statements counted by ddl_since (kind, user and the first 120 characters), for the line of a red check."""
+    srv.s("SYSTEM FLUSH LOGS")
+    out = srv.s(f"SELECT concat(query_kind, ' ', user, ': ', substring(replaceRegexpAll(query, '[[:space:]]+', ' '), 1, 120)) FROM system.query_log WHERE user IN ('chart_ddl', 'page_ddl') "
+                f"AND type = 'QueryFinish' AND query_kind IN ('Create', 'Alter', 'Drop', 'Rename') AND event_time_microseconds >= toDateTime64('{t}', 6) "
+                f"ORDER BY event_time_microseconds LIMIT 6")
+    return " | ".join(out.splitlines())
+
+
+def no_ddl(srv, t, rc, label):
+    n_ = ddl_since(srv, t)
+    check(rc == 0 and n_ == "0", f"{label} (rc {rc}, DDL {n_}" + (f": {ddl_what(srv, t)}" if n_ != "0" else "") + ")")
 
 
 OLD_COL = "LogAttributes['user.name'] AS c_user_name"
@@ -347,9 +367,9 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
         time.sleep(3 * EVERY)
         check(n(srv, "SELECT count() FROM default.krateo_audit_page WHERE c_action IN ('late', 'fresh')") == "21", "nothing is copied twice (21 rows, 21 records)")
         # --- steady state: no DDL; the way back and forth
-        t1 = int(time.time())
+        t1 = mark(srv)
         rc, log = srv.apply()
-        check(rc == 0 and ddl_since(srv, t1) == "0", f"a run against a complete schema issues no DDL (rc {rc}, DDL {ddl_since(srv, t1)})")
+        no_ddl(srv, t1, rc, "a run against a complete schema issues no DDL")
         srv.load_schema(cm_src)
         rc, log = srv.apply()
         check(rc == 0 and view_reads(srv) == "source", f"read source: the view reads krateo_audit again (rc {rc}, reads {view_reads(srv)})")
@@ -375,9 +395,9 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
             plant(srv, [row_json(tsfmt(dt.datetime.utcnow()), tag, "userz")])
             got = wait_until(lambda: n(srv, f"SELECT count() FROM default.krateo_audit_page WHERE c_action = '{tag}'") == "1", 4 * every + 20)
             check(got is not None, f"{label}: a new record reaches the page through the changed view ({got} s)")
-            t3 = int(time.time())
+            t3 = mark(srv)
             rc, log = srv.apply()
-            check(rc == 0 and ddl_since(srv, t3) == "0", f"{label}: the next apply issues no DDL (rc {rc}, DDL {ddl_since(srv, t3)})")
+            no_ddl(srv, t3, rc, f"{label}: the next apply issues no DDL")
         time.sleep(2 * EVERY)
         check(n(srv, "SELECT count() FROM default.krateo_audit_page WHERE c_action LIKE 'chg%'") == "2", "after both changes nothing is copied twice")
         # --- the SELECT itself differs (not only the interval): one column computed differently. A record from before keeps the old value, a record
@@ -402,9 +422,9 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
             else:
                 check(user_of(tag) != want, f"{label}: without MODIFY QUERY the new value does NOT appear (got {user_of(tag)!r}); the check above can be red")
             check(user_of("chg%d" % EVERY) == before, f"{label}: a record from before keeps its value ({before!r})")
-            t4 = int(time.time())
+            t4 = mark(srv)
             rc, log = srv.apply()
-            check(rc == 0 and ddl_since(srv, t4) == "0", f"{label}: the next apply issues no DDL (rc {rc}, DDL {ddl_since(srv, t4)})")
+            no_ddl(srv, t4, rc, f"{label}: the next apply issues no DDL")
         time.sleep(2 * EVERY)
         check(n(srv, "SELECT count() FROM default.krateo_audit_page WHERE c_action LIKE 'sel%'") == "4", "four planted records, four rows")
         check(n(srv, "SELECT count() FROM (SELECT c_hash, c_rn FROM default.krateo_audit_page_data GROUP BY c_hash, c_rn HAVING count() > 1)") == "0", "no row twice after the changes")
@@ -416,9 +436,9 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
             if rc_ != 0:
                 info("; ".join(l[:300] for l in log_.splitlines() if "last answer" in l or "rror" in l or "Code:" in l)[:1500])
             check(rc_ == 0, f"{label}: the apply exits 0")
-            t_ = int(time.time())
+            t_ = mark(srv)
             rc_, _ = srv.apply()
-            check(rc_ == 0 and ddl_since(srv, t_) == "0", f"{label}: the next apply issues no DDL")
+            no_ddl(srv, t_, rc_, f"{label}: the next apply issues no DDL")
         view_sql = lambda v: n(srv, f"SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = '{v}'")
         chk_old, chk_new = "now() AS checked_at", "greatest(now(), toDateTime(0)) AS checked_at"
         apply_with("rv_check changed", changed_view(cm, "-view-rv_check-", chk_old, chk_new))
@@ -459,6 +479,16 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
                           ("ALTER TABLE default.krateo_audit_page_data DELETE WHERE 1", "ALTER DELETE"), ("SELECT count() FROM default.otel_logs", "SELECT on otel_logs"),
                           ("INSERT INTO default.krateo_audit (Timestamp) VALUES (now())", "INSERT into krateo_audit"), ("CREATE TABLE default.zzz (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE another table"),
                           ("CREATE USER evil", "CREATE USER"), ("SYSTEM STOP VIEW default.rv_page", "SYSTEM STOP VIEW")):
+            if what == "DROP VIEW on the table behind the view":
+                # ClickHouse answers 80 (wrong kind of object) before it looks at rights: a refusal, but no proof about rights. Accepted for this one line,
+                # with the proof that matters: the table is still there with the same rows. The general list below stays 497 or 164.
+                rows0 = n(srv, "SELECT count() FROM default.krateo_audit_page_data")
+                r = sn(sql, "page_ddl")
+                rows1 = n(srv, "SELECT count() FROM default.krateo_audit_page_data")
+                there = n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data' AND engine = 'MergeTree'")
+                check(r[0] is False and r[1] in ("497", "164", "80") and there == "1" and rows0 == rows1 and rows0 not in ("", "0"),
+                      f"page_ddl: refused ({r[1]}): {what}; the table is still there with the same rows ({rows0} then {rows1})")
+                continue
             r = sn(sql, "page_ddl")
             check(r[0] is False and r[1] in ("497", "164"), f"page_ddl: refused ({r[1]}): {what}")
         for who, allowed in (("page_feed", ("SELECT count() FROM default.krateo_audit", "INSERT INTO default.page_check (checked_at) VALUES (now())")),

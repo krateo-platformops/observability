@@ -44,15 +44,21 @@ ch() {
   return "$_cq"
 }
 
-# retry <step> <what> <file>: runs the file's query; prints its output on success.
+# retry <step> <what> <file>: runs the file's query; prints its output on success and leaves it in RETRY_OUT (emptied at the start of every call).
+# It runs in the main shell (not in $(...)), so its variables (_step _what _file _n _delay _acc _out _rc _quiet _el) are shared with the main loop: that
+# loop reads none of them and uses its own names (_bad _filled _t0).
 retry() {
-  _step=$1; _what=$2; _file=$3; _n=1; _delay=$BACKOFF; _acc=""
+  _step=$1; _what=$2; _file=$3; _n=1; _delay=$BACKOFF; _acc=""; RETRY_OUT=""
   while :; do
     if _out=$(ch --query "${QUERY_TEXT:-$(cat "$_file")}" 2>&1); then
+      RETRY_OUT=$_out   # for a caller that must not run retry in a subshell (LAST_ERR would not reach the caller)
       printf '%s' "$_out"
       return 0
+    else
+      _rc=$?
     fi
     LAST_ERR=$(printf '%s' "$_out" | tr '\n' ' ' | cut -c1-400 | sed -E "s/([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][A-Za-z_]*)[ =:'\"]+[^ ,)']*/\1=<masked>/g")
+    [ -n "$LAST_ERR" ] || LAST_ERR="the client ended with status $_rc and printed nothing"
     # a refusal for rights is repeated every few seconds: its text is printed at the first refusal and at the end only
     _quiet=""; case $_out in *"Code: 497."*) [ -n "$_acc" ] && _quiet=1 ;; esac
     _el=$(( $(date +%s) - T_START ))
@@ -78,10 +84,10 @@ retry() {
 }
 
 # fail_step <step>: counts the step as failed and keeps the server's last answer (400 characters, anything after "password" masked) for the summary.
-ERRS=""
+ERRS=""; RETRY_OUT=""
 fail_step() {
   failed="$failed $1"
-  ERRS="$ERRS$1|${LAST_ERR:-no answer from the server}
+  ERRS="$ERRS$1|${LAST_ERR:-no error text was kept; see the lines above for this step}
 "
   LAST_ERR=""
 }
@@ -94,39 +100,42 @@ for g in "$DIR"/*.guard.sql; do
     case $(cat "$base.login") in
       page_ddl)
         if [ -z "${PAGE_DDL_USER:-}" ] || [ -z "${PAGE_DDL_PASSWORD:-}" ]; then
-          echo "schema: step $step: names the login page_ddl, which this pod has no credentials for" >&2; fail_step "$step"; continue
+          echo "schema: step $step: names the login page_ddl, which this pod has no credentials for" >&2; LAST_ERR="this pod has no credentials for the login page_ddl"; fail_step "$step"; continue
         fi
         STEP_USER=$PAGE_DDL_USER; STEP_PASSWORD=$PAGE_DDL_PASSWORD ;;
-      *) echo "schema: step $step: names a login this script does not know ($(cat "$base.login" | cut -c1-40))" >&2; fail_step "$step"; continue ;;
+      *) echo "schema: step $step: names a login this script does not know ($(cat "$base.login" | cut -c1-40))" >&2; LAST_ERR="the step names a login this script does not know"; fail_step "$step"; continue ;;
     esac
   fi
-  if ! need=$(retry "$step" guard "$g"); then
+  # not in a $(...): its failure text (LAST_ERR) must reach fail_step. An empty answer is "nothing to do" (the step is skipped), an error is a failure.
+  if ! retry "$step" guard "$g" >/dev/null; then
     fail_step "$step"; continue
   fi
+  need=$RETRY_OUT
   if [ "$need" != "1" ]; then
     skipped=$((skipped + 1)); continue
   fi
   if [ -f "$base.each.sql" ]; then
     # the guard said some day still has to be filled; ask which ones (the guard's own query, again), then one statement per day
-    if ! days=$(retry "$step" days "$base.each.sql"); then
+    if ! retry "$step" days "$base.each.sql" >/dev/null; then
       fail_step "$step"; continue
     fi
-    _bad=""; _n=0
+    days=$RETRY_OUT
+    _bad=""; _filled=0
     for day in $days; do
       case $day in
         [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
-        *) echo "schema: step $step: the day list holds something that is not a date; stopping this step" >&2; _bad=1; break ;;
+        *) echo "schema: step $step: the day list holds something that is not a date; stopping this step" >&2; LAST_ERR="the day list holds something that is not a date"; _bad=1; break ;;
       esac
       QUERY_TEXT=$(sed "s/@DAY@/$day/g" "$base.sql"); _t0=$(date +%s)
       NO_RETRY_TIMEOUT=1
       if retry "$step ($day)" statement "$base.sql" >/dev/null; then
-        _n=$((_n + 1)); echo "schema: step $step: day $day filled in $(( $(date +%s) - _t0 )) s" >&2
+        _filled=$((_filled + 1)); echo "schema: step $step: day $day filled in $(( $(date +%s) - _t0 )) s" >&2
       else
         _bad=1; QUERY_TEXT=""; unset QUERY_TEXT; NO_RETRY_TIMEOUT=""; break
       fi
       QUERY_TEXT=""; unset QUERY_TEXT; NO_RETRY_TIMEOUT=""
     done
-    if [ -n "$_bad" ]; then fail_step "$step"; else applied=$((applied + 1)); echo "schema: step $step: applied ($_n days)" >&2; fi
+    if [ -n "$_bad" ]; then fail_step "$step"; else applied=$((applied + 1)); echo "schema: step $step: applied ($_filled days)" >&2; fi
     continue
   fi
   echo "schema: step $step: applying" >&2

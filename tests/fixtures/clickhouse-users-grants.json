@@ -334,14 +334,14 @@
       "GRANT SHOW, SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW, CREATE DICTIONARY ON default.* TO otelcollector"
     ],
     "page_ddl": [
-      "GRANT SET DEFINER ON page_feed TO page_ddl",
-      "GRANT SET DEFINER ON page_view TO page_ddl",
       "GRANT SELECT ON default.krateo_audit TO page_ddl",
-      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_page_data TO page_ddl",
       "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW, DROP VIEW ON default.krateo_audit_page TO page_ddl",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_page_data TO page_ddl",
       "GRANT SELECT, INSERT, CREATE TABLE ON default.page_check TO page_ddl",
       "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW ON default.rv_check TO page_ddl",
-      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW ON default.rv_page TO page_ddl"
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW ON default.rv_page TO page_ddl",
+      "GRANT SET DEFINER ON page_feed TO page_ddl",
+      "GRANT SET DEFINER ON page_view TO page_ddl"
     ],
     "page_feed": [
       "GRANT SELECT ON default.krateo_audit TO page_feed",

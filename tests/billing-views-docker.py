@@ -454,7 +454,7 @@ def run_checks(srv, sv, scripts, cm):
     for t in ("otel_logs", "krateo_audit", "otel_metrics_histogram"):  # real tables beside, so a refusal is ACCESS_DENIED
         if t == "otel_logs":  # window 0 still creates the real otel_logs at the first apply (0.1.89); this test wants its stand-in, with Timestamp for the chart's ADD COLUMN
             srv.cli("DROP TABLE IF EXISTS default.otel_logs SYNC")
-        ddl = sv.DDL.get(t) or f"CREATE TABLE default.{t} (" + ("Timestamp DateTime64(9), " if t == "otel_logs" else "") + "x UInt8) ENGINE = MergeTree ORDER BY x"
+        ddl = sv.DDL.get(t) or f"CREATE TABLE default.{t} (" + ("Timestamp DateTime64(9), " if t in ("otel_logs", "krateo_audit") else "") + "x UInt8) ENGINE = MergeTree ORDER BY x"
         check(srv.cli(ddl)[0], f"(setup) default.{t}")
     pre = prow(sv, GAUGE, "svc-a", "before.views", "count", "gauge", T - dt.timedelta(hours=1), 9)
     check(all(ok for ok, _ in srv.plant([pre])), "a production row inserted before the views exist")
@@ -468,7 +468,7 @@ def run_checks(srv, sv, scripts, cm):
     t_apply = srv.s("SELECT toUnixTimestamp(now())")
     time.sleep(1.1)
     rc, log = srv.apply()
-    check(rc == 0 and "failed 0" in log, f"the second apply exits 0 ({log.strip().splitlines()[-1] if log.strip() else ''})")
+    check(rc == 0 and "failed 0" in log, f"the second apply exits 0 ({' | '.join(l for l in log.splitlines() if 'FAILED' in l or 'last answer' in l or 'failed' in l)[:600] or (log.strip().splitlines()[-1] if log.strip() else '')})")
     check("mv_otel_usage_gauge-modify-query: applied" in log and "mv_otel_usage_sum-modify-query: applied" in log
           and "mv_otel_usage_gauge-create: applied" not in log and "mv_otel_health-create: applied" in log,
           "the two old views were changed in place (MODIFY QUERY), not dropped or created again; the health view, absent, was created")

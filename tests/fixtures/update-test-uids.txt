@@ -39,7 +39,11 @@ secret/clickhouse-audit-verifier-credentials
 secret/clickhouse-audit-exporter-credentials
 secret/clickhouse-audit-export-verifier-credentials
 secret/clickhouse-audit-export-reader-credentials
-secret/clickhouse-audit-comparer-credentials
+# 0.1.129 logins: new in that release, so "~": compared once the object existed when the data was written (an update from 0.1.128 has none to keep)
+~secret/clickhouse-audit-comparer-credentials
+~secret/clickhouse-page-ddl-credentials
+~secret/clickhouse-page-feed-credentials
+~secret/clickhouse-page-view-credentials
 secret/clickhouse-backup-credentials
 secret/clickhouse-otel-writer-credentials
 secret/clickhouse-slo-rollup-credentials

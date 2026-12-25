@@ -287,9 +287,9 @@ class DB:
         ch(self.port, "CREATE TABLE otel_metrics_gauge (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), "
                       "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) "
                       "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
-        # the maintenance alert reads krateo_maintenance_windows: the table's own DDL from the chart's schema file, empty
+        # the maintenance alert reads krateo_maintenance_windows and the page alerts read page_check: each table's own DDL from the chart's schema file, empty
         for step in yaml.safe_load((self.root / SCHEMA).read_text()):
-            if step.get("name") == "table-krateo_maintenance_windows":
+            if step.get("name") in ("table-krateo_maintenance_windows", "table-page_check"):   # page_check: the three page alerts read it
                 ch(self.port, step["query"])
         return self
 

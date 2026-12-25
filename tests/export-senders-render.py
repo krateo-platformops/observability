@@ -225,7 +225,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_definition_waiting_since(L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))))  # the wait for the list of pods on the audit copies (0.1.66), the definition rows keep status.scaleToZero.waitingSince (0.3.38), the signal attribute of the collector's counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them drops the same lines
+            d["data"]["relay"] = L.undo_gateway_bounds(L.undo_forwarded_chain(L.undo_definition_waiting_since(L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))))))  # the bounds on the gateway's row and the counter labels (0.1.68), the masking of the forwarded chain in the gateway's console line (0.1.68), the wait for the list of pods on the audit copies (0.1.66), the definition rows keep status.scaleToZero.waitingSince (0.3.38), the signal attribute of the collector's counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them drops the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -508,6 +508,42 @@ def a2a_undo_controls():
     check(L.undo_a2a_empty_method(third) != old, "(control) a different change to that same condition is still a difference")
 
 
+def forwarded_chain_undo_controls():
+    """The declared 0.1.68 difference (the block that masks source_xff in the console line) is undone as exactly that block."""
+    print("--- the forwarded-chain undo: the block that names source_xff only")
+    blk = {"context": "log", "conditions": ['IsMatch(body.string, "source_xff")'], "statements": ['replace_pattern(body.string, "(source_xff=)x", "$$1<REDACTED>")']}
+    other = {"context": "log", "statements": ['delete_key(attributes, "a")']}
+    new = {"processors": {"transform": {"log_statements": [other, blk]}}}
+    old = {"processors": {"transform": {"log_statements": [other]}}}
+    check(L.undo_forwarded_chain(new) == old, "the block that names source_xff is undone")
+    check(L.undo_forwarded_chain(old) == old, "a base without it is unchanged")
+    mixed = {"processors": {"transform": {"log_statements": [other, {"context": "log", "statements": blk["statements"] + other["statements"]}]}}}
+    check(L.undo_forwarded_chain(mixed) != old, "(control) a block with a statement of this kind among others is still a difference")
+    changed = copy.deepcopy(new)
+    changed["processors"]["transform"]["log_statements"][1]["statements"] = ['replace_pattern(body.string, "(source_xff=)y", "$$1<REDACTED>")']
+    emptied = copy.deepcopy(new)
+    emptied["processors"]["transform"]["log_statements"][1]["statements"] = []
+    check(L.undo_forwarded_chain(emptied) == old, "a block that an earlier undo left with its condition only is undone")
+    check(L.undo_forwarded_chain(changed) == old, "a block changed in its pattern but still naming source_xff only is undone too (the pattern is held by tests/gateway-forwarded-chain-docker.py)")
+
+
+def gateway_bounds_undo_controls():
+    """The declared 0.1.68 difference (the bounds on the gateway's row and the counter labels) is undone as exactly those parts."""
+    print("--- the gateway-bounds undo: the block of the bounds, the processor of the labels and its place in the pipeline")
+    blk = {"context": "log", "conditions": ['attributes["gateway"] != nil'],
+           "statements": ['set(attributes["a2a.method"], Concat([Substring(String(attributes["a2a.method"]), 0, 128), "...TRUNCATED"], "")) where Len(String(attributes["a2a.method"])) > 128',
+                          'set(attributes["mcp.session.id"], Substring(SHA256(String(attributes["mcp.session.id"])), 0, 16)) where attributes["mcp.session.id"] != nil']}
+    other = {"context": "log", "statements": ['delete_key(attributes, "a")']}
+    new = {"processors": {"transform": {"log_statements": [other, blk]}, "transform/gateway-excluded-labels": {"error_mode": "ignore"}},
+           "service": {"pipelines": {"logs/gateway-audit-excluded": {"processors": ["memory_limiter", "transform/gateway-excluded-labels"]}}}}
+    old = {"processors": {"transform": {"log_statements": [other]}}, "service": {"pipelines": {"logs/gateway-audit-excluded": {"processors": ["memory_limiter"]}}}}
+    check(L.undo_gateway_bounds(new) == old, "the block, the processor and its place in the pipeline are undone")
+    check(L.undo_gateway_bounds(old) == old, "a base without them is unchanged")
+    mixed = copy.deepcopy(new)
+    mixed["processors"]["transform"]["log_statements"][1]["statements"].append('delete_key(attributes, "b")')
+    check(L.undo_gateway_bounds(mixed) != old, "(control) a block with a statement of another kind among them is still a difference")
+
+
 def wait_for_pods_undo_controls():
     """The declared 0.1.66 difference (the audit copies wait for the list of pods) is undone on the processor without a node filter only."""
     print("--- the wait-for-pods undo: the audit copies' k8sattributes only")
@@ -572,6 +608,8 @@ def main():
         release_3_1_203_undo_controls()
         signal_undo_controls()
         wait_for_pods_undo_controls()
+        forwarded_chain_undo_controls()
+        gateway_bounds_undo_controls()
         identity()
         if base is not None:
             off_by_default(base)

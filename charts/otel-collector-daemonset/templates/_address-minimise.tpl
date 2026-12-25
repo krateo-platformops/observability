@@ -269,7 +269,7 @@ address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). 
 {{- $sp := "\\\\s" }}
 {{- $lb := "\\\\x5b" }}
 {{- $rb := "\\\\x5d" }}
-{{- $tk := $cfg.textKeys | default (list "src.addr" "client.address") }}
+{{- $tk := include "otel-collector-daemonset.addr.textKeyList" $cfg | fromJsonArray }}
 {{- $alts := list }}
 {{- range $k := $tk }}
   {{- if not (regexMatch "^[A-Za-z0-9._-]+$" (toString $k)) }}{{ fail (printf "config.addressMinimisation.textKeys: %q is not a key (letters, digits, dot, underscore and hyphen only)." (toString $k)) }}{{ end }}
@@ -310,13 +310,27 @@ address, not `::1` and a port. Arguments: cfg (the addressMinimisation values). 
 {{- toJson $s }}
 {{- end }}
 
+{{/*
+THE KEYS OF THE FREE-TEXT RULE (0.1.68), one definition for the text statements and for the conditions that select them. The keys the chart
+always applies (src.addr, client.address, raw_peer_address: the keys the gateway writes the peer's address under) plus
+addressMinimisation.textKeys, each once. A list set in values replaces the DEFAULT list, so it can only ADD keys; it cannot take a mandatory key
+away. `source_xff` is never applied here, whatever the list holds: the console line's source_xff is masked whole by the shared `transform`
+(which runs first), and an address rule that read the masked value would turn it into the placeholder. Argument: cfg (the addressMinimisation values).
+Returns a JSON list.
+*/}}
+{{- define "otel-collector-daemonset.addr.textKeyList" -}}
+{{- $keys := list "src.addr" "client.address" "raw_peer_address" }}
+{{- range $k := (.textKeys | default list) }}{{ $keys = append $keys (toString $k) }}{{ end }}
+{{- without (uniq $keys) "source_xff" | toJson }}
+{{- end }}
+
 {{- define "otel-collector-daemonset.addr.logGroups" -}}
 {{- $cfg := .cfg }}
 {{- $keys := list "client.address" "src.addr" "raw_peer_address" "verified_client_address" }}
 {{- $groups := list }}
 {{- $groups = append $groups (dict "context" "log" "conditions" (list (include "otel-collector-daemonset.addr.anyOf" (dict "keys" $keys "extra" ""))) "statements" (include "otel-collector-daemonset.addr.scalarStatements" (dict "cfg" $cfg "keys" $keys "extra" "") | fromYamlArray)) }}
 {{- $groups = append $groups (dict "context" "log" "conditions" (list "attributes[\"source_xff\"] != nil") "statements" (include "otel-collector-daemonset.addr.xffStatements" (dict "cfg" $cfg "extra" "") | fromYamlArray)) }}
-{{- $tk := $cfg.textKeys | default (list "src.addr" "client.address") }}
+{{- $tk := include "otel-collector-daemonset.addr.textKeyList" $cfg | fromJsonArray }}
 {{- $conds := list }}
 {{- range $k := $tk }}
   {{- if not (regexMatch "^[A-Za-z0-9._-]+$" (toString $k)) }}{{ fail (printf "config.addressMinimisation.textKeys: %q is not a key (letters, digits, dot, underscore and hyphen only)." (toString $k)) }}{{ end }}
