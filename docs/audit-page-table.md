@@ -1,5 +1,5 @@
 ---
-type: Documentation
+type: Configuration
 title: The Audit page's prepared table
 description: A narrow copy of krateo_audit that the portal's Audit page reads, kept current by two refreshable views, with a view that switches by itself, three alerts and a way back.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
