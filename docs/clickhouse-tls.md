@@ -95,16 +95,37 @@ within about a minute). A client trusts the CA, not the certificate, so a renewa
 Back: `required: false` (restart, plain ports return), then remove `tls` (restart, secure ports close). A client that is still on a secure
 port must have moved back first.
 
+## Changing the CA
+
+- **A renewed certificate from the same CA** needs nothing at the clients: they trust the CA, not the certificate.
+- **A new CA** changes what every client must trust. The clients read the CA file once, when they start (the Go collectors and sse-proxy when the process starts, `clickhouse-client` when it starts, Node with `NODE_EXTRA_CA_CERTS` when the process is first launched), so a changed CA ConfigMap does nothing to a running client until it is restarted. Every client accepts a file that holds more than one certificate, which is what makes a change without a refusal in between possible. Do it in this order:
+  1. Put **both** certificates, the old and the new one, one after the other, into the key of the CA ConfigMap that the clients use. If a `caBundle` is set for the server, give that Secret both certificates too.
+  2. **Restart every long-running client**, so that it reads the file. Collectors: `kubectl rollout restart daemonset/<name>` (node agents), `deployment/<name>` (the cluster, gateway and tail-sampling collectors, and the audit collector without a disk queue) and `statefulset/<name>` (the audit collector with a disk queue), and the tenant shippers; sse-proxy: `kubectl rollout restart deployment/<name>`; HyperDX: `kubectl rollout restart` of its Deployment (the same restart as the one that picks up `NODE_EXTRA_CA_CERTS`). A CronJob needs nothing: each run is a new pod. If `caBundle` was changed, restart ClickHouse and Keeper, one resource at a time (whether the server would read it again without a restart is not measured here).
+  3. Only then give the server the certificate issued by the new CA (the Secret named in `serverCertSecret`, or the issuer of the Certificate). The server serves it without a restart within about a minute.
+  4. Check: the query of step 5 above (`is_secure`) must keep showing the secure clients, and the clients' logs must show no handshake error.
+  5. Last, take the old certificate out of the CA ConfigMap (and the `caBundle` Secret) and restart the clients and the resources once more.
+
 ## Keeper
 
 - With Keeper TLS on, ClickHouse reaches Keeper on 2281 over TLS. With Keeper TLS on, ClickHouse needs `caBundle` to verify Keeper's certificate: measured, a ClickHouse without it could not reach a Keeper with TLS required, and with it the connection was `secure://` on 2281 and healthy. The chart therefore refuses Keeper `tls.enabled` while the ClickHouse resource has no `caBundle`. The `ca.crt` of ClickHouse's own Secret is the right CA only if the same CA signed Keeper's certificate; otherwise name a bundle that holds both.
 
+## HyperDX
+
+`hyperdxClickhouse.tls` (`enabled` false by default, `port` 8443, `mountPath`, `caConfigMap` name `krateo-internal-ca` and key `ca.crt`) moves HyperDX's connection to the server's HTTPS port.
+
+- What it changes: the connection address in Secret `hyperdx-clickhouse-connections` (`http://<service>:8123` off, `https://<service>:8443` on) and, for an installation that has users, the address HyperDX has stored in MongoDB. The init container `wait-for-clickhouse-connection` writes the stored address, and only after one query on the new address, with the CA, has been answered by the server. Switching back writes `http://...:8123` again, the same way. Only connections of the user `app` to this chart's ClickHouse service are touched.
+- The CA is in the pod whether the switch is on or not: an optional volume from the ConfigMap `caConfigMap.name`, mounted at `mountPath`, and `NODE_EXTRA_CA_CERTS` on the app and on the init container. The pod reads the address only when it starts, and a change of the Secret alone starts no pod. So the switch comes with one pod annotation, `krateo.io/clickhouse-tls: "<port>"` in `clickstack.hyperdx.deployment.podAnnotations` (value = `hyperdxClickhouse.tls.port`, `"8443"` by default), which is there while the switch is on and absent while it is off: the render refuses the other cases, saying which line to add or remove. The annotation changes the pod template, so the upgrade that switches (either way, or changes the port) restarts HyperDX by itself. A new CA behind the same file name is not watched: see "Changing the CA" above (HyperDX is on its list of clients to restart; a renewed certificate of the same CA needs nothing). Node reads the CA file when the process starts: the ConfigMap has to exist before the pod that will use it. A file that is not there is a warning only.
+- A list you set in `clickstack.hyperdx.deployment` (`volumes`, `volumeMounts`, `env`, `initContainers`) REPLACES the chart's list; the render refuses a pod that lacks these entries, switch on or off.
+- The alert checks run inside the HyperDX pod (`clickstack.hyperdx.tasks.enabled` stays false, the chart refuses it), so they use the same stored connection and the same CA.
+- Order: 1. the CA ConfigMap, 2. this release (the pod rolls once for the volume and the variable), 3. `hyperdxClickhouse.tls.enabled: true` together with the pod annotation above (the upgrade starts the new pod; it proves the address, rewrites the stored one, then the old pod ends). Before the plain ports are closed (`required`), the server's query log counted by `is_secure` over a full day must show 0 plain queries of HyperDX's login (`app`). With a CA that does not fit, the new pod stays in Init and logs that the certificate is not accepted; the old pod keeps serving and the stored address is not changed.
+- Way back: `enabled: false` and remove the annotation (the upgrade restarts HyperDX); the stored address returns to `http://...:8123` and the plain port must still be open. Do not close the plain ports (`required`) while HyperDX is on the plain one.
+- Not covered: HyperDX to MongoDB stays plain.
+
 ## Not yet covered by the option
 
 - krateo-audit-worm: its jobs that run clickhouse-client have no `clickhouse.tls` switch yet.
-- HyperDX (the clickstack subchart): its connection to ClickHouse is not moved by this option yet.
 
-Both come in a later release. Until then, do not set `required` (it closes the plain ports) while either is in use.
+One of them is left; until it moves, do not set `required` (it closes the plain ports) while it is in use.
 
 ## Network rules
 

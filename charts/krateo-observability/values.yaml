@@ -237,6 +237,24 @@ clickhouseClient:
       name: ""
       key: ca.crt
 
+# hyperdxClickhouse: how HyperDX (the clickstack subchart's app) reaches ClickHouse. tls.enabled false = the connection is http://<clickhouse service>:8123, as before; true = it is
+# https://<clickhouse service>:<tls.port> (the server's HTTPS port, 8443, which clickstack.clickhouse.cluster.spec.settings.tls opens), checked against the CA of the ConfigMap
+# caConfigMap.name (key caConfigMap.key). The address is written to Secret hyperdx-clickhouse-connections and, for an installation that already stored its connection
+# (every one with a user), into MongoDB by the init container wait-for-clickhouse-connection, which writes it only AFTER ClickHouse has answered a query on that address
+# with that CA (a wrong CA leaves the new pod in Init and the old pod keeps serving). The CA volume and NODE_EXTRA_CA_CERTS are in the pod whatever the switch says
+# (clickstack.hyperdx.deployment: volumes, volumeMounts, env, and the init container), so that the switch changes the Secret and, at the next start of the pod, the stored address; the pod reads the address only at its start, so with the switch on clickstack.hyperdx.deployment.podAnnotations must carry krateo.io/clickhouse-tls: "<tls.port>" (and must not carry it with the switch off): the render refuses the other cases, and the entry changes the pod template, so the same upgrade restarts HyperDX, in both directions. Node reads
+# the CA file when the process STARTS: the ConfigMap has to exist before the pod that is meant to use it. The way to switch on: the ConfigMap, then this release, then this value.
+# The render refuses the pod's CA entries when they do not match this block (a list you set REPLACES the chart's list). The alert checks run inside the HyperDX pod
+# (clickstack.hyperdx.tasks.enabled stays false, the chart refuses it), so they use the same stored connection and the same CA.
+hyperdxClickhouse:
+  tls:
+    enabled: false
+    port: 8443
+    mountPath: /etc/clickhouse-ca
+    caConfigMap:
+      name: krateo-internal-ca
+      key: ca.crt
+
 # maintenanceSync (0.1.109): the CronJob that copies the declared MaintenanceWindow objects (observability.krateo.io/v1alpha1, a
 # cluster-scoped kind shipped by the alert-provider-crds chart) into ClickHouse, table krateo_maintenance_windows, which the
 # maintenance-aware SLO statements and the dashboard's maintenance tiles read (templates/maintenance-sync.yaml, files/maintenance-sync.sh,
@@ -3440,6 +3458,17 @@ clickstack:
     deployment:
       livenessProbe:
         failureThreshold: 10
+      # The CA of the internal ClickHouse certificate, in the pod whatever hyperdxClickhouse.tls.enabled says (see there): an optional ConfigMap, so a pod
+      # starts without it, and NODE_EXTRA_CA_CERTS ADDS it to Node's own authorities (a file that is not there is a warning, measured in tests/hyperdx-tls-docker.py).
+      volumes:
+        - name: clickhouse-ca
+          configMap:
+            name: krateo-internal-ca
+            optional: true
+      volumeMounts:
+        - name: clickhouse-ca
+          mountPath: /etc/clickhouse-ca
+          readOnly: true
       # HyperDX's default connection comes from Secret hyperdx-clickhouse-connections (DEFAULT_CONNECTIONS, below), not from here:
       # upstream renders this value with the `app` password into the pod spec. Empty disables upstream's entry; the template
       # refuses a non-empty value.
@@ -3510,6 +3539,9 @@ clickstack:
             secretKeyRef:
               name: hyperdx-clickhouse-connections
               key: connections.json
+        # The CA for https://<clickhouse>:8443 (hyperdxClickhouse.tls); in the pod with the switch off too.
+        - name: NODE_EXTRA_CA_CERTS
+          value: /etc/clickhouse-ca/ca.crt
       # The pod restart trigger for the MongoDB credential. Upstream templates podAnnotations with
       # toYaml, not tpl, so a checksum of the generated Secret cannot be put here; this number is the
       # equivalent. templates/mongodb-hyperdx-credentials.yaml keeps the Secret's password only while
@@ -3586,22 +3618,26 @@ clickstack:
             - node
             - -e
             - |
-              const http = require('http');
               const { MongoClient } = require('mongodb');
               const conn = JSON.parse(process.env.CONNECTIONS)[0];
               const url = new URL(conn.host);
+              const lib = require(url.protocol === 'https:' ? 'https' : 'http');
               const auth = 'Basic ' + Buffer.from(conn.username + ':' + conn.password).toString('base64');
               const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+              let why = '';
+              // One query on the address the Secret names (https with the CA in NODE_EXTRA_CA_CERTS when the Secret says https): the stored connection is
+              // rewritten only after this has answered 200, so a CA that does not fit leaves the old address in MongoDB and the old pod serving.
               const accepts = () => new Promise((resolve) => {
-                const req = http.request({ host: url.hostname, port: url.port || 80, path: '/?query=SELECT%201', method: 'GET', headers: { authorization: auth }, timeout: 5000 },
-                  (res) => { res.resume(); resolve(res.statusCode === 200); });
-                req.on('error', () => resolve(false));
+                const req = lib.request({ host: url.hostname, port: url.port || (url.protocol === 'https:' ? 443 : 80), path: '/?query=SELECT%201', method: 'GET', headers: { authorization: auth }, timeout: 5000 },
+                  (res) => { res.resume(); why = 'status ' + res.statusCode; resolve(res.statusCode === 200); });
+                req.on('error', (err) => { why = err.code || err.name; resolve(false); });
                 req.on('timeout', () => { req.destroy(); resolve(false); });
                 req.end();
               });
               (async () => {
                 while (!(await accepts())) {
-                  console.log('waiting for ClickHouse to accept the ' + conn.username + ' credential');
+                  // The error's code only, never a value. A certificate that is not accepted says so.
+                  console.log('waiting for ClickHouse to accept the ' + conn.username + ' credential at ' + url.protocol + '//' + url.hostname + ':' + url.port + ' (' + why + ')' + (/CERT|SIGNATURE|ISSUER/.test(why) ? ': the certificate is not accepted with the CA in NODE_EXTRA_CA_CERTS' : ''));
                   await sleep(2000);
                 }
                 for (;;) {
@@ -3611,7 +3647,9 @@ clickstack:
                     const host = '^https?://' + url.hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(:|/|$)';
                     const stored = client.db().collection('connections');
                     const matched = await stored.countDocuments({ username: conn.username, host: { $regex: host } });
-                    const r = await stored.updateMany({ username: conn.username, host: { $regex: host }, password: { $ne: conn.password } }, { $set: { password: conn.password } });
+                    // The password AND the address: a connection of this user to this ClickHouse service is brought to what the Secret says (hyperdxClickhouse.tls: http :8123
+                    // or https :8443), the same way in both directions. Other connections are not touched.
+                    const r = await stored.updateMany({ username: conn.username, host: { $regex: host }, $or: [{ password: { $ne: conn.password } }, { host: { $ne: conn.host } }] }, { $set: { password: conn.password, host: conn.host } });
                     console.log('HyperDX connections that log in as ' + conn.username + ': ' + matched + ', rewritten: ' + r.modifiedCount);
                     await client.close();
                     return;
@@ -3633,6 +3671,12 @@ clickstack:
                 secretKeyRef:
                   name: hyperdx-clickhouse-connections
                   key: connections.json
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/clickhouse-ca/ca.crt
+          volumeMounts:
+            - name: clickhouse-ca
+              mountPath: /etc/clickhouse-ca
+              readOnly: true
           resources:
             requests:
               cpu: 10m

@@ -3,7 +3,7 @@
 
 Usage: clickhouse-client-tls-render.py <repo> [helm]
 Whether the job really connects over 9440 and does its work is shown by tests/clickhouse-client-tls-docker.py (a counted result against a server that only has
-the encrypted ports). This checks: off, nothing about TLS is rendered; on, EVERY container that has CH_HOST gets CH_PORT 9440, the CA mount and the client config
+the encrypted ports). This checks: off, nothing about TLS is rendered (one named exception: CA_ALWAYS); on, EVERY container that has CH_HOST gets CH_PORT 9440, the CA mount and the client config
 mount, the client config is strict, and an enabled switch without a CA name is refused.
 """
 import pathlib, subprocess, sys, tempfile
@@ -52,13 +52,33 @@ def pods(docs):
             yield d, (spec.get("template") or {}).get("spec") or {}
 
 
+# A chart with ONE pod that carries the CA whatever its switch says (tests/hyperdx-tls-render.py checks that pod itself).
+CA_ALWAYS = {"krateo-observability": "HyperDX"}
+
+
+def has_node_ca(d):
+    spec = d["spec"]["template"]["spec"]
+    return any(e["name"] == "NODE_EXTRA_CA_CERTS" for c in spec.get("containers") or [] for e in c.get("env") or [])
+
+
+def optional_ca(d):
+    vols = [v for v in d["spec"]["template"]["spec"].get("volumes") or [] if v["name"] == "clickhouse-ca"]
+    return len(vols) == 1 and (vols[0].get("configMap") or {}).get("optional") is True
+
+
 for chart, (key, extra) in CHARTS.items():
     if not (ROOT / "charts" / chart / "templates/_clickhouse-client-tls.tpl").is_file():
         print(f"SKIP {chart}: no copy of the template yet")
         continue
     rc, off, err = render(chart, extra or None)
     check(rc == 0, f"{chart}: default renders {err[:120] if rc else ''}")
-    check("clickhouse-ca" not in off and "/etc/clickhouse-client" not in off, f"{chart}: off, nothing about TLS is rendered")
+    off_docs = [d for d in yaml.safe_load_all(off) if d] if rc == 0 else []
+    always = [d for d in off_docs if chart in CA_ALWAYS and d["kind"] == "Deployment" and has_node_ca(d)]
+    if chart in CA_ALWAYS:
+        check(len(always) == 1 and optional_ca(always[0]), f"{chart}: off, exactly one Deployment ({CA_ALWAYS[chart]}) carries the CA, as an optional volume")
+    rest = yaml.safe_dump_all([d for d in off_docs if not any(d is x for x in always)])
+    check(bool(off_docs) and "clickhouse-ca" not in rest and "/etc/clickhouse-client" not in off,
+          f"{chart}: off, nothing about TLS is rendered" + (f" outside {CA_ALWAYS[chart]}" if chart in CA_ALWAYS else ""))
     on_values = dict(extra)
     on_values[key] = {**(extra.get(key, {})), "tls": {"enabled": True, "caConfigMap": {"name": "internal-ca"}}}
     rc, on, err = render(chart, on_values)
