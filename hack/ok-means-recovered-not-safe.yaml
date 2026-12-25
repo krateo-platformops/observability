@@ -3,6 +3,7 @@
 # recovered) OR named here with why not. hack/check-ok-means-recovered.py fails on an alert that is neither, on both, and on a name that no longer
 # exists, so a new alert cannot be forgotten. An alert that is not marked is never closed by the program; a person closes it.
 # Moving one to the marked side takes a measurement of what its rows do while the fault stands (evidence/ovh-2026-12-24-pull25 for image pull).
+sre-krateo-definition-waiting-for-controller: 'OK also comes when the pulls stop or the definition is deleted (the reading goes stale), not only when a pod is available'
 sre-pod-crashloop: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (BackOff rows back off up to 5 minutes)
 sre-pod-oomkilled: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
 sre-image-pull-failure: 'the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (measured: 0.1.120 widens the where for that)'
@@ -34,6 +35,9 @@ sre-certificate-expires-very-soon: 'a probe or log alert read from container log
 sre-certificate-wrong-name-or-chain: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
 sre-certificate-not-served: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
 sre-certificate-probe-not-running: not measured yet, treated as a one-off event
+sre-certificate-authority-expires-soon: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-authority-expires-very-soon: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-certificate-authority-not-readable: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
 sre-gateway-config-rejected: 'a log line written once per config push with a 24 hour look-back: OK comes a day late and says nothing about the config'
 sre-gateway-config-skipped: 'a log line written once per config push with a 24 hour look-back: OK comes a day late and says nothing about the config'
 sre-gateway-config-rejected-metric: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'

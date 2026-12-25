@@ -1,0 +1,36 @@
+suite: NOTES say one line when TLS is on for ClickHouse and the CA alerts are off
+templates:
+  - templates/NOTES.txt
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: TLS on and the gate off says the line (the Secret check is answered by clickhouseTls.serverSecretsExist, as in a render with no cluster)
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: ch-server-cert
+    asserts:
+      - matchRegexRaw:
+          pattern: nothing watches the end of the CA that every client trusts
+      - matchRegexRaw:
+          pattern: docs/clickhouse-tls.md, step 0
+  - it: TLS on and the gate on says nothing about the CA
+    set:
+      clickhouseTls.serverSecretsExist: true
+      defaultAlerts.gates.certificateAuthorities: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: ch-server-cert
+    asserts:
+      - notMatchRegexRaw:
+          pattern: nothing watches the end of the CA
+  - it: TLS off and the gate off says nothing about the CA (the default render)
+    asserts:
+      - notMatchRegexRaw:
+          pattern: nothing watches the end of the CA
+  - it: TLS named but not switched on says nothing about the CA
+    set:
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: ch-server-cert
+    asserts:
+      - notMatchRegexRaw:
+          pattern: nothing watches the end of the CA

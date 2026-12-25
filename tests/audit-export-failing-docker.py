@@ -4,7 +4,7 @@
 From core-provider 2.13.185 (and every composition controller) a program whose audit records cannot reach the OTLP endpoint
 writes ERROR "audit records are not reaching the OTLP endpoint" (endpoint, error, since) when it starts and at most once an
 hour while it lasts, and INFO "audit records reach the OTLP endpoint again" (endpoint, since, failedExports) when it ends.
-The alert fires while a failure line of the last 2 hours is NEWER than the latest recovery line of the SAME service.
+The alert fires while a failure line of the last 2 hours is NEWER than the latest recovery line of the SAME service, and only a failure line older than 5 minutes counts (0.1.128): a failure and its recovery a few seconds apart never fire.
 A second vocabulary (authn 0.84.0): JSON lines "OTLP export failed" / "OTLP export works again" (only signal audit counts, compared per
 service, namespace and signal) and "audit records dropped: the export queue was full" (red for 24 hours). The runbook's two sum queries
 are run too: recordsLost is the total of the whole outage (highest per outage, never added), recordsDropped is added up.
@@ -72,8 +72,10 @@ def render(root):
     check(not any(k in spec for k in ("groupBy", "metricRef", "aggregation", "value", "source", "consecutiveWindows")),
           f"{NAME}: a plain count of log rows")
     where = spec.get("where", "")
-    check(where.startswith("((SELECT count() FROM (SELECT ServiceName, ResourceAttributes['k8s.namespace.name'] AS namespace, maxIf(") and "HAVING failing_at > again_at)) > 0 OR (SELECT count() FROM otel_logs WHERE" in where and where.endswith("INTERVAL 86400 SECOND) > 0)"),
-          f"{NAME}: the where compares the lines per ServiceName, namespace and signal, and counts the dropped lines of a day")
+    check(where.startswith("((SELECT count() FROM (SELECT ServiceName, namespace, sig, maxIf(ts, is_fail = 1 AND ts < now() - INTERVAL 300 SECOND) AS failing_at, max(rec_at) AS again_at FROM (")
+          and "PARTITION BY ServiceName, namespace, sig" in where and "HAVING failing_at > again_at)) > 0 OR (SELECT count() FROM otel_logs WHERE" in where
+          and where.endswith("INTERVAL 86400 SECOND) > 0)"),
+          f"{NAME}: the where compares the lines per ServiceName, namespace and signal, lets a failure line count once it is 5 minutes old, and counts the dropped lines of a day")
     check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
     check("ServiceName =" not in where, f"{NAME}: not tied to one service name")
     check("INTERVAL 7200 SECOND" in where, f"{NAME}: the window is 2 hours")
@@ -188,6 +190,31 @@ def main():
                                                                                   axf(ago(minutes=10), 10, signal="traces")], False),
                     ("authn: the traces recovery does not close an audit failure", [axf(ago(minutes=40), 10), axo(ago(minutes=10), 10, signal="traces")], True),
                     ("authn: a failure line of another namespace stays open", [axf(ago(minutes=40), 10, ns="tenant-a"), axo(ago(minutes=10), 10)], True),
+                    # five minutes (0.1.128): only a failure line older than 300 seconds counts; the latest recovery counts at any age
+                    ("grace: failed 20 s ago, no recovery yet (checked between the failure and its recovery)", [fail(ago(seconds=20), "ctrl-a")], False),
+                    ("grace: failed 4 minutes ago, no recovery", [fail(ago(minutes=4), "ctrl-a")], False),
+                    ("grace: failed 6 minutes ago, no recovery", [fail(ago(minutes=6), "ctrl-a")], True),
+                    ("grace: failed 6 minutes ago, recovered 20 s later (checked after both)", [fail(ago(minutes=6), "ctrl-a"), ok(ago(minutes=5, seconds=40), "ctrl-a")], False),
+                    ("grace: failed 6 minutes ago, recovered 1 minute ago", [fail(ago(minutes=6), "ctrl-a"), ok(ago(minutes=1), "ctrl-a")], False),
+                    ("grace: failed 6 and 1 minutes ago, no recovery", [fail(ago(minutes=6), "ctrl-a"), fail(ago(minutes=1), "ctrl-a")], True),
+                    ("grace: failed 6 minutes ago, the recovery is another service's", [fail(ago(minutes=6), "ctrl-a"), ok(ago(minutes=1), "ctrl-b")], True),
+                    ("grace: failed 6 minutes ago, the recovery is another namespace's", [fail(ago(minutes=6), "core-provider", ns="tenant-a"), ok(ago(minutes=1), "core-provider", ns="krateo-system")], True),
+                    ("grace: failed, recovered, failed again 30 s ago", [fail(ago(minutes=20), "ctrl-a"), ok(ago(minutes=10), "ctrl-a"), fail(ago(seconds=30), "ctrl-a")], False),
+                    ("grace: failed, recovered, failed again 6 minutes ago", [fail(ago(minutes=20), "ctrl-a"), ok(ago(minutes=10), "ctrl-a"), fail(ago(minutes=6), "ctrl-a")], True),
+                    ("grace: failed, recovered, failed again 2 minutes ago", [fail(ago(minutes=20), "ctrl-a"), ok(ago(minutes=10), "ctrl-a"), fail(ago(minutes=2), "ctrl-a")], False),
+                    ("grace: two namespaces, one failed 6 minutes ago, one 30 s ago", [fail(ago(minutes=6), "core-provider", ns="tenant-a"), fail(ago(seconds=30), "core-provider", ns="krateo-system")], True),
+                    ("grace: two namespaces, one failed 30 s ago, one failed 6 minutes ago and recovered", [fail(ago(seconds=30), "core-provider", ns="tenant-a"),
+                                                                                                       fail(ago(minutes=6), "core-provider", ns="krateo-system"), ok(ago(minutes=1), "core-provider", ns="krateo-system")], False),
+                    ("grace: two services, both failed 30 s ago", [fail(ago(seconds=30), "ctrl-a"), fail(ago(seconds=30), "ctrl-b")], False),
+                    ("grace: the hourly line, outage began 70 minutes ago, newest line 20 s ago", [fail(ago(minutes=70), "ctrl-a"), fail(ago(seconds=20), "ctrl-a")], True),
+                    ("grace: the hourly line, first line ever 20 s ago", [fail(ago(seconds=20), "ctrl-a")], False),
+                    ("grace: the hourly line, recovered 80 minutes ago, first line after it 70 minutes ago", [ok(ago(minutes=80), "ctrl-a"), fail(ago(minutes=70), "ctrl-a")], True),
+                    ("grace: authn, failed 30 s ago", [axf(ago(seconds=30), 1)], False),
+                    ("grace: authn, failed 6 minutes ago", [axf(ago(minutes=6), 1)], True),
+                    ("grace: authn, failed 6 minutes ago, works again 1 minute ago", [axf(ago(minutes=6), 1), axo(ago(minutes=1), 1)], False),
+                    ("grace: authn, failed 20 s ago, works again 10 s ago", [axf(ago(seconds=20), 1), axo(ago(seconds=10), 1)], False),
+                    ("grace: authn, the traces export fails for 6 minutes (does not count)", [axf(ago(minutes=6), 1, signal="traces")], False),
+                    ("grace: the dropped-records arm is not delayed (written 10 s ago)", [drop(ago(seconds=10), 5)], True),
                     ("dropped lines: the queue was full", [drop(ago(minutes=10), 5)], True),
                     ("dropped lines: 23 hours ago still fires", [drop(ago(hours=23), 5)], True),
                     ("dropped lines: 25 hours ago does not fire", [drop(ago(hours=25), 5)], False),

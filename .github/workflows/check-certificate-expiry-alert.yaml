@@ -16,6 +16,7 @@ on:
       - "tests/certificate-expiry-alert-docker.py"
       - "tests/gateway-config-alerts-docker.py"
       - "tests/postgres-backup-alerts-docker.py"
+      - "tests/certificate-authority-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-certificate-expiry-alert.yaml"
@@ -28,6 +29,7 @@ on:
       - "tests/certificate-expiry-alert-docker.py"
       - "tests/gateway-config-alerts-docker.py"
       - "tests/postgres-backup-alerts-docker.py"
+      - "tests/certificate-authority-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
   workflow_dispatch:
@@ -70,6 +72,8 @@ jobs:
         run: python3 tests/gateway-config-alerts-docker.py .
       - name: Render the Postgres backup Alerts and run their where over the check's lines
         run: python3 tests/postgres-backup-alerts-docker.py .
+      - name: Run the where of the CA Alerts over the probe's lines about CA files
+        run: python3 tests/certificate-authority-alerts-docker.py .
 
   # The probe that feeds the alert with what the public addresses really serve (charts/krateo-certificate-probe).
   probe-unit:

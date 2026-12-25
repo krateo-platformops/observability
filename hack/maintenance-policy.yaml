@@ -29,6 +29,7 @@ sre-krateo-provider-connection-failure: {policy: Suppress, why: "a restart of th
 sre-krateo-definition-not-ready: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
 sre-krateo-definition-stuck-converging: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
 sre-krateo-definition-converging-too-long: {policy: Suppress, why: "definitions converge slowly while their controller restarts"}
+sre-krateo-definition-waiting-for-controller: {policy: Suppress, why: "a controller cannot start while its node or cluster is being worked on"}
 sre-rest-controller-vendor-5xx: {policy: Suppress, why: "a vendor API behind a roll answers 5xx"}
 sre-rest-controller-vendor-5xx-persistent: {policy: Suppress, why: "same, for an hour"}
 sre-app-panic: {policy: Suppress, why: "programs panic when their store is down"}
@@ -41,6 +42,9 @@ sre-certificate-expires-very-soon: {policy: Ignore, why: "the date of expiry doe
 sre-certificate-wrong-name-or-chain: {policy: Ignore, why: "a certificate for another name or an untrusted chain is tampering or a mistake, never downtime"}
 sre-certificate-not-served: {policy: Ignore, why: "it needs two probe runs in a row (hours) with no certificate: a short window cannot cause it"}
 sre-certificate-probe-not-running: {policy: Suppress, why: "a probe job fails while the cluster is rolling"}
+sre-certificate-authority-expires-soon: {policy: Ignore, why: "a CA that ends soon is a calendar fact, never downtime"}
+sre-certificate-authority-expires-very-soon: {policy: Ignore, why: "a CA that ends soon or has ended is a calendar fact, never downtime"}
+sre-certificate-authority-not-readable: {policy: Ignore, why: "a CA file that is missing, empty or not a certificate is a content fault, not downtime"}
 sre-gateway-config-rejected: {policy: Ignore, why: "the gateway refused the configuration it was sent: a content fault, not downtime, and the change is not in force"}
 sre-gateway-config-skipped: {policy: Ignore, why: "the gateway skipped part of a configuration: a content fault, not downtime"}
 sre-gateway-config-rejected-metric: {policy: Ignore, why: "the counter of refused configurations: a content fault, not downtime"}
