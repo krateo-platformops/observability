@@ -13,7 +13,8 @@ type: application
 # same time, young or not (before: after graceHours, and only when it had a backup); the line carries archiving_since. Added value path: archivingGraceMinutes.
 # 0.1.2: networkPolicy.apiServerEgress (address, the default and what 0.1.1 did; port; cilium), the same three ways as krateo-certificate-probe 0.1.1, because
 # an address does not match the API server on Cilium where it is a node. apiServerCidrs and apiServerPort keep their names and meaning; with the default nothing renders differently.
-version: 0.1.2
+# 0.1.3: the chart's test takes its ports from one helper and has a time limit on every docker call; nothing rendered changes.
+version: 0.1.3
 keywords:
   - postgres
   - cloudnativepg

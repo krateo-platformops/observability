@@ -17,12 +17,16 @@ on:
       - "tests/audit-reconcile-join-docker.py"
       - "tests/fixtures/**"
       - ".github/workflows/check-audit-reconcile-join.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "ops/audit-reconcile-join/**"
       - "tests/audit-reconcile-join-docker.py"
       - "tests/fixtures/**"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

@@ -4,6 +4,9 @@ way seal.sh would have, so tests/verify-docker.sh can verify a long chain withou
 import hashlib
 import subprocess
 import sys
+import sys as _sys, pathlib as _pathlib  # noqa: E401,E402
+_sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[3] / "tests"))  # noqa: E402
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 _, count, container = sys.argv
 BASE = 1_700_000_000

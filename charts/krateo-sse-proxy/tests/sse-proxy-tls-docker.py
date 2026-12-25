@@ -19,6 +19,9 @@ port does not exist, so a green run above was not the plain port).
 """
 import base64, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.request, urllib.error
 import yaml
+import sys as _sys, pathlib as _pathlib  # noqa: E401,E402
+_sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[3] / "tests"))  # noqa: E402
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 args = sys.argv[1:]
 ROOT = pathlib.Path(args[0]).resolve()

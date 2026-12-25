@@ -12,12 +12,16 @@ on:
       - "tests/session-relay-alerts-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-session-relay-alerts.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
       - "tests/session-relay-alerts-docker.py"
       - "tests/vendored.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

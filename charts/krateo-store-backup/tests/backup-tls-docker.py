@@ -18,6 +18,9 @@ import sys
 import time
 
 import yaml
+import sys as _sys, pathlib as _pathlib  # noqa: E401,E402
+_sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[3] / "tests"))  # noqa: E402
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import lab  # noqa: E402

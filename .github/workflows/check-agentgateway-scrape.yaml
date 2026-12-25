@@ -18,12 +18,14 @@ on:
       - "tests/agentgateway-scrape-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-agentgateway-scrape.yaml"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/agentgateway-scrape-docker.py"
       - "tests/vendored.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

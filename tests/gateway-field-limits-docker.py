@@ -25,6 +25,9 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("bounds", HERE / "gateway-row-bounds-docker.py")
 B = importlib.util.module_from_spec(spec)

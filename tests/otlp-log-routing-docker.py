@@ -53,10 +53,13 @@ import urllib.request
 import uuid
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from agentgateway_access_log_v16 import SCOPE_V16, convert_request  # noqa: E402
 from vendored import require as require_vendored
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
 PIPES = ["logs/audit", "logs/gateway"]
@@ -244,7 +247,7 @@ def run(root, child, sources=False):
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
     (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
     name = "otlproute-" + uuid.uuid4().hex[:8]
-    s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); port = s_.getsockname()[1]; s_.close()
+    port = free_port()
     try:
         sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:4318",
            "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out", image, "--config=/cfg/otel.yaml")
@@ -655,7 +658,7 @@ def start_ch(net):
 def start_collector(net, image, cfg, work, name):
     work.mkdir(exist_ok=True); os.chmod(work, 0o755)
     (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
-    s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); port = s_.getsockname()[1]; s_.close()
+    port = free_port()
     sh("docker", "run", "-d", "--name", name, "--network", net, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
     ip = f"127.0.0.1:{port}"
     for _ in range(120):
@@ -893,7 +896,7 @@ def bench_masking(root, records=200_000, per_post=1000, repeats=3):
             tr["log_statements"] = [blk for blk in tr["log_statements"] if blk["statements"]]
         ports = []
         for _ in range(2):
-            s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); ports.append(s_.getsockname()[1]); s_.close()
+            ports.append(free_port())
         cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": {"transform": tr}, "exporters": {"nop": {}},
                "service": {"telemetry": {"metrics": {"level": "normal", "readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
                            "pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["nop"]}}}}

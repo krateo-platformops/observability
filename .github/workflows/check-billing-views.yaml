@@ -21,12 +21,16 @@ on:
       - "tests/sandbox-verdict-docker.py"
       - "docs/billing-views.md"
       - ".github/workflows/check-billing-views.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
       - "tests/billing-views-docker.py"
       - "tests/vendored.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

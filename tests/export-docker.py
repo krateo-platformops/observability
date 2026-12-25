@@ -49,6 +49,8 @@ import urllib.error
 import urllib.request
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/otel-collector-export"
 # The sender is telemetrygen from the same release train as the collector the chart pins (appVersion 0.158.0).
@@ -74,10 +76,7 @@ def docker(*args, **kw):
     return run("docker", *args, **kw)
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 # ---------------------------------------------------------------------------------------------- certificates
