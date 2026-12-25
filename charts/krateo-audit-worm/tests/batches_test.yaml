@@ -1,0 +1,63 @@
+suite: the full run reads the copies of signed heads in batches, the fast run in one
+templates:
+  - templates/cronjob-verify.yaml
+set:
+  checkpoint.enabled: true
+  checkpoint.signer.transit.address: https://key-service.example:8200
+  checkpoint.signer.transit.keyName: audit-checkpoint
+  checkpoint.signer.transit.auth.sealRole: seal
+  checkpoint.signer.transit.auth.verifyRole: verify
+  checkpoint.signer.transit.auth.audience: audit-worm
+tests:
+  - it: the fast run has the three steps (dump, crosscheck, sig) and one batch
+    documentIndex: 0
+    asserts:
+      - lengthEqual:
+          path: spec.jobTemplate.spec.template.spec.initContainers
+          count: 3
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env[?(@.name == "BATCH_COUNT")].value
+          value: "1"
+  - it: the full run has a dump step and a sig step for every batch, and crosscheck once
+    documentIndex: 1
+    set:
+      verify.copyBatches: 4
+    asserts:
+      - lengthEqual:
+          path: spec.jobTemplate.spec.template.spec.initContainers
+          count: 9
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[3].name
+          value: dump-b1
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[8].name
+          value: sig-b3
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env[?(@.name == "BATCH_COUNT")].value
+          value: "4"
+  - it: with one batch the full run has the three steps too
+    documentIndex: 1
+    set:
+      verify.copyBatches: 1
+    asserts:
+      - lengthEqual:
+          path: spec.jobTemplate.spec.template.spec.initContainers
+          count: 3
+  - it: an acknowledged fork reaches the verifier as seq:digest
+    documentIndex: 1
+    set:
+      checkpoint.acknowledgedForks:
+        - {seq: 12, sha256: "0000000000000000000000000000000000000000000000000000000000000001", reason: "restore"}
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "VERIFY_ACK_FORKS")].value
+          value: "12:0000000000000000000000000000000000000000000000000000000000000001"
+  - it: with the default the full run has eight batches (17 steps) and the fast run one
+    documentIndex: 1
+    asserts:
+      - lengthEqual:
+          path: spec.jobTemplate.spec.template.spec.initContainers
+          count: 17
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].env[?(@.name == "BATCH_COUNT")].value
+          value: "8"

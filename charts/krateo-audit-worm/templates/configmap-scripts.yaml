@@ -905,15 +905,20 @@ data:
     CP_SIGNED=disabled; CP_STATUS=""; CHECKPOINTS=off; SIGNER_REASON=""; HEAD_STATE=unread
     CP_BEHIND=0; CP_PENDING=0; CP_COPIES=0; CP_IGNORED=0; CP_MISMATCH=0; CP_REGRESS=0; CP_KEYCHANGED=0; CP_HEAD_INVALID=0; CP_HEAD_UNPINNED=0
     CP_HEAD_MISSING=0; CP_DETACHED=0; CP_OVERDUE=0; H_SEQ=""; CP_HEAD_KEY=""; CP_SIGFAIL=0
+    CP_FORKS=0; CP_ACKED=0; CP_ACK_UNMATCHED=0; CP_HOLES=0; CP_OVER=0; LA_SEQ=""; LA_SHA=""; FORK_PARENT=""; CP_CHECKED=0; CP_NOSPACE=0
     if [ "${CP_ENABLED:-0}" = "1" ]; then
       CPT={{ .Values.checkpointTable }}; SEALT={{ .Values.sealTable }}; G=${CP_GRACE_SECONDS:-{{ .Values.checkpoint.graceSeconds }}}; LAGS={{ .Values.seal.lagSeconds }}
       CHECKPOINTS=on; CP_SIGNED=no
-      if [ -r /work/sig.tsv ]; then
+      if [ -e /work/nospace ]; then
+        # the dump step found that the work volume cannot hold this run (it said how much it needed): nothing was read, and the run says so instead of failing in the middle
+        CP_NOSPACE=1
+        echo "WARN: the work volume is too small for this run: $(cat /work/nospace) (raise workVolume.sizeLimit, or verify.copyBatches for less space a batch)"
+      elif [ -r /work/sig.tsv ]; then
         # copies: ok and equal to the message rebuilt from the live seal (1), signed but not what the seal says (0) or for a seal the chain lost (2), anything else ignored
-        CP_COPIES=$(( $(awk -F'\t' '$1 != "head" && $2 == "ok" && $3 == "1"' /work/sig.tsv | wc -l) ))
-        CP_MISMATCH=$(( $(awk -F'\t' '$1 != "head" && $2 == "ok" && $3 == "0"' /work/sig.tsv | wc -l) ))
-        CP_REGRESS=$(( $(awk -F'\t' '$1 != "head" && $2 == "ok" && $3 == "2"' /work/sig.tsv | wc -l) ))
-        CP_IGNORED=$(( $(awk -F'\t' '$1 != "head" && $2 != "ok" && $2 != "unpinned"' /work/sig.tsv | wc -l) ))
+        CP_COPIES=$(( $(awk -F'\t' '$1 != "head" && $2 == "a"' /work/sig.tsv | wc -l) ))
+        CP_MISMATCH=$(( $(awk -F'\t' '$1 != "head" && $2 == "b"' /work/sig.tsv | wc -l) ))
+        CP_REGRESS=$(( $(awk -F'\t' '$1 != "head" && $2 == "c"' /work/sig.tsv | wc -l) ))
+        CP_IGNORED=$(( $(awk -F'\t' '$1 != "head" && $2 == "x"' /work/sig.tsv | wc -l) ))
       else
         CP_SIGFAIL=1   # the signatures could not be checked at all: that is a failure, not an absence of problems
       fi
@@ -941,15 +946,82 @@ data:
             if [ "$CP_HEAD_INVALID" = "0" ] && [ "$HAS_SEAL" = "1" ]; then
               DB_HASH=$(CHQ -q "SELECT ifNull(any(seal_hash), '') FROM $SEALT WHERE seal_seq = $H_SEQ")
               if [ -z "$DB_HASH" ]; then CP_REGRESS=$((CP_REGRESS + 1)); elif [ "$DB_HASH" != "$H_HASH" ]; then CP_DETACHED=1; fi
-              # a verified copy of a seal above the head, or between the head and the head it names as its predecessor: the record was rolled back (and perhaps extended)
-              H_PSEQ=$(msgf /work/svc/head.msg prev_head_seq); case "$H_PSEQ" in ''|*[!0-9]*) H_PSEQ=0 ;; esac
-              CP_REGRESS=$((CP_REGRESS + $(awk -F'\t' -v h="$H_SEQ" -v p="$H_PSEQ" '$1 != "head" && $2 == "ok" && $3 == "1" && ($1 + 0 > h + 0 || ($1 + 0 > p + 0 && $1 + 0 < h + 0))' /work/sig.tsv | wc -l)))
+              # a verified copy above the head, or one that breaks the head walk (below), was left aside: the record was rolled back
               # behind: seals above the head. Owed once their window ended more than the seal lag and the grace ago (window_end is in the hash chain, through the rows it holds)
               CP_BEHIND=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end < $RUN_T - toIntervalSecond($((LAGS + G)))")
               CP_PENDING=$(CHQ -q "SELECT count() FROM $SEALT WHERE seal_seq > $H_SEQ AND window_end >= $RUN_T - toIntervalSecond($((LAGS + G)))")
             fi ;;
           *) CP_HEAD_INVALID=1 ;;
         esac
+      fi
+      # ---- The head walk (see the program). It reads every copy by its digest (meta.tsv: all of them in a full run, all of them too in a fast run, which verified only the
+      # copies it needed: the fast window, every copy in a fork or a jump, every copy that is not the live seal's, the newest) and the results of the signature checks
+      # (sig.tsv), and it runs whatever the key service answered: a fork among verified copies is a head_regression also when the signer is away.
+      if [ "$CP_NOSPACE" = "0" ] && [ -r /work/sig.tsv ] && [ -r /work/meta.tsv ]; then
+        # an acknowledgement names a head by all 64 hex of its digest; the walk knows 32. One that names no stored copy is dropped here and counted as unmatched.
+        ACKS_SHORT=""; ACK_DROPPED=0
+        for _a in ${VERIFY_ACK_FORKS:-}; do
+          _as=${_a%%:*}; _ad=${_a#*:}
+          case "$_as:$_ad" in *[!0-9a-f:]*|:*|*:) ACK_DROPPED=$((ACK_DROPPED + 1)); continue ;; esac
+          [ "${#_ad}" = "64" ] || { ACK_DROPPED=$((ACK_DROPPED + 1)); continue; }
+          _an=$(CHQ -q "SELECT count() FROM $CPT WHERE lower(hex(SHA256(message))) = '$_ad'") || _an=0
+          if [ "$_an" != "0" ]; then ACKS_SHORT="$ACKS_SHORT $_as:$(printf '%s' "$_ad" | cut -c1-32)"; else ACK_DROPPED=$((ACK_DROPPED + 1)); fi
+        done
+        CP_CHECKED=$(awk -F'\t' '$1 != "head"' /work/sig.tsv | wc -l | tr -d ' ')
+        if awk -F'\t' -v tseq="${H_SEQ:-0}" -v acks="$ACKS_SHORT" '
+        # THE HEAD WALK. Every signed head names the one before it (its seq and the sha256 of its message). From the key service head T the walk goes back through
+        # those names: the digests on that path are the CURRENT chain (a digest cannot be forged, so a copy on the path is genuine whatever its signature check said).
+        # A VERIFIED copy that is not on the path and breaks one of three rules was LEFT ASIDE: two heads naming the same predecessor (a fork); two different messages for
+        # one seal; a head whose number lies between the number of another head and the number that one names (a jump); and a verified copy above T. A left-aside head
+        # makes every head that names it left aside too. A copy that does not verify takes part in nothing (it is counted as ignored).
+        BEGIN { zeros = sprintf("%032d", 0); na = split(acks, A, " ") }
+        FILENAME == ARGV[1] { d = $2; if (!(d in ex)) { ex[d] = 1; sq[d] = $1 + 0; ps[d] = $3; pd[d] = $4; order[++no] = d } next }
+        $1 == "head" { if ($2 == "ok" || $2 == "unpinned") { T = $3; if (!(T in ex)) { ex[T] = 1; tnew = 1; order[++no] = T } sq[T] = tseq + 0; ps[T] = $4; pd[T] = $5; vr[T] = 1 } next }
+        ($2 == "a" || $2 == "b" || $2 == "c" || $2 == "u") { vr[$1] = 1 }
+        END {
+          nl = 0
+          for (i = 1; i <= no; i++) if (order[i] in vr) L[++nl] = order[i]
+          if (tnew) { for (i = nl; i >= 1; i--) if (L[i] == T) { for (k = i; k < nl; k++) L[k] = L[k + 1]; nl--; break }
+            pos = nl + 1; for (i = 1; i <= nl; i++) if (sq[L[i]] > sq[T]) { pos = i; break }
+            for (k = nl; k >= pos; k--) L[k + 1] = L[k]; L[pos] = T; nl++ }
+          holes = 0
+          if (T != "") { d = T; last = T
+            while (d != "-" && d != zeros && (d in ex) && !(d in inC)) { inC[d] = 1; last = d; d = pd[d] }
+            if (d != "-" && d != zeros && !(d in ex)) { for (i = 1; i <= nl; i++) if (sq[L[i]] < sq[last] && !(L[i] in inC)) { holes = 1; break } } }
+          over = 0; steps = 0
+          for (i = 1; i <= nl; i++) { d = L[i]
+            if (i > 1 && sq[d] == sq[L[i - 1]]) { viol[d] = 1; viol[L[i - 1]] = 1 }
+            if (pd[d] != "-") { if ((pd[d] in fk) && fk[pd[d]] != d) { viol[d] = 1; viol[fk[pd[d]]] = 1 } else fk[pd[d]] = d }
+            if (ps[d] != "-") { p = ps[d] + 0
+              for (j = i - 1; j >= 1 && sq[L[j]] > p; j--) { if (sq[L[j]] < sq[d]) { viol[d] = 1; viol[L[j]] = 1 }
+                if (++steps > 400000) { over = 1; break } } }
+            if (T != "" && !(d in inC) && sq[d] > tseq + 0) viol[d] = 1 }
+          for (i = 1; i <= nl; i++) { d = L[i]
+            if (!(d in inC) && ((d in viol) || (pd[d] in LA))) LA[d] = 1 }
+          acked = 0; unmatched = 0
+          for (a = 1; a <= na; a++) { split(A[a], B, ":")
+            if ((B[2] in LA) && sq[B[2]] == B[1] + 0) { acked++; d = B[2]; while ((d in LA) && !(d in cov)) { cov[d] = 1; d = pd[d] } } else unmatched++ }
+          unc = 0; forks = 0; lseq = ""; lsha = ""; parent = ""
+          for (i = 1; i <= nl; i++) { d = L[i]; if ((d in LA) && !(d in cov)) { unc++; hasch[pd[d]] = 1; if (parent == "") parent = (ps[d] == "-") ? "" : ps[d] } }
+          for (i = 1; i <= nl; i++) { d = L[i]; if ((d in LA) && !(d in cov) && !(d in hasch)) { forks++; lseq = sq[d]; lsha = d } }
+          printf "uncovered=%d\nforks=%d\nacked=%d\nunmatched=%d\nholes=%d\nover=%d\nla_seq=%s\nla_sha=%s\nparent=%s\n", unc, forks, acked, unmatched, holes, over, lseq, lsha, parent }
+        ' /work/meta.tsv /work/sig.tsv > /work/walk.out; then
+          wk() { sed -n "s/^$1=//p" /work/walk.out | head -1; }
+          _unc=$(wk uncovered); CP_FORKS=$(wk forks); CP_ACKED=$(wk acked); CP_ACK_UNMATCHED=$(wk unmatched); CP_HOLES=$(wk holes)
+          LA_SEQ=$(wk la_seq); LA_SHA=$(wk la_sha); FORK_PARENT=$(wk parent); _wover=$(wk over)
+          # the walk knows a head by the first 32 hex of its digest; the line shows all 64
+          case "$LA_SHA" in ''|*[!0-9a-f]*) ;; *) LA_SHA=$(CHQ -q "SELECT ifNull(any(lower(hex(SHA256(message)))), '$LA_SHA') FROM $CPT WHERE substring(lower(hex(SHA256(message))), 1, 32) = '$LA_SHA'") ;; esac
+          case "$_unc:$CP_FORKS:$CP_ACKED:$CP_ACK_UNMATCHED:$CP_HOLES:$_wover" in *[!0-9:]*|*::*|:*|*:) CP_SIGFAIL=1 ;; *)
+            CP_REGRESS=$((CP_REGRESS + _unc)); CP_ACK_UNMATCHED=$((CP_ACK_UNMATCHED + ACK_DROPPED))
+            [ "$_wover" = "0" ] || CP_OVER=1
+            [ "$CP_ACK_UNMATCHED" = "0" ] || echo "WARN: $CP_ACK_UNMATCHED acknowledged head(s) in checkpoint.acknowledgedForks match no left-aside head (an acknowledgement names the newest head of the left-aside branch: its seq and the sha256 of its message)" >&2 ;;
+          esac
+        else
+          CP_SIGFAIL=1
+        fi
+        # a fast run that was given more candidates than it may check (dump.info), or that found no verified copy among the newest while others exist: a full run is owed
+        if [ "$(sed -n 's/.* over=\([0-9]*\).*/\1/p' /work/dump.info 2>/dev/null | head -1)" = "1" ]; then CP_OVER=1; fi
+        if [ "$MODE" = "fast" ] && [ "$CP_COPIES$CP_MISMATCH" = "00" ] && [ "$(wc -l < /work/meta.tsv | tr -d ' ')" -gt "$CP_CHECKED" ] && [ "$HEAD_STATE" != "exists" ]; then CP_OVER=1; fi
       fi
       if [ "$CP_MISMATCH" != "0" ]; then CP_STATUS=checkpoint_mismatch
       elif [ "$CP_HEAD_INVALID" != "0" ] || [ "$CP_SIGFAIL" != "0" ]; then CP_STATUS=checkpoint_invalid
@@ -958,6 +1030,8 @@ data:
       elif [ "$CP_HEAD_MISSING" != "0" ]; then CP_STATUS=head_missing
       elif [ "$CP_DETACHED" != "0" ]; then CP_STATUS=head_detached
       elif [ "$CP_HEAD_UNPINNED" != "0" ]; then CP_STATUS=checkpoint_key_unpinned
+      elif [ "$CP_OVER" != "0" ]; then CP_STATUS=checkpoint_copies_over_limit
+      elif [ "$CP_NOSPACE" != "0" ]; then CP_STATUS=checkpoint_work_volume_full
       elif [ "$CP_BEHIND" != "0" ]; then CP_STATUS=stale_head
       elif [ "$CP_OVERDUE" != "0" ]; then CP_STATUS=anchor_overdue
       elif [ "$HEAD_STATE" = "unread" ]; then CP_STATUS=signer_unavailable
@@ -967,14 +1041,14 @@ data:
     fi
 
     # Precedence: tampered > checkpoint_mismatch > checkpoint_invalid > checkpoint_key_changed > head_regression > head_missing > head_detached > unprotected >
-    # unsealed > checkpoint_key_unpinned > stale_head > anchor_overdue > stale > signer_unavailable > anchor_pending > ok. Exit 0 for ok, anchor_pending (checkpoints
+    # unsealed > checkpoint_key_unpinned > checkpoint_copies_over_limit > checkpoint_work_volume_full > stale_head > anchor_overdue > stale > signer_unavailable > anchor_pending > ok. Exit 0 for ok, anchor_pending (checkpoints
     # are on and nothing has been signed yet: the first run writes the anchor) and signer_unavailable (the verifier's OWN read of the key service failed: an outage
     # or a refused token, on the line and in its own Alert, not an alarm); 1 for everything else. Which tamper status wins among the checkpoint ones reads only
     # facts that verify (a signature against a pinned key, the chain, the key service): a row the database writer adds that does not verify is ignored and counted.
     CP_HIGH=0; CP_MID=0; CP_GREEN=0
     case "$CP_STATUS" in
       checkpoint_mismatch|checkpoint_invalid|checkpoint_key_changed|head_regression|head_missing|head_detached) CP_HIGH=1 ;;
-      checkpoint_key_unpinned|stale_head|anchor_overdue) CP_MID=1 ;;
+      checkpoint_key_unpinned|checkpoint_copies_over_limit|checkpoint_work_volume_full|stale_head|anchor_overdue) CP_MID=1 ;;
       signer_unavailable|anchor_pending) CP_GREEN=1 ;;
     esac
     if [ -n "$PROBLEMS" ]; then
@@ -1003,7 +1077,7 @@ data:
 
     # head_seal_seq/head_seal_hash put the chain head into the log stream on every
     # run: an out-of-band trail in which a full wipe shows as the head going back.
-    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.unknown_reason','$UNKNOWN_REASON','krateo.audit.verify.complete','$([ "$INCOMPLETE" = "0" ] && echo 1 || echo 0)','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
+    emit krateo-audit-verifier "$STATUS" "$SEV_TEXT" "$SEV_NUM" "audit seal chain $STATUS" ",'krateo.audit.verify.mode','$MODE','krateo.audit.verify.chain_from_seq','$CHAIN_FROM','krateo.audit.verify.batches','$BATCHES','krateo.audit.verify.expired_from_seq','$EXPIRED_FROM','krateo.audit.verify.front_missing_seq','$FRONT_MISSING','krateo.audit.verify.unknown_reason','$UNKNOWN_REASON','krateo.audit.verify.complete','$([ "$INCOMPLETE" = "0" ] && echo 1 || echo 0)','krateo.audit.verify.duration_seconds','$DURATION','krateo.audit.checked_seals','$CHECKED','krateo.audit.problem_seals','$PROBLEMS_TRIM','krateo.audit.problem_seal_count','$CHAIN_PROBLEM_COUNT','krateo.audit.newest_seal_age_seconds','$AGE','krateo.audit.head_seal_seq','$HEAD_SEQ','krateo.audit.head_seal_hash','$HEAD_HASH','krateo.audit.unsealed_rows','$UNSEALED','krateo.audit.mismatched_rows','$MISMATCHED','krateo.audit.last_seal_at','$LAST_SEAL_AT','krateo.audit.checkpoints','$CHECKPOINTS','krateo.audit.checkpoint.signed','$CP_SIGNED','krateo.audit.checkpoint.head_seq','$H_SEQ','krateo.audit.checkpoint.head_key_id','$CP_HEAD_KEY','krateo.audit.checkpoint.behind','$CP_BEHIND','krateo.audit.checkpoint.pending','$CP_PENDING','krateo.audit.checkpoint.copies','$CP_COPIES','krateo.audit.checkpoint.copies_ignored','$CP_IGNORED','krateo.audit.checkpoint.mismatched','$CP_MISMATCH','krateo.audit.checkpoint.copies_checked','$CP_CHECKED','krateo.audit.checkpoint.head_forks','$CP_FORKS','krateo.audit.checkpoint.forks_acknowledged','$CP_ACKED','krateo.audit.checkpoint.forks_ack_unmatched','$CP_ACK_UNMATCHED','krateo.audit.checkpoint.head_copies_missing','$CP_HOLES','krateo.audit.checkpoint.left_aside_seq','$LA_SEQ','krateo.audit.checkpoint.left_aside_sha256','$LA_SHA','krateo.audit.checkpoint.fork_parent_seq','$FORK_PARENT','krateo.audit.signer.reason','$SIGNER_REASON'${LABEL_DATABASE:+,'krateo.audit.location.database','$LABEL_DATABASE'}${LABEL_KEY_SERVICE:+,'krateo.audit.location.key_service','$LABEL_KEY_SERVICE'}"
     VERIFY_LINE=1
 
     case "$STATUS" in ok|anchor_pending|signer_unavailable) exit 0 ;; *) exit 1 ;; esac
@@ -1306,20 +1380,38 @@ data:
 
   dump.sh: |
     #!/bin/sh
-    # Step 1 of the verify pod, in the ClickHouse image with the verifier's credentials: every stored copy of a signed head, with the message the
-    # chart REBUILDS from the live seal row (same cp_message_expr as the sealer), so the next step can tell a signature that does not
+    # Steps of the verify pod, in the ClickHouse image with the verifier's credentials: the stored copies of signed heads, with the message the
+    # chart REBUILDS from the live seal row (same cp_message_expr as the sealer), so the sig step can tell a signature that does not
     # verify (invalid) from a valid signature over a seal that is no longer the one that was signed (mismatch: a consistent rewrite).
-    # One tab-separated line per copy: seal, key id, kind, signed_at_ns, match, signature, hex of the stored message.
-    # match: 1 the stored message equals the rebuilt one, 0 it does not, 2 there is no such seal any more.
+    # THE SPACE. The work volume is small and holds the copies' messages only one BATCH at a time: the pod runs BATCH_COUNT pairs of steps, dump then sig, and the sig step
+    # deletes its batch's messages. A full run's batch is the copies whose cityHash64(message) modulo BATCH_COUNT is the batch's number; the fast run is one batch. What stays
+    # per copy is two short lines: in /work/meta.tsv (seal, the first 32 hex of the sha256 of the message, the predecessor's seal and first 32 hex as the MESSAGE names
+    # them, "-" when it names none, 1 when the copy was written inside the fast window, match) and in /work/sig.tsv (the same digest and one letter): about 130 bytes. A
+    # run that would not fit says so first: /work/nospace, and the verifier says checkpoint_work_volume_full, never "no space left" in the middle of a step.
+    # match: 1 the stored message equals the rebuilt one, 0 it does not, 2 there is no such seal any more, 3 not in the form the sealer writes.
+    # Speeds. full (the default): every copy is checked. fast: the walk over the copies (the verify step) is made over ALL of them from their digests, and only these are
+    # checked with openssl: (a) the copies written inside the fast window, (b) every copy that takes part in a fork or a jump among the digests (two messages naming the
+    # same predecessor; a head whose number lies between the number of another head and the number it names; two messages for one seal) and (c) every copy whose message is not
+    # the one rebuilt from the live seal (match other than 1), and the newest KEEP copies (so that a copy above the signed head is always among them). A copy that
+    # agrees with everything changes no verdict. More than VERIFY_COPIES_LIMIT copies in (b) and (c) are never cut silently: /work/dump.info says over=1 and the verifier
+    # says checkpoint_copies_over_limit until a full run has looked at them all.
     set -eu
     . /scripts/lib.sh
     W=/work
     [ "${CP_ENABLED:-0}" = "1" ] || exit 0
     mkdir -p "$W"
-    : > "$W/chk.tsv"
+    BI=${BATCH_INDEX:-0}; BC=${BATCH_COUNT:-1}
+    case "$BI:$BC" in *[!0-9:]*|:*|*:) echo "dump: the batch '$BI' of '$BC' is not a number" >&2; exit 2 ;; esac
+    [ "$BC" -ge 1 ] && [ "$BI" -lt "$BC" ] || { echo "dump: batch $BI of $BC" >&2; exit 2; }
+    if [ "$BI" = "0" ]; then : > "$W/chk.tsv"; : > "$W/meta.tsv"; : > "$W/dump.info"; : > "$W/sel.txt"; rm -f "$W/nospace"; fi
+    [ ! -e "$W/nospace" ] || { echo "dump: the work volume is full ($(cat "$W/nospace")): nothing more is read"; : > "$W/chk.tsv"; exit 0; }
+    MODE=${VERIFY_MODE:-full}; FASTH=${VERIFY_FAST_WINDOW_HOURS:-26}; LIMIT=${VERIFY_COPIES_LIMIT:-2000}; KEEP=${VERIFY_COPIES_KEEP:-200}
+    case "$MODE" in fast|full) ;; *) echo "dump: unknown VERIFY_MODE '$MODE'" >&2; exit 2 ;; esac
+    case "$FASTH:$LIMIT:$KEEP" in *[!0-9:]*|:*|*::*|*:) echo "dump: the fast window '$FASTH', the limit '$LIMIT' or the newest '$KEEP' is not a number" >&2; exit 2 ;; esac
+    [ "$MODE" = "full" ] || [ "$BI" = "0" ] || { : > "$W/chk.tsv"; exit 0; }   # the fast run is one batch
     require_store krateo-audit-verifier
     HAS_CP=$(has {{ .Values.checkpointTable }})
-    if [ "$HAS_CP" = "0" ]; then echo "dump: the checkpoint table does not exist"; exit 0; fi
+    if [ "$HAS_CP" = "0" ]; then echo "dump: the checkpoint table does not exist"; : > "$W/chk.tsv"; exit 0; fi
     # the expected message is rebuilt from the live seal and the fields the message itself carries (kind, key, time, predecessor): what must agree with the chain is
     # what the signature covers about the seal, not a column a row may have been given
     X() { printf "extract(c.message, '(?m)^%s=([%s]+)')" "$1" "$2"; }
@@ -1327,13 +1419,73 @@ data:
     # A key id, kind or signature that is not in the form the sealer writes is never used as a path or a field: it is reported with a safe
     # placeholder and match 3, which the next step counts as an invalid checkpoint.
     OK="match(c.key_id, '^[a-z0-9._-]{1,64}\\\\.v[0-9]+$') AND c.kind IN ('head', 'anchor') AND match(c.signature, '^vault:v[0-9]+:[A-Za-z0-9+/=]+$') AND match(c.prev_digest, '^[0-9a-f]{64}$') AND position(c.message, concat(char(10), 'seq=', toString(c.seal_seq), char(10))) > 0"
-    CHQ -q "SELECT c.seal_seq, if($OK, c.key_id, 'invalid.v0'), if($OK, c.kind, 'head'), toString(toUnixTimestamp64Nano(c.signed_at)), if(NOT ($OK), 3, if(s.seal_seq = 0, 2, if(c.message = $EXPR, 1, 0))), if($OK, c.signature, 'vault:v0:AAAA'), hex(c.message) FROM {{ .Values.checkpointTable }} AS c LEFT JOIN {{ .Values.sealTable }} AS s ON c.seal_seq = s.seal_seq ORDER BY c.seal_seq, c.signed_at FORMAT TSV" > "$W/chk.tsv"
-    echo "dump: $(wc -l < "$W/chk.tsv") copies"
+    MATCH="if(NOT ($OK), 3, if(s.seal_seq = 0, 2, if(c.message = $EXPR, 1, 0)))"
+    COLS="c.seal_seq, if($OK, c.key_id, 'invalid.v0'), if($OK, c.kind, 'head'), toString(toUnixTimestamp64Nano(c.signed_at)), $MATCH"
+    DIG="substring(lower(hex(SHA256(c.message))), 1, 32)"
+    PS="if(extract(c.message, '(?m)^prev_head_seq=([0-9]+)') = '', '-', extract(c.message, '(?m)^prev_head_seq=([0-9]+)'))"
+    PD="if(extract(c.message, '(?m)^prev_head_sha256=([0-9a-f]{64})') = '', '-', substring(extract(c.message, '(?m)^prev_head_sha256=([0-9a-f]{64})'), 1, 32))"
+    FROM="FROM {{ .Values.checkpointTable }} AS c LEFT JOIN {{ .Values.sealTable }} AS s ON c.seal_seq = s.seal_seq"
+    FULLSEL="SELECT $COLS, if($OK, c.signature, 'vault:v0:AAAA'), hex(c.message), $DIG $FROM"
+    if [ "$BI" = "0" ]; then
+      TOTAL=$(CHQ -q "SELECT count() FROM {{ .Values.checkpointTable }}")
+      case "$TOTAL" in ''|*[!0-9]*) echo "dump: the count answered '$TOTAL', not a number" >&2; exit 2 ;; esac
+      # what this run needs of the volume: the two short lines of every copy (130 bytes), the biggest batch of messages (2,000 bytes a copy; a message is about 1,500 with its hex) and 64 KB for the key service's files
+      if [ "$MODE" = "full" ]; then _b=$(( TOTAL / BC + 1 )); else _b=$(( LIMIT + KEEP + 1000 )); fi
+      NEED=$(( TOTAL * 130 + _b * 2000 + 65536 ))
+      FREE=$(df -Pk "$W" | awk 'NR == 2 { print $4 * 1024 }')
+      case "$FREE" in ''|*[!0-9]*) echo "dump: the free space of $W could not be read" >&2; exit 2 ;; esac
+      if [ "$FREE" -lt "$NEED" ]; then
+        printf 'copies=%s needed_bytes=%s free_bytes=%s\n' "$TOTAL" "$NEED" "$FREE" > "$W/nospace"
+        echo "dump: the work volume is too small for $TOTAL copies in $BC batches: $(cat "$W/nospace")"; : > "$W/chk.tsv"; exit 0
+      fi
+      CHQ -q "SELECT c.seal_seq, $DIG, $PS, $PD, toUInt8(c.signed_at >= now64(9) - toIntervalHour($FASTH)), $MATCH $FROM ORDER BY c.seal_seq, c.signed_at FORMAT TSV" > "$W/meta.tsv"
+      echo "mode=$MODE total=$TOTAL selected=$TOTAL over=0 batches=$BC" > "$W/dump.info"
+    fi
+    if [ "$MODE" = "full" ]; then
+      if [ "$BC" = "1" ]; then _w=""; else _w="WHERE cityHash64(c.message) % $BC = $BI"; fi
+      CHQ -q "$FULLSEL $_w ORDER BY c.seal_seq, c.signed_at FORMAT TSV" > "$W/chk.tsv"
+    else
+      # the selection, from the digests alone (awk: no gawk functions, so that mawk does too)
+      awk -F'\t' -v limit="$LIMIT" -v keep="$KEEP" '
+        { if (!($2 in seen)) { seen[$2] = 1; nd++; dg[nd] = $2; sq[nd] = $1 + 0; ps[nd] = $3; pd[nd] = $4 }
+          if ($5 == 1) win[$2] = 1
+          if ($6 != 1) odd[$2] = 1 }
+        END {
+          for (i = nd; i >= 1 && i > nd - keep; i--) newest[dg[i]] = 1
+          for (i = 2; i <= nd; i++) if (sq[i] == sq[i - 1]) { cand[dg[i]] = 1; cand[dg[i - 1]] = 1 }
+          for (i = 1; i <= nd; i++) { if (pd[i] == "-") continue
+            if (pd[i] in first) { cand[dg[i]] = 1; cand[first[pd[i]]] = 1 } else first[pd[i]] = dg[i] }
+          steps = 0
+          for (i = 1; i <= nd; i++) { if (ps[i] == "-") continue
+            p = ps[i] + 0
+            for (j = i - 1; j >= 1 && sq[j] > p; j--) { if (sq[j] < sq[i]) { cand[dg[i]] = 1; cand[dg[j]] = 1 }
+              if (++steps > 200000) break } }
+          nb = 0; for (d in cand) nb++
+          for (d in odd) if (!(d in cand)) nb++
+          over = (nb > limit) ? 1 : 0
+          k = 0
+          for (i = 1; i <= nd; i++) { d = dg[i]; take = 0
+            if (d in win || d in newest) take = 1
+            if ((d in cand || d in odd) && (!over || k < limit)) { take = 1; k++ }
+            if (take) { print d > "/work/sel.txt"; sel++ } }
+          print "mode=fast total=" NR " selected=" sel + 0 " candidates=" nb " over=" over " batches=1" > "/work/dump.info" }' "$W/meta.tsv"
+      : > "$W/chk.tsv"
+      if [ -s "$W/sel.txt" ]; then
+        rm -f "$W"/selchunk.*
+        split -l 300 "$W/sel.txt" "$W/selchunk."
+        for _f in "$W"/selchunk.*; do
+          _list=$(sed "s/.*/'&'/" "$_f" | paste -sd, -)
+          CHQ -q "$FULLSEL WHERE $DIG IN ($_list) ORDER BY c.seal_seq, c.signed_at FORMAT TSV" >> "$W/chk.tsv"
+        done
+        rm -f "$W"/selchunk.*
+      fi
+    fi
+    echo "dump: batch $BI of $BC: $(cat "$W/dump.info"); $(wc -l < "$W/chk.tsv" | tr -d ' ') copies to check"
 
   sig.sh: |
     #!/bin/sh
     # Step 3 of the verify pod, in the OpenSSL image, holding no credential: check the signature of the key service's signed head and of every stored copy against
-    # the PINNED public keys of the release (/keys). The database is not a source of keys. One line per item in /work/sig.tsv: seal (or "head"), result, match.
+    # the PINNED public keys of the release (/keys). The database is not a source of keys. One line per item in /work/sig.tsv: for a copy the first 32 hex of the sha256 of its message and a letter (a ok and the message is the seal's, b ok and it is not, c ok and the seal is gone, u unpinned, x invalid); for the key service's head the word head, the result, its digest and the predecessor it names (seal, 32 hex). One batch of copies at a time (BATCH_INDEX), the first batch also does the head and the keys.
     # Result: ok; invalid (the signature does not verify, the key's fingerprint is not the one the message names, the signature names another key version, or the
     # key was past its validUntil when it signed); unpinned (no pinned key of that id, and the signature verifies against the key service's own current copy of that
     # key: genuine, not yet pinned; with no such copy it is invalid, so a made-up key id is never "unpinned"). A pinned key that differs from the service's copy is
@@ -1342,7 +1494,9 @@ data:
     . /scripts/lib.sh
     W=/work
     [ "${CP_ENABLED:-0}" = "1" ] || exit 0
-    : > "$W/sig.tsv"; : > "$W/keychanged"
+    BI=${BATCH_INDEX:-0}
+    [ ! -e "$W/nospace" ] || { echo "sig: the work volume is full; nothing to check"; rm -f "$W/chk.tsv"; exit 0; }
+    if [ "$BI" = "0" ]; then : > "$W/sig.tsv"; : > "$W/keychanged"; fi
     TAB=$(printf '\t')
 
     # check_one KEY_ID SIGNED_AT_NS SIGNATURE MESSAGE_FILE: prints ok, unpinned or invalid.
@@ -1353,7 +1507,10 @@ data:
       printf '%s' "$3" | sed 's/^vault:v[0-9]*://' | base64 -d > "$W/s.der" 2>/dev/null
       _pem="/keys/$1.pem"; _pinned=1
       if [ ! -r "$_pem" ]; then _pinned=0; _pem="$W/svc/$1.pem"; [ -r "$_pem" ] || { echo invalid; return; }; fi
-      _fp=$(openssl pkey -pubin -in "$_pem" -outform DER 2>/dev/null | sha256sum | cut -c1-16)
+      # the fingerprint of a key is worked out once per key and run, not once per copy (70,000 copies would run it 70,000 times)
+      _fpf="$W/fp.$1.$_pinned"
+      if [ -s "$_fpf" ]; then _fp=$(cat "$_fpf")
+      else _fp=$(openssl pkey -pubin -in "$_pem" -outform DER 2>/dev/null | sha256sum | cut -c1-16); [ -z "$_fp" ] || printf '%s' "$_fp" > "$_fpf"; fi
       if [ "$(msgf "$4" key_fp)" != "$_fp" ] || [ "$_sv" != "${1##*.v}" ]; then echo invalid; return; fi
       if [ "$_pinned" = "1" ]; then
         _exp=$(awk -F"$TAB" -v k="$1" '$1 == k { print $2 }' /keys/validity.tsv 2>/dev/null)
@@ -1363,19 +1520,23 @@ data:
       if [ "$_pinned" = "1" ]; then echo ok; else echo unpinned; fi
     }
 
-    while IFS="$TAB" read -r SEQ KID KIND SNS MATCH SIG HEX; do
+    while IFS="$TAB" read -r SEQ KID KIND SNS MATCH SIG HEX DIG; do
       [ -n "$SEQ" ] || continue
       RESULT=invalid
       if [ "$MATCH" != "3" ]; then
         printf '%s' "$HEX" | xxd -r -p > "$W/m.tmp"
         RESULT=$(check_one "$KID" "$SNS" "$SIG" "$W/m.tmp")
       fi
-      printf '%s\t%s\t%s\n' "$SEQ" "$RESULT" "$MATCH" >> "$W/sig.tsv"
+      # one short line per copy, the digest and one letter: a ok and the stored message is the seal's, b ok and it differs, c ok and the seal is gone, u unpinned, x anything else
+      case "$RESULT:$MATCH" in ok:1) _c=a ;; ok:0) _c=b ;; ok:2) _c=c ;; unpinned:*) _c=u ;; *) _c=x ;; esac
+      printf '%s\t%s\n' "${DIG:--}" "$_c" >> "$W/sig.tsv"
     done < "$W/chk.tsv"
-    # the key service's signed head
+    rm -f "$W/chk.tsv" "$W/m.tmp" "$W/s.der"
+    # the key service's signed head, and the pinned keys, once (the first batch)
+    if [ "$BI" != "0" ]; then echo "sig: batch $BI done"; exit 0; fi
     if [ -s "$W/svc/head.msg" ] && [ -s "$W/svc/head.sig" ]; then
       R=$(check_one "$(msgf "$W/svc/head.msg" key_id)" "$(msgf "$W/svc/head.msg" signed_at_ns)" "$(cat "$W/svc/head.sig")" "$W/svc/head.msg")
-      printf 'head\t%s\t1\n' "$R" >> "$W/sig.tsv"
+      printf 'head\t%s\t%s\t%s\t%s\n' "$R" "$(sha256sum "$W/svc/head.msg" | cut -c1-32)" "$(msgf "$W/svc/head.msg" prev_head_seq | grep . || echo -)" "$(msgf "$W/svc/head.msg" prev_head_sha256 | cut -c1-32 | grep . || echo -)" >> "$W/sig.tsv"
     fi
     # A pinned key that is not the key service's copy of that version.
     for svc in "$W"/svc/*.pem; do

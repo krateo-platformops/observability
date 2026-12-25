@@ -210,8 +210,8 @@ verify at all.
 
 The chain as always; then, with checkpoints on: the key service's head must verify against a pinned key valid at its `signed_at` (`checkpoint_invalid`, or
 `checkpoint_key_unpinned` when the key is genuine but not pinned yet); the chain must still hold the head's seal at the head's number (`head_detached`,
-`head_regression`); a copy that verifies must agree with the chain (`checkpoint_mismatch`); a copy that verifies above the head, or between the head and the
-head it names as its predecessor, means the record was rolled back (`head_regression`); no record while copies verify, or a record with no data, is
+`head_regression`); a copy that verifies must agree with the chain (`checkpoint_mismatch`); the verifier checks that every signed
+head names the one before it (see The head walk below), and a head that was left aside is `head_regression`; no record while copies verify, or a record with no data, is
 `head_missing`. Seals above the head whose `window_end` is older than `seal.lagSeconds` plus `checkpoint.graceSeconds` make the head `stale_head` (High: the
 signer is not keeping up; not tamper), and a chain that was never anchored past that time is `anchor_overdue` (High). An unreadable key service is
 `signer_unavailable` and a green Job. The database being unreachable is `store_unreachable`, at the first query or in the middle of a run.
@@ -318,7 +318,7 @@ verifier's own read of the key service failed), `store-unreachable` (High, the d
 | `checkpoint_mismatch` | verify | 1 | `checkpoint-invalid` | a copy of a head that verifies, over a seal that is not what the chain says: the chain was rewritten |
 | `checkpoint_invalid` | verify | 1 | `checkpoint-invalid` | the key service's head does not verify against a pinned key, or the signatures could not be checked at all |
 | `checkpoint_key_changed` | verify | 1 | `checkpoint-invalid` | a pinned public key is not the key service's copy of that version |
-| `head_regression` | verify, seal (event) | 1 | `checkpoint-invalid` | the head's seal is gone from the chain (a shorter chain), or the record was rolled back |
+| `head_regression` | verify, seal (event) | 1 | `checkpoint-invalid` | the head's seal is gone from the chain (a shorter chain), or a signed head was left aside (the record was rolled back; the head walk names the head) |
 | `head_detached` | verify, seal (event) | 1 | `checkpoint-invalid` | the chain no longer has the head's hash at the head's number, or the record is not a well-formed message |
 | `head_missing` | verify, seal (event) | 1 | `checkpoint-invalid` | the record's data is gone (deleted, destroyed), or copies exist and the key service has no record |
 | `sign_refused` | seal (event) | 1 (seal) | `checkpoint-invalid` | the chain does not verify, so the newest seal is not signed and the history is not endorsed |
@@ -334,13 +334,13 @@ verifier's own read of the key service failed), `store-unreachable` (High, the d
 | `chain_reset`, `mirroring_restored` | seal (event) | 1 (seal) | none | the seal chain was missing and restarted, or mirroring was off and has been restored (see below): the Job fails |
 
 Precedence in the verifier: `store_unreachable` (stops there), `tampered`, `checkpoint_mismatch`, `checkpoint_invalid`, `checkpoint_key_changed`,
-`head_regression`, `head_missing`, `head_detached`, `unprotected`, `unsealed`, `checkpoint_key_unpinned`, `stale_head`, `anchor_overdue`, `stale`,
+`head_regression`, `head_missing`, `head_detached`, `unprotected`, `unsealed`, `checkpoint_key_unpinned`, `checkpoint_copies_over_limit`, `checkpoint_work_volume_full`, `stale_head`, `anchor_overdue`, `stale`,
 `signer_unavailable`, `anchor_pending`, `ok`. Which tamper status wins reads only facts that verify; a row the database writer adds that does not verify is
 ignored and counted. `verifier-silent` means no verifier line at all in the hour.
 
 The line also carries the status surface a page or a report can read without parsing job logs: `last_seal_at`, `checkpoints` (`on`, `off`),
 `checkpoint.signed` (`yes`, `no`, `disabled`), `checkpoint.head_seq`, `checkpoint.head_key_id`, `checkpoint.behind`, `checkpoint.pending`,
-`checkpoint.copies`, `checkpoint.copies_ignored`, `checkpoint.mismatched`, `signer.reason`, and the declared labels `location.database`,
+`checkpoint.copies`, `checkpoint.copies_ignored`, `checkpoint.mismatched`, `checkpoint.copies_checked`, `checkpoint.head_forks`, `checkpoint.forks_acknowledged`, `checkpoint.forks_ack_unmatched`, `checkpoint.head_copies_missing`, `checkpoint.left_aside_seq`, `checkpoint.left_aside_sha256`, `checkpoint.fork_parent_seq`, `signer.reason`, and the declared labels `location.database`,
 `location.key_service` (`status.labels`, shown as given and never verified). The newest line, as columns:
 
     SELECT
@@ -409,6 +409,44 @@ recomputes the **whole** chain (the verifier's own check, and every row against 
 `kind=anchor` head over the newest seal. The verifier says `anchor_pending`, green, until then, and `anchor_overdue` (High) once the seals are past the lag and the
 grace without one. If the chain does not verify, no anchor is written (`sign_refused`, the Job fails, every run until it is dealt with): the history is never
 endorsed. A fresh install anchors its first seal the same way. An anchor that is interrupted leaves no trace and is retried.
+
+### The head walk
+
+Every signed head names the one before it: the number (`prev_head_seq`) and the sha256 of its message (`prev_head_sha256`). The verifier starts at the key
+service's head and follows those names back through the copies in the database; the heads it passes are the current chain. A copy is found by the digest it
+is named by, so a copy on that path is the message the next head vouches for, whatever else the table holds. A copy that verifies against a pinned key, is not
+on that path and breaks one of these rules was **left aside**: two heads that name the same predecessor (a fork); two different messages for one seal; a head
+whose number lies between another head's number and the number that head names; a head above the key service's head. A head that names a left-aside head is left
+aside too. A copy that does not verify takes part in nothing and is counted in `copies_ignored`.
+
+A head that was left aside is `head_regression` on every run, however many heads are signed afterwards. The line says which: `checkpoint.left_aside_seq` and
+`checkpoint.left_aside_sha256` (the newest head of the branch), `checkpoint.fork_parent_seq` (the number of the head it grew from), `checkpoint.head_forks`
+(the branches left aside). `checkpoint.head_copies_missing` is 1 when a head on the path names a predecessor that has no copy while older copies exist: a copy
+that is gone is not an alarm by itself, but the walk cannot pass it and the line says so. The oldest copy that remains is not reported when everything below
+it is gone too.
+
+If the record was put back to an older version on purpose, name the head in `checkpoint.acknowledgedForks`: `{seq, sha256, reason}` of the newest head of the
+branch, as the line shows it. The entry covers that head and the heads it names down to the fork, not a head that names it later (a digest names exactly one head, so a head signed on that branch afterwards is never covered), and it never switches the
+check off. An entry that matches nothing (its head has gone, or the digest is wrong) is counted in `checkpoint.forks_ack_unmatched` with one `WARN` line and
+changes no status.
+
+The fast run walks over every copy by its stored digest, and checks the signatures of the copies written inside the fast window, the newest ones, every copy
+that takes part in a fork or a jump, and every copy that is not the live seal's: at most `verify.copiesLimit` of the last two groups; more is
+`checkpoint_copies_over_limit` until a full run, which checks every signature, has looked at them all. `checkpoint.copies_checked` says how many signatures a
+run checked. The chart removes no copy: nothing in it expires or deletes a row of the copy table.
+
+**The work volume does not grow with the copies.** The full run reads the copies in `verify.copyBatches` batches (8 by default): a dump step and a check step each, and the check step deletes its batch's messages, so the volume holds one batch's messages (about 1.8 KB a copy, an eighth of the copies at a time with the default) and, for every copy, two short lines (the first 32 hex of the digest, the predecessor it names, and one letter): about 130 bytes. With the default 64Mi and 8 batches that is room for about 176,000 copies, five years at one head every 15 minutes; more batches hold more (calculated at 130 bytes a copy plus 2,000 bytes for each copy of a batch; measured with 70,000 copies in 8 batches: a peak of 19.6 MB of the 64Mi volume):
+
+| `verify.copyBatches` | copies that fit into 64 MiB | years at one head every 15 minutes |
+|---|---|---|
+| 4 | about 106,000 | 3.0 |
+| 8 (default) | about 176,000 | 5.0 |
+| 16 | about 263,000 | 7.5 |
+| 32 | about 349,000 | 9.9 |
+
+Every batch is two container starts, which is why the default is not higher; the value is at most 32. A run whose copies would not fit says so before it reads any (`checkpoint_work_volume_full`, with the bytes it needed and the bytes free in the log), and no step runs out of space in the middle. The fast run reads its few copies in one batch. The head walk itself holds the digests in memory (about 1 KB a copy in the walk's program), which is what the memory limit of the verify container has to cover. A step that the memory limit kills writes no line at all: the Job fails and `verifier-silent` fires when no line has come for `verify.silentAfterSeconds`.
+
+The walk works on the copies that are in the table. The daily export keeps its own copy in the locked object store, independent of the database.
 
 ### Recovery of a lost head
 
