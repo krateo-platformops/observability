@@ -21,6 +21,8 @@ on:
       - "tests/audit-queue-alert-docker.py"
       - "tests/collector-signal-docker.py"
       - "tests/collector-queue-filling-docker.py"
+      - "tests/gateway-forwarded-chain-docker.py"
+      - "tests/gateway-row-bounds-docker.py"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
@@ -39,6 +41,8 @@ on:
       - "tests/audit-queue-alert-docker.py"
       - "tests/collector-signal-docker.py"
       - "tests/collector-queue-filling-docker.py"
+      - "tests/gateway-forwarded-chain-docker.py"
+      - "tests/gateway-row-bounds-docker.py"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
@@ -99,3 +103,11 @@ jobs:
       - name: The loss counters tell signals and transports apart (a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/collector-signal-docker.py .
+      # The gateway's console line: the forwarded chain is masked, the exported record keeps it shortened; with the control that takes the statements out.
+      - name: The forwarded chain in the gateway's console line (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/gateway-forwarded-chain-docker.py .
+      # The gateway's access-log row: labels of the excluded-hop counter come from fixed lists, every text has a length limit; with the control that takes both out.
+      - name: The bounds on the gateway's access-log row (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/gateway-row-bounds-docker.py .

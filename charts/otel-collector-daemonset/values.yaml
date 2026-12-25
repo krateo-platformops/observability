@@ -351,6 +351,9 @@ opentelemetry-collector:
     #                     key=address, key="address" and "key":"address" (a port after an IPv4 or a bracketed IPv6 address is dropped).
     #                     A key is matched as lower-case text starting at a boundary (myipAddress= is not ipAddress=). Letters, digits,
     #                     dot, underscore and hyphen only; anything else fails the render. Each key costs one more text search per line.
+    #                     The chart always applies src.addr, client.address and raw_peer_address, whatever this list holds: a list set in
+    #                     values replaces the default list, so it only ADDS keys. source_xff is never applied as a text key (the console line's
+    #                     source_xff is masked whole by the shared `transform` first; an entry for it is ignored, so it does no harm).
     #   internalRanges    kept whole. In an attribute field (IsInCIDR) every CIDR is honoured; in free text only what a regular
     #                     expression can say: any IPv4 range, ::1/128 and IPv6 ranges of 16 bits or fewer whose first group has four
     #                     hex digits (fc00::/7, fe80::/10). Another IPv6 range is NOT an error: in free text its addresses are
@@ -362,6 +365,7 @@ opentelemetry-collector:
       textKeys:
         - src.addr
         - client.address
+        - raw_peer_address
       internalRanges:
         - 10.0.0.0/8
         - 172.16.0.0/12
@@ -408,6 +412,7 @@ opentelemetry-collector:
             - pam.request
             - pam.stream
             - pam.replay
+            - pam.replay.list
             - membership.join
             - membership.leave
             - grant.exchange
@@ -831,6 +836,64 @@ opentelemetry-collector:
               # so proxy-authorization and set-cookie go too.
               - 'delete_matching_keys(attributes, "(?i)(authorization|cookie)")'
               - 'set(attributes["krateo.io/composition-id"], resource.attributes["k8s.pod.labels.krateo.io/composition-id"]) where resource.attributes["k8s.pod.labels.krateo.io/composition-id"] != nil'
+          # 0.1.68: THE FORWARDED CHAIN IN THE GATEWAY'S CONSOLE LINE. The gateway's console line carries the X-Forwarded-For header as
+          # source_xff (text: source_xff="203.0.113.7, 198.51.100.9", JSON: "source_xff":"..."): one address, a list, an
+          # IPv6 address or an address with a port. The value is masked whole. The exported record keeps the chain, shortened (attribute source_xff,
+          # addressMinimisation). An empty value is left as it is. Three forms: quoted text (an escaped quote inside the value is part of it),
+          # unquoted text, JSON. The block runs for a line that holds the key (one substring search for every other line); the key is recognised by
+          # itself, not by the line's other fields, so another program's line that logs it is masked too.
+          - context: log
+            conditions:
+              - 'IsMatch(body.string, "source_xff")'
+            statements:
+              - 'replace_pattern(body.string, "((?:^|\\s)source_xff=\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>")'
+              - 'replace_pattern(body.string, "((?:^|\\s)source_xff=)[^\\s\\x22][^\\s]*", "$$1<REDACTED>")'
+              - 'replace_pattern(body.string, "(\\x22source_xff\\x22:\\s*\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>")'
+          # 0.1.68: EVERY TEXT OF THE GATEWAY'S ACCESS-LOG ROW HAS A LENGTH LIMIT The row of the agent
+          # gateway (attribute `gateway`; scope request, or agentgateway.access for the 1.6+ shape) carries the texts named here. A text longer
+          # than its limit is cut to the limit in BYTES and gets "...TRUNCATED" (as user_agent.original does in transform/gateway-audit):
+          #     a2a.method 128   tool 128 (the source of krateo.audit.gateway.mcp_tool)   mcp.method.name 128   gen_ai.tool.name 128   gen_ai.prompt.name 128
+          #     gen_ai.request.model 256   agw.ai.original_model 256   error 1024   mcp.resource.uri 1024, after everything from the first "?" is removed
+          # THE ERROR TEXT IS MASKED, THEN CUT: the credential, address and URL masks above have run over attributes["error"] (replace_all_patterns over every
+          # attribute), the detail of a parse error is replaced (below), and the cut to 1024 bytes is the LAST statement on it, so a value that lies across the cut
+          # was masked whole. The forms covered: a text with "failed to parse" (request or response) or "response body failed" keeps everything up to and
+          # including the first ":" after it, and what follows is replaced by "(detail withheld)"; a text that already ends so stays as it is.
+          # A cut by bytes can leave the first bytes of a multi-byte character in front of the mark. The statements after the cuts remove them: Go's regexp
+          # reads an invalid byte as U+FFFD, so what stands in front of "...TRUNCATED" as one or more of them is removed, and only whole characters are left.
+          # A text of the length of a cut value is the only one they look at.
+          # THE LIMITS ARE IN THIS BLOCK AND NOWHERE ELSE: change a number here (the statement, its condition and 4 x limit + 12) and in LIMITS of
+          # tests/gateway-row-bounds-docker.py.
+          # A value that was cut by characters is not cut again: it can have more bytes than the limit. A value stays only if it ends with
+          # "...TRUNCATED" AND has at most 4 x limit + 12 bytes (four bytes is the longest character); the mark alone is not enough.
+          # mcp.session.id is "sha256:" and the first 16 hex characters of its SHA-256: the row keeps a handle that tells two sessions apart, not the session
+          # id. A value of exactly that form is left, so nothing is hashed twice; everything else, not empty, is replaced by it.
+          # Only the gateway's rows are touched (other programs' spans and logs are not). A cut can fall inside a multi-byte character (the same as
+          # user_agent.original); a statement that cannot run leaves the value as it is (error_mode ignore).
+          - context: log
+            conditions:
+              - 'attributes["gateway"] != nil and (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access")'
+            statements:
+              - 'set(attributes["a2a.method"], Concat([Substring(String(attributes["a2a.method"]), 0, 128), "...TRUNCATED"], "")) where attributes["a2a.method"] != nil and Len(String(attributes["a2a.method"])) > 128 and not (IsMatch(String(attributes["a2a.method"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["a2a.method"])) <= 524)'
+              - 'set(attributes["tool"], Concat([Substring(String(attributes["tool"]), 0, 128), "...TRUNCATED"], "")) where attributes["tool"] != nil and Len(String(attributes["tool"])) > 128 and not (IsMatch(String(attributes["tool"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["tool"])) <= 524)'
+              - 'set(attributes["mcp.method.name"], Concat([Substring(String(attributes["mcp.method.name"]), 0, 128), "...TRUNCATED"], "")) where attributes["mcp.method.name"] != nil and Len(String(attributes["mcp.method.name"])) > 128 and not (IsMatch(String(attributes["mcp.method.name"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["mcp.method.name"])) <= 524)'
+              - 'set(attributes["gen_ai.tool.name"], Concat([Substring(String(attributes["gen_ai.tool.name"]), 0, 128), "...TRUNCATED"], "")) where attributes["gen_ai.tool.name"] != nil and Len(String(attributes["gen_ai.tool.name"])) > 128 and not (IsMatch(String(attributes["gen_ai.tool.name"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["gen_ai.tool.name"])) <= 524)'
+              - 'set(attributes["gen_ai.prompt.name"], Concat([Substring(String(attributes["gen_ai.prompt.name"]), 0, 128), "...TRUNCATED"], "")) where attributes["gen_ai.prompt.name"] != nil and Len(String(attributes["gen_ai.prompt.name"])) > 128 and not (IsMatch(String(attributes["gen_ai.prompt.name"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["gen_ai.prompt.name"])) <= 524)'
+              - 'set(attributes["gen_ai.request.model"], Concat([Substring(String(attributes["gen_ai.request.model"]), 0, 256), "...TRUNCATED"], "")) where attributes["gen_ai.request.model"] != nil and Len(String(attributes["gen_ai.request.model"])) > 256 and not (IsMatch(String(attributes["gen_ai.request.model"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["gen_ai.request.model"])) <= 1036)'
+              - 'set(attributes["agw.ai.original_model"], Concat([Substring(String(attributes["agw.ai.original_model"]), 0, 256), "...TRUNCATED"], "")) where attributes["agw.ai.original_model"] != nil and Len(String(attributes["agw.ai.original_model"])) > 256 and not (IsMatch(String(attributes["agw.ai.original_model"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["agw.ai.original_model"])) <= 1036)'
+              - 'replace_pattern(attributes["error"], "((?:failed to parse|response body failed)[^:]*:)(?s:.+)", "$$1 (detail withheld)") where attributes["error"] != nil and IsMatch(String(attributes["error"]), "(failed to parse|response body failed)[^:]*:")'
+              - 'set(attributes["error"], Concat([Substring(String(attributes["error"]), 0, 1024), "...TRUNCATED"], "")) where attributes["error"] != nil and Len(String(attributes["error"])) > 1024 and not (IsMatch(String(attributes["error"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["error"])) <= 4108)'
+              - 'replace_pattern(attributes["mcp.resource.uri"], "[?](?s:.*)$", "") where attributes["mcp.resource.uri"] != nil'
+              - 'set(attributes["mcp.resource.uri"], Concat([Substring(String(attributes["mcp.resource.uri"]), 0, 1024), "...TRUNCATED"], "")) where attributes["mcp.resource.uri"] != nil and Len(String(attributes["mcp.resource.uri"])) > 1024 and not (IsMatch(String(attributes["mcp.resource.uri"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["mcp.resource.uri"])) <= 4108)'
+              - 'set(attributes["mcp.session.id"], Concat(["sha256:", Substring(SHA256(String(attributes["mcp.session.id"])), 0, 16)], "")) where attributes["mcp.session.id"] != nil and attributes["mcp.session.id"] != "" and not IsMatch(String(attributes["mcp.session.id"]), "^sha256:[0-9a-f]{16}$")'
+              - 'replace_pattern(attributes["a2a.method"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["a2a.method"] != nil and Len(String(attributes["a2a.method"])) >= 137'
+              - 'replace_pattern(attributes["tool"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["tool"] != nil and Len(String(attributes["tool"])) >= 137'
+              - 'replace_pattern(attributes["mcp.method.name"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["mcp.method.name"] != nil and Len(String(attributes["mcp.method.name"])) >= 137'
+              - 'replace_pattern(attributes["gen_ai.tool.name"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["gen_ai.tool.name"] != nil and Len(String(attributes["gen_ai.tool.name"])) >= 137'
+              - 'replace_pattern(attributes["gen_ai.prompt.name"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["gen_ai.prompt.name"] != nil and Len(String(attributes["gen_ai.prompt.name"])) >= 137'
+              - 'replace_pattern(attributes["gen_ai.request.model"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["gen_ai.request.model"] != nil and Len(String(attributes["gen_ai.request.model"])) >= 265'
+              - 'replace_pattern(attributes["agw.ai.original_model"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["agw.ai.original_model"] != nil and Len(String(attributes["agw.ai.original_model"])) >= 265'
+              - 'replace_pattern(attributes["error"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["error"] != nil and Len(String(attributes["error"])) >= 1033'
+              - 'replace_pattern(attributes["mcp.resource.uri"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["mcp.resource.uri"] != nil and Len(String(attributes["mcp.resource.uri"])) >= 1033'
           # error_full NEVER REACHES THE STORE (built in, always, not a value). The log field `error_full` is
           # removed here, before anything is written, and every later reader of the store is covered at once.
           # The rule, one for all collectors: docs/error-full.md.
@@ -875,6 +938,23 @@ opentelemetry-collector:
               - 'set(body, String(attributes["krateo.error-full-tmp"])) where attributes["krateo.error-full-tmp"] != nil'
               - 'delete_key(attributes, "krateo.error-full-tmp")'
               - 'set(body, "log line withheld: it contained a field that is not stored") where IsMatch(body.string, "(?:e|\\\\u0065)(?:r|\\\\u0072)(?:r|\\\\u0072)(?:o|\\\\u006[fF])(?:r|\\\\u0072)(?:_|\\\\u005[fF])(?:f|\\\\u0066)(?:u|\\\\u0075)(?:l|\\\\u006[cC])(?:l|\\\\u006[cC])")'
+          # 0.1.68: THE ERROR FIELD OF THE CONSOLE LINE (text `error="..."`, JSON "error":"...") is treated as the error text of the row: the detail of a parse error
+          # is replaced by "(detail withheld)" (the first two statements below; the masks above have already run over the whole line), then the field is cut to
+          # 1024 characters (three repeats, because a nested repeat count of more than 1000 is refused) and gets "...TRUNCATED" (the next two; an escaped character counts as one), then the line is cut as a whole (the last statement).
+          # 0.1.68: THE STORED CONSOLE LINE OF THE GATEWAY HAS A LENGTH LIMIT. A line of the agent gateway (text or JSON; recognised by its body, as the
+          # URL masking above recognises it: `request gateway=` in text, "scope":"request" with "gateway": in JSON) longer than 16384 bytes is cut to
+          # 16384 bytes and gets "...TRUNCATED". This block is the LAST of the log statements, so every masking above has run on the whole line first
+          # and no part of a masked value can be left in the cut line. A line of
+          # 16384 bytes or fewer is not touched; the length test comes first, so a shorter line costs one length comparison. A JSON line that is cut is
+          # not valid JSON; no alert or view in this repository parses the body of a gateway line.
+          - context: log
+            statements:
+              - 'replace_pattern(body.string, "((?:^|\\s)error=\\x22(?:[^\\x22\\\\]|\\\\.)*?(?:failed to parse|response body failed)[^:\\x22\\\\]*:)(?:[^\\x22\\\\]|\\\\.)+", "$$1 (detail withheld)") where IsMatch(body.string, "failed to parse|response body failed") and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
+              - 'replace_pattern(body.string, "(\\x22error\\x22:\\s*\\x22(?:[^\\x22\\\\]|\\\\.)*?(?:failed to parse|response body failed)[^:\\x22\\\\]*:)(?:[^\\x22\\\\]|\\\\.)+", "$$1 (detail withheld)") where IsMatch(body.string, "failed to parse|response body failed") and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
+              - 'replace_pattern(body.string, "((?:^|\\s)error=\\x22(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){24})(?:[^\\x22\\\\]|\\\\.)+", "$$1...TRUNCATED") where Len(body.string) > 1024 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
+              - 'replace_pattern(body.string, "(\\x22error\\x22:\\s*\\x22(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){24})(?:[^\\x22\\\\]|\\\\.)+", "$$1...TRUNCATED") where Len(body.string) > 1024 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
+              - 'set(body, Concat([Substring(body.string, 0, 16384), "...TRUNCATED"], "")) where Len(body.string) > 16384 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
+              - 'replace_pattern(body.string, "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where Len(body.string) >= 16393 and Len(body.string) <= 16396'
         trace_statements:
           - context: span
             statements:
@@ -1338,6 +1418,23 @@ opentelemetry-collector:
         logs:
           log_record:
             - 'attributes["krateo.gateway_audit.class"] != "excluded"'
+      # LABELS OF THE EXCLUDED-HOP COUNTER COME FROM FIXED LISTS (0.1.68). count/gateway-audit-excluded takes mcp.method.name, a2a.method and
+      # http.method as label values. Before the counter a value that is not in its list is "other"; an empty value stays empty. Only the counter's copy of the record is changed: the row in otel_logs keeps its value.
+      # The lists are read from the specifications, not from the gateway:
+      #   mcp.method.name  every request and notification method of the Model Context Protocol schema, versions 2025-06-18 and 2025-11-25
+      #                    (modelcontextprotocol/modelcontextprotocol, schema/<version>/schema.ts, the `method:` literals).
+      #   a2a.method       the JSON-RPC methods of the A2A specification 0.3.0 (specification/json/a2a.json) and the operation names of the
+      #                    current definition (specification/a2a.proto, the `rpc` lines).
+      #   http.method      the methods of RFC 9110 section 9 and PATCH (RFC 5789).
+      # A method of a later version of a protocol is "other" until it is added here (the gateway's own row still names it).
+      transform/gateway-excluded-labels:
+        error_mode: ignore
+        log_statements:
+          - context: log
+            statements:
+              - 'set(attributes["mcp.method.name"], "other") where attributes["mcp.method.name"] != nil and attributes["mcp.method.name"] != "" and not IsMatch(String(attributes["mcp.method.name"]), "^(?:initialize|ping|notifications/initialized|notifications/cancelled|notifications/progress|notifications/message|notifications/resources/list_changed|notifications/resources/updated|notifications/prompts/list_changed|notifications/tools/list_changed|notifications/roots/list_changed|notifications/elicitation/complete|notifications/tasks/status|resources/list|resources/templates/list|resources/read|resources/subscribe|resources/unsubscribe|prompts/list|prompts/get|tools/list|tools/call|completion/complete|logging/setLevel|roots/list|sampling/createMessage|elicitation/create|tasks/get|tasks/result|tasks/list|tasks/cancel)$")'
+              - 'set(attributes["a2a.method"], "other") where attributes["a2a.method"] != nil and attributes["a2a.method"] != "" and not IsMatch(String(attributes["a2a.method"]), "^(?:message/send|message/stream|tasks/get|tasks/cancel|tasks/resubscribe|tasks/pushNotificationConfig/set|tasks/pushNotificationConfig/get|tasks/pushNotificationConfig/list|tasks/pushNotificationConfig/delete|agent/getAuthenticatedExtendedCard|SendMessage|SendStreamingMessage|GetTask|ListTasks|CancelTask|SubscribeToTask|CreateTaskPushNotificationConfig|GetTaskPushNotificationConfig|ListTaskPushNotificationConfigs|GetExtendedAgentCard|DeleteTaskPushNotificationConfig)$")'
+              - 'set(attributes["http.method"], "other") where attributes["http.method"] != nil and attributes["http.method"] != "" and not IsMatch(String(attributes["http.method"]), "^(?:GET|HEAD|POST|PUT|DELETE|CONNECT|OPTIONS|TRACE|PATCH)$")'
       filter/gateway-refused-hop:
         error_mode: ignore
         logs:
@@ -1914,7 +2011,7 @@ opentelemetry-collector:
         # their record already lives in otel_logs through logs/gateway.
         logs/gateway-audit-excluded:
           receivers: [otlp]
-          processors: [memory_limiter, transform/gateway-audit-classify, filter/gateway-audit-excluded]
+          processors: [memory_limiter, transform/gateway-audit-classify, filter/gateway-audit-excluded, transform/gateway-excluded-labels]
           exporters: [count/gateway-audit-excluded]
         metrics/gateway-audit-excluded:
           receivers: [count/gateway-audit-excluded]

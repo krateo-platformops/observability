@@ -734,3 +734,35 @@ def undo_definition_waiting_since(relay):
         if isinstance(block, dict) and isinstance(block.get("statements"), list):
             block["statements"] = [old if x == new else x for x in block["statements"] if x != guard]
     return cfg
+
+
+def undo_forwarded_chain(relay):
+    """0.1.68 (otel-collector-daemonset): the block of the shared `transform` that masks source_xff in the gateway's console line. Applied to BOTH
+    sides, so a base that has the change loses the same block. Only a log_statements block whose statements all name source_xff is removed; any
+    other block, or a statement of this kind among others, stays a difference."""
+    cfg = copy.deepcopy(relay)
+    tr = (cfg.get("processors") or {}).get("transform")
+    if isinstance(tr, dict) and isinstance(tr.get("log_statements"), list):
+        # a block whose statements an earlier undo (the URL masking writes <REDACTED> too) already took out is left with its condition only
+        tr["log_statements"] = [b for b in tr["log_statements"]
+                                if not ((b.get("statements") and all("source_xff" in x for x in b["statements"]))
+                                        or (not b.get("statements") and any("source_xff" in c for c in b.get("conditions") or [])))]
+    return cfg
+
+
+def undo_gateway_bounds(relay):
+    """0.1.68 (otel-collector-daemonset): the two bounds on the gateway's access-log row, undone on a render. The blocks of the shared `transform` that
+    cut the texts of the gateway's row and its console line and replace mcp.session.id (the blocks whose statements all name one of those keys), and the processor
+    transform/gateway-excluded-labels with its place in the pipeline logs/gateway-audit-excluded. Applied to BOTH sides, so a base that has the change
+    loses the same parts. Anything else stays a difference."""
+    cfg = copy.deepcopy(relay)
+    keys = ("16384", "FFFD", "agw.ai.original_model", "error", "detail withheld", "a2a.method", "mcp.method.name", "gen_ai.tool.name", "gen_ai.prompt.name", "gen_ai.request.model", "mcp.resource.uri", "mcp.session.id", 'attributes["tool"]')
+    tr = (cfg.get("processors") or {}).get("transform")
+    if isinstance(tr, dict) and isinstance(tr.get("log_statements"), list):
+        tr["log_statements"] = [b for b in tr["log_statements"]
+                                if not (b.get("statements") and all(any(k in x for k in keys) and ("TRUNCATED" in x or "SHA256" in x or "mcp.resource.uri" in x or "detail withheld" in x) for x in b["statements"]))]
+    (cfg.get("processors") or {}).pop("transform/gateway-excluded-labels", None)
+    for p in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        if isinstance(p.get("processors"), list):
+            p["processors"] = [x for x in p["processors"] if x != "transform/gateway-excluded-labels"]
+    return cfg
