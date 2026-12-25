@@ -35,17 +35,19 @@ import urllib.request
 import uuid
 
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from vendored import require as require_vendored  # noqa: E402
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 spec = importlib.util.spec_from_file_location("addrshort", HERE / "address-shortening-docker.py")
 A = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(A)
 
 CHART = "charts/otel-collector-daemonset"
-SIZE_CAP = 400_000  # bytes of the node agent ConfigMap with 40 resource entries: measured 383,645, a little above
+SIZE_CAP = 425_000  # bytes of the node agent ConfigMap with 40 resource entries: 398,485 measured before the gateway statements of 0.1.68, which add about 12,000 (read from the chart, to be confirmed by a run); the cap is the sum plus a margin of about 3%. It guards against growth; the limits are the chart's own refusal at 950,000 and the 1 MiB of a ConfigMap
 FAILED = []
 
 
@@ -281,9 +283,7 @@ def run(image, cfg, requests, signal, limits=None):
     (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
     os.chmod(work / "otel.yaml", 0o644)
     name = "addreq-" + uuid.uuid4().hex[:8]
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     extra = list(limits or [])
     t0 = time.time()
     try:

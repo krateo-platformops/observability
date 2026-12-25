@@ -22,6 +22,8 @@ on:
       - "tests/showback-migration.txt"
       - "tests/fixtures/fake-kube-api.py"
       - ".github/workflows/check-clickhouse-users.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -34,6 +36,8 @@ on:
       - "tests/showback-migration-docker.py"
       - "tests/showback-migration.txt"
       - "tests/fixtures/fake-kube-api.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
     inputs:
       showback_from:

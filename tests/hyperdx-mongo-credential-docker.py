@@ -45,6 +45,7 @@ import urllib.parse
 
 import yaml
 from vendored import require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/krateo-observability"
 # The vendored clickstack chart at the version Chart.yaml pins (3.8.0 since 0.1.65).

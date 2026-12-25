@@ -25,6 +25,7 @@ on:
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/workflows/check-tenant-shipper.yaml"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -34,6 +35,7 @@ on:
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - "tests/fixtures/collector-child-values.yaml"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

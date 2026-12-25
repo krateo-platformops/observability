@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import urllib.request
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 spec = importlib.util.spec_from_file_location("adq", pathlib.Path(__file__).resolve().parent / "audit-disk-queue-docker.py")
 adq = importlib.util.module_from_spec(spec)

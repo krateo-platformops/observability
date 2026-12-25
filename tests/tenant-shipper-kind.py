@@ -65,6 +65,7 @@ import time
 import uuid
 
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CLUSTER = "tship-" + uuid.uuid4().hex[:6]
 OCI = "oci://ghcr.io/krateo-platformops/charts"

@@ -26,6 +26,7 @@ import urllib.error
 import urllib.request
 
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".").resolve()
 failures = []
@@ -46,11 +47,7 @@ def sh(*cmd, **kw):
     return subprocess.run(list(cmd), **kw)
 
 
-def free_port():
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 def render():

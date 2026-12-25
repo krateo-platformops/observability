@@ -25,6 +25,7 @@ What is counted (every number comes from the server's system.query_log, user `ap
 """
 import json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, base64
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 args = sys.argv[1:]
 ROOT = pathlib.Path(args[0]).resolve()

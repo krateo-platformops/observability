@@ -106,6 +106,22 @@ jobs:
           python3 hack/check-schema-defaults.py --self-test
           python3 hack/check-schema-defaults.py
 
+      # A test that hands a port to docker takes it from tests/free_ports.py (a fixed range below the kernel's ephemeral one), never from bind(0).
+      - name: Tests take their ports from one helper
+        if: ${{ !cancelled() }}
+        run: |
+          python3 hack/check-test-ports.py --self-test
+          python3 hack/check-test-ports.py
+          python3 tests/free-ports-test.py
+
+      # Every docker call of a Python test has a time limit and says where it stopped (tests/docker_guard.py), instead of standing still until the workflow's own limit.
+      - name: Tests' docker calls have a time limit
+        if: ${{ !cancelled() }}
+        run: |
+          python3 hack/check-test-docker-limit.py --self-test
+          python3 hack/check-test-docker-limit.py
+          python3 tests/docker-guard-test.py
+
       # HyperDX's `above` is value >= threshold and `below` is value < threshold: `above 0` is red for ever, `below 0` never fires.
       - name: No Alert with a threshold that is always or never red
         if: ${{ !cancelled() }}
@@ -121,6 +137,13 @@ jobs:
           python3 hack/check-ok-means-recovered.py
           python3 hack/check-maintenance-policy.py --self-test
           python3 hack/check-maintenance-policy.py
+
+      # A test that no workflow runs protects nothing: every tests/*-docker.py, *-kind.py and *-render.py is named in a workflow or listed with a reason.
+      - name: Every test is run by a workflow or listed with a reason
+        if: ${{ !cancelled() }}
+        run: |
+          python3 hack/check-tests-run.py --self-test
+          python3 hack/check-tests-run.py
 
       - name: Install Helm
         id: helm

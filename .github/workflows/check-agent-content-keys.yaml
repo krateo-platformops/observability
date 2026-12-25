@@ -14,12 +14,16 @@ on:
       - "tests/agent-failure-text-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-agent-content-keys.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/agent-content-keys-docker.py"
       - "tests/vendored.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

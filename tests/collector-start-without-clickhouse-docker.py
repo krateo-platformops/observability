@@ -38,6 +38,7 @@ import urllib.request
 import uuid
 
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".").resolve()
 # The release before the tables moved to the schema Job: otel-collector-daemonset 0.1.63, krateo-observability 0.1.121. A fixed commit, not the
@@ -152,14 +153,17 @@ class Rig:
         path = self.work / "otel.yaml"
         path.write_text(yaml.safe_dump(cfg, sort_keys=False))
         os.chmod(path, 0o644)
-        self.port = free_port()
-        self.health = free_port()
-        self.metrics_port = free_port()
-        cmd = ["docker", "run", "-d", "--name", name or self.col, "--network", self.net, "--memory", "512m", "--memory-swap", "512m", "--cpus", "0.5",
-               "-p", f"127.0.0.1:{self.port}:4318", "-p", f"127.0.0.1:{self.health}:13133", "-p", f"127.0.0.1:{self.metrics_port}:8888",
-               "-v", f"{self.work}/otel.yaml:/cfg/otel.yaml:ro", "-v", f"{self.work}/logs:/var/log/pods", "-v", f"{self.work}/state:/var/lib/otelcol",
-               image, "--config=/cfg/otel.yaml"]
-        return sh(*cmd)
+        cname = name or self.col
+
+        def run(port, health, metrics):
+            self.port, self.health, self.metrics_port = port, health, metrics
+            cmd = ["docker", "run", "-d", "--name", cname, "--network", self.net, "--memory", "512m", "--memory-swap", "512m", "--cpus", "0.5",
+                   "-p", f"127.0.0.1:{port}:4318", "-p", f"127.0.0.1:{health}:13133", "-p", f"127.0.0.1:{metrics}:8888",
+                   "-v", f"{self.work}/otel.yaml:/cfg/otel.yaml:ro", "-v", f"{self.work}/logs:/var/log/pods", "-v", f"{self.work}/state:/var/lib/otelcol",
+                   image, "--config=/cfg/otel.yaml"]
+            return sh(*cmd)
+        # a port taken between the draw and docker's bind is the only failure that is repeated, with new ports; the container that was created and could not start is removed first
+        return run_with_ports(run, ports=3, cleanup=lambda *_: sh("docker", "rm", "-f", cname))
 
     def status(self, name=None):
         r = sh("docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}", name or self.col)
@@ -208,11 +212,7 @@ def csum(counters, name, label=None):
     return sum(v for k, v in counters.items() if k.startswith(name) and (label is None or label in k) and k != "error")
 
 
-def free_port():
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port, run_with_ports  # noqa: E402  (tests take their ports from one helper)
 
 
 # ---------------------------------------------------------------------------------------------------- the clients --

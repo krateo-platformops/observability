@@ -41,6 +41,8 @@ import urllib.request
 
 import yaml
 from vendored import require as require_vendored
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/otel-collector-daemonset"
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # the version tests/clickhouse-users-docker.py pins
@@ -170,9 +172,7 @@ def main():
     os.chmod(work / "out", 0o777)
     (work / "relay.yaml").write_text(yaml.safe_dump(cfg))
     os.chmod(work / "relay.yaml", 0o644)
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     name = f"spanmetrics-{port}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--network", net, "-p", f"127.0.0.1:{port}:4318", "-e", "MY_POD_IP=0.0.0.0",
                     "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out", image, "--config=/cfg/relay.yaml"],

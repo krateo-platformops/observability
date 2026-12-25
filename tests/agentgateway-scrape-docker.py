@@ -27,6 +27,7 @@ import time
 
 import yaml
 from vendored import require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/otel-collector-daemonset"
 RECEIVER = "prometheus/agentgateway"

@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # the image tests/clickhouse-users-docker.py pins
 REPO = "https://github.com/krateo-platformops/showback.git"

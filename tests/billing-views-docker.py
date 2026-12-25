@@ -45,6 +45,8 @@ import tempfile
 import time
 
 import yaml
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/krateo-observability"
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
@@ -364,10 +366,7 @@ def start(chc):
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write("\n".join(env_lines + ["CLICKHOUSE_SKIP_USER_SETUP=1"]) + "\n")
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = free_port()
     name = f"ch-billing-test-{port}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--env-file", envfile,
                     "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", IMAGE], check=True, capture_output=True)

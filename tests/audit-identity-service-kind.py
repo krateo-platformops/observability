@@ -62,6 +62,7 @@ import uuid
 
 import yaml
 from vendored import require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 NS, REL = "krateo-system", "idt"
 CNI = os.environ.get("CNI", "kindnet")

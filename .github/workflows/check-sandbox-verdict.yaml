@@ -24,6 +24,8 @@ on:
       - "tests/fixtures/otel_traces.sql"
       - "tests/fixtures/krateo_audit.sql"
       - ".github/workflows/check-sandbox-verdict.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -33,6 +35,8 @@ on:
       - "tests/fixtures/sandbox-verdict-clickhouse/**"
       - "hack/gen-sandbox-verdict-fixture.py"
       - "tests/vendored.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

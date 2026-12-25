@@ -31,6 +31,7 @@ import urllib.request
 
 import yaml
 from vendored import require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 CHART = "charts/krateo-observability"
@@ -45,12 +46,7 @@ def check(ok, msg):
     FAILS += not ok
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 def ch(port, sql, data=None, params=None):

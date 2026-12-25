@@ -80,6 +80,7 @@ import yaml
 
 from clickhouse_users_expected import GRANTS_FIXTURE, apply_schema, parse_grant, privset  # noqa: E402
 from vendored import published_secrets, require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/krateo-observability"
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
@@ -614,10 +615,7 @@ def dash_pw():
     return "-" + secrets.token_urlsafe(23)
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 LOCAL_ONLY = {"billing-mv-definer"}  # users whose `networks` is localhost: a login from the host through the port is refused
@@ -1531,7 +1529,7 @@ def check_assistants_open_session(port, pws, usersd):
         """The answer and the local port: the same port twice is the same connection."""
         try:
             conn.request("POST", "/?readonly=1", body=q, headers=hdr)
-            local = conn.sock.getsockname()[1] if conn.sock else None
+            local = conn.sock.getsockname()[1] if conn.sock else None  # free-ports: ok (the local port of a client connection, not a port handed to another program)
             r = conn.getresponse()
             body = r.read().decode(errors="replace")
         except Exception as e:  # a connection the server closed

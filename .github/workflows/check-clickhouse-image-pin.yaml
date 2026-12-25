@@ -20,6 +20,7 @@ on:
       - "tests/chart-images.py"
       - "tests/vendored.py"
       - ".github/workflows/check-clickhouse-image-pin.yaml"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -28,6 +29,7 @@ on:
       - "tests/collector-clickhouse-tls-docker.py"
       - "tests/chart-images.py"
       - "tests/vendored.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

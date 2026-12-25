@@ -25,6 +25,7 @@ import uuid
 import yaml
 
 from vendored import require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (tests/clickhouse-image-pin.py)
 PY_IMAGE = "python:3.12-alpine"

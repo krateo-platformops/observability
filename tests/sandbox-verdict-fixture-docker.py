@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 failures = []
 
@@ -45,10 +47,7 @@ def main():
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:  # the variable the fixture's users.d names; the SHA-256 of the password, never the password
         f.write(f"CLICKHOUSE_USER_SANDBOX_READER_SHA256={hashlib.sha256(pw.encode()).hexdigest()}\nCLICKHOUSE_SKIP_USER_SETUP=1\n")
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = free_port()
     name = f"ch-fixture-test-{port}"
     subprocess.run(["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8123", "--env-file", envfile,
                     "-v", f"{fx}/users.d/sandbox-reader.yaml:/etc/clickhouse-server/users.d/sandbox-reader.yaml:ro",

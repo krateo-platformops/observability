@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 QUERY = "ops/audit-reconcile-join/query.sql"
@@ -38,10 +39,7 @@ def ts(t, seconds=0):
     return (t + dt.timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 def ch(port, sql, params=None, data=None):

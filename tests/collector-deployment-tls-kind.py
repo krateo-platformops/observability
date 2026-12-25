@@ -27,6 +27,7 @@ import uuid
 
 import chart_schema
 from vendored import require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 DEPL_CHART, DEPL = "charts/otel-collector-deployment", "depl"
 NS, CLUSTER = "krateo-system", "dtls-" + uuid.uuid4().hex[:6]

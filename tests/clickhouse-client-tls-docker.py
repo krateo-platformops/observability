@@ -21,6 +21,7 @@ the secure port); (3) wrong CA: a non-zero exit and a line that names the certif
 """
 import json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 args = sys.argv[1:]
 ROOT = pathlib.Path(args[0]).resolve()

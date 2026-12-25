@@ -47,6 +47,7 @@ import tempfile
 import time
 
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 CHART = ROOT / "charts/krateo-observability"
@@ -79,10 +80,7 @@ def helm(*extra):
     return [d for d in yaml.safe_load_all(r.stdout) if d]
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 def win(name, uid, start, end=None, settle=None, reason="planned work", created=None):

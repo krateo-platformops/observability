@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.request
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 here = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("load", here / "audit-collector-load-docker.py")

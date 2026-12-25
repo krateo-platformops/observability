@@ -32,6 +32,8 @@ on:
       - "charts/krateo-observability/files/**"
       - "charts/krateo-observability/templates/_slo-dashboard.tpl"
       - ".github/workflows/check-sli-span-metrics.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -47,6 +49,8 @@ on:
       - "tests/fixtures/otel_logs.sql"
       - "charts/krateo-observability/files/**"
       - "charts/krateo-observability/templates/_slo-dashboard.tpl"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

@@ -24,6 +24,7 @@ import time
 
 import yaml
 from vendored import require as require_vendored
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("ts", HERE / "tailsampling-docker.py")

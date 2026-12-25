@@ -35,9 +35,11 @@ import urllib.request
 import uuid
 
 import yaml
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vendored import require as require_vendored  # noqa: E402
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
 PROC = "transform/address-minimise-log"
@@ -215,10 +217,7 @@ def run_collector(image, cfg, requests, signal="logs"):
     (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
     os.chmod(work / "otel.yaml", 0o644)
     name = "addrshort-" + uuid.uuid4().hex[:8]
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = free_port()
     try:
         sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out",
            image, "--config=/cfg/otel.yaml")
