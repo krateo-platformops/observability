@@ -76,8 +76,8 @@ with tempfile.TemporaryDirectory() as tmp:
     SECRET_FILE_TAG = "t" + ID  # nothing secret is written to the repository: every credential here is made at run time
     CHPW = uuid.uuid4().hex
 
-    def render(*args, show=None):
-        a = ["helm", "template", "t", str(CHART), "--set", "seal.lagSeconds=0", "--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=http://key-service.example:8200",
+    def render(*args, show=None, chart=None):
+        a = ["helm", "template", "t", str(chart or CHART), "--set", "seal.lagSeconds=0", "--set", "checkpoint.enabled=true", "--set", "checkpoint.signer.transit.address=http://key-service.example:8200",
              "--set", f"checkpoint.signer.transit.keyName={KEY}", "--set", "checkpoint.signer.transit.auth.sealRole=seal-role", "--set", "checkpoint.signer.transit.auth.verifyRole=verify-role", "--set", "checkpoint.signer.transit.auth.audience=" + AUD, *args]
         if show:
             a += ["--show-only", show]
@@ -107,9 +107,10 @@ with tempfile.TemporaryDirectory() as tmp:
     def wipe_work():
         sh("docker", "run", "--rm", "-v", f"{tmp}/work:/w", "--entrypoint", "sh", SSL_IMAGE, "-c", "rm -rf /w/* /w/.[!.]*", check=False)
 
-    def run_step(image, script, env, mounts=(), network=True, work="work"):
+    def run_step(image, script, env, mounts=(), network=True, work="work", scripts="scripts"):
+        wv = f"{work[4:]}:/work" if work.startswith("vol:") else f"{tmp}/{work}:/work"   # "vol:NAME" is a named volume (a small one, for the tests of a full work volume)
         cmd = ["docker", "run", "--rm", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL", "--entrypoint", "sh",
-               "-v", f"{tmp}/scripts:/scripts:ro", "-v", f"{tmp}/{work}:/work"]
+               "-v", f"{tmp}/{scripts}:/scripts:ro", "-v", wv]
         if network:
             cmd += ["--network", NET]
         for m in mounts:
@@ -246,29 +247,48 @@ with tempfile.TemporaryDirectory() as tmp:
             out["rc"] = rc
             return out
 
-        def verify_pod(grace="3600", addr=None, fail_ch_after=None):
-            wipe_work()
+        def verify_pod(grace="3600", addr=None, fail_ch_after=None, mode=None, window=0, acks="", limit=None, keep=None, scripts="scripts", batches=None, vol=None):
+            """mode="fast" runs the dump and the verifier as the hourly run does (window = fastWindowHours, 0 = an empty window); acks = checkpoint.acknowledgedForks as the chart passes it."""
+            if batches is None:   # the whole suite can be run with the pod's own step count (VERIFY_TEST_BATCHES)
+                batches = int(os.environ.get("VERIFY_TEST_BATCHES", "1")) if scripts == "scripts" and not mode else 1
+            wk = vol if vol else "work"
+            if not vol:
+                wipe_work()
             out = {}
             e = cp_env(grace=grace)
-            rc, o = run_step(CH_IMAGE, "dump", {**e, **ch_env()})
+            x = {}
+            if mode:
+                x = {"VERIFY_MODE": mode, "VERIFY_FAST_WINDOW_HOURS": str(window)}
+                if limit:
+                    x["VERIFY_COPIES_LIMIT"] = str(limit)
+                if keep:
+                    x["VERIFY_COPIES_KEEP"] = str(keep)
+            bt = lambda i: {"BATCH_INDEX": str(i), "BATCH_COUNT": str(batches)}
+            rc, o = run_step(CH_IMAGE, "dump", {**e, **ch_env(), **x, **bt(0)}, scripts=scripts, work=wk)
             out["dump"] = (rc, o)
             if rc != 0:
                 out["rc"] = rc
                 return out, {}
             set_token(make_jwt(sub="sa-verify"))
-            out["crosscheck"] = run_step(BAO_IMAGE, "crosscheck", {**e, **bao_env(role="verify-role", addr=addr)}, [TOK])
+            out["crosscheck"] = run_step(BAO_IMAGE, "crosscheck", {**e, **bao_env(role="verify-role", addr=addr)}, [TOK], scripts=scripts, work=wk)
             set_token(make_jwt())
-            out["sig"] = run_step(SSL_IMAGE, "sig", e, [KEYS], network=False)
-            venv = {**e, **ch_env(), "LAG_SECONDS": "0"}
+            out["sig"] = run_step(SSL_IMAGE, "sig", {**e, **bt(0)}, [KEYS], network=False, scripts=scripts, work=wk)
+            for i in range(1, batches):
+                r1 = run_step(CH_IMAGE, "dump", {**e, **ch_env(), **x, **bt(i)}, scripts=scripts, work=wk)
+                r2 = run_step(SSL_IMAGE, "sig", {**e, **bt(i)}, [KEYS], network=False, scripts=scripts, work=wk)
+                out[f"batch{i}"] = (r1[0] or r2[0], r1[1] + r2[1])
+            venv = {**e, **ch_env(), "LAG_SECONDS": "0", **x}
+            if acks:
+                venv["VERIFY_ACK_FORKS"] = acks
             if fail_ch_after is not None:
                 venv["FAIL_AFTER"] = str(fail_ch_after)
-            rc, o = run_step(CH_IMAGE, "verify", venv, [FAKECH] if fail_ch_after is not None else [])
+            rc, o = run_step(CH_IMAGE, "verify", venv, [FAKECH] if fail_ch_after is not None else [], scripts=scripts, work=wk)
             out["rc"] = rc
             out["verify"] = (rc, o)
             line = [l for l in o.splitlines() if '"krateo.audit.status"' in l]
             attrs = json.loads(line[-1])["attributes"] if line else {}
             # what a failing check needs to be diagnosed: the steps that never fail the pod by themselves must have run
-            sigtsv = (tmp / "work" / "sig.tsv")
+            sigtsv = (tmp / (vol or "work") / "sig.tsv")
             DIAG[0] = (f"[steps rc: crosscheck {out['crosscheck'][0]} sig {out['sig'][0]}; crosscheck: {out['crosscheck'][1][-200:]!r}; sig: {out['sig'][1][-200:]!r}; "
                        f"sig.tsv: {sigtsv.read_text()[-400:] if sigtsv.exists() else None!r}]")
             check(out["crosscheck"][0] == 0 and out["sig"][0] == 0, "(harness) the crosscheck and sig steps ran", DIAG[0])
@@ -506,7 +526,7 @@ with tempfile.TemporaryDirectory() as tmp:
         snap()
         h_new = head()
         old = base64.b64decode(h_new["data"]["message_b64"])
-        # the previous head's message, from its copy (the record's own older version)
+        # the previous head's message, from its copy (the record's earlier value)
         rc, o, _ = bao("read", "-format=json", f"secret/data/{HEADP}", f"version={h_new['version'] - 1}")
         older = json.loads(o)["data"]["data"]
         rc, o, e = bao("kv", "put", "-mount=secret", f"-cas={h_new['version']}", HEADP, *(f"{k}={v}" for k, v in older.items()))
@@ -697,6 +717,172 @@ with tempfile.TemporaryDirectory() as tmp:
         bao("write", f"transit/keys/{KEY}/trim", "min_available_version=3")
         out, a = verify_pod()
         check(out["rc"] == 0 and st(a) == "ok", "after the key service trims v1 and v2, the pinned copies still verify what they signed (the copies of old heads)", (out["rc"], st(a)))
+        check(a.get("krateo.audit.checkpoint.head_forks") == "0", "walk: the chain across the key rotations (v1, v2, v3) has no fork", {k: v for k, v in a.items() if "checkpoint." in k})
+        snap()
+
+        # ===== 10b. the head walk: every signed head names the one before it =================================================
+        print("== the head walk: a head that was left aside is found on every run ==", flush=True)
+        NEWF = {"copies_checked", "head_forks", "forks_acknowledged", "forks_ack_unmatched", "head_copies_missing", "left_aside_seq", "left_aside_sha256", "fork_parent_seq"}
+
+        def w(a, k):
+            return a.get("krateo.audit.checkpoint." + k)
+
+        def rec(vn):
+            rc, o, _ = bao("read", "-format=json", f"secret/data/{HEADP}", f"version={vn}")
+            return json.loads(o)["data"]["data"]
+
+        def put_record(data):
+            rc, o, e = bao("kv", "put", "-mount=secret", f"-cas={head()['version']}", HEADP, *(f"{k}={v}" for k, v in data.items()))
+            return rc == 0
+
+        def dig(data):
+            return hashlib.sha256(base64.b64decode(data["message_b64"])).hexdigest()
+
+        def baseline(label):
+            """Three heads in a row, A then B then C, each naming the one before; the key service holds C. Returns their records."""
+            for x in "ABC":
+                sign_one(f"walk {label}: head {x}")
+            v = head()["version"]
+            return rec(v - 2), rec(v - 1), rec(v)
+
+        def reset(v0data):
+            restore_all()
+            put_record(v0data)
+
+        # --- a chain with no rollback: ok, nothing found
+        dA, dB, dC = baseline("rollback")
+        base_rec = rec(head()["version"])
+        snap()
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok" and w(a, "head_forks") == "0" and w(a, "forks_acknowledged") == "0" and w(a, "left_aside_seq") == "" and w(a, "forks_ack_unmatched") == "0",
+              "CONTROL a chain with no rollback: ok, no fork, nothing left aside", (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
+        # --- the record is rolled back one head: the copy of C is above it
+        check(put_record(dB) and head()["seq"] == int(dB["seq"]), "(setup) the record is rolled back to head B", head())
+        out, a = verify_pod()
+        shaC = dig(dC)
+        check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "left_aside_seq") == str(dC["seq"]) and w(a, "left_aside_sha256") == shaC and w(a, "head_forks") == "1",
+              "walk: rolled back, no new head yet: head_regression, and the line names the head that was left aside (its seq and digest)", (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
+        ack = f"{dC['seq']}:{shaC}"
+        out, a = verify_pod(acks=ack)
+        check(out["rc"] == 0 and st(a) == "ok" and w(a, "forks_acknowledged") == "1" and w(a, "head_forks") == "0",
+              "walk: acknowledged while no new head has been signed yet (the copy is above the record): ok, and the line counts the acknowledgement", (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
+        bad = ("0" if shaC[0] != "0" else "1") + shaC[1:]
+        out, a = verify_pod(acks=f"{dC['seq']}:{bad}")
+        check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "forks_ack_unmatched") == "1" and "WARN" in out["verify"][1],
+              "walk: an acknowledgement with the wrong digest changes nothing: still head_regression, one unmatched, one WARN line", (out["rc"], st(a), w(a, "forks_ack_unmatched")))
+        out, a = verify_pod(acks=f"{int(dC['seq']) + 1000}:{shaC}")
+        check(out["rc"] != 0 and st(a) == "head_regression", "walk: an acknowledgement with the wrong seq changes nothing", (out["rc"], st(a)))
+        # --- then new heads on the rolled-back record: red each time
+        for n in (1, 2, 3, 4):
+            sign_one(f"walk: new head {n} after the rollback")
+            out, a = verify_pod()
+            check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "left_aside_seq") == str(dC["seq"]) and w(a, "left_aside_sha256") == shaC,
+                  f"walk: rolled back, then {n} new head{'s' if n > 1 else ''}: head_regression" + (" (still)" if n > 1 else ""), (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
+            if n == 4:
+                out, a = verify_pod(acks=ack)
+                check(out["rc"] == 0 and st(a) == "ok" and w(a, "forks_acknowledged") == "1" and w(a, "head_forks") == "0",
+                      "walk: acknowledged after 4 new heads: ok", (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
+                # fast run, an empty window: the fork is far older than the window, and the run finds it all the same
+                n_all = ncopies()
+                out, a = verify_pod(mode="fast", window=0, keep=1)
+                check(out["rc"] != 0 and st(a) == "head_regression" and int(w(a, "copies_checked")) < n_all,
+                      "walk: the FAST run finds a fork older than its window, checking fewer signatures than there are copies", (out["rc"], st(a), w(a, "copies_checked"), n_all))
+                out, a = verify_pod(batches=3)
+                check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "left_aside_seq") == str(dC["seq"]) and w(a, "left_aside_sha256") == shaC, "walk: the full run in 3 batches finds the same head, with its full digest", (out["rc"], st(a), w(a, "left_aside_sha256")))
+                out, a = verify_pod(mode="fast", window=0, keep=1, acks=ack)
+                check(out["rc"] == 0 and st(a) == "ok", "walk: the fast run takes the acknowledgement too", (out["rc"], st(a)))
+        # --- the key service is away: a fork among verified copies is still head_regression
+        out, a = verify_pod(addr="http://127.0.0.1:9")
+        check(out["rc"] != 0 and st(a) == "head_regression", "walk: the key service is away and verified copies fork: head_regression, not signer_unavailable", (out["rc"], st(a)))
+        reset(base_rec)
+        out, a = verify_pod(addr="http://127.0.0.1:9")
+        check(out["rc"] == 0 and st(a) == "signer_unavailable", "CONTROL the key service is away and the copies form one chain: signer_unavailable, as before", (out["rc"], st(a)))
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok", "CONTROL the record and the tables restored: ok", (out["rc"], st(a)))
+
+        # --- the same, with the copy of the middle head missing: heads A, B, C; B's copy is gone; rollback to A; a new head D names A
+        q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq = {dB['seq']} SETTINGS mutations_sync = 2")
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok" and w(a, "head_copies_missing") == "1",
+              "walk: a copy missing in the middle of the chain is not red by itself, and the line says one is missing", (out["rc"], st(a), w(a, "head_copies_missing")))
+        check(put_record(dA) and head()["seq"] == int(dA["seq"]), "(setup) the record is rolled back to head A, past the head whose copy is gone", head())
+        for n, more in ((1, 1), (2, 1), (4, 2)):
+            for _ in range(more):
+                sign_one("walk: new head after the rollback past the missing copy")
+            out, a = verify_pod()
+            check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "left_aside_seq") == str(dC["seq"]) and w(a, "left_aside_sha256") == shaC,
+                  f"walk: copy of B missing, rolled back to A, then {n} new head{'s' if n > 1 else ''} naming A: head_regression (C lies between A and the new head)", (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
+        out, a = verify_pod(acks=ack)
+        check(out["rc"] == 0 and st(a) == "ok", "walk: acknowledging the newest left-aside head (C) covers it though the head it names has no copy", (out["rc"], st(a)))
+        reset(base_rec)
+
+        # --- two different signed messages for one seal: the newest head's message again, with its signing time one nanosecond later, signed by the key service and stored as a copy
+        check(put_record(dC), "(setup) the key service holds the newest head (C) again")
+        msgC = base64.b64decode(dC["message_b64"]).decode()
+        msgC2 = re.sub(r"(?m)^signed_at_ns=(\d+)$", lambda m_: f"signed_at_ns={int(m_.group(1)) + 1}", msgC)
+        verC = int(re.search(r"(?m)^key_id=.*\.v(\d+)$", msgC).group(1))
+        rc_, sig2, e_ = bao("write", "-field=signature", f"transit/sign/{KEY}/sha2-256", "input=" + base64.b64encode(msgC2.encode()).decode(), "marshaling_algorithm=asn1", f"key_version={verC}")
+        sig2 = sig2.strip()
+        before = ncopies()
+        if rc_ == 0:
+            q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, unhex('" + msgC2.encode().hex() + "'), '" + sig2 + "' "
+              f"FROM krateo_audit_checkpoint WHERE seal_seq = {dC['seq']} LIMIT 1")
+        check(rc_ == 0 and ncopies() == before + 1, "(setup) a second message for the newest seal is signed by the key service and stored as a copy", (rc_, e_, before, ncopies()))
+        out, a = verify_pod()
+        shaC2 = hashlib.sha256(msgC2.encode()).hexdigest()
+        check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "left_aside_seq") == str(dC["seq"]) and w(a, "left_aside_sha256") == shaC2,
+              "walk: the same newest seal signed again (a second message for one seal): head_regression, naming the message that is not the record's", (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
+        reset(base_rec)
+
+        # --- forged copies: they take part in nothing, are counted, and a fast run does not check more than its limit silently
+        for_row = q("SELECT max(seal_seq) FROM krateo_audit_checkpoint")
+        n0 = ncopies()
+        r_ = q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq, kind, key_id, key_fp, signed_at + toIntervalSecond(n), prev_seq, prev_digest, concat(message, toString(n)), signature "
+               f"FROM krateo_audit_checkpoint ARRAY JOIN range(1, 101) AS n WHERE seal_seq = {for_row}")
+        check(ncopies() == n0 + 100, "(setup) 100 forged copies of the newest head, each naming the same predecessor, are in the copy table", (r_, n0, ncopies()))
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok" and int(w(a, "head_forks")) == 0 and int(a.get("krateo.audit.checkpoint.copies_ignored", "0")) >= 100,
+              "walk: 100 forged copies naming the same predecessor are ignored and counted (full run): ok", (out["rc"], st(a), a.get("krateo.audit.checkpoint.copies_ignored")))
+        out, a = verify_pod(mode="fast", window=0, keep=1)
+        check(out["rc"] == 0 and st(a) == "ok" and int(a.get("krateo.audit.checkpoint.copies_ignored", "0")) >= 100 and int(w(a, "copies_checked")) >= 100,
+              "walk: the same in the fast run: the forged candidates are checked, ignored and counted: ok", (out["rc"], st(a), a.get("krateo.audit.checkpoint.copies_ignored"), w(a, "copies_checked")))
+        out, a = verify_pod(mode="fast", window=0, keep=1, limit=50)
+        check(out["rc"] != 0 and st(a) == "checkpoint_copies_over_limit", "walk: more candidates than the limit is a status, never a silent cut: checkpoint_copies_over_limit", (out["rc"], st(a)))
+        reset(base_rec)
+        out, a = verify_pod(mode="fast", window=0, keep=1)
+        check(out["rc"] == 0 and st(a) == "ok" and w(a, "copies_checked") == "1", "CONTROL a chain with no fork, fast, empty window: only the newest copy is checked", (out["rc"], st(a), w(a, "copies_checked")))
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok" and int(w(a, "copies_checked")) == ncopies(), "CONTROL a full run checks every copy", (out["rc"], st(a), w(a, "copies_checked"), ncopies()))
+        # --- batches: the same verdict and the same counts in 5 batches as in one, and the messages of a batch are gone when the next begins
+        out5, a5 = verify_pod(batches=5)
+        keep = ("krateo.audit.status", "krateo.audit.checkpoint.copies", "krateo.audit.checkpoint.copies_ignored", "krateo.audit.checkpoint.copies_checked", "krateo.audit.checkpoint.head_forks")
+        check(out5["rc"] == 0 and all(a5.get(k) == a.get(k) for k in keep) and not (tmp / "work" / "chk.tsv").exists(),
+              "walk: a full run in 5 batches says what one batch says, and no message is left on the volume", ({k: (a5.get(k), a.get(k)) for k in keep}, (tmp / "work" / "chk.tsv").exists()))
+        meta_b = (tmp / "work" / "meta.tsv").stat().st_size + (tmp / "work" / "sig.tsv").stat().st_size
+        check(meta_b <= 200 * ncopies() + 2000, "walk: what stays on the volume per copy is short (meta and sig lines, under 200 bytes a copy)", (meta_b, ncopies()))
+        # --- a volume that is too small for the run: a status that says so, never "no space left" in a step
+        def small_work(size):
+            """A work directory on its own small file system (a tmpfs mounted on the host, shared by the steps as the pod's volume is); None where the host cannot mount one."""
+            d = tmp / f"small{size}"
+            d.mkdir(exist_ok=True)
+            r = sh("sudo", "-n", "mount", "-t", "tmpfs", "-o", f"size={size},mode=1777", "tmpfs", str(d), check=False)
+            return d.name if r.returncode == 0 else None
+
+        for size, want_full, label in ((12288, True, "a work volume too small for the copies (12 KiB): checkpoint_work_volume_full, said before anything is read, no step runs out of space"),
+                                       (4194304, False, "CONTROL a small volume that is big enough (4 MiB, 4 batches): ok")):
+            sw = small_work(size)
+            if sw is None:
+                print(f"SKIP  {label}: the host cannot mount a small file system (sudo mount)", flush=True)
+                continue
+            try:
+                out, a = verify_pod(vol=sw, batches=4)
+                alltxt = txt(out).lower()
+                if want_full:
+                    check(out["rc"] != 0 and st(a) == "checkpoint_work_volume_full" and "no space left" not in alltxt and "write error" not in alltxt and "can't open" not in alltxt, "walk: " + label, (out["rc"], st(a), alltxt[-300:]))
+                else:
+                    check(out["rc"] == 0 and st(a) == "ok" and int(w(a, "copies_checked")) == ncopies(), "walk: " + label, (out["rc"], st(a), w(a, "copies_checked"), alltxt[-200:]))
+            finally:
+                sh("sudo", "-n", "umount", str(tmp / sw), check=False)
         snap()
 
         # ===== 11. two pods racing ==============================================================================================

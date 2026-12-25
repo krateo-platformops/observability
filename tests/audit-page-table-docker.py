@@ -153,6 +153,18 @@ def check_render(B, root, docs, docs_off, docs_src):
         w = (alerts.get(a) or {"spec": {}})["spec"].get("where", "")
         check("%PAGE_" not in w and "default.page_check" in w and "krateo_audit" not in w.replace("page_check", ""),
               f"{a}: the tokens are replaced and it reads page_check only")
+    wc = alerts["sre-audit-page-check-stopped"]["spec"]["where"]
+    check("INTERVAL 3600 SECOND" in wc and "%PAGE_FIRST_FILL" not in wc and f"> {10 * EVERY}" in wc,
+          "sre-audit-page-check-stopped: %PAGE_FIRST_FILL_SECONDS% is 3600 at the default of 60 minutes, and the other token (ten intervals) too")
+    for v in ("0", "1441", "-5"):
+        r = subprocess.run(["helm", "template", "krateo-observability", str(root / B.CHART), "-n", "krateo-system", "--set", f"auditPage.firstFillMinutes={v}"],
+                           capture_output=True, text=True)
+        check(r.returncode != 0 and "firstFillMinutes" in r.stderr, f"auditPage.firstFillMinutes={v} is refused by the chart's schema")
+    for v in ("1", "1440"):
+        r = subprocess.run(["helm", "template", "krateo-observability", str(root / B.CHART), "-n", "krateo-system", "--set", f"auditPage.firstFillMinutes={v}"],
+                           capture_output=True, text=True)
+        check(r.returncode == 0 and f"INTERVAL {int(v) * 60} SECOND" in r.stdout and "%PAGE_FIRST_FILL" not in r.stdout,
+              f"auditPage.firstFillMinutes={v} is accepted and replaces the token everywhere ({int(v) * 60} s)")
     doc = (root / DOC).read_text() if (root / DOC).exists() else ""
     check(all(a in doc for a in ALERTS) and "auditPage.read" in doc and "depthDays" in doc, f"{DOC} names the three alerts and the values")
     return alerts
@@ -297,7 +309,7 @@ def make_replicated(srv):
           f"`default` is a Replicated database ({p.stderr.strip()[:200] or 'ok'})")
 
 
-def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
+def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill1440):
     srv, files = B.start(chc)
     try:
         if not check(srv.ready(), "ClickHouse answers"):
@@ -514,6 +526,34 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
         srv.s("SYSTEM START VIEW default.rv_check")
         got = wait_until(lambda: fire["sre-audit-page-check-stopped"]() == "0", 60, 3)
         check(got is not None, f"the check started again: quiet after {got} s")
+        # --- sre-audit-page-check-stopped before the first check: an empty page_check is quiet while the table is younger than auditPage.firstFillMinutes. The age is real:
+        #     one render with a limit of 1 minute (the table is made older than that first, by the server's clock) and one with 1440 minutes.
+        w_old, w_young = where_fill1, where_fill1440
+        def wfire(w, user="hyperdx"):
+            return n(srv, f"SELECT count() FROM default.otel_logs WHERE {w}", user)
+        age_sql = "SELECT dateDiff('second', metadata_modification_time, now()) FROM system.tables WHERE database = 'default' AND name = 'page_check'"
+        got = wait_until(lambda: (lambda v: v.isdigit() and int(v) >= 70)(n(srv, age_sql)), 150, 5)
+        check(got is not None, f"page_check is older than the 1 minute limit of the test ({n(srv, age_sql)} s by the server's clock)")
+        check(n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'page_check'", "hyperdx") == "1",
+              "control: the login of the alerts (hyperdx) sees page_check in system.tables")
+        srv.s("SYSTEM STOP VIEW default.rv_check")
+        srv.s("TRUNCATE TABLE default.page_check")
+        empty = n(srv, "SELECT count() FROM default.page_check")
+        if check(empty == "0", f"page_check is empty for the cases ({empty})"):
+            check(wfire(w_young) == "0", "page_check empty, table younger than the limit (1440 minutes): quiet")
+            check(wfire(w_old) != "0", f"page_check empty, table older than the limit (1 minute): fires")
+            hidden = w_young.replace("name = 'page_check'", "name = 'page_check_not_there'")
+            check(hidden != w_young and wfire(hidden) != "0",
+                  "page_check empty and the table NOT seen in system.tables (as if the login could not see it): fires, an unreadable table never reads as young")
+            srv.s("INSERT INTO default.page_check (checked_at, d, source_rows, page_rows, diff) VALUES (now(), today(), 1, 1, 0)")
+            check(wfire(w_old) == "0" and wfire(w_young) == "0", "a fresh check is there (table older than the limit): quiet")
+            srv.s("TRUNCATE TABLE default.page_check")
+            srv.s("INSERT INTO default.page_check (checked_at, d, source_rows, page_rows, diff) VALUES (now() - INTERVAL 1000 SECOND, today(), 1, 1, 0)")
+            check(wfire(w_old) != "0" and wfire(w_young) != "0", "the newest check is 1000 s old (ten intervals are 100 s): fires, whatever the first-fill limit says")
+        srv.s("TRUNCATE TABLE default.page_check")
+        srv.s("SYSTEM START VIEW default.rv_check")
+        got = wait_until(lambda: n(srv, "SELECT count() FROM default.page_check") not in ("0",) and fire["sre-audit-page-check-stopped"]() == "0", 12 * EVERY + 30, 3)
+        check(got is not None, f"the check started again: a check is in page_check and the alert is quiet after {got} s")
         srv.s("SYSTEM STOP VIEW default.rv_page")
         plant(srv, [row_json(tsfmt(dt.datetime.utcnow() - dt.timedelta(hours=5, minutes=i)), "gap", "userg") for i in range(10)])
         got = wait_until(lambda: fire["sre-audit-page-table-behind"]() != "0", 12 * EVERY + 150, 5)
@@ -521,9 +561,34 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts):
         srv.s("SYSTEM START VIEW default.rv_page")
         got = wait_until(lambda: fire["sre-audit-page-table-behind"]() == "0", 240, 5)
         check(got is not None, f"the feed started again: it catches up and the alert is quiet after {got} s")
-        srv.s("INSERT INTO default.krateo_audit_page_data SELECT * FROM default.krateo_audit_page_data WHERE c_action = 'get' AND Timestamp < now() - INTERVAL 3 HOUR LIMIT 5")
-        got = wait_until(lambda: fire["sre-audit-page-table-doubled"]() != "0", 3 * EVERY + 20, 3)
-        check(got is not None, f"five rows copied twice: sre-audit-page-table-doubled fires after {got} s")
+        # --- rows copied twice. The check (rv_check) compares the newest eight days only, so the two cases pin the limit down: first five double rows in a day OLDER
+        #     than eight days (the alert must stay quiet: a documented limit, not chance), then in a named day INSIDE the window (it must fire). The planted state is read back
+        #     before waiting; a day that does not hold what the case needs makes the case NOT JUDGED (a failure with that word), never a quiet pass.
+        def doubled_case(label, lo, hi, expect_fire):
+            day = n(srv, f"SELECT toString(d) FROM (SELECT toDate(Timestamp) AS d, count() AS c FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= toDate(now()) - {lo} "
+                         f"AND toDate(Timestamp) <= toDate(now()) - {hi} GROUP BY d HAVING c >= 5) ORDER BY d DESC LIMIT 1")
+            if not re.fullmatch(r"\d{4}-\d\d-\d\d", day or ""):
+                check(False, f"{label}: NOT JUDGED, no day between {lo} and {hi} days back holds five rows in the table ({day!r})")
+                return
+            before = int(n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '{day}'"))
+            srv.s(f"INSERT INTO default.krateo_audit_page_data SELECT * FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '{day}' ORDER BY Timestamp LIMIT 5")
+            after = int(n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '{day}'"))
+            src = int(n(srv, f"SELECT count() FROM default.krateo_audit WHERE toDate(Timestamp) = '{day}'"))
+            if not check(after == before + 5 and after == src + 5, f"{label}: day {day} holds {after} rows in the table (was {before}), the audit log {src}: exactly five too many"):
+                return
+            if expect_fire:
+                got = wait_until(lambda: fire["sre-audit-page-table-doubled"]() != "0", 3 * EVERY + 20, 3)
+                ok = check(got is not None, f"{label}: sre-audit-page-table-doubled fires after {got} s")
+            else:
+                time.sleep(4 * EVERY + 10)
+                seen = n(srv, f"SELECT count() FROM default.page_check WHERE d = '{day}'")
+                ok = check(fire["sre-audit-page-table-doubled"]() == "0" and seen == "0",
+                           f"{label}: sre-audit-page-table-doubled stays quiet (the check does not look at a day older than eight days; page_check rows for {day}: {seen})")
+            if not ok:
+                info("page_check, newest rows: " + " | ".join(n(srv, "SELECT concat(toString(checked_at), ' ', toString(d), ' src ', toString(source_rows), ' page ', toString(page_rows), ' diff ', toString(diff)) "
+                                                                    "FROM default.page_check ORDER BY checked_at DESC, d DESC LIMIT 12").splitlines()))
+        doubled_case("five rows copied twice in a day older than eight days", 12, 10, False)
+        doubled_case("five rows copied twice in a day inside the window", 7, 1, True)
     finally:
         if failures:
             subprocess.run(["docker", "logs", "--tail", "60", srv.name])
@@ -551,9 +616,13 @@ def main():
     docs_src = B.render(root, *base, "--set", f"auditPage.refreshSeconds={EVERY}", "--set", "auditPage.read=source")
     docs_chg = B.render(root, *base, "--set", f"auditPage.refreshSeconds={EVERY + 5}")
     alerts = check_render(B, root, docs, docs_off, docs_src)
+    def where_with(minutes):
+        dd = B.render(root, *base, "--set", f"auditPage.refreshSeconds={EVERY}", "--set", f"auditPage.firstFillMinutes={minutes}")
+        return next(x for x in dd if x["kind"] == "Alert" and x["metadata"]["name"] == "sre-audit-page-check-stopped")["spec"]["where"]
+    where_fill1, where_fill1440 = where_with(1), where_with(1440)
     if "--render-only" not in argv:
         chc = next(x for x in docs if x["kind"] == "ClickHouseCluster")
-        run_server(B, root, chc, B.schema_cm(docs), B.schema_cm(docs_src), B.schema_cm(docs_chg), alerts)
+        run_server(B, root, chc, B.schema_cm(docs), B.schema_cm(docs_src), B.schema_cm(docs_chg), alerts, where_fill1, where_fill1440)
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 

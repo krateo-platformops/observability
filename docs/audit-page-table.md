@@ -59,6 +59,7 @@ While the view reads `krateo_audit`, records that are identical in all their val
 | `auditPage.read` | `auto` | `auto`: switch when the table is complete and checked. `source`: the view reads `krateo_audit` (the way back). `table`: switch as soon as the table is complete, without the checks (tests). |
 | `auditPage.depthDays` | `35` | how many days back the table is filled: the page's longest range (30) plus five. |
 | `auditPage.refreshSeconds` | `30` | how often the two views run. The alerts' times scale with it (ten runs). |
+| `auditPage.firstFillMinutes` | `60` | how long an empty `page_check` stays quiet in `sre-audit-page-check-stopped`, counted from the creation of the table: the first fill takes this long at most. |
 
 ## Logins and rights
 
@@ -83,7 +84,7 @@ Like the other alerts that gate on a table or a counter (the maintenance-window 
 |---|---|
 | `sre-audit-page-table-behind` | a day differs between the source and the table in each of the newest ten checks. A stopped refresh makes the difference grow, so this also covers a stopped `rv_page`. Healing of a late record needs about three checks, so ten leave room. |
 | `sre-audit-page-table-doubled` | in a check of the last ten intervals the table holds more rows than the source for some day. Nothing heals this. |
-| `sre-audit-page-check-stopped` | there is no check, or the newest is older than ten intervals. |
+| `sre-audit-page-check-stopped` | the newest check is older than ten intervals, or there is none and the table is older than `auditPage.firstFillMinutes`. |
 
 Never repair a difference by deleting rows from `krateo_audit`. Only the table is rebuilt: stop `rv_page` (`SYSTEM STOP VIEW`), drop the day's partition of
 `krateo_audit_page_data`, start the view again; the refresh compares whole days that differ and copies the day back.

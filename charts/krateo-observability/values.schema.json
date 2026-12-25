@@ -848,6 +848,12 @@
           "minimum": 10,
           "maximum": 600,
           "description": "How often the two refreshable views run. The alerts' thresholds scale with it (ten runs)."
+        },
+        "firstFillMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440,
+          "description": "How long after the creation of page_check an empty page_check stays quiet in the alert about a check that never started: the first fill of the table takes this long at most."
         }
       }
     },

@@ -10,6 +10,7 @@ Run: python3 charts/krateo-audit-worm/tests/render-isolation.py [chart-dir]     
 """
 import copy
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -85,12 +86,35 @@ def violations(pod, expect):
         if not (sc.get("readOnlyRootFilesystem") and sc.get("runAsUser") == 65534 and sc.get("runAsNonRoot")
                 and sc.get("allowPrivilegeEscalation") is False and (sc.get("capabilities") or {}).get("drop") == ["ALL"]):
             bad.append(f"{name}: not read-only / uid 65534 / no capability ({sc})")
+    # a batch step is its base step again: the same environment names and the same mounts, so every rule of dump holds for dump-bN and every rule of sig for sig-bN
+    for name, c in containers.items():
+        base = name.split("-b")[0] if re.fullmatch(r"(dump|sig)-b\d+", name) else None
+        if base and base in containers:
+            if env_names(c) != env_names(containers[base]):
+                bad.append(f"{name}: environment {sorted(env_names(c))} is not {base}'s {sorted(env_names(containers[base]))}")
+            if mounts(c) != mounts(containers[base]):
+                bad.append(f"{name}: mounts {sorted(mounts(c))} are not {base}'s {sorted(mounts(containers[base]))}")
+            if secrets(c) != secrets(containers[base]):
+                bad.append(f"{name}: Secrets {sorted(secrets(c))} are not {base}'s {sorted(secrets(containers[base]))}")
     return bad
 
 
 SEAL = {"keyinfo": (KEY_IMAGE, "token"), "seal": (CH_IMAGE, "db"), "sign": (KEY_IMAGE, "token"), "check": (SSL_IMAGE, "none"), "put": (KEY_IMAGE, "token"),
         "copy": (CH_IMAGE, "db"), "finish": (CH_IMAGE, "db")}
 VERIFY = {"dump": (CH_IMAGE, "db"), "crosscheck": (KEY_IMAGE, "token"), "sig": (SSL_IMAGE, "none"), "verify": (CH_IMAGE, "db")}
+BATCHES = int(VALUES["verify"]["copyBatches"])
+
+
+def with_batches(n):
+    """The full run reads the copies in n batches: a dump step and a sig step each, the first being dump and sig, the others dump-b1.. and sig-b1.. (n - 1 of each)."""
+    e = dict(VERIFY)
+    for i in range(1, n):
+        e[f"dump-b{i}"] = (CH_IMAGE, "db")
+        e[f"sig-b{i}"] = (SSL_IMAGE, "none")
+    return e
+
+
+VERIFY_FULL = with_batches(BATCHES)
 
 print("== checkpoints on ==")
 docs = render()
@@ -101,7 +125,12 @@ check([c["name"] for c in seal["initContainers"]] == want_init and [c["name"] fo
 check(not violations(seal, SEAL), "seal pod: every step holds only what it needs", violations(seal, SEAL))
 check(not violations(verify, VERIFY), "verify pod: dump, crosscheck (the token only), sig, verify", violations(verify, VERIFY))
 vfull = pod_of(docs, "verify-full")
-check(not violations(vfull, VERIFY), "verify-full pod (the daily full pass): the same four steps with the same credentials apart", violations(vfull, VERIFY))
+check(not violations(vfull, VERIFY_FULL), f"verify-full pod (the daily full pass, {BATCHES} batches): the four steps, and for every further batch a dump and a sig step that hold what dump and sig hold", violations(vfull, VERIFY_FULL))
+check(BATCHES > 1 and sorted(c["name"] for c in vfull["initContainers"] + vfull["containers"]) == sorted(VERIFY_FULL), "verify-full pod: exactly the containers of that many batches, none other", sorted(c["name"] for c in vfull["initContainers"] + vfull["containers"]))
+docs_b3 = render("--set", "verify.copyBatches=3")
+vfull3 = pod_of(docs_b3, "verify-full")
+check(not violations(vfull3, with_batches(3)) and sorted(c["name"] for c in vfull3["initContainers"] + vfull3["containers"]) == sorted(with_batches(3)), "verify-full pod with 3 batches: dump-b1, dump-b2, sig-b1, sig-b2 and the four steps", violations(vfull3, with_batches(3)))
+check(not violations(pod_of(render("--set", "verify.copyBatches=1"), "verify-full"), VERIFY), "verify-full pod with 1 batch: the four steps and no batch step")
 check([c["name"] for c in verify["initContainers"]] == ["dump", "crosscheck", "sig"], "verify pod: dump, crosscheck, sig, then verify: the verifier always reads the key service itself")
 for pod, who in ((seal, "seal"), (verify, "verify")):
     check(pod.get("automountServiceAccountToken") is False and pod["serviceAccountName"].endswith("-" + who), f"{who} pod: its own ServiceAccount, nothing auto-mounted")
@@ -160,10 +189,10 @@ failed, err = render_fails(on=False)
 check(not failed, "CONTROL off renders with nothing set")
 
 print("== controls: each violation, planted, is seen ==")
-def plant(label, fn, want_in):
-    p = copy.deepcopy(seal)
+def plant(label, fn, want_in, pod=None, expect=None):
+    p = copy.deepcopy(pod if pod is not None else seal)
     fn(p)
-    v = violations(p, SEAL)
+    v = violations(p, expect if expect is not None else SEAL)
     check(any(want_in in x for x in v), f"CONTROL {label}", v)
 
 
@@ -191,6 +220,22 @@ plant("an envFrom Secret in the OpenSSL step", lambda p: p["initContainers"][3].
 plant("a Secret volume in the pod", lambda p: p["volumes"].append({"name": "s", "secret": {"secretName": "x"}}), "Secret volumes")
 plant("a writable root in a step", lambda p: p["initContainers"][0]["securityContext"].update({"readOnlyRootFilesystem": False}), "keyinfo: not read-only")
 plant("a step in the wrong image", lambda p: p["initContainers"][3].update({"image": CH_IMAGE}), "check: image")
+
+# the batch steps of the full run: each rule of dump and of sig, planted in ONE batch step (the first and the last), is seen
+LAST = BATCHES - 1
+for tag in (1, LAST):
+    plant(f"the token in dump-b{tag}", add_mount(f"dump-b{tag}"), f"dump-b{tag}: a database step", vfull, VERIFY_FULL)
+    plant(f"a key-service setting in dump-b{tag}", add_env(f"dump-b{tag}", {"name": "BAO_ADDR", "value": "x"}), f"dump-b{tag}: a database step", vfull, VERIFY_FULL)
+    plant(f"a database credential in sig-b{tag}", add_env(f"sig-b{tag}", {"name": "CLICKHOUSE_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), f"sig-b{tag}: a step that holds nothing", vfull, VERIFY_FULL)
+    plant(f"the token in sig-b{tag}", add_mount(f"sig-b{tag}"), f"sig-b{tag}: a step that holds nothing", vfull, VERIFY_FULL)
+    plant(f"a Secret in the environment of sig-b{tag}", add_env(f"sig-b{tag}", {"name": "X", "valueFrom": {"secretKeyRef": {"name": "x", "key": "y"}}}), f"sig-b{tag}: a step that holds nothing", vfull, VERIFY_FULL)
+    plant(f"an envFrom Secret in sig-b{tag}", lambda p, tag=tag: next(c for c in p["initContainers"] if c["name"] == f"sig-b{tag}").update({"envFrom": [{"secretRef": {"name": "x"}}]}), f"sig-b{tag}: envFrom", vfull, VERIFY_FULL)
+    plant(f"a writable root in dump-b{tag}", lambda p, tag=tag: next(c for c in p["initContainers"] if c["name"] == f"dump-b{tag}")["securityContext"].update({"readOnlyRootFilesystem": False}), f"dump-b{tag}: not read-only", vfull, VERIFY_FULL)
+    plant(f"dump-b{tag} in the wrong image", lambda p, tag=tag: next(c for c in p["initContainers"] if c["name"] == f"dump-b{tag}").update({"image": SSL_IMAGE}), f"dump-b{tag}: image", vfull, VERIFY_FULL)
+    plant(f"dump-b{tag} with another environment than dump", add_env(f"dump-b{tag}", {"name": "EXTRA", "value": "x"}), f"dump-b{tag}: environment", vfull, VERIFY_FULL)
+plant("a batch step that is not in the list of this many batches", lambda p: p["initContainers"].append({**copy.deepcopy(next(c for c in p["initContainers"] if c["name"] == "dump-b1")), "name": f"dump-b{BATCHES}"}), f"dump-b{BATCHES}", vfull, VERIFY_FULL)
+plant("a batch step with an unknown name", lambda p: next(c for c in p["initContainers"] if c["name"] == "sig-b1").update({"name": "sidecar"}), "sidecar", vfull, VERIFY_FULL)
+plant("a batch step missing", lambda p: p["initContainers"].remove(next(c for c in p["initContainers"] if c["name"] == f"sig-b{LAST}")), f"sig-b{LAST}", vfull, VERIFY_FULL)
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

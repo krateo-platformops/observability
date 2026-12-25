@@ -298,6 +298,9 @@ auditPage:
   read: auto
   depthDays: 35
   refreshSeconds: 30
+  # How long the alert about a check that never started waits, counted from the creation of page_check, before it calls an empty page_check a fault: the first fill
+  # of a large audit log takes this long at most (the schema Job's own limit is one hour).
+  firstFillMinutes: 60
 
 # Default Alert rules so a FRESH install lands on a populated /alerts page instead of an
 # empty one (the chart ships the Alert CRD + alert-troubleshooter but seeded zero Alerts).
@@ -1822,7 +1825,7 @@ defaultAlerts:
       threshold: 1
       thresholdType: above
       interval: 5m
-      description: "The query in this alert's where only checks that the newest ten checks of page_check found a day where the Audit page's table has MORE rows than krateo_audit, so the rows shown with it are not the cause. Nothing heals this by itself: rows were copied twice. The page shows some audit records twice while it reads the table; the audit log is correct."
+      description: "The query in this alert's where only checks that a check of the last ten refresh intervals (five minutes at the default) found a day where the Audit page's table has MORE rows than krateo_audit, so the rows shown with it are not the cause. Nothing heals this by itself: rows were copied twice. The page shows some audit records twice while it reads the table; the audit log is correct."
       runbook: "1. Find the day: SELECT d, source_rows, page_rows, diff FROM page_check WHERE diff < 0 ORDER BY checked_at DESC LIMIT 20. 2. Read from the audit log meanwhile: set auditPage.read to source in the installer values. 3. Rebuild only the TABLE of that day, as an operator with the rights to do it: SYSTEM STOP VIEW rv_page, ALTER TABLE krateo_audit_page_data DROP PARTITION '<day>', SYSTEM START VIEW rv_page; the refresh compares whole days that differ and copies the day back. Never repair this by deleting rows from krateo_audit: it is the record, the table is only a copy."
     - name: sre-audit-page-check-stopped
       severity: High
@@ -1831,12 +1834,12 @@ defaultAlerts:
       gate: auditPage
       signal: containerLogs
       displayName: The Audit page's check has not run for ten intervals
-      where: '(SELECT if(count() = 0, 999999, toUInt32(dateDiff(''second'', max(checked_at), now()) > %PAGE_CHECK_AGE_SECONDS%)) FROM default.page_check) > 0 AND ResourceAttributes[''telemetry.source''] = '''''
+      where: '(SELECT if(count() = 0, toUInt32((SELECT count() FROM system.tables WHERE database = ''default'' AND name = ''page_check'' AND metadata_modification_time >= now() - INTERVAL %PAGE_FIRST_FILL_SECONDS% SECOND) = 0), toUInt32(dateDiff(''second'', max(checked_at), now()) > %PAGE_CHECK_AGE_SECONDS%)) FROM default.page_check) > 0 AND ResourceAttributes[''telemetry.source''] = '''''
       threshold: 1
       thresholdType: above
       interval: 5m
-      description: "The query in this alert's where only checks that page_check has no row, or that its newest check is older than ten refresh intervals (five minutes at the default), so the rows shown with it are not the cause. The check (the refreshable view rv_check) writes one row per day every auditPage.refreshSeconds; with it stopped nothing says whether the Audit page's table is current. A table that is empty right after an upgrade is quiet only because the schema applier starts the check after the first fill."
-      runbook: "1. See the last check: SELECT max(checked_at), count() FROM page_check. 2. See the two views: SELECT view, status, last_success_time, exception FROM system.view_refreshes WHERE view IN ('rv_page', 'rv_check'). Disabled means SYSTEM STOP VIEW was run; START VIEW restarts it. A view that is missing is created again by the schema CronJob within its schedule (the job krateo-observability-clickhouse-schema). 3. If ClickHouse was down or restarting, the check resumes by itself. 4. Read from the audit log meanwhile: set auditPage.read to source in the installer values."
+      description: "The query in this alert's where only checks that page_check has no row for longer than auditPage.firstFillMinutes since the table was created (the first fill is not complete), or that its newest check is older than ten refresh intervals (five minutes at the default), so the rows shown with it are not the cause. The check (the refreshable view rv_check) writes one row per day every auditPage.refreshSeconds; with it stopped nothing says whether the Audit page's table is current. While the table is younger than that (the schema applier starts the check after the first fill) an empty page_check is quiet and the page reads the audit log; a table that the alert's login cannot see in system.tables counts as old, so the alert is never blind."
+      runbook: "0. No check yet, and the table is older than auditPage.firstFillMinutes: the first fill is not complete (the page still reads the audit log). Read the log of the Job krateo-observability-clickhouse-schema (and of the CronJob of the same name): it lists each day it filled and each step that failed. A day that stays different: SELECT d, sum(a), sum(b) FROM (SELECT toDate(Timestamp) AS d, count() AS a, 0 AS b FROM krateo_audit GROUP BY d UNION ALL SELECT toDate(Timestamp), 0, count() FROM krateo_audit_page_data GROUP BY d) GROUP BY d HAVING sum(a) != sum(b); a day with more rows in the table is the case of the runbook of sre-audit-page-table-doubled. 1. See the last check: SELECT max(checked_at), count() FROM page_check. 2. See the two views: SELECT view, status, last_success_time, exception FROM system.view_refreshes WHERE view IN ('rv_page', 'rv_check'). Disabled means SYSTEM STOP VIEW was run; START VIEW restarts it. A view that is missing is created again by the schema CronJob within its schedule (the job krateo-observability-clickhouse-schema). 3. If ClickHouse was down or restarting, the check resumes by itself. 4. Read from the audit log meanwhile: set auditPage.read to source in the installer values."
     # THE SESSION RELAY ALERTS (0.1.105): four metric alerts over what the session relay pushes about its billing records and
     # its credit state. Each reads one metric of the relay, picked by the resource attribute service.name
     # (defaultAlerts.sessionRelay.serviceName, token %SESSION_RELAY_SERVICE%). The relay exports every 60 s,
