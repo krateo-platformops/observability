@@ -116,6 +116,12 @@ checkpoint:
   # {keyId: "<keyName>.v<N>", pem: "<PEM public key>", validUntil: "<RFC 3339 time, optional>"}: a checkpoint signed with that key
   # after validUntil is invalid.
   publicKeys: []
+  # Signed heads that were left aside on purpose, for instance when the key service's record was restored to an older version. The verifier checks that every signed head
+  # names the one before it; a head that names a predecessor which is not on the current chain is reported (head_regression) until it is named here. One entry per
+  # left-aside branch, naming its newest head as the status line shows it (left_aside_seq, left_aside_sha256): {seq: 12, sha256: "<64 hex>", reason: "restore of the head record"}.
+  # An entry covers that head and the heads it names down to the fork, and nothing that is added to the branch later. An entry that matches no head is counted
+  # (forks_ack_unmatched) and logged, and changes no status.
+  acknowledgedForks: []
 
 # Declared labels, shown on the status line as given (never verified).
 status:
@@ -162,6 +168,14 @@ verify:
   # changed old row is found within the full schedule (a day), not within the hour. fastWindowHours must be longer than the longest gap the full schedule can leave
   # (the chart refuses a daily schedule with less than 25); with a schedule it cannot judge, it is yours to keep above that gap.
   fastWindowHours: 26
+  # The fast run checks the signatures of the copies of signed heads written inside the fast window and of the newest ones, and of every copy that takes part in a fork or a jump
+  # or is not the live seal's: at most this many of the latter. More is a status (checkpoint_copies_over_limit) until a full run, which checks every signature, has looked at them all.
+  copiesLimit: 2000
+  # The full run reads the copies of signed heads in this many batches (a dump step and a check step each; the fast run reads its few in one), and the check step deletes
+  # its batch's messages, so the work volume holds one batch's messages and about 130 bytes for every copy: with 64Mi, 8 batches hold about 176,000 copies (five years at one head
+  # every 15 minutes). A run whose copies would not fit says so before it reads them (checkpoint_work_volume_full) and never runs out of space in a step; then raise this value.
+  # Why not more by default: every batch is two container starts (a dump step and a check step), and each start is a chance for a short fault at the image registry.
+  copyBatches: 8
   # Seals a batch of the full run covers. Measured on 4 CPUs with generated rows, 1000 rows a seal: 4 million rows take 5 s with a server peak of 169 MB per query at 1000 seals,
   # 4 s and 796 MB at 5000. So 1000 keeps the memory flat as the table grows; on your table the duration is on the full run's line.
   batchSeals: 1000

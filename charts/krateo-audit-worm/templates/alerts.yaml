@@ -82,7 +82,7 @@ spec:
   threshold: 1
   thresholdType: above
   interval: 15m
-  description: "The signed head of the audit log is invalid, is missing, or does not match the chain: the log may have been tampered with."
+  description: "The signed head of the audit log is invalid, is missing, or does not match the chain (head_regression: a signed head was left aside; the verifier checks that every signed head names the one before it): the log may have been tampered with."
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert

@@ -45,6 +45,15 @@ MUTATIONS = {
         "the verifier accepts a copy whose signature does not verify",
         [("openssl dgst -sha256 -verify \"$_pem\" -signature \"$W/s.der\" \"$4\" >/dev/null 2>&1 || { echo invalid; return; }", "openssl dgst -sha256 -verify \"$_pem\" -signature \"$W/s.der\" \"$4\" >/dev/null 2>&1 || true")],
         "junk and forged copies change no status"),
+    "walk-ignores-same-seal": (
+        "two different messages for one seal (and two heads that name one predecessor) are not a violation",
+        [("if ((pd[d] in fk) && fk[pd[d]] != d) { viol[d] = 1; viol[fk[pd[d]]] = 1 } else fk[pd[d]] = d", "fk[pd[d]] = d"),
+         ("if (i > 1 && sq[d] == sq[L[i - 1]]) { viol[d] = 1; viol[L[i - 1]] = 1 }", "if (0) { viol[d] = 1 }")],
+        "the same newest seal signed again"),
+    "walk-ignores-jumps": (
+        "a head numbered between another head's number and the one it names is not a violation",
+        [("if (sq[L[j]] < sq[d]) { viol[d] = 1; viol[L[j]] = 1 }", "if (0) { viol[d] = 1 }")],
+        "copy of B missing, rolled back to A"),
 }
 
 

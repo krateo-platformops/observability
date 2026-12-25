@@ -197,6 +197,17 @@
           "type": "integer",
           "minimum": 2
         },
+        "copyBatches": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "description": "How many batches the full run reads the copies of signed heads in: each is a dump step and a check step, and the work volume holds one batch's messages at a time."
+        },
+        "copiesLimit": {
+          "type": "integer",
+          "minimum": 10,
+          "description": "The most copies of signed heads a fast run checks beyond the fast window and the newest ones: the copies that take part in a fork or a jump, and the copies that are not the live seal's. More is never cut silently: the status is checkpoint_copies_over_limit until a full run has looked at them all."
+        },
         "batchSeals": {
           "type": "integer",
           "minimum": 10
@@ -402,6 +413,34 @@
                     }
                   }
                 }
+              }
+            }
+          }
+        },
+        "acknowledgedForks": {
+          "type": "array",
+          "description": "Signed heads that were left aside on purpose (a restore of the key service's record to an older version). One entry per left-aside branch, naming its NEWEST head: the number and the sha256 of its message, as the status line shows them (left_aside_seq, left_aside_sha256), and why. It covers that head and the heads it names down to the fork, not a head that names it later. Never an off switch: a head added to that branch afterwards is not covered.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "seq",
+              "sha256",
+              "reason"
+            ],
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 200
               }
             }
           }
