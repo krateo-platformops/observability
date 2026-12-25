@@ -11,7 +11,9 @@ type: application
 # 0.1.1: failing WAL archiving beats "young" and "never" once it has lasted longer than the new value archivingGraceMinutes (60), counted from the
 # ContinuousArchiving condition's lastTransitionTime or the Cluster's creation if later; a Cluster that does not report the condition is unknown after the
 # same time, young or not (before: after graceHours, and only when it had a backup); the line carries archiving_since. Added value path: archivingGraceMinutes.
-version: 0.1.1
+# 0.1.2: networkPolicy.apiServerEgress (address, the default and what 0.1.1 did; port; cilium), the same three ways as krateo-certificate-probe 0.1.1, because
+# an address does not match the API server on Cilium where it is a node. apiServerCidrs and apiServerPort keep their names and meaning; with the default nothing renders differently.
+version: 0.1.2
 keywords:
   - postgres
   - cloudnativepg

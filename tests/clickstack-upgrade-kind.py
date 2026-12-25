@@ -329,6 +329,25 @@ class Kube:
         return run("helm", "--kubeconfig", self.kc[1], *args, **kw)
 
 
+_MASK = re.compile(r"(?i)((?:password|passwd|token|secret|authorization|api[_-]?key)\S*\s*[=:]\s*|--password[= ]\s*|\bBY\s+(?='))(?:(?:Bearer|Basic)\s+)?\S+")
+
+
+def schema_job_logs(kube, tail=60):
+    """Prints the last `tail` lines of the log of every pod of the schema Job (failed pods too), values after password/token/secret/key words masked.
+    Read only; a pod whose log cannot be read prints a line saying so. Makes the repeats on a late right (code 497) and a failed pod's message visible."""
+    for j in kube.json("get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]:
+        jn = j["metadata"]["name"]
+        for p in kube.json("get", "pod", "-l", f"job-name={jn}")["items"]:
+            pn = p["metadata"]["name"]
+            r = kube.kn("logs", pn, f"--tail={tail}", check_=False)
+            print(f"     schema Job pod {pn} (phase {(p.get('status') or {}).get('phase')}), last {tail} log lines:")
+            if r.returncode != 0:
+                print("       (log not readable)")
+                continue
+            for line in r.stdout.splitlines():
+                print("       | " + _MASK.sub(lambda m: m.group(1) + "***", line)[:400])
+
+
 def wait(what, fn, timeout=900, every=5):
     end = time.time() + timeout
     last = None
@@ -3499,6 +3518,7 @@ def main():
             for j in kube.json("get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]:
                 st = j.get("status") or {}
                 print(f"     schema Job {j['metadata']['name']}: succeeded {st.get('succeeded', 0)}, failed pods {st.get('failed', 0)}, started {st.get('startTime')}, completed {st.get('completionTime')}")
+        schema_job_logs(kube)
         cjs = [c["metadata"]["name"] for c in kube.json("get", "cronjob", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]]
         check(cjs == ["krateo-observability-clickhouse-schema"], f"the self-healing schema CronJob exists ({cjs})")
         for w in ("hyperdx", "clickhouse", "keeper", "mongodb"):

@@ -225,10 +225,10 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-# This revision (otel-collector-daemonset 0.1.66), against a base that already has 0.1.65: the pod gains the optional CA volume and its mount
+# This revision (otel-collector-daemonset 0.1.67), against a base that already has 0.1.66 (the wait for the list of pods): the pod gains the optional CA volume and its mount
 # (ConfigMap krateo-internal-ca, optional: until the ConfigMap exists the pod starts as before, with an empty folder); nothing is removed.
 # One copy per pod template in the render: the node agent or the child's Deployment, and the audit collector when it is on (twice).
-# The 0.1.65 entries (role-binding and role key masking, the source_ips marker, refused requests) are gone: the base has them.
+# The 0.1.65 and 0.1.66 entries are gone: the base has them.
 RR_ADD = [
     '        - mountPath: /etc/clickhouse-ca',
     '          name: clickhouse-ca',

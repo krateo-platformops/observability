@@ -683,7 +683,19 @@ def undo_signal_attribute(relay):
     return cfg
 
 
-# otel-collector-daemonset 0.1.66, -deployment 0.3.38, -tailsampling 0.1.31: the pod gains the optional CA volume and its mount (ConfigMap
+def undo_wait_for_pods(relay):
+    """0.1.66 (otel-collector-daemonset): the audit collector's k8sattributes waits for the list of pods (wait_for_metadata and its time limit). Applied
+    to BOTH sides, so a base that has the change loses the same two keys. Only the k8sattributes processor WITHOUT a node filter is touched (the audit
+    copies' is the one that has none; the node agent's has its filter), so a wait added to the node agent stays a difference."""
+    cfg = copy.deepcopy(relay)
+    ka = (cfg.get("processors") or {}).get("k8sattributes")
+    if isinstance(ka, dict) and "filter" not in ka:
+        ka.pop("wait_for_metadata", None)
+        ka.pop("wait_for_metadata_timeout", None)
+    return cfg
+
+
+# otel-collector-daemonset 0.1.67, -deployment 0.3.38, -tailsampling 0.1.31: the pod gains the optional CA volume and its mount (ConfigMap
 # krateo-internal-ca, optional) and, in the deployment chart, SSL_CERT_FILE. The declared change, undone on a workload object; nothing else is touched.
 def undo_clickhouse_ca_pod(doc):
     spec = ((doc.get("spec") or {}).get("template") or {}).get("spec")

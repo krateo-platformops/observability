@@ -24,6 +24,7 @@ on:
       - "tests/collector-login-docker.py"
       - "tests/clickhouse-users-docker.py"
       - "tests/clickhouse_users_expected.py"
+      - "tests/audit-wait-for-pods-render.py"
       - "tests/collector-child-render.py"
       - "tests/collector-gateway-render.py"
       - "tests/collector-priority-render.py"
@@ -126,6 +127,9 @@ jobs:
       - name: The audit collector's queue on disk renders as designed, and the default render is unchanged
         if: ${{ !cancelled() }}
         run: python3 tests/audit-disk-queue-render.py .
+      - name: The audit collector waits for the list of pods before it accepts records, and the node agents do not
+        if: ${{ !cancelled() }}
+        run: python3 tests/audit-wait-for-pods-render.py .
       - name: The keys for changes to role bindings and roles are deleted from records that are not audit records, and from nothing else
         if: ${{ !cancelled() }}
         run: python3 tests/audit-rights-keys-render.py .

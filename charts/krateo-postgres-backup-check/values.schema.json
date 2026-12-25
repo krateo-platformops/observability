@@ -136,6 +136,14 @@
             }
           }
         },
+        "apiServerEgress": {
+          "type": "string",
+          "enum": [
+            "address",
+            "port",
+            "cilium"
+          ]
+        },
         "apiServerCidrs": {
           "type": "array",
           "items": {

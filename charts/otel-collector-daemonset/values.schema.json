@@ -757,6 +757,11 @@
           "type": "integer",
           "minimum": 2
         },
+        "waitForPods": {
+          "type": "string",
+          "pattern": "^$|^([1-9][0-9]*(ns|us|ms|s|m|h))+$",
+          "description": "How long a starting copy waits for the list of pods before it accepts records. Empty = do not wait."
+        },
         "resources": {
           "type": "object",
           "additionalProperties": true

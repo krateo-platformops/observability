@@ -60,6 +60,10 @@ localService:
 auditCollector:
   enabled: false
   replicas: 2
+  # 0.1.66: how long a starting copy waits for the list of pods before it accepts records (the k8sattributes processor's wait_for_metadata_timeout; the
+  # node agents are not changed). When the API server does not answer within this time the collector process ends and is started again; the other copy goes
+  # on receiving. A time near a minute would collide with the liveness probe (about 60 s without an answer). A Go duration; empty = do not wait (the render of 0.1.65).
+  waitForPods: 30s
   resources:
     limits:
       cpu: 500m
