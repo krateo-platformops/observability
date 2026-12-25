@@ -886,7 +886,11 @@ def bench_masking(root, records=200_000, per_post=1000, repeats=3):
     def one(drop, mix):
         tr = copy.deepcopy(relay["processors"]["transform"])
         if drop:
-            tr["log_statements"][0]["statements"] = [x for x in tr["log_statements"][0]["statements"] if "REDACTED>" not in x]
+            # the URL-masking statements are in whichever blocks hold them (the block order changes with the chart); the statements of other
+            # masks that also write <REDACTED> (the forwarded chain) stay, so that "without" differs from "with" by the URL masking only
+            for blk in tr["log_statements"]:
+                blk["statements"] = [x for x in blk.get("statements", []) if "REDACTED>" not in x or "source_xff" in x]
+            tr["log_statements"] = [blk for blk in tr["log_statements"] if blk["statements"]]
         ports = []
         for _ in range(2):
             s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); ports.append(s_.getsockname()[1]); s_.close()

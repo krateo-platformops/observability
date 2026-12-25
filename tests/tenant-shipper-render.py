@@ -243,15 +243,15 @@ INTENDED_REMOVED = {"default values": [], "auditCollector on": [], "child mode":
 
 
 def without_url_masking(text):
-    """The render as objects, minus the statements of 0.1.57 that mask credentials in URLs (they write <REDACTED>; the gateway's server-span statements of 0.1.58 too), the controller's scrape job (0.1.58) and the config
+    """The render as objects, minus the statements of 0.1.57 that mask credentials in URLs (they write <REDACTED>; the gateway's server-span statements of 0.1.58 too), the block of 0.1.68 that masks the forwarded chain in the gateway's console line, the controller's scrape job (0.1.58) and the config
     checksums that follow from them. Nothing else is touched, so any other difference still shows."""
-    from export_senders_lib import undo_url_masking, undo_collector_statistics, undo_error_full, undo_address_form, undo_agent_content
+    from export_senders_lib import undo_url_masking, undo_collector_statistics, undo_error_full, undo_address_form, undo_agent_content, undo_forwarded_chain, undo_gateway_bounds
     out = []
     for d in yaml.safe_load_all(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            d["data"]["relay"] = undo_agent_content(undo_address_form(undo_error_full(undo_collector_statistics(undo_url_masking(yaml.safe_load(d["data"]["relay"]))))))
+            d["data"]["relay"] = undo_gateway_bounds(undo_forwarded_chain(undo_agent_content(undo_address_form(undo_error_full(undo_collector_statistics(undo_url_masking(yaml.safe_load(d["data"]["relay"]))))))))
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
