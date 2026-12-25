@@ -3,6 +3,7 @@
 # recovered) OR named here with why not. hack/check-ok-means-recovered.py fails on an alert that is neither, on both, and on a name that no longer
 # exists, so a new alert cannot be forgotten. An alert that is not marked is never closed by the program; a person closes it.
 # Moving one to the marked side takes a measurement of what its rows do while the fault stands (evidence/ovh-2026-12-24-pull25 for image pull).
+sre-krateo-definition-waiting-for-controller: 'OK also comes when the pulls stop or the definition is deleted (the reading goes stale), not only when a pod is available'
 sre-pod-crashloop: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (BackOff rows back off up to 5 minutes)
 sre-pod-oomkilled: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
 sre-image-pull-failure: 'the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (measured: 0.1.120 widens the where for that)'

@@ -29,6 +29,7 @@ sre-krateo-provider-connection-failure: {policy: Suppress, why: "a restart of th
 sre-krateo-definition-not-ready: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
 sre-krateo-definition-stuck-converging: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
 sre-krateo-definition-converging-too-long: {policy: Suppress, why: "definitions converge slowly while their controller restarts"}
+sre-krateo-definition-waiting-for-controller: {policy: Suppress, why: "a controller cannot start while its node or cluster is being worked on"}
 sre-rest-controller-vendor-5xx: {policy: Suppress, why: "a vendor API behind a roll answers 5xx"}
 sre-rest-controller-vendor-5xx-persistent: {policy: Suppress, why: "same, for an hour"}
 sre-app-panic: {policy: Suppress, why: "programs panic when their store is down"}

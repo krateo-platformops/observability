@@ -50,6 +50,18 @@ metadata.name, namespace, generation and status.observedGeneration, conditions.
          Synced False with another reason, Synced True ReconcilePaused, Ready False ReconcilePaused and
          ReconcileGracefullyPaused are not witnesses; unpause: 30 minutes of paused unequal rows then 1 unpaused
          unequal row does not fire the stuck alert, and 6 unpaused ones do
+   waiting for its controller (0.1.128: sre-krateo-definition-waiting-for-controller, status.scaleToZero.waitingSince of
+         core-provider 2.13.193; the newest reading of a definition, at most 11 minutes old, with the wait more than
+         10 minutes before the reading, and a Ready that sre-krateo-definition-not-ready does not fire on)
+     (r) each half against its control: waiting for 12 minutes under Ready True ScaledToZero fires, 8 minutes does not (the age half);
+         the same 12 minutes under Ready False ControllerNotRunning does not fire this one and fires the not-ready alert (the Ready
+         half, never both: for every reason of the table exactly one of the two alerts, or neither, fires); a missing key, an empty
+         string, text that is not whole-second UTC RFC 3339, a value after the reading and an empty scaleToZero object do not fire;
+         the newest reading wins (an older waiting row under a newer row without the wait does not fire; an older row without it under
+         a newer waiting row fires); a reading 13 minutes old does not fire (a pull that stopped, a definition deleted since) and one
+         6 minutes old does; several definitions with one waiting fire and the others do not mask it; a paused definition does not fire;
+         another source and another resource do not; the same waiting row without the key's pull (the old collector) is silent;
+         the failed-Ready term is byte for byte the not-ready alert's; the runbook's first query runs and names the definition
    leak  every other Alert's where (both tiers), over the rows of 79 definitions (some failed), counts 0
          (but the ones that count every row, `where: ''`)
    runbooks  both runbooks' first query runs and names the definition
@@ -116,6 +128,7 @@ CHART = "charts/krateo-observability"
 NOT_READY = "sre-krateo-definition-not-ready"
 STUCK = "sre-krateo-definition-stuck-converging"
 TOO_LONG = "sre-krateo-definition-converging-too-long"
+WAITING = "sre-krateo-definition-waiting-for-controller"
 NS = "krateo-system"
 WINDOW = "INTERVAL 15 MINUTE"
 # 2026-11-28: the render with the extended tier has 30 log Alerts other than these three;
@@ -164,11 +177,13 @@ def cond(ctype, status, reason, message=""):
     return c
 
 
-def row(ts, name, conditions, generation=1, observed=1, source="k8s-objects", resource="compositiondefinitions"):
+def row(ts, name, conditions, generation=1, observed=1, source="k8s-objects", resource="compositiondefinitions", scale_to_zero=None):
     """What the receiver and its transform write for one CompositionDefinition at one pull."""
     status = {"conditions": conditions}
     if observed is not None:
         status["observedGeneration"] = observed
+    if scale_to_zero is not None:
+        status["scaleToZero"] = scale_to_zero
     res = {"k8s.namespace.name": NS}
     if source is not None:
         res["telemetry.source"] = source
@@ -300,10 +315,11 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     alerts = render(root)
     everything = render(root, "--set", "defaultAlerts.extended=true")   # the leak case reads both tiers
-    specs = {n: alerts.get(n) for n in (NOT_READY, STUCK, TOO_LONG)}
+    specs = {n: alerts.get(n) for n in (NOT_READY, STUCK, TOO_LONG, WAITING)}
     for n, want in ((NOT_READY, {"threshold": 1, "thresholdType": "above", "interval": "15m"}),
                     (STUCK, {"threshold": 1, "thresholdType": "above", "interval": "15m"}),
-                    (TOO_LONG, {"threshold": 1, "thresholdType": "above", "interval": "15m"})):
+                    (TOO_LONG, {"threshold": 1, "thresholdType": "above", "interval": "15m"}),
+                    (WAITING, {"threshold": 1, "thresholdType": "above", "interval": "15m", "severity": "High"})):
         spec = specs[n]
         check(spec is not None, f"{n} renders with the default values")
         if spec is None:
@@ -507,6 +523,112 @@ def main():
         verdict([row(t, "alpha", ready_since("False", "Creating", now, 40)) for t in pulls(now, 10)], tl, "converging control: the identical Creating rows without the pause condition", True)
         verdict([row(t, "alpha", ready_since("Unknown", "NotObserved", now, 40)) for t in pulls(now, 10)], tl, "converging control: NotObserved since 40 minutes without the pause condition", True)
         verdict([row(t, "alpha", paused_now(ready_since("False", "Deleting", now, 200))) for t in pulls(now, 10)], tl, "converging: Deleting since 200 minutes, paused", False)
+
+        # (r) waiting for its controller: each half of the condition against its control
+        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)   # fresh: the cases above took a while and these read now()
+        ww = specs[WAITING]["where"]
+        iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        t0 = now - dt.timedelta(minutes=2.5)        # the newest pull
+        wthr = specs[WAITING]["threshold"]
+
+        def wait_row(t, minutes, conds=None, name="alpha", **kw):
+            """A reading at t whose waitingSince is `minutes` before that reading."""
+            return row(t, name, conds if conds is not None else ready("True", "ScaledToZero"),
+                       scale_to_zero={"waitingSince": iso(t - dt.timedelta(minutes=minutes))}, **kw)
+
+        def wfires(label, rows, want, where=None):
+            db.load(rows)
+            n = db.count(where or ww)
+            check((n >= wthr) == want, f"(r) {label}: {n} rows, {'fires' if n >= wthr else 'does not fire'}"
+                  + ("" if (n >= wthr) == want else f", want {'fires' if want else 'silent'}"))
+
+        # the age half, and its control
+        wfires("waiting 12 minutes before the reading, Ready True ScaledToZero", [wait_row(t0, 12)], True)
+        wfires("waiting 9 minutes before the reading", [wait_row(t0, 9)], False)
+        wfires("waiting for 2 hours", [wait_row(t0, 120)], True)
+        W = now - dt.timedelta(minutes=14)
+        wfires("the wait began 14 minutes ago: the newest reading is 11.5 minutes in, the one before 6.5",
+               [row(t, "alpha", ready("True", "ScaledToZero"), scale_to_zero={"waitingSince": iso(W)}) for t in (t0, t0 - dt.timedelta(minutes=5))], True)
+        wfires("the wait began 9 minutes ago (the newest reading is 6.5 minutes in)",
+               [row(t0, "alpha", ready("True", "ScaledToZero"), scale_to_zero={"waitingSince": iso(now - dt.timedelta(minutes=9))})], False)
+        # the Ready half, and its control: never both, for every reason
+        nrw = specs[NOT_READY]["where"]
+        pairs = [("False", r) for r in FAILED_AT_2_13_136 + ("ControllerNotRunning", "ControllerRolloutFailed", "ScaledToZeroUndeclared",
+                                                              "ChartUnreadable", "ServedVersionRefused")] \
+            + [("False", "SomeReasonAddedIn2_14"), ("Unknown", "SomeReasonAddedIn2_14"), ("Unknown", "Creating"), ("False", "Available")] \
+            + [("True", r) for r in ("Available", "ScaledToZero", "UpdateWithheldByPolicy", "SomeReasonAddedIn2_14")] \
+            + [("False", "Creating"), ("False", "Deleting"), ("Unknown", "NotObserved")]
+        both, neither, only_nr, only_ww = [], [], 0, 0
+        for status, reason in pairs:
+            db.load([wait_row(t0, 12, ready(status, reason))])
+            a, b = db.count(nrw) >= 1, db.count(ww) >= 1
+            if a and b:
+                both.append((status, reason))
+            elif not a and not b:
+                neither.append((status, reason))
+            only_nr += a and not b
+            only_ww += b and not a
+        check(not both and not neither, f"(r) {len(pairs)} Ready pairs with a 12-minute wait: never in both alerts, always in one (both {both}, neither {neither})")
+        check(only_nr > 0 and only_ww > 0, f"(r) both sides were exercised: {only_nr} pairs are the not-ready alert's, {only_ww} this one's")
+        wfires("Ready False ControllerNotRunning, waiting 12 minutes: not this alert's", [wait_row(t0, 12, ready("False", "ControllerNotRunning"))], False)
+        db.load([wait_row(t0, 12, ready("False", "ControllerNotRunning"))])
+        check(db.count(nrw) >= 1, "(r) control: the same row fires the not-ready alert")
+        wfires("no Ready condition at all, waiting 12 minutes", [wait_row(t0, 12, [cond("Synced", "True", "ReconcileSuccess")])], True)
+        marker = "arrayExists(c -> JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') != 'True'"
+        term = nrw[nrw.index(marker):]
+        check("NOT " + term in ww, "(r) the failed-Ready term is byte for byte the not-ready alert's, negated")
+        # the field: missing, unreadable, future
+        good = iso(t0 - dt.timedelta(minutes=30))
+        for label, stz in (("no scaleToZero key (the collector before 0.3.38 trims it away)", None), ("an empty scaleToZero object", {}),
+                           ("an empty waitingSince", {"waitingSince": ""}), ("waitingSince null", {"waitingSince": None}),
+                           ("waitingSince a number", {"waitingSince": 1766574000}), ("waitingSince that is not a date", {"waitingSince": "since a while"}),
+                           ("waitingSince with a zone offset instead of Z", {"waitingSince": good[:-1] + "+01:00"}),
+                           ("waitingSince with fractions of a second", {"waitingSince": good[:-1] + ".123Z"}),
+                           ("waitingSince a date without a time", {"waitingSince": good[:10]}),
+                           ("waitingSince 5 minutes AFTER the reading", {"waitingSince": iso(t0 + dt.timedelta(minutes=5))}),
+                           ("waitingSince 1 second after the reading", {"waitingSince": iso(t0 + dt.timedelta(seconds=1))}),
+                           ("waitingSince a day after the reading", {"waitingSince": iso(t0 + dt.timedelta(days=1))})):
+            wfires(label, [row(t0, "alpha", ready("True", "ScaledToZero"), scale_to_zero=stz)], False)
+        wfires("control: the same row with a readable waitingSince 30 minutes old", [row(t0, "alpha", ready("True", "ScaledToZero"), scale_to_zero={"waitingSince": good})], True)
+        wfires("another key under scaleToZero, no waitingSince", [row(t0, "alpha", ready("True", "ScaledToZero"), scale_to_zero={"since": good})], False)
+        # the newest reading, a stale reading, a deleted definition
+        older = t0 - dt.timedelta(minutes=5)
+        wfires("an older waiting row, then a newer row without the wait (the wait ended)", [wait_row(older, 30), row(t0, "alpha", ready("True", "ScaledToZero"))], False)
+        wfires("an older row without the wait, then a newer waiting row", [row(older, "alpha", ready("True", "ScaledToZero")), wait_row(t0, 30)], True)
+        wfires("an older waiting row, then a newer row with an empty scaleToZero", [wait_row(older, 30), row(t0, "alpha", ready("True", "ScaledToZero"), scale_to_zero={})], False)
+        wfires("a waiting reading 13 minutes old and nothing newer (the pull stopped, or the definition was deleted since)",
+               [wait_row(now - dt.timedelta(minutes=13), 30)], False)
+        wfires("a waiting reading 9.5 minutes old (one missed pull is tolerated)", [wait_row(now - dt.timedelta(minutes=9.5), 30)], True)
+        wfires("control: a waiting reading 6 minutes old", [wait_row(now - dt.timedelta(minutes=6), 30)], True)
+        wfires("a waiting reading 13 minutes old, the other definition read at the newest pull",
+               [wait_row(now - dt.timedelta(minutes=13), 30, name="gone"), row(t0, "alpha", ready("True", "ScaledToZero"))], False)
+        # several definitions, one waiting
+        many = []
+        for t in pulls(now, 20):
+            for i in range(20):
+                many.append(wait_row(t, 40, name=f"def-{i:02d}") if i == 3 else row(t, f"def-{i:02d}", ready("True", "ScaledToZero")))
+        db.load(many)
+        n = db.count(ww)
+        check(n == 1, f"(r) 20 definitions over 5 pulls, one waiting: one row counts, the newest reading of that definition ({n})")
+        # a definition whose newest reading is the wait, among others that wait less than 10 minutes
+        wfires("two definitions: one waiting 40 minutes, one 4 minutes", [wait_row(t0, 40, name="a"), wait_row(t0, 4, name="b")], True)
+        db.load([wait_row(t0, 40, name="a"), wait_row(t0, 4, name="b"), wait_row(t0, 90, name="c")])
+        check(db.count(ww) == 2, f"(r) two definitions of three have waited more than 10 minutes: {db.count(ww)} rows")
+        # a paused definition
+        paused_c = [cond("Ready", "True", "ScaledToZero"), cond("Synced", "False", "ReconcilePaused")]
+        wfires("paused (Synced False ReconcilePaused), waiting 30 minutes", [wait_row(t0, 30, paused_c)], False)
+        wfires("paused (Ready Unknown ReconcilePaused), waiting 30 minutes", [wait_row(t0, 30, [cond("Ready", "Unknown", "ReconcilePaused"), cond("Synced", "True", "ReconcileSuccess")])], False)
+        wfires("control: the same conditions without the pause", [wait_row(t0, 30, [cond("Ready", "True", "ScaledToZero"), cond("Synced", "True", "ReconcileSuccess")])], True)
+        # other sources
+        wfires("the same row tagged k8s-events", [wait_row(t0, 30, source="k8s-events")], False)
+        wfires("the same row with no source", [wait_row(t0, 30, source="")], False)
+        wfires("the same row of another resource", [wait_row(t0, 30, resource="pods")], False)
+        # the runbook's first query
+        db.load([wait_row(t, 40) for t in pulls(now, 30)])
+        q = re.search(r"SELECT .*? GROUP BY namespace, definition", specs[WAITING]["runbook"]).group(0)
+        out = ch(db.port, q + " FORMAT TSV").split("\t")
+        check(out[0] == NS and out[1] == "alpha" and out[2].endswith("Z"), f"(r) the runbook query names the definition and since when: {out[:3]}")
+        check("message" not in q.lower() and "10 to 15 minutes" in specs[WAITING]["runbook"], "(r) the runbook selects no message and says the earliest opening")
 
         # leak: the rows of 79 definitions, some failed and some stuck, against every other log Alert
         rows = []
