@@ -1,0 +1,98 @@
+{{- /* TLS of ClickHouse and Keeper as an option . The switches are clickstack.clickhouse.cluster.spec.settings.tls and
+       clickstack.clickhouse.keeper.spec.settings.tls (values.yaml, clickhouseTls); this file does two things and renders nothing
+       when the option is off:
+
+         1. the guard: the rules the schema cannot express (a certificate asked for without an issuer, with no resource that names a Secret, or with one Secret named twice);
+         2. with clickhouseTls.certificate.enabled, a cert-manager Certificate for each resource that NAMES a Secret in serverCertSecret.name,
+            whether or not tls.enabled is true yet (the certificate can be made and checked first), written to that Secret (one name in one
+            place: the Certificate cannot disagree with the CR). Two resources may not name one Secret here.
+
+       The values schema holds the types; the rules that tie fields together are here, as render guards (hack/check-schema-defaults.py allows no
+       conditional keyword in a values schema).
+
+       Every read is nil-safe: an old values file that has no clickhouseTls block, or has `clickhouseTls: null`, renders as before. */}}
+{{- $cert := dig "certificate" (dict) (.Values.clickhouseTls | default dict) }}
+{{- $cs := .Values.clickstack | default dict }}
+{{- /* each level read with get and default: a null anywhere on the way (settings: null, tls: null) is the same as unset */}}
+{{- $chl := get $cs "clickhouse" | default dict }}
+{{- $chSet := get (get (get $chl "cluster" | default dict) "spec" | default dict) "settings" | default dict }}
+{{- $kpSet := get (get (get $chl "keeper" | default dict) "spec" | default dict) "settings" | default dict }}
+{{- $chTls := get $chSet "tls" | default dict }}
+{{- $kpTls := get $kpSet "tls" | default dict }}
+{{- range $r := list (dict "path" "clickstack.clickhouse.cluster.spec.settings.tls" "tls" $chTls) (dict "path" "clickstack.clickhouse.keeper.spec.settings.tls" "tls" $kpTls) }}
+{{- if and $r.tls.required (not $r.tls.enabled) }}{{ fail (printf "%s.required is true but %s.enabled is not: the plain ports close only on top of the secure ones, so set enabled: true as well" $r.path $r.path) }}{{ end }}
+{{- if and $r.tls.enabled (not (dig "serverCertSecret" "name" "" $r.tls)) }}{{ fail (printf "%s.enabled is true but %s.serverCertSecret.name is not set: name the Secret that holds tls.crt and tls.key" $r.path $r.path) }}{{ end }}
+{{- end }}
+{{- /* The Secret a switched-on resource names must EXIST and be complete before the switch: the operator replaces the pod at once, the new one waits
+       for a Secret that is not there, and every port of that server stays closed until it is (measured: back 16 s after the name was corrected). A name
+       written with enabled false restarts nothing, which is why the Certificate can be made first. The render looks the Secret up (same namespace as the
+       release) and refuses when it is missing or lacks tls.crt, tls.key or ca.crt. A lookup finds nothing where there is no cluster to ask (helm template,
+       a render in CI): there the answer is clickhouseTls.serverSecretsExist: true, said explicitly, never a silent pass. */}}
+{{- range $r := list (dict "path" "clickstack.clickhouse.cluster.spec.settings.tls" "tls" $chTls) (dict "path" "clickstack.clickhouse.keeper.spec.settings.tls" "tls" $kpTls) }}
+{{- $sn := dig "serverCertSecret" "name" "" $r.tls }}
+{{- if and $r.tls.enabled $sn (not (dig "serverSecretsExist" false (default (dict) $.Values.clickhouseTls))) }}
+{{- $found := lookup "v1" "Secret" $.Release.Namespace $sn }}
+{{- if not $found }}{{ fail (printf "%s.enabled is true but Secret %q does not exist in namespace %s (or this render cannot look it up). Switching on a name that has no Secret yet closes EVERY port of that server until the Secret exists. Create it first (with clickhouseTls.certificate.enabled and tls.enabled still false), wait until it is filled, then switch on. The way out, when you have checked the Secret yourself by name and keys, or the render has no cluster to ask (helm template): clickhouseTls.serverSecretsExist: true" $r.path $sn $.Release.Namespace) }}{{ end }}
+{{- range $k := list "tls.crt" "tls.key" "ca.crt" }}
+{{- if not (get ($found.data | default dict) $k) }}{{ fail (printf "%s.enabled is true but Secret %q has no key %s: the server would wait for a file that is not there and all its ports stay closed. Fill the Secret first" $r.path $sn $k) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and $kpTls.enabled (not (dig "caBundle" "name" "" $chTls)) }}{{ fail "clickstack.clickhouse.keeper.spec.settings.tls.enabled is true but ClickHouse has no clickstack.clickhouse.cluster.spec.settings.tls.caBundle: ClickHouse then connects to Keeper on its secure port and cannot verify Keeper's certificate (measured: it cannot reach Keeper). Set the caBundle of the ClickHouse resource in the same change" }}{{ end }}
+{{- if $cert.enabled }}
+{{- $ref := $cert.issuerRef | default dict }}
+{{- if not $ref.name }}{{ fail "clickhouseTls.certificate.enabled needs clickhouseTls.certificate.issuerRef.name" }}{{ end }}
+{{- $chSecret := dig "serverCertSecret" "name" "" $chTls }}
+{{- $kpSecret := dig "serverCertSecret" "name" "" $kpTls }}
+{{- if not (or $chSecret $kpSecret) }}{{ fail "clickhouseTls.certificate.enabled has nothing to issue: name a Secret in serverCertSecret.name under clickstack.clickhouse.cluster.spec.settings.tls or clickstack.clickhouse.keeper.spec.settings.tls (tls.enabled can stay false until the Certificate is Ready)" }}{{ end }}
+{{- if and $chSecret $kpSecret (eq $chSecret $kpSecret) }}{{ fail (printf "ClickHouse and Keeper name the same Secret (%s) and clickhouseTls.certificate.enabled is set: two Certificates would write one Secret. Give each its own serverCertSecret.name, or turn clickhouseTls.certificate.enabled off and supply one Secret that holds every name" $chSecret) }}{{ end }}
+{{- $ns := .Release.Namespace }}
+{{- $domain := $cert.clusterDomain | default "cluster.local" }}
+{{- $sub := dict "Values" $cs "Chart" (dict "Name" "clickstack") "Release" .Release }}
+{{- $targets := list }}
+{{- if $chSecret }}{{ $targets = append $targets (dict "name" (include "clickstack.clickhouse.fullname" $sub) "svc" (include "clickstack.clickhouse.svc" $sub) "secret" $chSecret "extra" (dig "clickhouse" "extraDnsNames" (list) $cert)) }}{{ end }}
+{{- if $kpSecret }}{{ $targets = append $targets (dict "name" (include "clickstack.clickhouse.keeper" $sub) "svc" (printf "%s-keeper-headless" (include "clickstack.clickhouse.keeper" $sub)) "secret" $kpSecret "extra" (dig "keeper" "extraDnsNames" (list) $cert)) }}{{ end }}
+{{- range $t := $targets }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $t.name }}-tls
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/component: observability
+    app.kubernetes.io/part-of: krateo-observability-stack
+spec:
+  secretName: {{ $t.secret }}
+  {{- with $cert.duration }}
+  duration: {{ . }}
+  {{- end }}
+  {{- with $cert.renewBefore }}
+  renewBefore: {{ . }}
+  {{- end }}
+  issuerRef:
+    name: {{ $ref.name }}
+    kind: {{ $ref.kind | default "ClusterIssuer" }}
+    group: {{ $ref.group | default "cert-manager.io" }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - digital signature
+  {{- /* Measured: a TLS handshake with the name checked succeeds against Keeper's secure port by the headless name (<resource>-keeper-headless), its
+         full form and the Keeper pod's own DNS name, and a wrong name is refused; ClickHouse connects to Keeper by the pod's own DNS name. */}}
+  dnsNames:
+    - {{ $t.svc }}
+    - {{ $t.svc }}.{{ $ns }}
+    - {{ $t.svc }}.{{ $ns }}.svc
+    - {{ $t.svc }}.{{ $ns }}.svc.{{ $domain }}
+    - "*.{{ $t.svc }}.{{ $ns }}.svc"
+    - "*.{{ $t.svc }}.{{ $ns }}.svc.{{ $domain }}"
+    - localhost
+    {{- range $t.extra }}
+    - {{ . | quote }}
+    {{- end }}
+{{- end }}
+{{- end }}

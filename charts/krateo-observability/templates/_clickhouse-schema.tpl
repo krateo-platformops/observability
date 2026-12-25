@@ -19,6 +19,10 @@ containers:
         value: {{ .connect | quote }}
       - name: CH_QUERY_TIMEOUT
         value: {{ .query | quote }}
+      {{- if .tls.enabled }}
+      - name: CH_PORT
+        value: {{ .tls.port | default 9440 | quote }}
+      {{- end }}
       - name: CH_USER
         valueFrom:
           secretKeyRef:
@@ -44,8 +48,14 @@ containers:
       - name: schema
         mountPath: /schema
         readOnly: true
+      {{- with (include "krateo-clickhouse-client.mounts" (dict "tls" .tls)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
 volumes:
   - name: schema
     configMap:
       name: {{ .name }}
+  {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" (dict "tls" .tls) "cmName" "krateo-observability-clickhouse-client")) }}
+  {{- . | nindent 2 }}
+  {{- end }}
 {{- end }}

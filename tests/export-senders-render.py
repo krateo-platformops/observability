@@ -225,11 +225,11 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
-            d["data"]["relay"] = L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"]))))))))  # the wait for the list of pods on the audit copies (0.1.66), the signal attribute of the collector's own counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them loses the same lines
+            d["data"]["relay"] = L.undo_definition_waiting_since(L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))))  # the wait for the list of pods on the audit copies (0.1.66), the definition rows keep status.scaleToZero.waitingSince (0.3.38), the signal attribute of the collector's counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them drops the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
-        out.append(d)
+        out.append(L.undo_clickhouse_ca_pod(d))
     return out
 
 

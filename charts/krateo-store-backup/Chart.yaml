@@ -23,7 +23,8 @@ type: application
 # 0.1.4: the CronJobs carry spec.timeZone (value timeZone, default Etc/UTC), so a schedule does not depend on the clock of the control plane.
 # 0.1.5: the stale alert counts only the release's own namespace (a customer platform's copy of the pod writes the same service name and set name, so its success kept this platform's stale alert green), and the failed alert gets a runbook query that shows the pod's namespace, and pairs a failure with a later success by set name AND namespace (a success of another namespace's same-named set no longer clears it); the failed alert stays unlimited on purpose. Also documentation: how long a row can stay in the backups is N + retentionDays + one chain, calculated from the settings, and failed full backups lengthen it (README, docs/configuration.md); and three things a restore script must get right (reading metadata.json, the room check, reading the good case log).
 # 0.1.7: wording in the README (what to keep beyond a backup's retention). Requests the store refuses for a short time are repeated by time (values s3.retry: seconds 60, pauseSeconds 3, maxAttempts 3 of the CLI inside each try, no mode value, a 30 s read and a 10 s connect timeout per attempt) for the plan's reads, the write of metadata.json and the prune; AccessDenied, a missing key and other 4xx end at once; the run line's store_retries counts the repeats. A TERM at the Job's time limit makes the running stage write the run line with reason `deadline`.
-version: 0.1.7
+# 0.1.8: clickhouse.tls (false by default; the render is then byte for byte what it was): the jobs connect to the encrypted native port with the CA from a ConfigMap, the client config is secure and strict and trusts only that CA. One definition for every chart that runs clickhouse-client (hack/templates/_clickhouse-client-tls.tpl).
+version: 0.1.8
 keywords:
   - backup
   - clickhouse

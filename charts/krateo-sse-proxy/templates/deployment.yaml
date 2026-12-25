@@ -35,8 +35,18 @@ spec:
               containerPort: 8080
               protocol: TCP
           env:
+            {{- $tls := .Values.clickhouse.tls | default dict }}
+            {{- if $tls.enabled }}
+            {{- if not (hasPrefix "https://" ($tls.url | default "")) }}{{ fail "clickhouse.tls.enabled is true and clickhouse.tls.url is not an https:// address: set it to the server's HTTPS port, e.g. https://<host>:8443" }}{{ end }}
+            {{- if not (($tls.caConfigMap).name) }}{{ fail (printf "clickhouse.tls.enabled is true and clickhouse.tls.caConfigMap.name is empty: name the ConfigMap that holds the CA (key %s)" (($tls.caConfigMap).key | default "ca.crt")) }}{{ end }}
+            - name: CLICKHOUSE_URL
+              value: {{ $tls.url | quote }}
+            - name: SSL_CERT_FILE
+              value: {{ printf "%s/%s" ($tls.mountPath | default "/etc/clickhouse-ca") (($tls.caConfigMap).key | default "ca.crt") | quote }}
+            {{- else }}
             - name: CLICKHOUSE_URL
               value: {{ .Values.clickhouse.url | quote }}
+            {{- end }}
             {{- $cs := required "clickhouse.credentialsSecret.name is required: sse-proxy has its own ClickHouse user (krateo-observability >= 0.1.42 creates the Secret)" .Values.clickhouse.credentialsSecret.name }}
             - name: CLICKHOUSE_USER
               valueFrom:
@@ -201,6 +211,21 @@ spec:
             capabilities:
               drop:
                 - ALL
+          {{- if ((.Values.clickhouse.tls).enabled) }}
+          volumeMounts:
+            - name: clickhouse-ca
+              mountPath: {{ .Values.clickhouse.tls.mountPath | default "/etc/clickhouse-ca" | quote }}
+              readOnly: true
+          {{- end }}
+      {{- if ((.Values.clickhouse.tls).enabled) }}
+      volumes:
+        - name: clickhouse-ca
+          configMap:
+            name: {{ .Values.clickhouse.tls.caConfigMap.name | quote }}
+            items:
+              - key: {{ .Values.clickhouse.tls.caConfigMap.key | default "ca.crt" | quote }}
+                path: {{ .Values.clickhouse.tls.caConfigMap.key | default "ca.crt" | quote }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

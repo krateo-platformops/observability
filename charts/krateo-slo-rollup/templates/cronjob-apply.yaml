@@ -42,6 +42,9 @@ spec:
                 # The marker a call that got no answer leaves (scripts: CHQ), so the rest of the run makes no further call.
                 - name: work
                   mountPath: /work
+                {{- with (include "krateo-clickhouse-client.mounts" .Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -56,3 +59,6 @@ spec:
               configMap:
                 name: {{ include "krateo-slo-rollup.fullname" . }}-scripts
                 defaultMode: 0555
+            {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" .Values.clickhouse "cmName" (printf "%s-clickhouse-client" (include "krateo-slo-rollup.fullname" .)))) }}
+            {{- . | nindent 12 }}
+            {{- end }}

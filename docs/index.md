@@ -46,6 +46,8 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [billing-views](./billing-views.md) — the three ClickHouse materialized views that copy production usage and health rows
   into `showback.usage_records` and `cmp.health_records`: sources, exclusions, idempotence, the definer, ingestion safety, no backfill.
 - [log](./log.md) — curated history (incidents, renames, version-bump lessons).
+- [clickhouse-tls](./clickhouse-tls.md) — TLS between ClickHouse (and Keeper) and their clients, as an option, off by default: the values, the
+  certificate (a Secret or cert-manager), the order to switch it on, the way back.
 - [clickhouse-disk-full](./clickhouse-disk-full.md) — runbook for #80: a log flood fills the
   ClickHouse volume and TTL cannot reclaim at zero free. Says which steps work with the shipped
   credentials and which need an ops principal first.

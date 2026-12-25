@@ -59,12 +59,24 @@ opentelemetry-collector:
         verbs: [get, list, watch]
   # The ClickHouse login: the INSERT-only user gateway-writer (krateo-observability 0.1.85), Secret
   # gateway-writer with keys username and password. Change the Secret name here if you keep it elsewhere.
-  # The login never enters the ConfigMap, not even as an ${env:} reference to a password key: the exporter
+  # The login never enters the ConfigMap as a value (with the switch config.clickhouseTls off, not even as an ${env:} reference: the exporter
   # reads its credentials from the userinfo of its endpoint, and the endpoint is built HERE, in the pod's
   # environment, from the two Secret values (Kubernetes expands $(NAME) from entries listed ABOVE it, so
   # keep CH_ENDPOINT after the two). The ConfigMap carries `endpoint: ${env:CH_ENDPOINT}` only.
   # A password with URL-reserved characters (: / @ ? # %) must be percent-encoded in its Secret; the
   # generated one is alphanumeric. To point at another ClickHouse, change the host in CH_ENDPOINT.
+  # The CA of the ClickHouse server, for config.clickhouseTls. The volume is optional: while that ConfigMap does not exist the pod starts as it did (an empty folder at the
+  # mount path; Go reads the CA file only when SSL_CERT_FILE names it and a missing file changes nothing). These two lists REPLACE the chart's lists when you set them: a
+  # list you set holds only what you write, so keep the entries that are here.
+  extraVolumes:
+    - name: clickhouse-ca
+      configMap:
+        name: krateo-internal-ca
+        optional: true
+  extraVolumeMounts:
+    - name: clickhouse-ca
+      mountPath: /etc/clickhouse-ca
+      readOnly: true
   extraEnvs:
     - name: CH_USERNAME
       valueFrom:
@@ -112,6 +124,18 @@ opentelemetry-collector:
   podAnnotations:
     checksum/config: '{{ include "otel-collector-gateway.configMap" . | sha256sum }}'
   config:
+    # CLICKHOUSE OVER TLS. This chart's own key: templates/_clickhouse-tls.tpl (one definition for every collector chart, hack/templates) reads it and takes it
+    # out of the config. enabled: false = the config is what it was, byte for byte. true = EVERY ClickHouse exporter of the config moves together to `port`
+    # with secure=true and tls.ca_file = <mountPath>/<caConfigMap.key>; the CA is the key of the ConfigMap caConfigMap.name in this namespace. This pod comes
+    # from the upstream subchart: the pod's default lists (opentelemetry-collector.extraVolumes and extraVolumeMounts below) already carry the CA from the ConfigMap named in caConfigMap.name (optional: while it does not exist nothing changes), so on the platform only the switch is set. A list you set REPLACES the chart's list: for another ConfigMap name copy the whole list (the render prints it) and change the name.
+    # The endpoint is read from the environment (CH_ENDPOINT in extraEnvs). With the switch on and the entry in its plain form (tcp://$(USER):$(PASSWORD)@host:9000) the chart writes the address itself: tcp://<host>:<port>?secure=true with the host of that entry, and the login in the exporter's username and password fields (references to CH_USERNAME and CH_PASSWORD), so no password is ever put into an address. An entry already ending in :<port>?secure=true is kept as it is; any other form is refused. Do not use tls.ca_pem on a ClickHouse exporter: it is ignored unless one of six other tls fields is set, so it is refused.
+    clickhouseTls:
+      enabled: false
+      port: 9440
+      mountPath: /etc/clickhouse-ca
+      caConfigMap: {name: krateo-internal-ca, key: ca.crt}
+      # The name the server's certificate must carry when it differs from the host in the endpoint (the exporter's tls.server_name_override). Empty = the endpoint's host.
+      serverName: ""
     # THE COLLECTOR'S OWN STATISTICS. This chart's own key, read and removed by templates/_collector-config.tpl; the one definition is
     # templates/_self-telemetry.tpl (hack/templates/ holds the source; see otel-collector-daemonset's values.yaml for the full note).
     # The loss counters (krateo_collector_records_lost, queue size and capacity) are written to `sink` (empty: clickhouse/metrics when

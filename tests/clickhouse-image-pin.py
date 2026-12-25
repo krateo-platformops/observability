@@ -87,6 +87,21 @@ def check_store_backup(root, server_tag):
     return fails
 
 
+def check_tls_docker_test(root, server_tag):
+    """tests/collector-clickhouse-tls-docker.py runs the server the chart ships: it reads the image from the chart's values and holds no version of its own."""
+    f = root / "tests" / "collector-clickhouse-tls-docker.py"
+    text = f.read_text()
+    literal = re.findall(r"clickhouse-server:\d[\w.\-]*", text)
+    reads = "clickstack" in text and "containerTemplate" in text
+    ok = reads and not literal
+    print(f"{'ok  ' if ok else 'FAIL'} tests/collector-clickhouse-tls-docker.py reads the chart's server image" + ("" if ok else f" (found a version of its own: {literal})"))
+    v = yaml.safe_load((root / "charts/krateo-observability/values.yaml").read_text())
+    tag = v["clickstack"]["clickhouse"]["cluster"]["spec"]["containerTemplate"]["image"].get("tag")
+    same = tag == server_tag
+    print(f"{'ok  ' if same else 'FAIL'} the values path that test reads holds the tag the chart renders ({tag} / {server_tag})")
+    return (not ok) + (not same)
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     chart = root / "charts" / "krateo-observability"
@@ -112,6 +127,7 @@ def main():
     print(f"{'ok  ' if same else 'FAIL'} server and Keeper on the same version ({s} / {k})"); fails += not same
     fails += check_audit_worm(root)
     fails += check_store_backup(root, s)
+    fails += check_tls_docker_test(root, s)
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 

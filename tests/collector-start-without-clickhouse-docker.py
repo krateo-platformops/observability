@@ -728,6 +728,30 @@ def phase_validate_deployment():
         os.chmod(work / "bad.yaml", 0o644)
         r = sh("docker", "run", "--rm", *envs, "-v", f"{work}/bad.yaml:/cfg/otel.yaml:ro", image, "validate", "--config=/cfg/otel.yaml")
         check(r.returncode != 0, "(control) the same image refuses a byte sizer: the chart's batch-counted queue is the only form it takes")
+        # The switch config.clickhouseTls on this image: its exporter (v0.118.0) reads TLS from the address only and refuses a tls key at start
+        # ("has invalid keys: tls"), so the chart writes :9440?secure=true and no tls block; the CA reaches it through SSL_CERT_FILE in the pod.
+        vf = work / "tls-values.yaml"
+        vf.write_text(yaml.safe_dump({"opentelemetry-collector": {"config": {"clickhouseTls": {"enabled": True, "caConfigMap": {"name": "internal-ca"}}},
+            "extraVolumes": [{"name": "clickhouse-ca", "configMap": {"name": "internal-ca"}}]}}))   # the chart's default lists carry the rest; a list set here replaces them
+        tls_relay, tls_image = relay_of("otel-collector-deployment", "-f", str(vf))
+        check(tls_image == image, "the switch does not change the image")
+        tls_relay = copy.deepcopy(tls_relay)
+        for r_ in [r for r in tls_relay.get("receivers", {}) if r.startswith("k8sobjects")]:
+            del tls_relay["receivers"][r_]
+        for n_ in [n for n, p_ in tls_relay["service"]["pipelines"].items() if any(r.startswith("k8sobjects") for r in p_["receivers"])]:
+            del tls_relay["service"]["pipelines"][n_]
+        check(all("tls" not in e and ":9440?" in e["endpoint"] and "secure=true" in e["endpoint"] for n, e in tls_relay["exporters"].items() if n.startswith("clickhouse")),
+              "with the switch on, every ClickHouse exporter is on :9440 with secure=true and has no tls key")
+        (work / "tls.yaml").write_text(yaml.safe_dump(tls_relay, sort_keys=False))
+        os.chmod(work / "tls.yaml", 0o644)
+        r = sh("docker", "run", "--rm", *envs, "-v", f"{work}/tls.yaml:/cfg/otel.yaml:ro", image, "validate", "--config=/cfg/otel.yaml")
+        check(r.returncode == 0, f"{image} validates the chart's configuration with config.clickhouseTls on ({(r.stdout + r.stderr).strip()[-300:] if r.returncode else 'ok'})")
+        old_form = copy.deepcopy(tls_relay)
+        old_form["exporters"]["clickhouse"]["tls"] = {"ca_file": "/etc/clickhouse-ca/ca.crt"}
+        (work / "oldform.yaml").write_text(yaml.safe_dump(old_form, sort_keys=False))
+        os.chmod(work / "oldform.yaml", 0o644)
+        r = sh("docker", "run", "--rm", *envs, "-v", f"{work}/oldform.yaml:/cfg/otel.yaml:ro", image, "validate", "--config=/cfg/otel.yaml")
+        check(r.returncode != 0 and "tls" in (r.stdout + r.stderr), "(control) the same image refuses a tls key on its ClickHouse exporter: the reason the switch writes the address form here")
     finally:
         for p in sorted(work.rglob("*"), reverse=True):
             p.unlink() if p.is_file() else p.rmdir()

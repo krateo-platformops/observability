@@ -75,7 +75,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 - name: CH_HOST
   value: {{ .Values.clickhouse.host | quote }}
 - name: CH_PORT
-  value: {{ .Values.clickhouse.port | quote }}
+  value: {{ include "krateo-clickhouse-client.port" .Values.clickhouse | quote }}
 - name: CH_CONNECT_TIMEOUT
   value: {{ .Values.clickhouse.connectTimeoutSeconds | quote }}
 - name: CH_QUERY_TIMEOUT
@@ -94,7 +94,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 - name: CH_HOST
   value: {{ .Values.clickhouse.host | quote }}
 - name: CH_PORT
-  value: {{ .Values.clickhouse.port | quote }}
+  value: {{ include "krateo-clickhouse-client.port" .Values.clickhouse | quote }}
 - name: CH_CONNECT_TIMEOUT
   value: {{ .Values.clickhouse.connectTimeoutSeconds | quote }}
 - name: CH_QUERY_TIMEOUT

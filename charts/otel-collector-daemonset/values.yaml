@@ -246,6 +246,19 @@ opentelemetry-collector:
       enabled: false
 
   config:
+    # CLICKHOUSE OVER TLS. This chart's own key, like krateoGateway: templates/_clickhouse-tls.tpl reads it and takes it out of the config.
+    # enabled: false = the config is what it was, byte for byte. true = EVERY ClickHouse exporter of the config (clickhouse, clickhouse/metrics,
+    # clickhouse/audit, and any added later) moves together to `port` with secure=true and tls.ca_file = <mountPath>/<caConfigMap.key>. The CA comes
+    # from the ConfigMap caConfigMap.name, in the collector's own namespace, key caConfigMap.key (cert-manager's trust-manager writes one as ca.crt);
+    # the audit collector and the tenant shipper mount it here, and the node agent's pod comes from the upstream subchart: the pod's default lists (opentelemetry-collector.extraVolumes and extraVolumeMounts below) already carry the CA from the ConfigMap named in caConfigMap.name (optional: while it does not exist nothing changes), so on the platform only the switch is set. A list you set REPLACES the chart's list: for another ConfigMap name copy the whole list (the render prints it) and change the name. Every endpoint must still be the plain :9000 one: the
+    # render refuses a mix. Do not use tls.ca_pem on a ClickHouse exporter: it is ignored unless one of six other tls fields is set, so it is refused.
+    clickhouseTls:
+      enabled: false
+      port: 9440
+      mountPath: /etc/clickhouse-ca
+      caConfigMap: {name: krateo-internal-ca, key: ca.crt}
+      # The name the server's certificate must carry when it differs from the host in the endpoint (the exporter's tls.server_name_override). Empty = the endpoint's host.
+      serverName: ""
     # FORWARDING METRICS TO THE HOST GATEWAY (0.1.46). This chart's own key, not a collector setting:
     # templates/_collector-config.tpl reads it and removes it before the collector config is built.
     # EMPTY endpoint = off, and the render is exactly what it was without this key. Set it in a child
@@ -1980,6 +1993,18 @@ opentelemetry-collector:
           processors: [memory_limiter]
           exporters: [clickhouse/metrics]
 
+  # The CA of the ClickHouse server, for config.clickhouseTls. The volume is optional: while that ConfigMap does not exist the pod starts as it did (an empty folder at the
+  # mount path; Go reads the CA file only when SSL_CERT_FILE names it and a missing file changes nothing). These two lists REPLACE the chart's lists when you set them: a
+  # list you set holds only what you write, so keep the entries that are here.
+  extraVolumes:
+    - name: clickhouse-ca
+      configMap:
+        name: krateo-internal-ca
+        optional: true
+  extraVolumeMounts:
+    - name: clickhouse-ca
+      mountPath: /etc/clickhouse-ca
+      readOnly: true
   extraEnvs:
     - name: CH_USERNAME
       valueFrom:

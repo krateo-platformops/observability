@@ -22,7 +22,8 @@ type: application
 # no install that renders today changes; only an override below 60 is now refused.
 # 0.1.3: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
 # 0.1.4: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
-version: 0.1.5
+# 0.1.6: clickhouse.tls (false by default; the render is then byte for byte what it was): the jobs connect to the encrypted native port with the CA from a ConfigMap, the client config is secure and strict and trusts only that CA. One definition for every chart that runs clickhouse-client (hack/templates/_clickhouse-client-tls.tpl).
+version: 0.1.6
 keywords:
   - portal
   - rollup

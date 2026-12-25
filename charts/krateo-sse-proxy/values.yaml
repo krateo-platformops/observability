@@ -77,6 +77,17 @@ clickhouse:
     name: clickhouse-sse-proxy-credentials
     userKey: username
     passwordKey: password
+  # CLICKHOUSE OVER TLS (HTTPS 8443). false = the render is exactly what it was without this key. true = CLICKHOUSE_URL is tls.url (required: an https:// address of
+  # the server's HTTPS port) and the CA from the ConfigMap caConfigMap.name (in this release's namespace, key caConfigMap.key) is mounted at mountPath and named in
+  # SSL_CERT_FILE, which Go's TLS reads for every certificate check of the process (the program changes nothing: its ClickHouse client is Go's default HTTP
+  # transport). The image's own authorities stay trusted as well (Go reads the system CA directories in addition to the file named in SSL_CERT_FILE). The server must listen on 8443 (settings.tls) first.
+  tls:
+    enabled: false
+    url: ""
+    mountPath: /etc/clickhouse-ca
+    caConfigMap:
+      name: ""
+      key: ca.crt
 
 listenAddr: ":8080"
 

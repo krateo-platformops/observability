@@ -15,6 +15,17 @@ clickhouse:
   # a higher queryTimeoutSeconds is refused by the server (code 452) until that profile is raised in krateo-observability.
   connectTimeoutSeconds: 15
   queryTimeoutSeconds: 60
+  # CLICKHOUSE OVER TLS (value shared by every chart that runs clickhouse-client, hack/templates/_clickhouse-client-tls.tpl). false = the render is exactly what it
+  # was without this key. true = the jobs connect to `tls.port` with `secure` on, the CA from the ConfigMap caConfigMap.name (in this release's namespace, key
+  # caConfigMap.key) mounted at mountPath, verificationMode strict and no other CA trusted; clickhouse.port is not used while it is on. The server must listen on
+  # tls.port (krateo-observability's ClickHouse CR: settings.tls) before this is turned on.
+  tls:
+    enabled: false
+    port: 9440
+    mountPath: /etc/clickhouse-ca
+    caConfigMap:
+      name: ""
+      key: ca.crt
   # krateo-observability's `llm_usage_writer` user (0.1.83): ONE grant, SELECT on `view`. It can not read
   # otel_logs. The Secret is created with the user, in krateo-observability's namespace. Mounted in the main
   # container only.

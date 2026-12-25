@@ -693,3 +693,44 @@ def undo_wait_for_pods(relay):
         ka.pop("wait_for_metadata", None)
         ka.pop("wait_for_metadata_timeout", None)
     return cfg
+
+
+# otel-collector-daemonset 0.1.67, -deployment 0.3.38, -tailsampling 0.1.31: the pod gains the optional CA volume and its mount (ConfigMap
+# krateo-internal-ca, optional) and, in the deployment chart, SSL_CERT_FILE. The declared change, undone on a workload object; nothing else is touched.
+def undo_clickhouse_ca_pod(doc):
+    spec = ((doc.get("spec") or {}).get("template") or {}).get("spec")
+    if not spec:
+        return doc
+    vols = [v for v in (spec.get("volumes") or []) if v.get("name") != "clickhouse-ca"]
+    if vols:
+        spec["volumes"] = vols
+    else:
+        spec.pop("volumes", None)
+    for c in (spec.get("containers") or []):
+        mounts = [m for m in (c.get("volumeMounts") or []) if m.get("name") != "clickhouse-ca"]
+        if mounts:
+            c["volumeMounts"] = mounts
+        else:
+            c.pop("volumeMounts", None)
+        env = [e for e in (c.get("env") or []) if not (e.get("name") == "SSL_CERT_FILE" and str(e.get("value", "")).startswith("/etc/clickhouse-ca/"))]
+        if env:
+            c["env"] = env
+        else:
+            c.pop("env", None)
+    return doc
+
+
+# otel-collector-deployment 0.3.38: transform/definitions keeps status.scaleToZero and narrows it to waitingSince. The declared change, undone as
+# exactly those two statements; nothing else is touched.
+def undo_definition_waiting_since(relay):
+    cfg = copy.deepcopy(relay)
+    conf = (cfg.get("processors") or {}).get("transform/definitions")
+    if not isinstance(conf, dict):
+        return cfg
+    new = 'keep_keys(body["status"], ["observedGeneration", "conditions", "scaleToZero"])'
+    old = 'keep_keys(body["status"], ["observedGeneration", "conditions"])'
+    guard = 'keep_keys(body["status"]["scaleToZero"], ["waitingSince"]) where body["status"]["scaleToZero"] != nil'
+    for block in conf.get("log_statements") or []:
+        if isinstance(block, dict) and isinstance(block.get("statements"), list):
+            block["statements"] = [old if x == new else x for x in block["statements"] if x != guard]
+    return cfg

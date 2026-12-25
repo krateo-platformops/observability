@@ -1,0 +1,6 @@
+{{- /* clickhouse.tls: the client config the clickhouse-client scripts read (see _clickhouse-client-tls.tpl). Renders nothing while it is off. */ -}}
+{{- include "krateo-clickhouse-client.guard" (dict "ch" .Values.clickhouse "who" "krateo-llm-usage-writer") }}
+{{- if .Values.clickhouse.tls.enabled }}
+---
+{{ include "krateo-clickhouse-client.configMap" (dict "name" (printf "%s-clickhouse-client" (include "krateo-llm-usage-writer.fullname" .)) "namespace" .Release.Namespace "labels" (include "krateo-llm-usage-writer.labels" .) "ch" .Values.clickhouse) }}
+{{- end }}

@@ -103,6 +103,10 @@ spec:
               env:
                 - name: CH_HOST
                   value: {{ $host | quote }}
+                {{- if .Values.clickhouseClient.tls.enabled }}
+                - name: CH_PORT
+                  value: {{ .Values.clickhouseClient.tls.port | default 9440 | quote }}
+                {{- end }}
                 - name: CH_USER
                   valueFrom:
                     secretKeyRef:
@@ -133,6 +137,9 @@ spec:
                   readOnly: true
                 - name: work
                   mountPath: /work
+                {{- with (include "krateo-clickhouse-client.mounts" (dict "tls" .Values.clickhouseClient.tls)) }}
+                {{- . | nindent 16 }}
+                {{- end }}
           volumes:
             - name: scripts
               configMap:
@@ -140,4 +147,7 @@ spec:
             - name: work
               emptyDir:
                 sizeLimit: 64Mi
+            {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" (dict "tls" .Values.clickhouseClient.tls) "cmName" "krateo-observability-clickhouse-client")) }}
+            {{- . | nindent 12 }}
+            {{- end }}
 {{- end }}

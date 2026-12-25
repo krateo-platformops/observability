@@ -62,7 +62,7 @@ def main():
     check("file_storage" not in rc.get("extensions", {}) and all("storage" not in (e.get("sending_queue") or {}) for e in ch_exporters(rc).values()),
           "off: no file_storage, no exporter queue on storage")
     pod = wl[0]["spec"]["template"]["spec"]
-    check("securityContext" not in pod and all(v.get("name") == "config" for v in pod["volumes"]), "off: no pod securityContext, only the config volume")
+    check("securityContext" not in pod and all(v.get("name") in ("config", "clickhouse-ca") for v in pod["volumes"]), "off: no pod securityContext, only the config volume and the optional CA volume (no queue volume)")
 
     on = render(root, "auditCollector.queue.disk.enabled=true")
     check(on.returncode == 0, "on: renders" + ("" if on.returncode == 0 else " " + on.stderr[-300:]))

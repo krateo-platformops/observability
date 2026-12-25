@@ -7,11 +7,24 @@
     "secretRef": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "usernameKey", "passwordKey"],
+      "required": [
+        "name",
+        "usernameKey",
+        "passwordKey"
+      ],
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "usernameKey": { "type": "string", "minLength": 1 },
-        "passwordKey": { "type": "string", "minLength": 1 }
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "usernameKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "passwordKey": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     }
   },
@@ -34,19 +47,73 @@
     "clickhouse": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["host", "port", "credentialsSecret", "ddlCredentialsSecret", "view"],
+      "required": [
+        "host",
+        "port",
+        "credentialsSecret",
+        "ddlCredentialsSecret",
+        "view"
+      ],
       "properties": {
-        "host": { "type": "string", "minLength": 1 },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "connectTimeoutSeconds": { "type": "integer", "minimum": 1 },
-        "queryTimeoutSeconds": { "type": "integer", "minimum": 1 },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
         "view": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*$",
           "description": "<database>.<view>, the view the job reads."
         },
-        "credentialsSecret": { "$ref": "#/$defs/secretRef" },
-        "ddlCredentialsSecret": { "$ref": "#/$defs/secretRef" }
+        "credentialsSecret": {
+          "$ref": "#/$defs/secretRef"
+        },
+        "ddlCredentialsSecret": {
+          "$ref": "#/$defs/secretRef"
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "mountPath": {
+              "type": "string",
+              "pattern": "^/.+"
+            },
+            "caConfigMap": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        }
       }
     },
     "gateway": {
@@ -57,7 +124,10 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+          },
           "description": "The ServiceName values in otel_logs of the gateways whose spend is counted (ServiceName IN (...)); they are written into the view's DDL, so only name characters."
         }
       }
@@ -68,11 +138,29 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["serviceName", "scopeName"],
+        "required": [
+          "serviceName",
+          "scopeName"
+        ],
         "properties": {
-          "serviceName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$", "description": "The ServiceName of the source's rows in otel_logs; written into the view's DDL as a quoted literal, so only name characters." },
-          "scopeName": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$", "description": "The ScopeName (instrumentation scope) of the source's rows in otel_logs; written into the view's DDL as a quoted literal, so only name characters." },
-          "kind": { "type": "string", "enum": ["request", "interval"], "description": "request (the default when omitted): an access-log line with a cost or model tokens. interval: one record per interval of a session (and a final one), admitted without a cost or tokens; also posted as llm_live_session_seconds." }
+          "serviceName": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+            "description": "The ServiceName of the source's rows in otel_logs; written into the view's DDL as a quoted literal, so only name characters."
+          },
+          "scopeName": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+            "description": "The ScopeName (instrumentation scope) of the source's rows in otel_logs; written into the view's DDL as a quoted literal, so only name characters."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "request",
+              "interval"
+            ],
+            "description": "request (the default when omitted): an access-log line with a cost or model tokens. interval: one record per interval of a session (and a final one), admitted without a cost or tokens; also posted as llm_live_session_seconds."
+          }
         }
       },
       "description": "The cost sources: (serviceName, scopeName) pairs the view admits. When empty or unset it is derived from gateway.serviceNames x the scopes request and agentgateway.access (kind request); when set it supersedes gateway.serviceNames."
@@ -86,8 +174,14 @@
           "pattern": "^$|^https?://[^\\s/]+(/[^\\s]*[^\\s/])?$",
           "description": "showback's base URL; the job posts to <url>/v1/usage. A url that is set is http(s)://host[:port][/path] with no trailing slash. The empty string is schema-valid and refused at render when enabled."
         },
-        "org": { "type": "string", "description": "showback's org. Must be non-empty when enabled (refused at render)." },
-        "audience": { "type": "string", "description": "Audience of the projected token. Must be non-empty when enabled (refused at render)." },
+        "org": {
+          "type": "string",
+          "description": "showback's org. Must be non-empty when enabled (refused at render)."
+        },
+        "audience": {
+          "type": "string",
+          "description": "Audience of the projected token. Must be non-empty when enabled (refused at render)."
+        },
         "tokenExpirationSeconds": {
           "type": "integer",
           "minimum": 600,
@@ -98,9 +192,17 @@
     "record": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["source", "blueprint", "metric", "unit"],
+      "required": [
+        "source",
+        "blueprint",
+        "metric",
+        "unit"
+      ],
       "properties": {
-        "source": { "type": "string", "minLength": 1 },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
         "blueprint": {
           "type": "string",
           "const": "_gateway",
@@ -145,7 +247,10 @@
         }
       }
     },
-    "schedule": { "type": "string", "minLength": 1 },
+    "schedule": {
+      "type": "string",
+      "minLength": 1
+    },
     "lookbackWindows": {
       "type": "integer",
       "minimum": 1,
@@ -155,38 +260,98 @@
     "retry": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["attempts", "initialBackoffSeconds", "maxBackoffSeconds"],
+      "required": [
+        "attempts",
+        "initialBackoffSeconds",
+        "maxBackoffSeconds"
+      ],
       "properties": {
-        "attempts": { "type": "integer", "minimum": 1, "maximum": 10 },
-        "initialBackoffSeconds": { "type": "integer", "minimum": 1 },
-        "maxBackoffSeconds": { "type": "integer", "minimum": 1 }
+        "attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "initialBackoffSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxBackoffSeconds": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
-    "requestTimeoutSeconds": { "type": "integer", "minimum": 1 },
+    "requestTimeoutSeconds": {
+      "type": "integer",
+      "minimum": 1
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["repository", "tag"],
+      "required": [
+        "repository",
+        "tag"
+      ],
       "properties": {
-        "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string", "minLength": 1 },
-        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        }
       }
     },
     "serviceAccount": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "name": { "type": "string", "minLength": 1 }
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
-    "concurrencyPolicy": { "type": "string", "enum": ["Forbid", "Allow", "Replace"] },
-    "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
-    "successfulJobsHistoryLimit": { "type": "integer", "minimum": 0 },
-    "failedJobsHistoryLimit": { "type": "integer", "minimum": 0 },
-    "resources": { "type": "object" },
-    "podSecurityContext": { "type": "object" },
-    "containerSecurityContext": { "type": "object" },
-    "nameOverride": { "type": "string" }
+    "concurrencyPolicy": {
+      "type": "string",
+      "enum": [
+        "Forbid",
+        "Allow",
+        "Replace"
+      ]
+    },
+    "activeDeadlineSeconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "successfulJobsHistoryLimit": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failedJobsHistoryLimit": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "resources": {
+      "type": "object"
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "containerSecurityContext": {
+      "type": "object"
+    },
+    "nameOverride": {
+      "type": "string"
+    }
   }
 }

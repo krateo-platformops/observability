@@ -75,6 +75,9 @@ pass apply exactly as when upstream rendered the ConfigMap.
 {{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
 {{- $st := $ctx.Values.config.selfTelemetry | default dict }}
 {{- $_ := unset $ctx.Values.config "selfTelemetry" }}
+{{- /* config.clickhouseTls is this chart's own key too: read it, take it out of the copy. */}}
+{{- $cht := $ctx.Values.config.clickhouseTls | default dict }}
+{{- $_ := unset $ctx.Values.config "clickhouseTls" }}
 {{- $drops := include "otel-collector-deployment.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -132,7 +135,8 @@ pass apply exactly as when upstream rendered the ConfigMap.
 {{- $base = include "otel-collector-deployment.withExportCollector" (dict "config" $base "ec" $exp) }}
 {{- end }}
 {{- /* The collector's own statistics (templates/_self-telemetry.tpl, one definition for every collector chart). */}}
-{{- include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
+{{- $base = include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
+{{- include "krateo-collector.withClickhouseTls" (dict "config" $base "ct" $cht "oc" $ctx.Values "names" (list "CH_USERNAME" "CH_PASSWORD") "addr" (eq (($ctx.Values.image | default dict).repository | default "") "ghcr.io/krateo-platformops/otel-collector") "where" "opentelemetry-collector.config.clickhouseTls") }}
 {{- end }}
 
 {{/*

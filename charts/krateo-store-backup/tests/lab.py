@@ -302,12 +302,13 @@ class Lab:
             v[k] = val
         return v
 
-    def run(self, docs, set_name, key=None, secret=None, ch_pw=None, env_extra=None, watch=None, shims=None, stage_env=None, allow_retries=False):
+    def run(self, docs, set_name, key=None, secret=None, ch_pw=None, env_extra=None, watch=None, shims=None, stage_env=None, allow_retries=False, extra_mounts=None):
         """Run one CronJob of the render as three containers. Returns (exit code of the last, the three outputs, the run line or None).
         watch(stage, container name, process) is called while a stage runs. shims: a directory of wrapper scripts put first on PATH
-        (the secrets test records every argument vector of clickhouse-client and aws with them)."""
+        (the secrets test records every argument vector of clickhouse-client and aws with them). extra_mounts: container name -> a list of docker arguments
+        (the TLS test mounts the CA and the client config the chart's volumes name, into the backup container only)."""
         cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["labels"].get("krateo.io/backup-set") == set_name)
-        cm = next(d for d in docs if d["kind"] == "ConfigMap")
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and "plan.sh" in (d.get("data") or {}))  # the scripts, not the client config the TLS switch adds
         tag = uuid.uuid4().hex[:6]
         sd = self.tmp / f"scripts-{tag}"
         sd.mkdir()
@@ -347,6 +348,7 @@ class Lab:
             cmd = ["docker", "run", "--rm", "--name", name, "--network", self.net, "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges", "--env-file", str(envf), "-v", f"{sd}:/scripts:ro", "-v", f"{work}:/work",
                    *(["-v", f"{shims}:/shim:ro"] if shims else []),
+                   *((extra_mounts or {}).get(c["name"], [])),
                    "--entrypoint", c["command"][0], c["image"], *c["command"][1:]]
             if watch:
                 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

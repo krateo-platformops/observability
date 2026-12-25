@@ -81,6 +81,9 @@ upstream rendered the ConfigMap.
 {{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
 {{- $st := $ctx.Values.config.selfTelemetry | default dict }}
 {{- $_ := unset $ctx.Values.config "selfTelemetry" }}
+{{- /* config.clickhouseTls is this chart's own key too: read it, take it out of the copy. */}}
+{{- $cht := $ctx.Values.config.clickhouseTls | default dict }}
+{{- $_ := unset $ctx.Values.config "clickhouseTls" }}
 {{- $drops := include "otel-collector-daemonset.upstreamDefaultsNotRun" . | fromYamlArray }}
 {{- /* Pipelines first, so a receiver named only by a default pipeline left out here counts as
        unused; then receivers and extensions. */}}
@@ -192,14 +195,12 @@ upstream rendered the ConfigMap.
 {{- /* The collector's own statistics (templates/_self-telemetry.tpl, one definition for every collector chart). Not in a
        forward-only sandbox collector: it writes to no ClickHouse. */}}
 {{- if and $st.enabled (not $gw.forwardOnly) }}
+{{- $base = include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
 {{- if (($st.refusedRequests | default dict).enabled) }}
-{{- include "otel-collector-daemonset.withRefusedRequests" (dict "config" (include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st))) }}
-{{- else }}
-{{- include "krateo-collector.withSelfTelemetry" (dict "config" $base "st" $st) }}
+{{- $base = include "otel-collector-daemonset.withRefusedRequests" (dict "config" $base) }}
 {{- end }}
-{{- else }}
-{{- $base }}
 {{- end }}
+{{- include "krateo-collector.withClickhouseTls" (dict "config" $base "ct" $cht "oc" $ctx.Values "names" (list "CH_USERNAME" "CH_PASSWORD") "where" "opentelemetry-collector.config.clickhouseTls") }}
 {{- end }}
 
 {{/*

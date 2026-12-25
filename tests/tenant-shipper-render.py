@@ -225,13 +225,20 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-# 0.1.66 (this revision; against a base that already has 0.1.65): the audit collector's k8sattributes processor gains the two wait keys, and nothing
-# else changes in any render. The node agent's config, the child's and the default render are unchanged. (The 0.1.65 entries are gone: the base has them.)
-WAIT_ADD = [
-    '        wait_for_metadata: true',
-    '        wait_for_metadata_timeout: 30s',
+# This revision (otel-collector-daemonset 0.1.67), against a base that already has 0.1.66 (the wait for the list of pods): the pod gains the optional CA volume and its mount
+# (ConfigMap krateo-internal-ca, optional: until the ConfigMap exists the pod starts as before, with an empty folder); nothing is removed.
+# One copy per pod template in the render: the node agent or the child's Deployment, and the audit collector when it is on (twice).
+# The 0.1.65 and 0.1.66 entries are gone: the base has them.
+RR_ADD = [
+    '        - mountPath: /etc/clickhouse-ca',
+    '          name: clickhouse-ca',
+    '          readOnly: true',
+    '      - configMap:',
+    '          name: krateo-internal-ca',
+    '          optional: true',
+    '        name: clickhouse-ca',
 ]
-INTENDED_ADDED = {"default values": [], "auditCollector on": WAIT_ADD, "child mode": []}
+INTENDED_ADDED = {"default values": RR_ADD, "auditCollector on": RR_ADD * 2, "child mode": RR_ADD}
 INTENDED_REMOVED = {"default values": [], "auditCollector on": [], "child mode": []}
 
 
