@@ -24,6 +24,23 @@ connectTimeoutSeconds: 5
 maxAddresses: 100
 activeDeadlineSeconds: 1800
 
+# The CAs that the platform's own servers use, read from ConfigMaps (a CA certificate is not a secret; never a Secret). Each entry is a ConfigMap of
+# this release's namespace and the key that holds the PEM file, one or more certificates in it. The file is mounted read-only and OPTIONAL: a ConfigMap
+# that does not exist is a line of its own (reason missing), not silence. Every certificate in the file is reported with its end date; "used" says
+# whether a server probed in the same run sends a chain that this certificate verifies. Two certificates in one file is a normal state while a CA is
+# being changed (see docs/clickhouse-tls.md): a certificate that is only left over (used false) is a line, not an alarm.
+authorities: []
+#  - name: krateo-internal-ca
+#    key: ca.crt
+
+# Servers of the platform itself, each a name and a port: probed after the Gateways' addresses, judged against the certificates of the authorities above,
+# and written with kind=server. Needs authorities. The name must be one the server's certificate carries (a headless Service name for ClickHouse and
+# Keeper); the name that was asked for is the one checked. The network policy below keeps these pods out of reach until networkPolicy.extraEgress names them.
+serverAddresses: []
+#  - {name: <clickhouse headless service>.<namespace>.svc, port: 8443}
+#  - {name: <clickhouse headless service>.<namespace>.svc, port: 9440}
+#  - {name: <keeper headless service>.<namespace>.svc, port: 2281}
+
 # A second CronJob: a check that every platform has a signing key of its own. Off by default. It reads each platform's public
 # signing-key document (https://<authn host>/.well-known/jwks.json) and writes one run line per run (krateo.jwks.duplicates.run) plus a
 # line for each finding (krateo.jwks.duplicates.shared) and each platform it could not read (krateo.jwks.duplicates.unknown). A
@@ -84,6 +101,19 @@ networkPolicy:
   apiServerPorts: [6443]
   apiServerCIDRs: []
   ports: [443]
+  # Further egress rules (default none): each a list of peers, the standard NetworkPolicy peers, and TCP ports. The rule above excepts the private ranges, which
+  # is where the pods of serverAddresses live, so they are named here by label. The ClickHouse operator puts these labels on the pods of its custom resources
+  # (read in the operator's source, internal/controllerutil/labels.go and the templates of its two controllers; check them on your pods with
+  # `kubectl get pods -n <namespace> --show-labels`): clickhouse.com/role is clickhouse-server or clickhouse-keeper, clickhouse.com/cluster is the name of the
+  # ClickHouseCluster. Example for the platform's ClickHouse and Keeper:
+  #   extraEgress:
+  #     - to:
+  #         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: <namespace>}}
+  #           podSelector: {matchLabels: {clickhouse.com/role: clickhouse-server, clickhouse.com/cluster: <ClickHouseCluster name>}}
+  #         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: <namespace>}}
+  #           podSelector: {matchLabels: {clickhouse.com/role: clickhouse-keeper}}
+  #       ports: [8443, 9440, 2281]
+  extraEgress: []
   # Address ranges the probe is not allowed to reach on those ports. Remove an entry when your gateways have an address in it.
   except:
     - 10.0.0.0/8

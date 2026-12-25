@@ -56,6 +56,15 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+    {{- range .Values.networkPolicy.extraEgress }}
+    - to:
+        {{- toYaml .to | nindent 8 }}
+      ports:
+        {{- range .ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
 {{- if eq .Values.networkPolicy.apiServerEgress "cilium" }}
 ---
 apiVersion: cilium.io/v2

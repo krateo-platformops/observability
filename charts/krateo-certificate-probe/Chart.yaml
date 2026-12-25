@@ -15,7 +15,15 @@ type: application
 # (krateo.jwks.duplicates.run: platforms, read, unknown, shared), a line per finding (a fingerprint of 16 characters, never a key) and a
 # line per platform it could not read. The role also reads Services (labels and selector only) when it is on; nothing on Secrets.
 # The probe's own CronJob and its README sentence "no HTTP request is sent" are unchanged for the certificate probe itself.
-version: 0.1.2
+# 0.1.3: the CA files and the platform's own servers (both off by default; with neither set the render and the run line are 0.1.2's). One change reaches the Gateway lines too: the shortest of the leaf and the intermediates a listener sends decides days_left, and the line says limited_by=intermediate when an intermediate does, so the expiry alerts can fire earlier for such a listener. `authorities`: ConfigMaps (name, key)
+# that hold a CA as PEM, mounted read-only and optional; every certificate in each file is read and written as krateo.certificate.probe.authority
+# (fingerprint, subject, not_after, days_left, `used`: whether a server probed in the same run sends a chain that this certificate verifies; left out
+# when no server was read). A missing, empty or unreadable file is a failed line with a reason, never silence; the run line gains authorities and
+# authorities_failed only when the list is set. `serverAddresses`: servers of the platform itself, probed after the Gateways, judged against those
+# CA files (chain_valid), with kind=server; the shortest of the leaf and the intermediates a server sends decides days_left (limited_by=intermediate
+# says so). `networkPolicy.extraEgress`: further egress rules (peers and ports), because the pods of those servers are inside the ranges the general
+# rule excepts. Never a Secret, never a key.
+version: 0.1.3
 keywords:
   - certificate
   - tls

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside the probe image (probe-docker.py starts it; discover.sh runs there too, against the same fake kubectl). Builds a CA, certificates of every kind and TLS servers on
 # 127.0.0.1, a fake kubectl that serves hand-written Gateways and routes, runs files/probe.sh against them and asserts the lines.
-# Environment from the wrapper: FILES (the chart's files/ directory), END5, EXPIRED_END, START (openssl dates, YYYYMMDDHHMMSSZ).
+# Environment from the wrapper: FILES (the chart's files/ directory), END5, END30, END400, EXPIRED_END, START, OLD_START (openssl dates, YYYYMMDDHHMMSSZ).
 set -uo pipefail
 T=/tmp/t; rm -rf "$T"; mkdir -p "$T/newcerts"; cd "$T"
 FAILS=0
@@ -215,6 +215,127 @@ run rawkinds.jsonl FAKE_RAWFAIL_KINDS=1
 [ "$RC" = 1 ] || bad "the kinds read exits 1 after a full document: exit $RC, want 1"
 expect "the kinds read prints a full document and exits 1: one failed line, nothing probed" rawkinds.jsonl \
   'length == 1 and .[0].result == "failed"'
+
+# ====================================================================================================================
+# The platform's own servers and the CA files (0.1.3). Extra environment from the wrapper: END30, END400 (openssl dates).
+# ====================================================================================================================
+echo "== authorities and servers: certificates"
+cat >>ca.cnf <<'CNF'
+[v3ca]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign
+subjectKeyIdentifier=hash
+CNF
+mkroot() { # <name> <startdate> <enddate>   a self-signed CA
+  openssl req -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" -subj "/CN=$1 CA" 2>/dev/null
+  openssl ca -batch -selfsign -config ca.cnf -keyfile "$1.key" -in "$1.csr" -out "$1.crt" -notext -extensions v3ca \
+    -startdate "$2" -enddate "$3" 2>/dev/null || { echo "FAIL: could not issue CA $1"; exit 2; }
+}
+issue() { # <issuer> <file> <cn> <san or ""> <enddate> [startdate] [ca]   a certificate signed by <issuer> (a CA of this test)
+  local san=(); [ -n "$4" ] && san=(-addext "subjectAltName=DNS:$4")
+  local ext=(); [ "${7:-}" = ca ] && ext=(-extensions v3ca)
+  openssl req -newkey rsa:2048 -nodes -keyout "$2.key" -out "$2.csr" -subj "/CN=$3" "${san[@]}" 2>/dev/null
+  openssl ca -batch -config ca.cnf -keyfile "$1.key" -cert "$1.crt" -in "$2.csr" -out "$2.crt" -notext "${ext[@]}" \
+    -startdate "${6:-$START}" -enddate "$5" 2>/dev/null || { echo "FAIL: could not issue $2"; exit 2; }
+}
+mkroot ca400 "$START" "$END400"
+mkroot ca30 "$START" "$END30"
+mkroot ca5 "$START" "$END5"
+mkroot caexp "$OLD_START" "$EXPIRED_END"
+mkroot caother "$START" "$END400"
+mkroot root "$START" "$END400"
+issue root inter inter "" "$END30" "$START" ca        # the intermediate ends in 30 days, before the leaf below
+issue inter chainleaf chain.example.test chain.example.test "$END400"
+issue ca400 srv400 srv400.example.test srv400.example.test "$END400"
+issue ca5 srv5 srv5.example.test srv5.example.test "$END5"
+issue caexp srvexp srvexp.example.test srvexp.example.test "$END5" "$OLD_START"
+mkdir -p auth
+cat ca30.crt ca400.crt >auth/two.pem       # two certificates in one file: the normal state during a change
+cp ca5.crt auth/five.pem
+cp caexp.crt auth/expired.pem
+cp root.crt auth/root.pem
+cp inter.crt auth/inter.pem
+cp caother.crt auth/other.pem
+echo "this is not a certificate" >auth/garbage.pem
+: >auth/empty.pem
+# servers: the leaf of each, and for the chain the intermediate that the server sends with it
+serve2() { openssl s_server -accept "127.0.0.1:$1" -cert "$2.crt" -key "$2.key" ${3:+-cert_chain "$3"} -www -quiet >/dev/null 2>&1 & PIDS+=($!); }
+serve2 9201 srv400; serve2 9202 chainleaf inter.crt; serve2 9204 srv5; serve2 9205 srvexp
+for p in 9201 9202 9204 9205; do
+  for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && break; sleep 0.2; done
+done
+printf '127.0.0.1 srv400.example.test chain.example.test srv5.example.test srvexp.example.test\n' >>/etc/hosts
+NL='
+'
+auth() { # <configmap>|<key>|<file>... joined by newlines
+  local out="" a; for a in "$@"; do out="${out}${out:+$NL}$a"; done; printf '%s' "$out"
+}
+SERVERS="srv400.example.test:9201${NL}chain.example.test:9202${NL}srv5.example.test:9204${NL}srvexp.example.test:9205"
+ALL="$(auth "cm-two|ca.crt|$T/auth/two.pem" "cm-five|ca.crt|$T/auth/five.pem" "cm-exp|ca.crt|$T/auth/expired.pem" "cm-root|ca.crt|$T/auth/root.pem" \
+        "cm-other|ca.crt|$T/auth/other.pem" "cm-garbage|ca.crt|$T/auth/garbage.pem" "cm-empty|ca.crt|$T/auth/empty.pem" "cm-missing|ca.crt|$T/auth/none.pem")"
+
+echo "== the servers and the CA files in one run"
+run srv.jsonl FAKE_NONE=1 SERVER_ADDRESSES="$SERVERS" AUTHORITIES="$ALL"
+[ "$RC" = 0 ] || bad "servers run: exit $RC, want 0"
+expect "a server line: kind server, no gateway, name matches, chain valid against the CA files, about 400 days" srv.jsonl \
+  '.[] | select(.address=="srv400.example.test:9201") | (.result=="ok" and .kind=="server" and (has("gateway")|not) and .name_match==true and .chain_valid==true and .days_left>=399 and (has("limited_by")|not))'
+expect "a chain of three: the intermediate (30 days) is the shortest, the line says so, chain valid with only the root in a file" srv.jsonl \
+  '.[] | select(.address=="chain.example.test:9202") | (.result=="ok" and .days_left==30 and .limited_by=="intermediate" and .chain_valid==true)'
+expect "the run line counts the servers and the CA files: 4 servers, 6 CA certificates read, 3 files failed" srv.jsonl \
+  '.[-1] | (.checked==4 and .failed==0 and .authorities==6 and .authorities_failed==3)'
+expect "the run line is last" srv.jsonl '.[-1].event=="krateo.certificate.probe.run"'
+echo "== the CA files"
+expect "two in one file: 30 days and used false (left over), about 400 days and used true" srv.jsonl \
+  '[.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-two")] | (length==2 and (map(select(.days_left==30))[0].used==false) and (map(select(.days_left>=399))[0].used==true))'
+expect "a CA with 5 days left that a server uses: days_left 5, used true, the fields exactly these" srv.jsonl \
+  '.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-five") | (.days_left==5 and .used==true and .result=="ok" and ((keys|sort)==["configmap","days_left","event","fingerprint","key","not_after","result","subject","used"]) and (.fingerprint|test("^[0-9a-f]{12}$")))'
+expect "an expired CA that a server uses: days_left below zero, used true, still a line" srv.jsonl \
+  '.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-exp") | (.days_left < 0 and .used==true and .result=="ok")'
+expect "only the root in the file, the intermediate comes from the server: used true" srv.jsonl \
+  '.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-root") | (.used==true)'
+expect "a CA that no server uses: used false, and it is a line, nothing more" srv.jsonl \
+  '.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-other") | (.used==false and .result=="ok")'
+expect "a file that is not a certificate: one failed line, reason unreadable" srv.jsonl \
+  '[.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-garbage")] | (length==1 and .[0].result=="failed" and .[0].reason=="unreadable")'
+expect "an empty file: reason empty" srv.jsonl \
+  '[.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-empty")] | (length==1 and .[0].reason=="empty")'
+expect "a ConfigMap that is not there although it is configured: reason missing, not silence" srv.jsonl \
+  '[.[] | select(.event=="krateo.certificate.probe.authority" and .configmap=="cm-missing")] | (length==1 and .[0].result=="failed" and .[0].reason=="missing")'
+echo "== an intermediate alone as the anchor"
+run inter.jsonl FAKE_NONE=1 SERVER_ADDRESSES="chain.example.test:9202" AUTHORITIES="$(auth "cm-inter|ca.crt|$T/auth/inter.pem")"
+expect "an intermediate in the file, nothing else: used true (the file's certificate is the anchor)" inter.jsonl \
+  '.[] | select(.event=="krateo.certificate.probe.authority") | (.used==true)'
+echo "== unknown is not false"
+run unk.jsonl FAKE_NONE=1 AUTHORITIES="$(auth "cm-five|ca.crt|$T/auth/five.pem")"
+expect "no server probed: the CA line has no used field (unknown), and the run line counts it" unk.jsonl \
+  '([.[] | select(.event=="krateo.certificate.probe.authority")] | (length==1 and (.[0]|has("used")|not))) and (.[-1].authorities==1)'
+run unk2.jsonl FAKE_NONE=1 SERVER_ADDRESSES="srv400.example.test:9299" AUTHORITIES="$(auth "cm-five|ca.crt|$T/auth/five.pem")"
+expect "every server failed: used is still left out" unk2.jsonl \
+  '([.[] | select(.event=="krateo.certificate.probe.authority")] | (.[0]|has("used")|not)) and ([.[] | select(.kind=="server" and .result=="failed")] | length==1)'
+echo "== a server judged against the wrong CA"
+run wrongca.jsonl FAKE_NONE=1 SERVER_ADDRESSES="srv400.example.test:9201" AUTHORITIES="$(auth "cm-other|ca.crt|$T/auth/other.pem")"
+expect "the CA files do not hold the server's CA: chain_valid false, and the CA is used false" wrongca.jsonl \
+  '(.[] | select(.address=="srv400.example.test:9201") | .chain_valid==false) and ([.[] | select(.event=="krateo.certificate.probe.authority")][0].used==false)'
+echo "== a LISTENER whose chain has an intermediate, with neither list set"
+issue inter chainshort chainshort.example.test chainshort.example.test "$END5"   # the leaf ends in 5 days, the intermediate in 30
+serve2 9206 chainshort inter.crt
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/9206") 2>/dev/null && break; sleep 0.2; done
+{
+  GW nsl gw-inter 127.0.0.1 "$(L a 9202 chain.example.test s-chain)"
+  GW nsl gw-leaf 127.0.0.1 "$(L a 9206 chainshort.example.test s-short)"
+} | jq -sc '{items:.}' >gateways.json
+echo '{"items":[]}' >routes.json
+run listener.jsonl
+[ "$RC" = 0 ] || bad "listener run: exit $RC, want 0"
+expect "a listener whose intermediate (30 days) ends before its leaf (400 days): days_left is the intermediate's, the line says limited_by intermediate, with gateway and no kind" listener.jsonl \
+  '.[] | select(.address=="chain.example.test:9202") | (.result=="ok" and .days_left==30 and .limited_by=="intermediate" and .gateway=="nsl/gw-inter" and (has("kind")|not))'
+expect "control: a listener whose leaf (5 days) ends before its intermediate (30 days): days_left is the leaf's and there is no limited_by" listener.jsonl \
+  '.[] | select(.address=="chainshort.example.test:9206") | (.result=="ok" and .days_left==5 and (has("limited_by")|not) and .gateway=="nsl/gw-leaf")'
+expect "the run line of that run has no authorities field (neither list set)" listener.jsonl '(.[-1] | has("authorities")|not)'
+
+echo "== without the lists the run line is the one of 0.1.2"
+expect "no authorities field and no authority lines when AUTHORITIES is not set" main.jsonl \
+  '(.[-1] | has("authorities")|not) and ([.[] | select(.event=="krateo.certificate.probe.authority")] | length==0)'
 
 echo
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS FAILURE(S)"; exit 1; fi
