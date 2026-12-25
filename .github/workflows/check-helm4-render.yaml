@@ -27,6 +27,7 @@ on:
   pull_request:
     paths:
       - "charts/krateo-observability/**"
+      - "charts/krateo-audit-worm/**"
       - "charts/krateo-slo-rollup/**"
       - "charts/krateo-portal-rollup/**"
       - "charts/krateo-llm-usage-writer/**"
@@ -56,6 +57,7 @@ on:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
+      - "charts/krateo-audit-worm/**"
       - "charts/krateo-slo-rollup/**"
       - "charts/krateo-portal-rollup/**"
       - "charts/krateo-llm-usage-writer/**"

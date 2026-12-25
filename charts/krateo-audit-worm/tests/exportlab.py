@@ -167,8 +167,10 @@ class Result:
 
 
 class Lab:
-    def __init__(self, tz="UTC", dash=False):
+    def __init__(self, tz="UTC", dash=False, tls=False):
         tag = uuid.uuid4().hex[:8]
+        self.tls = tls  # True: the server has ONLY the encrypted ports and the chart is rendered with clickhouse.tls.enabled (make_pki)
+        self.ca_dir = None  # the directory the pods' CA ConfigMap stands for; a test sets another CA here for the wrong-CA control
         self.dash = dash  # the store's root secret and the two database passwords start with "-", as a generated one may
         self.net, self.srv, self.s3 = f"ax-{tag}", f"ax-ch-{tag}", f"ax-s3-{tag}"
         self.root_key, self.root_secret = "r" + secrets.token_hex(6), "s" + secrets.token_urlsafe(24)  # a fixed first character: one in 64 of the bare value starts with "-", which `mc alias set` takes for an option
@@ -189,7 +191,7 @@ class Lab:
 
     # -- lifecycle ------------------------------------------------------------------------------------------------------------
     def start(self, keyservice=False):
-        pull_images([S3CLI, CLIENT, SERVER, MINIO, MC, *([BAO_IMAGE, SSL_IMAGE] if keyservice else [])])
+        pull_images([S3CLI, CLIENT, SERVER, MINIO, MC, *([BAO_IMAGE, SSL_IMAGE] if keyservice else []), *([SSL_IMAGE] if self.tls else [])])
         sh("docker", "network", "create", self.net)
         self.created.append(("network", self.net))
         sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",
@@ -201,8 +203,10 @@ class Lab:
                  "audit_export_verifier": {"password": self.verifier_pw, "profile": USERS["audit_export_verifier"]["profile"], "grants": USERS["audit_export_verifier"]["grants"]}}
         (self.tmp / "users.yaml").write_text(yaml.safe_dump({"users": users}))
         (self.tmp / "users.yaml").chmod(0o644)
+        if self.tls:
+            self.make_pki()
         sh("docker", "run", "-d", "--name", self.srv, "--network", self.net, "-e", f"TZ={self.tz}",
-           "-v", f"{self.tmp}/users.yaml:/etc/clickhouse-server/users.d/t.yaml:ro", SERVER)
+           "-v", f"{self.tmp}/users.yaml:/etc/clickhouse-server/users.d/t.yaml:ro", *self.server_extra(), SERVER)
         self.created.append(("container", self.srv))
         pr = sh("docker", "port", self.s3, "9000/tcp", check=False)
         if pr.returncode != 0 or not pr.stdout.strip():
@@ -223,7 +227,7 @@ class Lab:
         self.ch("CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String),"
                 " ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String),"
                 " LogAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
-        r = sh("docker", "exec", "-i", self.srv, "clickhouse-client", "--user", "admin", f"--password={self.admin_pw}", "--multiquery", input=schema, check=False)
+        r = sh("docker", "exec", "-i", self.srv, *self.cli(), "--user", "admin", f"--password={self.admin_pw}", "--multiquery", input=schema, check=False)
         if r.returncode != 0:
             raise RuntimeError("schema.sql: " + r.stderr[-400:])
         m = re.search(r"SHA256\((concat\(.*?\))\)\)\) AS row_hash", schema, re.S)
@@ -359,9 +363,50 @@ class Lab:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- ClickHouse -----------------------------------------------------------------------------------------------------------
+    def cli(self):
+        """The clickhouse-client the TEST itself runs inside the server container: over the encrypted port, checking the test CA, when the lab is a TLS lab."""
+        if not self.tls:
+            return ["clickhouse-client"]
+        return ["clickhouse-client", "--config-file", "/pki/client.xml", "--secure", "--port", "9440", "--host", "localhost"]
+
+    def make_pki(self):
+        """A throwaway CA and a server certificate for the server's name (and localhost); a second CA that signed nothing, for the wrong-CA control. All files are readable
+        by everybody (test keys that live for this run), so that the server's own user reads the key whatever user docker maps."""
+        pki = self.tmp / "pki"
+        pki.mkdir()
+        pki.chmod(0o777)
+        u = ["--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{pki}:/pki", SSL_IMAGE]
+        sh("docker", "run", "--rm", *u, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "/pki/ca.key", "-out", "/pki/ca.crt", "-days", "2", "-subj", "/CN=ax-ca")
+        sh("docker", "run", "--rm", *u, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "/pki/other.key", "-out", "/pki/other.crt", "-days", "2", "-subj", "/CN=ax-other-ca")
+        sh("docker", "run", "--rm", *u, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", "/pki/server.key", "-out", "/pki/server.csr", "-subj", "/CN=clickhouse")
+        (pki / "san.cnf").write_text(f"subjectAltName=DNS:{self.srv},DNS:localhost\n")
+        sh("docker", "run", "--rm", *u, "x509", "-req", "-in", "/pki/server.csr", "-CA", "/pki/ca.crt", "-CAkey", "/pki/ca.key", "-CAcreateserial", "-out", "/pki/server.crt", "-days", "2", "-extfile", "/pki/san.cnf")
+        (pki / "client.xml").write_text("<clickhouse><openSSL><client><caConfig>/pki/ca.crt</caConfig><verificationMode>strict</verificationMode>"
+                                        "<loadDefaultCAFile>false</loadDefaultCAFile></client></openSSL></clickhouse>")
+        (pki / "tls.xml").write_text("""<clickhouse>
+  <tcp_port remove="1"/><http_port remove="1"/><interserver_http_port remove="1"/><mysql_port remove="1"/><postgresql_port remove="1"/>
+  <tcp_port_secure>9440</tcp_port_secure><https_port>8443</https_port>
+  <listen_host>0.0.0.0</listen_host>
+  <openSSL><server><certificateFile>/pki/server.crt</certificateFile><privateKeyFile>/pki/server.key</privateKeyFile><verificationMode>none</verificationMode>
+    <loadDefaultCAFile>true</loadDefaultCAFile><cacheSessions>true</cacheSessions><preferServerCiphers>true</preferServerCiphers></server></openSSL>
+</clickhouse>""")
+        for f in pki.iterdir():
+            f.chmod(0o644)
+        for name, files in (("ca-good", ("ca.crt",)), ("ca-wrong", ("other.crt",))):  # what the CA ConfigMap holds: key ca.crt
+            d = self.tmp / name
+            d.mkdir()
+            d.chmod(0o755)
+            for f in files:
+                (d / "ca.crt").write_text((pki / f).read_text())
+                (d / "ca.crt").chmod(0o644)
+        self.ca_dir = self.tmp / "ca-good"
+
+    def server_extra(self):
+        return ["-v", f"{self.tmp}/pki:/pki:ro", "-v", f"{self.tmp}/pki/tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro"] if self.tls else []
+
     def ch(self, q, user="admin", pw=None, check=True):
         pw = pw or {"admin": self.admin_pw, "audit_exporter": self.exporter_pw, "audit_export_verifier": self.verifier_pw}[user]
-        r = sh("docker", "exec", self.srv, "clickhouse-client", "--user", user, f"--password={pw}", "-q", q, check=False)
+        r = sh("docker", "exec", self.srv, *self.cli(), "--user", user, f"--password={pw}", "-q", q, check=False)
         if r.returncode != 0:
             if check:
                 raise RuntimeError(f"clickhouse: {r.stderr[-500:]}")
@@ -630,7 +675,7 @@ class Lab:
                            "s3": {"endpoint": self.endpoint, "bucket": bucket, "prefix": prefix},
                            "credentials": {"existingSecret": {"name": "s3keys"}},
                            "networkPolicy": {"enabled": False}, "alerting": {"maxAgeSeconds": 3600, "logRetentionSeconds": 7200}},
-                "clickhouse": {"host": self.srv}}
+                "clickhouse": {"host": self.srv, **({"tls": {"enabled": True, "caConfigMap": {"name": "internal-ca"}}} if self.tls else {})}}
         base["export"] = deep_merge(base["export"], export)
         return deep_merge(base, top) if top else base
 
@@ -694,6 +739,18 @@ class Lab:
                     cmd += ["-v", f"{kd}:{vm['mountPath']}:ro"]
                 elif vm["name"] == "token":
                     cmd += ["-v", f"{self.tmp}/tok:{vm['mountPath']}:ro"]
+                elif vm["name"] == "clickhouse-ca":  # the CA ConfigMap (self.ca_dir stands for it)
+                    cmd += ["-v", f"{self.ca_dir}:{vm['mountPath']}:ro"]
+                elif vm["name"] == "clickhouse-client":  # the chart's own client config ConfigMap
+                    cd = self.tmp / f"chcfg-{work}"
+                    shutil.rmtree(cd, ignore_errors=True)
+                    cd.mkdir()
+                    cd.chmod(0o755)
+                    for d in docs:
+                        if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-clickhouse-client"):
+                            (cd / "config.xml").write_text(d["data"]["config.xml"])
+                            (cd / "config.xml").chmod(0o644)
+                    cmd += ["-v", f"{cd}:{vm['mountPath']}:ro"]
             cmd += ["--user", "65534:65534", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
             if memory:
                 cmd += ["--memory", memory, "--memory-swap", memory]

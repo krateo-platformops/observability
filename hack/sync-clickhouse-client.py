@@ -10,7 +10,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "hack" / "templates" / "_clickhouse-client-tls.tpl"
-CHARTS = ["krateo-llm-usage-writer", "krateo-observability", "krateo-portal-rollup", "krateo-slo-rollup", "krateo-store-backup"]
+CHARTS = ["krateo-audit-worm", "krateo-llm-usage-writer", "krateo-observability", "krateo-portal-rollup", "krateo-slo-rollup", "krateo-store-backup"]
 
 
 def main():

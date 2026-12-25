@@ -84,6 +84,9 @@ spec:
                   readOnly: true
                 - name: work
                   mountPath: /work
+                {{- with (include "krateo-clickhouse-client.mounts" .Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -154,6 +157,9 @@ spec:
                   readOnly: true
                 - name: work
                   mountPath: /work
+                {{- with (include "krateo-clickhouse-client.mounts" .Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -178,6 +184,9 @@ spec:
                   readOnly: true
                 - name: work
                   mountPath: /work
+                {{- with (include "krateo-clickhouse-client.mounts" .Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -190,6 +199,9 @@ spec:
                 name: {{ $name }}-scripts
                 defaultMode: 0555
             {{- include "krateo-audit-worm.cpVolumes" (dict "root" . "token" true) | nindent 12 }}
+            {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" .Values.clickhouse "cmName" (printf "%s-clickhouse-client" $name))) }}
+            {{- . | nindent 12 }}
+            {{- end }}
           {{- else }}
           containers:
             - name: seal
@@ -207,6 +219,9 @@ spec:
                   readOnly: true
                 - name: work
                   mountPath: /work
+                {{- with (include "krateo-clickhouse-client.mounts" .Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -223,4 +238,7 @@ spec:
               emptyDir:
                 medium: Memory
                 sizeLimit: 4Mi
+            {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" .Values.clickhouse "cmName" (printf "%s-clickhouse-client" $name))) }}
+            {{- . | nindent 12 }}
+            {{- end }}
           {{- end }}

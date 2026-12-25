@@ -59,7 +59,7 @@ spec:
                 - name: CH_HOST
                   value: {{ .Values.clickhouse.host | quote }}
                 - name: CH_PORT
-                  value: {{ .Values.clickhouse.port | quote }}
+                  value: {{ include "krateo-clickhouse-client.port" .Values.clickhouse | quote }}
                 - name: CH_DB
                   value: {{ .Values.clickhouse.database | quote }}
                 # read by clickhouse-client itself: the password is never an argument
@@ -122,6 +122,9 @@ spec:
               volumeMounts:
                 - {name: scripts, mountPath: /scripts, readOnly: true}
                 - {name: work, mountPath: /work}
+                {{- with (include "krateo-clickhouse-client.mounts" .Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
               {{- with .Values.containerSecurityContext }}
@@ -229,6 +232,9 @@ spec:
             - name: work
               emptyDir:
                 sizeLimit: {{ $e.workVolumeSizeLimit }}
+            {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" .Values.clickhouse "cmName" (printf "%s-clickhouse-client" $fn))) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- if $e.s3.caSecret.name }}
             - name: store-ca
               secret:

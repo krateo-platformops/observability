@@ -123,9 +123,8 @@ port must have moved back first.
 
 ## Not yet covered by the option
 
-- krateo-audit-worm: its jobs that run clickhouse-client have no `clickhouse.tls` switch yet.
-
-One of them is left; until it moves, do not set `required` (it closes the plain ports) while it is in use.
+Every chart of this repository that runs a ClickHouse client has the switch. A client from another chart is not covered here: before you set
+`required` (it closes the plain ports), count the plain queries in the server's query log as in step 5 above; it names every login that is left.
 
 ## Network rules
 
