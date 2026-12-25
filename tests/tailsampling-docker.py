@@ -15,6 +15,8 @@ import json
 import os
 import pathlib
 import random
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 # The 5% sample: each group sends 400 traces, so the number kept is binomial(400, 0.05): mean 20, standard deviation 4.4. This test checks about

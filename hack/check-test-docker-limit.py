@@ -64,6 +64,21 @@ def imports_guard(path, dirs, seen=None):
     return False
 
 
+PATH_INSERT = re.compile(r"^_?sys\.path\.(?:insert|append)\(")
+GUARD_IMPORT = re.compile(r"^(?:import docker_guard\b|from docker_guard\b)")
+
+
+def path_before_import(rel, text):
+    """A test that imports docker_guard must put the tests folder on sys.path first, at module level: under `python3 -I` the script's own folder is not on it."""
+    inserted = False
+    for n, line in enumerate(text.split("\n"), 1):
+        if PATH_INSERT.match(line):
+            inserted = True
+        elif GUARD_IMPORT.match(line) and not inserted:
+            return [f"{rel}:{n}: imports docker_guard with no sys.path.insert(0, ...) of the tests folder before it at module level: under `python3 -I` the script's folder is not on the path"]
+    return []
+
+
 def scan_file(rel, path, dirs):
     text = path.read_text()
     out = []
@@ -79,6 +94,7 @@ def scan_file(rel, path, dirs):
         m = FROM_SUBPROCESS.match(line)
         if m and BARE & {x.strip().split(" as ")[0] for x in m.group(1).strip("() ").split(",")}:
             out.append(f"{rel}:{n}: `from subprocess import {m.group(1).strip()}` binds the original before docker_guard replaces it: use `subprocess.run(...)`")
+    out += path_before_import(rel, text)
     if docker_call and not imports_guard(path, dirs):
         out.append(f"{rel}: calls docker and does not import docker_guard (tests/docker_guard.py), directly or through a local module: every docker call needs a time limit")
     return out
@@ -103,16 +119,21 @@ def scan_root(root):
 def self_test():
     cases = [
         ("plain call, no import", {"tests/a.py": 'import subprocess\nsubprocess.run(["docker", "ps"])\n'}, 1),
-        ("with the import", {"tests/a.py": 'import subprocess\nimport docker_guard  # noqa\nsubprocess.run(["docker", "ps"])\n'}, 0),
-        ("through a local helper that imports it", {"tests/a.py": 'import lab\nlab.sh("docker", "ps")\nimport subprocess\nsubprocess.run(["docker", "ps"])\n', "tests/lab.py": "import docker_guard\n"}, 0),
+        ("with the import", {"tests/a.py": 'import subprocess\nsys.path.insert(0, \"tests\")\nimport docker_guard  # noqa\nsubprocess.run(["docker", "ps"])\n'}, 0),
+        ("through a local helper that imports it", {"tests/a.py": 'import lab\nlab.sh("docker", "ps")\nimport subprocess\nsubprocess.run(["docker", "ps"])\n', "tests/lab.py": "sys.path.insert(0, \"tests\")\nimport docker_guard\n"}, 0),
         ("through a local helper that does not", {"tests/a.py": 'import lab\nimport subprocess\nsubprocess.run(["docker", "ps"])\n', "tests/lab.py": "import os\n"}, 1),
-        ("a chart test, the helper in tests/", {"charts/x/tests/a.py": 'import docker_guard\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 0),
+        ("a chart test, the helper in tests/", {"charts/x/tests/a.py": 'sys.path.insert(0, \"tests\")\nimport docker_guard\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 0),
         ("a chart test with no import", {"charts/x/tests/a.py": 'import subprocess\nsubprocess.run(["docker", "ps"])\n'}, 1),
-        ("docker in a shell line", {"tests/a.py": 'import docker_guard\nimport subprocess\nsubprocess.run("docker ps | wc -l", shell=True)\n'}, 1),
-        ("from subprocess import run", {"tests/a.py": 'import docker_guard\nfrom subprocess import run\nrun(["docker", "ps"])\n'}, 1),
-        ("from subprocess import CompletedProcess", {"tests/a.py": 'import docker_guard\nfrom subprocess import CompletedProcess\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 0),
+        ("docker in a shell line", {"tests/a.py": 'sys.path.insert(0, \"tests\")\nimport docker_guard\nimport subprocess\nsubprocess.run("docker ps | wc -l", shell=True)\n'}, 1),
+        ("from subprocess import run", {"tests/a.py": 'sys.path.insert(0, \"tests\")\nimport docker_guard\nfrom subprocess import run\nrun(["docker", "ps"])\n'}, 1),
+        ("from subprocess import CompletedProcess", {"tests/a.py": 'sys.path.insert(0, \"tests\")\nimport docker_guard\nfrom subprocess import CompletedProcess\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 0),
         ("docker only in a comment", {"tests/a.py": '# needs docker run\nx = 1  # subprocess.run(["docker"])\n'}, 0),
         ("no docker", {"tests/a.py": 'import subprocess\nsubprocess.run(["helm", "template"])\n'}, 0),
+        ("the import with no sys.path insert before it", {"tests/a.py": 'import sys\nimport docker_guard\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 1),
+        ("the insert before the import", {"tests/a.py": 'import sys\nsys.path.insert(0, "tests")\nimport docker_guard\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 0),
+        ("the insert after the import", {"tests/a.py": 'import sys\nimport docker_guard\nsys.path.insert(0, "tests")\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 1),
+        ("a chart test's form of the insert", {"charts/x/tests/a.py": 'import sys as _sys\n_sys.path.insert(0, "tests")\nimport docker_guard\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 0),
+        ("the insert only inside a function", {"tests/a.py": 'import sys\ndef f():\n    sys.path.insert(0, "tests")\nimport docker_guard\nimport subprocess\nsubprocess.run(["docker", "ps"])\n'}, 1),
         ("a git call in a shell line", {"tests/a.py": 'import subprocess\nsubprocess.run("git archive x | tar -x", shell=True)\n'}, 0),
     ]
     bad = 0

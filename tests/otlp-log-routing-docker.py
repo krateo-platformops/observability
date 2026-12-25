@@ -53,6 +53,7 @@ import urllib.request
 import uuid
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))

@@ -32,6 +32,23 @@ def scan(name, text):
     return out
 
 
+PATH_INSERT = re.compile(r"^_?sys\.path\.(?:insert|append)\(")
+HELPER_IMPORT = re.compile(r"^(?:import free_ports\b|from free_ports\b)")
+
+
+def scan_path(name, text):
+    """A test that imports tests/free_ports.py must put the tests folder on sys.path first, at module level: under `python3 -I` the script's own folder is not on it."""
+    out = []
+    inserted = False
+    for n, line in enumerate(text.split("\n"), 1):
+        if PATH_INSERT.match(line):
+            inserted = True
+        elif HELPER_IMPORT.match(line) and not inserted:
+            out.append(f"{name}:{n}: imports free_ports with no sys.path.insert(0, ...) of the tests folder before it at module level: under `python3 -I` the script's folder is not on the path")
+            break
+    return out
+
+
 def self_test():
     cases = [
         ('s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]', 1),  # one line, one finding
@@ -42,15 +59,28 @@ def self_test():
         ('# s.bind(("127.0.0.1", 0)) was the old way', 0),
         ('srv.bind((HOST, port))', 0),
     ]
+    path_cases = [
+        ("import sys\nimport pathlib\nfrom free_ports import free_port\n", 1),                       # the import with no insert: fails under python3 -I
+        ("import sys\nsys.path.insert(0, 'tests')\nfrom free_ports import free_port\n", 0),
+        ("import sys\nfrom free_ports import free_port\nsys.path.insert(0, 'tests')\n", 1),            # the insert comes too late
+        ("import sys as _sys\n_sys.path.insert(0, 'tests')\nimport free_ports\n", 0),                  # the chart tests' form
+        ("def f():\n    sys.path.insert(0, 'tests')\nfrom free_ports import free_port\n", 1),        # inside a function does not count
+        ("import os\n", 0),                                                                               # no helper, nothing to say
+    ]
     bad = 0
     for text, want in cases:
         got = len(scan("x.py", text))
         if got != want:
             print(f"self-test FAIL: {text!r} -> {got}, want {want}")
             bad += 1
+    for text, want in path_cases:
+        got = len(scan_path("x.py", text))
+        if got != want:
+            print(f"self-test FAIL (sys.path before the import): {text!r} -> {got}, want {want}")
+            bad += 1
     if bad:
         return 1
-    print(f"check-test-ports: self-test ok ({len(cases)} cases, each planted way is caught and each excused way passes)")
+    print(f"check-test-ports: self-test ok ({len(cases) + len(path_cases)} cases, each planted way is caught and each excused way passes)")
     return 0
 
 
@@ -67,6 +97,10 @@ def main(args):
                 continue
             n += 1
             problems += scan(rel, p.read_text())
+            problems += scan_path(rel, p.read_text())
+    for p in sorted((root / "charts").glob("*/tests/*.py")):
+        n += 1
+        problems += scan_path(p.relative_to(root).as_posix(), p.read_text())
     if not (root / HELPER).is_file():
         problems.append(f"{HELPER} is missing")
     for x in problems:

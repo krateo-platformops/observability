@@ -9,6 +9,8 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 # Every user's grants, byte for byte: the rendered `grants` list and the database's SHOW GRANTS.
