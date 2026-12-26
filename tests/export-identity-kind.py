@@ -336,7 +336,7 @@ def main():
         kc("apply", "-f", "-", input=infra(secrets.token_hex(12)))
         kc("rollout", "status", "deploy/ch", "--timeout=180s")
         # The collectors create no table (0.1.64): the chart's own schema Job makes them, as it does on a platform. otel_writer is this server's one user.
-        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], root, "otel_writer")
+        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "deploy/ch", "--"], root, "otel_writer")
         check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:]})")
         kc("rollout", "status", "deploy/export", "--timeout=180s")
         export = {"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": f"krateo-otel-export.{NS}.svc:4317", "auditEndpoint": f"krateo-otel-export.{NS}.svc:4319"}}}}

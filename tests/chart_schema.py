@@ -41,7 +41,7 @@ def make_tables(container, root=".", user="default", password="", *helm_args):
 
 def make_tables_kube(kubectl, root=".", user="default", env_password="CLICKHOUSE_PASSWORD", *helm_args):
     """The same, in a ClickHouse POD of a kind cluster. `kubectl` is the command that runs something in that pod up to and including `--`,
-    with stdin passed (for example ["kubectl", "-n", ns, "exec", "-i", "deploy/ch", "--"]). The Job's script reads CLICKHOUSE_PASSWORD from the
+    without -i (for example ["kubectl", "-n", ns, "exec", "deploy/ch", "--"]): only the call that has an input gets -i. The Job's script reads CLICKHOUSE_PASSWORD from the
     environment, so `env_password` names the pod's own variable that holds it (the pod of these tests already has it). Returns (code, log)."""
     import io
     import tarfile
@@ -54,7 +54,8 @@ def make_tables_kube(kubectl, root=".", user="default", env_password="CLICKHOUSE
             ti.size = len(b)
             ti.mode = 0o644
             t.addfile(ti, io.BytesIO(b))
-    r = subprocess.run([*kubectl, "sh", "-c", "rm -rf /schema && mkdir /schema && tar -x -C /schema"], input=buf.getvalue(), capture_output=True)
+    at = kubectl.index("exec") + 1
+    r = subprocess.run([*kubectl[:at], "-i", *kubectl[at:], "sh", "-c", "rm -rf /schema && mkdir /schema && tar -x -C /schema"], input=buf.getvalue(), capture_output=True)
     if r.returncode != 0:
         return r.returncode, "copy failed: " + r.stderr.decode()[-300:]
     script = f'CH_HOST=127.0.0.1 CH_USER={user} CLICKHOUSE_PASSWORD="${env_password}" SCHEMA_BACKOFF=1 SCHEMA_ATTEMPTS=3 sh /schema/apply.sh'

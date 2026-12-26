@@ -179,7 +179,7 @@ def main():
         sh("kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "create", "ns", NS)
         kc("apply", "-f", "-", input=manifests(secrets.token_hex(12)).replace("{CH_IMAGE}", ch_image))
         kc("rollout", "status", "deploy/ch", "--timeout=180s")
-        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], root, "otel_writer")
+        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "deploy/ch", "--"], root, "otel_writer")
         check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:]})")
         kc("apply", "-f", "-", input=CRD)
         kc("wait", "--for=condition=Established", "crd/compositiondefinitions.core.krateo.io", "--timeout=60s")

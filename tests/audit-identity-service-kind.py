@@ -1137,7 +1137,7 @@ def make_tables(root):
     except ImportError:
         print("NOTE no tests/chart_schema.py in this checkout: the exporters of this chart create the tables themselves", flush=True)
         return
-    rc, log = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], root, "otel_writer")
+    rc, log = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "deploy/ch", "--"], root, "otel_writer")
     check(rc == 0, f"the schema Job's script made the tables ({log.strip()[-200:]})")
 
 
