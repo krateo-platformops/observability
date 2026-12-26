@@ -705,7 +705,9 @@ def refresh_against_old_day(srv, cm, control, midnight):
     srv.s("DROP VIEW default.rv_page SYNC")
     if midnight:
         srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{day}'")
-        srv.s("INSERT INTO default.page_check (checked_at, d, source_rows, page_rows, diff) SELECT toDateTime('" + clock + f"') - 30 * (number + 1), '{day}', {want}, 0, {want} FROM numbers(3)")
+        srv.s("INSERT INTO default.page_check (checked_at, d, source_rows, page_rows, diff) SELECT toDateTime('" + clock + f"') - {EVERY} * (number + 1), '{day}', {want}, 0, {want} FROM numbers(3)")
+        window = f"SELECT count() FROM default.page_check WHERE d = '{day}' AND diff > 0 AND checked_at >= toDateTime('{clock}') - {5 * EVERY}"
+        check(int(n(srv, window) or 0) >= 3, f"{label}: (setup) three checks with a difference are in the window that rv_page looks at")
     else:
         for b in (10, 11, 12):
             srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{n(srv, f'SELECT toString(toDate(now()) - {b})')}'")
