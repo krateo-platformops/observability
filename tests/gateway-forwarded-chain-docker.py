@@ -29,7 +29,6 @@ import json
 import os
 import pathlib
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -42,6 +41,8 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vendored import require as require_vendored  # noqa: E402
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
 DROP = {"k8sattributes", "transform/identity-claim", "transform/identity-verify"}
@@ -83,7 +84,7 @@ def xff_blocks(tr):
 
 def cap_blocks(tr):
     """The block of the shared transform that cuts the stored console line of the gateway (none on a chart that does not)."""
-    return [b for b in tr.get("log_statements") or [] if any("16384" in s for s in b.get("statements", []))]
+    return [b for b in tr.get("log_statements") or [] if any("16384" in s or ("FFFD" in s and "body.string" in s) for s in b.get("statements", []))]
 
 
 def build_config(relay, drop_xff, drop_cap=False, cut_first=False):
@@ -169,6 +170,11 @@ def cases():
         if cid in ("single", "list", "port"):
             out.append((f"text-unquoted-{cid}", "text", text_line(val.replace(" ", ""), quoted=False),
                         text_line(val.replace(" ", "") if empty else "<REDACTED>", quoted=False), pubs))
+    # one line that carries the key in BOTH text forms (quoted first, unquoted later, and the reverse): both values are replaced
+    out.append(("text-both-quoted-first", "text", text_line("203.0.113.7", extra="source_xff=198.51.100.9"),
+                text_line("<REDACTED>", extra="source_xff=<REDACTED>"), ["203.0.113.7", "198.51.100.9"]))
+    out.append(("text-both-unquoted-first", "text", text_line("203.0.113.7", quoted=False, extra='source_xff="198.51.100.9"'),
+                text_line("<REDACTED>", quoted=False, extra='source_xff="<REDACTED>"'), ["203.0.113.7", "198.51.100.9"]))
     out += cap_cases() + error_cases()
     out.append(("text-no-xff", "text", text_line(), text_line(), []))
     out.append(("json-no-xff", "json", json_line(), json_line(), []))
@@ -246,6 +252,20 @@ def cap_cases():
     pod_json = json.dumps({"level": "info", "msg": "x" * 20000, "logger": "controller"}, separators=(",", ":"))
     out.append(("cap-pod-text", "text", pod_text, pod_text, []))
     out.append(("cap-pod-json", "json", pod_json, pod_json, []))
+    # ordinary lines that hold "gateway", "request gateway" or "source_xff" as plain text: none is a gateway line, none holds the key, so each is stored as sent
+    plain = [
+        ("plain-gateway-word", "text", "2026-12-24T23:12:14.023119Z\tinfo\tcontroller\tthe gateway answered " + "x" * 20000),
+        ("plain-gateway-word-short", "text", "2026-12-24T23:12:14.023119Z\tinfo\tcontroller\tthe gateway answered"),
+        ("plain-request-gateway-text", "text", "2026-12-24T23:12:14.023119Z\tinfo\tcontroller\tsent a request gateway-a to the pool " + "x" * 20000),
+        ("plain-json-gateway-key", "json", json.dumps({"level": "info", "gateway": "a", "msg": "x" * 20000}, separators=(",", ":"))),
+        ("plain-json-gateway-error", "json", json.dumps({"level": "info", "gateway": "a", "error": "failed to parse: " + "y" * 1500}, separators=(",", ":"))),
+        ("plain-text-error", "text", '2026-12-24T23:12:14.023119Z\tinfo\tcontroller\tthe gateway said error="failed to parse: ' + "y" * 1500 + '"'),
+        ("plain-source-xff-word", "text", "2026-12-24T23:12:14.023119Z\tinfo\tcontroller\tthe field source_xff is not set " + "x" * 20000),
+        ("plain-source-xff-other-key", "text", "2026-12-24T23:12:14.023119Z\tinfo\tcontroller\tx-source_xff=first and my_source_xff=\"second\""),
+        ("plain-source-xff-json-other-key", "json", json.dumps({"level": "info", "x_source_xff": "first"}, separators=(",", ":"))),
+    ]
+    for cid, kind, line in plain:
+        out.append((cid, kind, line, line, []))
     return out
 
 
@@ -284,11 +304,6 @@ def peer_cases():
 
 
 # ------------------------------------------------------------------------------------- run --
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close()
-    return p
-
-
 def post(port, req):
     urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
                            headers={"content-type": "application/json"}, method="POST"), timeout=20).read()

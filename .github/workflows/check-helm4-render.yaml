@@ -53,6 +53,7 @@ on:
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/ci/injected-global.yaml"
       - ".github/workflows/check-helm4-render.yaml"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -82,6 +83,7 @@ on:
       - "tests/vendored.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/ci/injected-global.yaml"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

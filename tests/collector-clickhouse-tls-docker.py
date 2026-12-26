@@ -20,6 +20,8 @@ certificate is signed by an unknown authority. Results are per exporter and kind
 """
 import json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.request
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 args = [a for a in sys.argv[1:]]
 ROOT = pathlib.Path(args[0]).resolve()

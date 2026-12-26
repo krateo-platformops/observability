@@ -33,6 +33,8 @@ import urllib.request
 
 import yaml
 from vendored import require as require_vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/otel-collector-daemonset"
 VOLUME_PROCESSORS = ("filter/pvc-volumes", "metricsgeneration/volume-used",
@@ -107,10 +109,7 @@ def read(path):
     return got
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 def main():

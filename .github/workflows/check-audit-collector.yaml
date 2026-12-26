@@ -17,6 +17,7 @@ on:
       - "tests/vendored.py"
       - ".github/workflows/check-audit-collector.yaml"
       - ".github/actions/install-kind/**"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -26,6 +27,7 @@ on:
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/vendored.py"
       - ".github/actions/install-kind/**"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

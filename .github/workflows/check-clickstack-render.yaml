@@ -20,6 +20,7 @@ on:
       - "tests/no-published-passwords.py"
       - "tests/vendored.py"
       - ".github/workflows/check-clickstack-render.yaml"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -27,6 +28,7 @@ on:
       - "tests/clickstack-render.py"
       - "tests/no-published-passwords.py"
       - "tests/vendored.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

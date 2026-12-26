@@ -12,12 +12,14 @@ on:
       - "tests/filelog-checkpoint-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-filelog-checkpoint.yaml"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "charts/otel-collector-daemonset/**"
       - "tests/filelog-checkpoint-docker.py"
       - "tests/vendored.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

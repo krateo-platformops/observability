@@ -17,6 +17,7 @@ on:
       - "tests/gateway-audit-docker.py"
       - "tests/address-shortening-docker.py"
       - "tests/address-shortening-cost-docker.py"
+      - "tests/address-equality-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
@@ -25,6 +26,8 @@ on:
       - "tests/gateway-audit-groups-clickhouse-docker.py"
       - "tests/agentgateway_access_log_v16.py"
       - ".github/workflows/check-gateway-audit.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -32,6 +35,7 @@ on:
       - "tests/gateway-audit-docker.py"
       - "tests/address-shortening-docker.py"
       - "tests/address-shortening-cost-docker.py"
+      - "tests/address-equality-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
@@ -39,6 +43,8 @@ on:
       - "tests/fixtures/agentgateway-0.8.30-groups-otlp-samples.txt"
       - "tests/gateway-audit-groups-clickhouse-docker.py"
       - "tests/agentgateway_access_log_v16.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -82,5 +88,9 @@ jobs:
         run: python3 tests/address-shortening-docker.py .
       - name: Cost of the shortening on lines without an address (printed, not a gate)
         run: python3 tests/address-shortening-cost-docker.py .
+      # The checks of the address-equality test that stand alone (no old chart given): sizes and the refusal above the size limit, the refused verbs,
+      # the rows each address processor writes, and the tenant shipper's statements being the log processor's.
+      - name: The address processors of the chart stay within their size limit and the shipper shares the log processor's statements
+        run: python3 tests/address-equality-docker.py .
       - name: The audit row of a caller with 200 groups reaches krateo_audit whole (a real ClickHouse)
         run: python3 tests/gateway-audit-groups-clickhouse-docker.py .

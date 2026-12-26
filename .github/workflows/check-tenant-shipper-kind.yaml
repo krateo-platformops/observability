@@ -27,6 +27,7 @@ on:
       - "tests/tenant-shipper-pin.py"
       - ".github/workflows/check-tenant-shipper-kind.yaml"
       - ".github/actions/install-kind/**"
+      - "tests/docker_guard.py"
   schedule:
     - cron: "37 4 * * 1" # Mondays 04:37 UTC
   workflow_dispatch:

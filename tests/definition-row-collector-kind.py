@@ -23,6 +23,8 @@ Expected:
      trim wrote) counts none.
 Not covered: core-provider itself (the block is made by hand, in the shape of 2.13.193).
 
+Where it runs: the normal run (about 6 minutes) is a job of .github/workflows/kind-suites.yaml. Two counter-checks are run by hand on a machine, not there: the same run with the collector chart
+trimming status as 0.3.37 did (no scaleToZero kept), and with the `where body["status"]["scaleToZero"] != nil` guard taken out of the trim; each must turn the run red, for the reasons rows 2 and 3 name.
 Run: python3 tests/definition-row-collector-kind.py [repo-root] [--keep]     Needs docker, kind, kubectl, helm. Exit 0 = passed.
 """
 import datetime as dt

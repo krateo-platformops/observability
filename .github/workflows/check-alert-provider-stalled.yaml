@@ -20,6 +20,8 @@ on:
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
       - ".github/workflows/check-alert-provider-stalled.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -31,6 +33,8 @@ on:
       - "tests/widget-request-loop-docker.py"
       - "tests/vendored.py"
       - "tests/fixtures/otel_logs.sql"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

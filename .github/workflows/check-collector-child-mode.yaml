@@ -46,6 +46,8 @@ on:
       - "tests/fixtures/krateo_audit.sql"
       - ".github/workflows/check-collector-child-mode.yaml"
       - ".github/actions/install-kind/**"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -77,6 +79,8 @@ on:
       - "tests/fixtures/krateo_audit.sql"
       - ".github/workflows/check-collector-child-mode.yaml"
       - ".github/actions/install-kind/**"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

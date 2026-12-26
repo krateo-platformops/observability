@@ -35,6 +35,7 @@ on:
     paths:
       - "charts/krateo-audit-worm/**"
       - "charts/krateo-store-backup/**"
+      - "tests/docker_guard.py"
       # Its users' grants are tested as the jobs' own logins; the backup tests run the server image it pins.
       - "charts/krateo-observability/values.yaml"
       - ".github/workflows/check-audit-verify.yaml"
@@ -43,6 +44,7 @@ on:
     paths:
       - "charts/krateo-audit-worm/**"
       - "charts/krateo-store-backup/**"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

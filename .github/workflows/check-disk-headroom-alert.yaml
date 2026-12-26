@@ -12,12 +12,16 @@ on:
       - "tests/disk-headroom-alert-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-disk-headroom-alert.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "charts/krateo-observability/**"
       - "tests/disk-headroom-alert-docker.py"
       - "tests/vendored.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

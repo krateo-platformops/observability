@@ -846,9 +846,9 @@ opentelemetry-collector:
             conditions:
               - 'IsMatch(body.string, "source_xff")'
             statements:
-              - 'replace_pattern(body.string, "((?:^|\\s)source_xff=\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>")'
-              - 'replace_pattern(body.string, "((?:^|\\s)source_xff=)[^\\s\\x22][^\\s]*", "$$1<REDACTED>")'
-              - 'replace_pattern(body.string, "(\\x22source_xff\\x22:\\s*\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>")'
+              - 'replace_pattern(body.string, "((?:^|\\s)source_xff=\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>") where IsMatch(body.string, "source_xff=\\x22")'
+              - 'replace_pattern(body.string, "((?:^|\\s)source_xff=)[^\\s\\x22][^\\s]*", "$$1<REDACTED>") where IsMatch(body.string, "source_xff=[^\\x22\\s]")'
+              - 'replace_pattern(body.string, "(\\x22source_xff\\x22:\\s*\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>") where IsMatch(body.string, "\\x22source_xff\\x22:")'
           # 0.1.68: EVERY TEXT OF THE GATEWAY'S ACCESS-LOG ROW HAS A LENGTH LIMIT The row of the agent
           # gateway (attribute `gateway`; scope request, or agentgateway.access for the 1.6+ shape) carries the texts named here. A text longer
           # than its limit is cut to the limit in BYTES and gets "...TRUNCATED" (as user_agent.original does in transform/gateway-audit):
@@ -948,12 +948,17 @@ opentelemetry-collector:
           # 16384 bytes or fewer is not touched; the length test comes first, so a shorter line costs one length comparison. A JSON line that is cut is
           # not valid JSON; no alert or view in this repository parses the body of a gateway line.
           - context: log
+            conditions:
+              - 'IsMatch(body.string, "request gateway=")'
+              - 'IsMatch(body.string, "\\x22gateway\\x22:")'
             statements:
               - 'replace_pattern(body.string, "((?:^|\\s)error=\\x22(?:[^\\x22\\\\]|\\\\.)*?(?:failed to parse|response body failed)[^:\\x22\\\\]*:)(?:[^\\x22\\\\]|\\\\.)+", "$$1 (detail withheld)") where IsMatch(body.string, "failed to parse|response body failed") and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
               - 'replace_pattern(body.string, "(\\x22error\\x22:\\s*\\x22(?:[^\\x22\\\\]|\\\\.)*?(?:failed to parse|response body failed)[^:\\x22\\\\]*:)(?:[^\\x22\\\\]|\\\\.)+", "$$1 (detail withheld)") where IsMatch(body.string, "failed to parse|response body failed") and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
               - 'replace_pattern(body.string, "((?:^|\\s)error=\\x22(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){24})(?:[^\\x22\\\\]|\\\\.)+", "$$1...TRUNCATED") where Len(body.string) > 1024 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
               - 'replace_pattern(body.string, "(\\x22error\\x22:\\s*\\x22(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){24})(?:[^\\x22\\\\]|\\\\.)+", "$$1...TRUNCATED") where Len(body.string) > 1024 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
               - 'set(body, Concat([Substring(body.string, 0, 16384), "...TRUNCATED"], "")) where Len(body.string) > 16384 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
+          - context: log
+            statements:
               - 'replace_pattern(body.string, "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where Len(body.string) >= 16393 and Len(body.string) <= 16396'
         trace_statements:
           - context: span
