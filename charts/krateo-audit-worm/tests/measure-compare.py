@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / "users.yaml").chmod(0o644)
 
     def ch(q, user="admin", pw="admin", stdin=None, multi=False):
-        r = sh("docker", "exec", "-i", srv, "clickhouse-client", "--user", user, "--password", pw, *(["--multiquery"] if multi else ["-q", q]), check=False, input=stdin)
+        r = sh("docker", "exec", *(["-i"] if stdin is not None else []), srv, "clickhouse-client", "--user", user, "--password", pw, *(["--multiquery"] if multi else ["-q", q]), check=False, input=stdin)
         return r.stdout.strip() if r.returncode == 0 else "ERR " + r.stderr[:200]
 
     def run(mode="night", cycle=1):

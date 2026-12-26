@@ -17,7 +17,7 @@ def sha(text):
 
 
 def client(*args, stdin=None):
-    return subprocess.run(["docker", "exec", "-i", container, "clickhouse-client", "--user", "e2e", "--password", "e2e", *args],
+    return subprocess.run(["docker", "exec", *(["-i"] if stdin is not None else []), container, "clickhouse-client", "--user", "e2e", "--password", "e2e", *args],
                           input=stdin, text=True, check=True, capture_output=True).stdout
 
 

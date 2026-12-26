@@ -44,7 +44,7 @@ PY
 python3 "$HERE/images.py" pull "$IMAGE" || { echo "FAIL  the image $IMAGE could not be pulled"; exit 1; }   # one place for the second source (tests/images.py)
 docker network create "$NET" >/dev/null || { echo "FAIL  no docker network"; exit 1; }
 docker run -d --name "$NAME" --network "$NET" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 "$IMAGE" >/dev/null
-CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
+CH() { docker exec "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
 GOT_VERSION="$(CH -q 'SELECT version()' 2>/dev/null | tr -d '\r')"
 WANT_VERSION="${IMAGE##*:}"; WANT_VERSION="${WANT_VERSION%-alpine}"

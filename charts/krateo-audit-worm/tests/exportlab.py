@@ -238,7 +238,7 @@ class Lab:
 
     # -- the key service (a real OpenBao dev server) -------------------------------------------------------------------------------
     def bao(self, *args, token=None, inp=None, check=True):
-        r = sh("docker", "exec", "-i", "-e", "BAO_ADDR=http://127.0.0.1:8200", "-e", f"BAO_TOKEN={token or self.bao_root}", self.bao_name, "bao", *args, input=inp, check=check)
+        r = sh("docker", "exec", *(["-i"] if inp is not None else []), "-e", "BAO_ADDR=http://127.0.0.1:8200", "-e", f"BAO_TOKEN={token or self.bao_root}", self.bao_name, "bao", *args, input=inp, check=check)
         return r.stdout.strip()
 
     def start_keyservice(self):

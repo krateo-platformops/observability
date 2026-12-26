@@ -162,17 +162,18 @@ metadata: {name: openbao}
 spec: {selector: {app: openbao}, ports: [{port: 8200, targetPort: 8200}]}
 EOF
 k rollout status deploy/openbao --timeout=300s >/dev/null && pass "the key service is up" || { fail "the key service"; exit 1; }
-BAO() { k exec -i deploy/openbao -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN="$BAO_ROOT" bao "$@"; }
+BAO() { k exec deploy/openbao -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN="$BAO_ROOT" bao "$@"; }
+BAO_IN() { k exec -i deploy/openbao -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN="$BAO_ROOT" bao "$@"; }   # with input: the policy text on stdin
 BAO secrets enable -path=transit transit >/dev/null
 BAO write -f transit/keys/$KEYN type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null
 # The documented minimal policy of the seal job and of the verifier (its read-only role is required).
-BAO policy write audit-sign - >/dev/null <<EOF
+BAO_IN policy write audit-sign - >/dev/null <<EOF
 path "transit/sign/$KEYN"   { capabilities = ["update"] }
 path "transit/sign/$KEYN/*" { capabilities = ["update"] }
 path "transit/keys/$KEYN"   { capabilities = ["read"] }
 path "secret/data/audit-worm/head" { capabilities = ["read", "create", "update"] }
 EOF
-BAO policy write audit-read - >/dev/null <<EOF
+BAO_IN policy write audit-read - >/dev/null <<EOF
 path "transit/keys/$KEYN" { capabilities = ["read"] }
 path "secret/data/audit-worm/head" { capabilities = ["read"] }
 EOF
@@ -221,7 +222,7 @@ role audit-seal someone-else $AUD audit-sign
 refuse "a role bound to another service account" e-s3 auth_failed
 role audit-seal $REL-seal another-audience audit-sign
 refuse "a token for another audience" e-s4 auth_failed
-BAO policy write audit-nosign - >/dev/null <<EOF
+BAO_IN policy write audit-nosign - >/dev/null <<EOF
 path "transit/keys/$KEYN" { capabilities = ["read"] }
 path "secret/data/audit-worm/head" { capabilities = ["read", "create", "update"] }
 EOF
@@ -241,7 +242,7 @@ expect "$(run verify e-v3)" "Complete ok" "verify: ok again"
 
 # The signed head: the key service remembers what was signed, so a database that says "unsigned" is not believed.
 expect "$(BAO read -format=json secret/data/audit-worm/head | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["data"]["seq"])')" "$(CH "SELECT max(seal_seq) FROM krateo_audit_seal")" "the key service holds the signed head: the newest seal"
-BAO policy write audit-nohead - >/dev/null <<EOF
+BAO_IN policy write audit-nohead - >/dev/null <<EOF
 path "transit/sign/$KEYN/*" { capabilities = ["update"] }
 path "transit/keys/$KEYN"   { capabilities = ["read"] }
 EOF

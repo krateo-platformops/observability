@@ -58,7 +58,7 @@ def dk(*args, check_rc=True, stdin=None):
 
 
 def ch(q):
-    return dk("exec", "-i", NAME, "clickhouse-client", "--user", "e2e", "--password", "e2e", "-q", q)
+    return dk("exec", NAME, "clickhouse-client", "--user", "e2e", "--password", "e2e", "-q", q)
 
 
 SIGNED = ["-f", str(CHART / "ci" / "signed-export-values.yaml"), "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=audit-export-reader-keys"]
