@@ -178,6 +178,10 @@ check(sorted(d["metadata"]["name"] for d in sas3) == ["krateo-audit-worm-compare
       "off: all three ServiceAccounts are still rendered and the seal pod still names its own, with no token volume (switching the signature off must not remove what a live CronJob points to)")
 for who in ("seal", "verify", "compare"):
     check(pod_of(docs3, who).get("serviceAccountName") == f"krateo-audit-worm-{who}", f"off: the {who} CronJob names krateo-audit-worm-{who}")
+for what, ds in (("on", docs), ("off", docs3)):
+    pods = {d["metadata"]["name"]: d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in ds if d["kind"] == "CronJob"}
+    check(len(pods) == 6 and all(p.get("serviceAccountName") and p.get("serviceAccount") == p["serviceAccountName"] for p in pods.values()),
+          f"{what}: every CronJob names its ServiceAccount in both fields, serviceAccountName and its alias serviceAccount", {n: (p.get("serviceAccountName"), p.get("serviceAccount")) for n, p in pods.items()})
 check(not any(i for d in docs3 for i in [d] if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("checkpoint-keys")), "off: no checkpoint-keys ConfigMap")
 
 def render_fails(*args, on=True):

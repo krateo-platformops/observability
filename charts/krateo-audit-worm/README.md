@@ -20,7 +20,7 @@ windows into a hash chain that a verifier recomputes.
 |---|---|
 | `…-scripts` ConfigMap | the schema + seal + verify logic, and the checkpoint steps |
 | `…-checkpoint-keys` ConfigMap | the trusted public keys of the signed head, from `checkpoint.publicKeys` |
-| `…-seal`, `…-verify` ServiceAccounts (and `…-export` while the export is on) | no RBAC, always rendered and always named by their CronJobs; the projected token, mounted only with the signature, is how the pods log in to the key service |
+| `…-seal`, `…-verify` ServiceAccounts (and `…-export` while the export is on) | no RBAC, always rendered and always named by their CronJobs, in both fields (`serviceAccountName` and its alias `serviceAccount`), so that a change to a version without one leaves no reference; the projected token, mounted only with the signature, is how the pods log in to the key service |
 | `…-seal` CronJob | every `seal.schedule`: applies the schema idempotently (WORM table, ingestion-stamping materialized view, seal table), then seals the window `(prev, now()-lagSeconds]` and chains `seal_hash = SHA256(segment_hash ‖ prev_seal_hash)`; then signs the newest seal if it is past the signed head (see The signed head) |
 | `…-verify` CronJob | every `verify.schedule`, recomputes the chain, checks the signed head against the pinned public keys and emits one OTel-shaped JSON line (`status`, below); **exits non-zero** unless `ok` |
 

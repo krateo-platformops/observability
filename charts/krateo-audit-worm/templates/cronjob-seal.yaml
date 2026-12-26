@@ -47,6 +47,7 @@ spec:
         spec:
           restartPolicy: Never
           serviceAccountName: {{ $name }}-seal
+          serviceAccount: {{ $name }}-seal
           automountServiceAccountToken: false
           {{- with .Values.podSecurityContext }}
           securityContext:
