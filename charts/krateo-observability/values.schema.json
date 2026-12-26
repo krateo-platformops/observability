@@ -644,6 +644,21 @@
             "certificateAuthorities": {
               "type": "boolean",
               "description": "Ship sre-certificate-authority-expires-soon, sre-certificate-authority-expires-very-soon and sre-certificate-authority-not-readable, over the lines krateo-certificate-probe writes about the CA files in its authorities list. Turn it on together with that list, before TLS is switched on for ClickHouse."
+            },
+            "authnRunningLine": {
+              "type": "boolean",
+              "description": "Ship sre-authn-not-running and sre-authn-signing-key-changed, over the line 'authn is running' that authn writes once an hour. Turn it on once the installed authn writes the line: without it the first alert would fire for ever."
+            }
+          }
+        },
+        "authn": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "description": "The namespace this platform's authn runs in; the two authn alerts read only its lines, so a customer platform's authn neither keeps them quiet nor raises them. Empty = the release's namespace."
             }
           }
         },
@@ -1218,6 +1233,7 @@
             "gates.postgresBackupCheck",
             "gates.gatewayWarningsMetric",
             "gates.certificateAuthorities",
+            "gates.authnRunningLine",
             "maintenanceSync",
             "auditPage"
           ],

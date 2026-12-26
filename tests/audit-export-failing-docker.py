@@ -210,6 +210,16 @@ def main():
                     r = row(ts, "", "another-program", pod=pod)
                     r["Body"] = text
                     return r
+                def zl(ts, level, message, pod="pod-1", **fields):
+                    """authn's line as zerolog writes it: service, the fields, the time as a number, and the text last, in the field "message"."""
+                    r = row(ts, "", "authn", pod=pod)
+                    r["Body"] = json.dumps({"level": level, "service": "authn", **fields, "time": int(ts.timestamp()), "message": message}, separators=(",", ":"))
+                    return r
+                zf = lambda ts, n=10, signal="audit", pod="pod-1": zl(ts, "error", "OTLP export failed", pod, signal=signal, endpoint="collector.example:4318",
+                                                                     errorClass="connection", failures=3, **({"recordsLost": n} if signal == "audit" else {}))
+                zo = lambda ts, n=10, signal="audit", pod="pod-1": zl(ts, "info", "OTLP export works again", pod, signal=signal, endpoint="collector.example:4318",
+                                                                     downFor=1800000, failuresSinceLastLine=0, **({"recordsLost": n} if signal == "audit" else {}))
+                zd = lambda ts, n: zl(ts, "error", "audit records dropped: the export queue was full", signal="audit", recordsDropped=n)
                 raw_fail = '{"level":"WARN","msg":"OTLP export failed","work_origin":"unknown","signal":"audit","failed_for_seconds":0,"err":"x"}'
                 raw_ok = '{"level":"WARN","msg":"OTLP export works again","signal":"audit","failed_for_seconds":1805}'
                 raw_logs = raw_fail.replace('"signal":"audit"', '"signal":"logs"')
@@ -247,6 +257,16 @@ def main():
                                                                                   axf(ago(minutes=10), 10, signal="traces")], False),
                     ("authn: the traces recovery does not close an audit failure", [axf(ago(minutes=40), 10), axo(ago(minutes=10), 10, signal="traces")], True),
                     ("authn: a failure line of another namespace stays open", [axf(ago(minutes=40), 10, ns="tenant-a"), axo(ago(minutes=10), 10)], True),
+                    # authn's own lines: the text is in "message", there is no "msg"
+                    ("message field: the audit export fails", [zf(ago(minutes=10))], True),
+                    ("message field: failed and works again", [zf(ago(minutes=40)), zo(ago(minutes=10))], False),
+                    ("message field: only the traces export fails", [zf(ago(minutes=10), signal="traces")], False),
+                    ("message field: one pod works again, another still fails", [zf(ago(minutes=40)), zo(ago(minutes=10), pod="pod-2")], True),
+                    ("message field: a failure line 20 s old waits", [zf(ago(seconds=20))], False),
+                    ("message field: records dropped, the queue was full", [zd(ago(minutes=10), 5)], True),
+                    ("message field: records dropped 25 hours ago", [zd(ago(hours=25), 5)], False),
+                    ("message field: a text about it", [zl(ago(minutes=10), "warn", "seen: OTLP export failed", signal="audit"),
+                                                        zl(ago(minutes=9), "warn", "seen: audit records dropped: the export queue was full", signal="audit")], False),
                     # the same two sentences from another program, with other fields and level WARN (0.1.130)
                     ("another program: its audit export fails", [raw(ago(minutes=10), raw_fail)], True),
                     ("another program: the audit export failed and works again", [raw(ago(minutes=40), raw_fail), raw(ago(minutes=9), raw_ok)], False),
@@ -368,6 +388,9 @@ def main():
                 check(any_signal != where and fires(port, any_signal, [raw(ago(minutes=10), raw_logs)]), "counter-test: without its signal terms the where fires on the line with signal logs")
                 other_msg = where.replace("'OTLP export failed'", "'OTLP export did not work'")
                 check(other_msg != where and not fires(port, other_msg, [raw(ago(minutes=10), raw_fail)]), "counter-test: with another sentence in the where the other program's failure is silent")
+                only_msg = where.replace("if(JSONExtractString(Body, 'msg') = '', JSONExtractString(Body, 'message'), JSONExtractString(Body, 'msg'))", "JSONExtractString(Body, 'msg')")
+                check(only_msg != where and fires(port, only_msg, [axf(ago(minutes=10), 10)]) and not fires(port, only_msg, [zf(ago(minutes=10))])
+                      and not fires(port, only_msg, [zd(ago(minutes=10), 5)]), "counter-test: a where that reads only msg does not see the lines with the text in message")
                 per_service = where.replace("OVER (PARTITION BY pod, sig)", "OVER (PARTITION BY sig)")
                 check(per_service != where and not fires(port, per_service, [raw(ago(minutes=40), raw_fail), raw(ago(minutes=9), raw_ok, pod="pod-2")]),
                       "counter-test: without the pod in the partition one pod's recovery hides the other's failure")
@@ -421,9 +444,18 @@ def main():
                     out = ch(port, query + " FORMAT TSV").strip().split("\n")
                     check(len(out) == 1 and "ctrl-a" in out[0] and "tenant-a" in out[0] and "https://collector.example:4318" in out[0]
                           and "connection refused" in out[0], f"the runbook query names the failing service, namespace, endpoint and error ({out})")
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", json.dumps(zf(ago(minutes=10))))
+                    out = ch(port, query + " FORMAT TSV").strip().split("\n")
+                    check(len(out) == 1 and "authn" in out[0] and "collector.example:4318" in out[0] and "connection" in out[0], f"the runbook query finds the line with the text in message ({out})")
                 if q_lost and q_drop:
                     def table(sql):
                         return [r.split("\t") for r in ch(port, sql + " FORMAT TSV").strip().split("\n") if r]
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    rows = [zf(ago(minutes=50), 10), zf(ago(minutes=49), 25), zo(ago(minutes=47), 25), zf(ago(minutes=30), 4), zd(ago(minutes=20), 5), zd(ago(minutes=10), 7)]
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+                    got_lost, got_drop = table(q_lost), table(q_drop)
+                    check([r[-1] for r in got_lost] == ["29"] and [r[-1] for r in got_drop] == ["12"], f"text in message: 25 of one outage and 4 of the next are 29, 5 and 7 dropped are 12 ({got_lost}, {got_drop})")
                     ch(port, "TRUNCATE TABLE otel_logs")
                     rows = [axf(ago(minutes=50), 10), axf(ago(minutes=49), 25), axf(ago(minutes=48), 40), axo(ago(minutes=47), 40)]
                     ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))

@@ -132,9 +132,13 @@ OLD_JOBS = {
         "hack/check-service-account-fields.py --self-test",
         "hack/check-ottl-set.py",
     ],
-    # Never a workflow step: an entry from the start.
+    # Never a workflow step: entries from the start.
     "added with the image pull registry test": [
         "tests/image-pull-registry-kind-tools/judge-selftest.sh",
+    ],
+    "added with the own-text check of the alerts": [
+        "hack/check-alert-own-text.py",
+        "hack/check-alert-own-text.py --self-test",
     ],
 }
 
