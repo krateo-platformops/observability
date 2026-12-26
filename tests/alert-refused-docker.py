@@ -4,12 +4,12 @@
 alert-provider refuses an Alert whose spec cannot work and writes ONE log line, "[reconciler] Alert NAME refused: WHY",
 without repeating it while the refusal stands. The alert holds a look-back gate over the last 86400 seconds.
 
-The line is NOT typed here: its format string is read from alert-provider's own source, at a pinned commit, so a change of
-the sentence in that repository makes this test fail instead of the alert going blind. (The pin is the commit that
-carries the line; move it with a deliberate read of the new source.)
+The line is NOT typed here: its format string is read from a copy of the lines of alert-provider's own source that write it
+(tests/fixtures/alert-provider-refusal-line-efcaf7b.go.txt, which names the commit, the file and the lines). To follow a newer
+alert-provider, read its source and replace the copy.
 
 1. Render: core tier, signal containerLogs, Medium, above 1 over 15m, a gate, a runbook HyperDX accepts.
-2. Source: the format string is found in alert.go at the pinned commit.
+2. Source: the format string is found in the copy of alert.go's lines.
 3. Run, in a throwaway ClickHouse over otel_logs from a production cluster's own DDL:
    must count      the line as the source's format string makes it, from krateo-alert-provider on the filelog source, and from a service under a hashed release name
    (alert-provider-1a2b3c): the where names no service, ServiceName is the instance label
@@ -19,7 +19,7 @@ carries the line; move it with a deliberate read of the new source.)
    text index      the where carries the hasAllTokens condition on lower(Body) in front of the JSON one
 
 Run: python3 tests/alert-refused-docker.py [repo-root]
-Needs docker, helm and network (the source is read from GitHub). Exit 0 = every expectation held, 1 = at least one did not.
+Needs docker and helm. Exit 0 = every expectation held, 1 = at least one did not.
 """
 import datetime as dt
 import json
@@ -42,8 +42,7 @@ DDL = "tests/fixtures/otel_logs.sql"
 CHART = "charts/krateo-observability"
 NAME = "sre-alert-refused"
 NS = "krateo-system"
-SOURCE_URL = "https://raw.githubusercontent.com/krateo-platformops/alert-provider/{sha}/internal/controllers/alert/alert.go"
-SOURCE_SHA = "efcaf7bf4ff939d57cc60f5a34efb42f7242cf57"
+SOURCE = "tests/fixtures/alert-provider-refusal-line-efcaf7b.go.txt"
 FORMAT_RE = re.compile(r'fmt\.Sprintf\("(\[reconciler\] Alert %s refused: %s)"')
 WANT = {"threshold": 1, "thresholdType": "above", "interval": "15m", "severity": "Medium"}
 GATE = re.compile(r"^\(SELECT count\(\) FROM otel_logs WHERE (?P<inner>.*) AND Timestamp >= now\(\) - INTERVAL 86400 SECOND\) > 0$")
@@ -84,12 +83,9 @@ def render(root):
     return spec
 
 
-def source_format():
-    url = SOURCE_URL.format(sha=SOURCE_SHA)
-    with urllib.request.urlopen(url, timeout=60) as r:
-        text = r.read().decode()
-    m = FORMAT_RE.search(text)
-    check(m is not None, f"alert-provider's alert.go at {SOURCE_SHA[:7]} carries the refusal's format string")
+def source_format(root):
+    m = FORMAT_RE.search((root / SOURCE).read_text())
+    check(m is not None, f"the copied lines of alert-provider's alert.go ({SOURCE}) carry the refusal's format string")
     return m.group(1) if m else None
 
 
@@ -170,7 +166,7 @@ def replay(root, spec, fmt):
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     spec = render(root)
-    fmt = source_format()
+    fmt = source_format(root)
     if spec and fmt:
         replay(root, spec, fmt)
     print(f"\n{FAILS} failure(s)")

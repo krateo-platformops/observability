@@ -64,6 +64,7 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+from fetch_url import fetch  # noqa: E402  (a few tries for a busy server, then red)
 
 NS, REL = "krateo-system", "idt"
 CNI = os.environ.get("CNI", "kindnet")
@@ -71,6 +72,8 @@ CHART_REF = os.environ.get("CHART_REF", "otel-collector-daemonset-0.1.62")
 MODE = os.environ.get("MODE", "main")
 PHASES = [p for p in os.environ.get("PHASES", "identity,controls,churn,kill,churn-old,kill-old").split(",") if p]
 CALICO_VERSION = os.environ.get("CALICO_VERSION", "v3.29.3")
+CNI_SHA256 = {("v3.29.3", "calico"): "9a575859428b822a224dedafc4238555b6b0f910f2abf12983f20f871860914e",   # of the two manifests, read 2026-12-26;
+              ("v3.29.3", "canal"): "16775a130f4460a92a90043b7c57af080be0bca1093120e873f275a66b83aab2"}     # another CALICO_VERSION has none
 CILIUM_VERSION = os.environ.get("CILIUM_VERSION", "1.20.5")
 # What each way is KNOWN to give, per CNI: "verified" (the sender's pod is found) or "marked" (krateo.identity.unverified). None = no expectation yet:
 # the state is reported, never failed. kindnet's node port replaces the sender's address (seen in iptables).
@@ -312,7 +315,7 @@ def install_cni():
         return
     url = f"https://raw.githubusercontent.com/projectcalico/calico/{CALICO_VERSION}/manifests/{CNI}.yaml"
     f = str(WORK / "cni.yaml")
-    sh("curl", "-fsSL", "--retry", "5", "-o", f, url)
+    pathlib.Path(f).write_bytes(fetch(url, sha256=CNI_SHA256.get((CALICO_VERSION, CNI))))
     sh("kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "apply", "-f", f)
     sh("kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "wait", "--for=condition=Ready", "nodes", "--all", "--timeout=420s")
 

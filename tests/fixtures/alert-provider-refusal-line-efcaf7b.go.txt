@@ -1,0 +1,11 @@
+// Copied unchanged: lines 920 to 928 of internal/controllers/alert/alert.go of github.com/krateo-platformops/alert-provider
+// at commit efcaf7bf4ff939d57cc60f5a34efb42f7242cf57 (blob 0c528f032ef63a56cae3331507d945e9d497885b).
+	// pass's error, and nothing is pushed on a plan Observe never finished.
+	if err := e.plan.throttled; err != nil {
+		return err
+	}
+	if why := e.plan.invalid; why != "" {
+		a.Status.Phase, a.Status.Error = v1alpha1.PhaseInvalid, why
+		logging.WithContext(e.log, ctx).Info(fmt.Sprintf("[reconciler] Alert %s refused: %s", hyperdxName(e.home, a), why))
+		return nil
+	}

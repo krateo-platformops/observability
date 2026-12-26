@@ -28,6 +28,7 @@ on:
       - "charts/krateo-observability/values.yaml"
       - "tests/otel-gateway-e2e.py"
       - "tests/otel-gateway-render.py"
+      - "tests/fetch_url.py"
       - "tests/vendored.py"
       - ".github/actions/install-kind/**"
       - "tests/fixtures/collector-child-gateway-values.yaml"

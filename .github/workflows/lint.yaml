@@ -114,6 +114,13 @@ jobs:
           python3 hack/check-test-ports.py
           python3 tests/free-ports-test.py
 
+      # A shell test reads a command's whole output before it judges it: under pipefail a pipe into a reader that stops early (grep -q) can report the command's end, not the answer.
+      - name: Shell scripts judge a whole output
+        if: ${{ !cancelled() }}
+        run: |
+          python3 hack/check-early-readers.py --self-test
+          python3 hack/check-early-readers.py
+
       # Every docker call of a Python test has a time limit and says where it stopped (tests/docker_guard.py), instead of standing still until the workflow's own limit.
       - name: Tests' docker calls have a time limit
         if: ${{ !cancelled() }}
@@ -121,6 +128,11 @@ jobs:
           python3 hack/check-test-docker-limit.py --self-test
           python3 hack/check-test-docker-limit.py
           python3 tests/docker-guard-test.py
+
+      # A file from outside is read through tests/fetch_url.py: a busy server (429, 5xx, a cut connection) is asked again, a 404 is red at once.
+      - name: Tests read files from outside through one helper
+        if: ${{ !cancelled() }}
+        run: python3 tests/fetch-url-test.py
 
       # HyperDX's `above` is value >= threshold and `below` is value < threshold: `above 0` is red for ever, `below 0` never fires.
       - name: No Alert with a threshold that is always or never red
