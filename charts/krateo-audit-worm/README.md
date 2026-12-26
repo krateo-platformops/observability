@@ -512,6 +512,7 @@ which a database writer did not write:
       AND JSONExtractString(l.Body, 'attributes', 'event.name') = 'krateo.audit.checkpoint'
     ORDER BY line_at DESC
 
+With `nameOverride` set, `ServiceName` is that name instead of `krateo-audit-worm`.
 `line_is_the_copy` must be 1 in every row. In the raw line a `/` is written as `\/`; compare the decoded value. No row: there is no line to compare with. Container log
 lines are kept for 7 days by default. A `line_signature` that contains `<REDACTED` was masked by the collector and cannot be compared.
 If anything differs, the database is not what was signed: do not restore the head; treat it as tampering and find the chain you trust first.
