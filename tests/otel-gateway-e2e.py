@@ -80,7 +80,6 @@ PINS = {
     "node": "kindest/node:v1.32.0",
     # Calico manifest, a tagged release of projectcalico/calico (3.29.1 supports Kubernetes 1.30 to 1.32).
     "calico": "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml",
-    "calico_sha256": "ef325a26cb4e0a2d386d0e512c0cf4fd0fa935ac25777b41b0d3737153025a1c",  # of that file, read 2026-12-26
     # vcluster chart from https://charts.loft.sh, the version tests/tenant-shipper-kind.py already runs.
     "vcluster": "0.36.0",
     # ClickHouse: the image krateo-observability pins (SELECT version() on a production cluster, 2026-11-11).
@@ -93,6 +92,7 @@ PINS = {
     # network probes, the image the other kind suites use.
     "busybox": "busybox:1.36",
 }
+CALICO_SHA256 = "ef325a26cb4e0a2d386d0e512c0cf4fd0fa935ac25777b41b0d3737153025a1c"  # of the Calico manifest above, read 2026-12-26
 CLUSTER = "gwe2e-" + uuid.uuid4().hex[:6]
 SYS = "krateo-system"
 GATEWAY_SVC = "krateo-otel-gateway"
@@ -297,7 +297,7 @@ def make_cluster():
     run("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--config", str(cfg), "--image", PINS["node"],
         "--wait", "60s", check_=False)  # not Ready until a CNI is: --wait only bounds the control plane
     manifest = WORK / "calico.yaml"
-    manifest.write_bytes(fetch(PINS["calico"], sha256=PINS["calico_sha256"]))
+    manifest.write_bytes(fetch(PINS["calico"], sha256=CALICO_SHA256))
     kh("apply", "-f", str(manifest))
     kh("-n", "kube-system", "rollout", "status", "ds/calico-node", "--timeout=300s")
     kh("-n", "kube-system", "rollout", "status", "deploy/calico-kube-controllers", "--timeout=300s")
