@@ -13,6 +13,7 @@ Rows are written at 10 minute spacing with timestamps in the past, like a cumula
 
 Run: python3 tests/audit-queue-alert-docker.py [repo-root]   (needs docker and PyYAML)
 """
+import json
 import pathlib
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import uuid
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import hyperdx_lines  # noqa: E402  (the line HyperDX writes after a check, as its source builds it)
 import ch_ready  # noqa: E402  (ready = the final server, not the one the image's entrypoint starts for the setup)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
@@ -112,7 +114,7 @@ def main():
 
         def logline(body, age_h, source=None, service="snowplow", pod="p1"):
             ra = f"map('k8s.pod.name','{pod}','k8s.namespace.name','krateo-system'" + (f",'telemetry.source','{source}'" if source else "") + ")"
-            b = body.replace("'", "\\'")
+            b = body.replace("\\", "\\\\").replace("'", "\\'")
             q(name, f"INSERT INTO otel_logs VALUES (now64(9) - toIntervalSecond({int(age_h * 3600)}), '{b}', '{service}', {ra})")
 
         def clearlogs():
@@ -204,6 +206,45 @@ def main():
         for src in ("collector", "otlp"):
             reset(); clearlogs(); logline(JSONL, 1, source=src)
             check(not R(), f"the same text in a row of telemetry.source = {src} (not the container's own line): off")
+        # how each program writes it: zerolog names the field "message" (after the others), slog's JSON "msg", slog's text msg="...", and slog's default a plain line
+        SENDERS = {
+            "zerolog JSON": '{"level":"warn","service":"authn","signal":"audit","count":7,"reason":"shutdown","metric":"krateo.audit.queue.not_sent","time":1798106400,"message":"' + LINE + '"}',
+            "slog JSON": JSONL, "slog text": TEXTL, "slog's default handler": PLAIN,
+            "slog JSON with a severity number": '{"timestamp":"2026-12-24T10:00:00.1Z","level":"WARN","msg":"' + LINE + '","service.name":"x","count":7,"reason":"shutdown","SeverityNumber":13}',
+        }
+        # a text that contains it: the alert's own query and runbook, in the lines of the programs that log a query or talk about an alert
+        QUOTES = {
+            "HyperDX's line about a check": hyperdx_lines.received(where),
+            "HyperDX's line about a check that counted": hyperdx_lines.received(where, 3),
+            "HyperDX's line about a failed check": json.dumps({"level": 50, "alertId": "x", "error": {"message": "Unknown table", "query": "SELECT count() FROM otel_logs WHERE " + where}, "msg": "Alert query failed"}),
+            "ClickHouse's line about a failed query": "2026.12.24 10:00:00.123456 [ 77 ] {0f} <Error> executeQuery: Code: 60. DB::Exception: Unknown table expression identifier 'otel_metrics_sum'. (UNKNOWN_TABLE) "
+                                                      "(from 10.0.0.1:50000) (in query: SELECT count() FROM otel_logs WHERE (" + where + "))",
+            "alert-provider's line with the runbook": json.dumps({"level": "info", "msg": "[incident] alert " + ALERT + ": no comparison verdict (" + a["runbook"] + ")"}),
+            "an agent's JSON answer": json.dumps({"level": "INFO", "message": "snowplow wrote \"" + LINE + "\" with count 7", "text": JSONL}),
+            "an agent's plain answer": "The line \"" + LINE + "\" was written by snowplow: " + PLAIN,
+            "a longer message": json.dumps({"level": "WARN", "msg": "retry: " + LINE}),
+            "a plain line about it": "2026/12/24 10:00:00 WARN seen: " + LINE,
+        }
+        for label, body in SENDERS.items():
+            reset(); clearlogs(); logline(body, 1)
+            check(R(), f"a program's own message, {label}: red")
+        for label, body in QUOTES.items():
+            reset(); clearlogs(); logline(body, 0.1, service="svc")
+            stored = q(name, "SELECT Body FROM otel_logs WHERE Body != 'x' FORMAT RawBLOB")
+            check(stored == body.strip() and LINE in stored, f"{label}: stored as written, and it holds the sentence")
+            check(not R(), f"{label}, a text that contains the message: off")
+        # the control: the same condition as a search in the whole text counts every one of them; each of the four forms is needed for its sender
+        FORMS = f"(JSONExtractString(Body, 'msg') = '{LINE}' OR JSONExtractString(Body, 'message') = '{LINE}' OR match(Body, '^[0-9/]+ [0-9:.]+ WARN {LINE}( |$)') OR match(Body, '^time=[^ ]+ level=WARN msg=\"{LINE}\"( |$)'))"
+        check(where.count(FORMS) == 1, "the where holds the four forms of the program's own message once")
+        for label, body in QUOTES.items():
+            reset(); clearlogs(); logline(body, 0.1, service="svc")
+            check(R(where.replace(FORMS, f"position(Body, '{LINE}') > 0")), f"control: a search in the whole text is red on {label}")
+        for label, form in (("zerolog JSON", f" OR JSONExtractString(Body, 'message') = '{LINE}'"), ("slog JSON", f"JSONExtractString(Body, 'msg') = '{LINE}' OR "),
+                            ("slog's default handler", f" OR match(Body, '^[0-9/]+ [0-9:.]+ WARN {LINE}( |$)')"), ("slog text", f" OR match(Body, '^time=[^ ]+ level=WARN msg=\"{LINE}\"( |$)')")):
+            reset(); clearlogs(); logline(SENDERS[label], 1)
+            check(where.count(form) == 1 and not R(where.replace(form, "")), f"control: without its form the {label} line is not seen")
+        reset(); clearlogs(); put(name, "p1", "queue_full", 72, 0.5, 0, 200); logline(QUOTES["HyperDX's line about a check"], 0.1)
+        check(R(), "the counter half is as it was: a rise is red, with or without such a text")
         reset(); clearlogs(); logline("audit queue: records could not be sent", 1); logline("records could not be sent before shutdown", 1)
         check(not R(), "other lines with part of the words: off")
         reset(); clearlogs()

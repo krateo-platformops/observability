@@ -254,6 +254,15 @@ checks:
   was: lint.yaml/lint
   cmd: ["python3", "hack/check-ottl-set.py", "."]
   inputs: ["hack/collector_shapes.py"]
+- id: alert-own-text-selftest
+  title: 'No log alert finds its own query: the check finds what it must'
+  was: added with the own-text check of the alerts
+  cmd: ["python3", "hack/check-alert-own-text.py", "--self-test"]
+- id: alert-own-text
+  title: 'No default log alert finds its own query in a log line'
+  was: added with the own-text check of the alerts
+  cmd: ["python3", "hack/check-alert-own-text.py", "."]
+  inputs: ["charts/krateo-observability/values.yaml"]
 - id: docker-limit-selftest
   title: 'Tests docker calls have a time limit: the check finds what it must'
   was: lint.yaml/lint
