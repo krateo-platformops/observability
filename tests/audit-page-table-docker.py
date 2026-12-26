@@ -23,6 +23,7 @@ What it holds:
      has no rows for one day; records that count only after a run made its list of days; a fill that is running while another run creates rv_page; a statement sent after rv_page was created; a run that finds the id held; the refresh beside the fill of an older day. None
      leaves a double row. The same cases without the query id (without the condition, for the late statement) are the controls: they must double.
 AUDIT_PAGE_SEQUENCE=K (by hand, not in the workflow) repeats one sequence of these cases K times on one server, to show a rare fault: see sequence().
+AUDIT_PAGE_DAYS=control|chart|list|release (by hand: it waits up to 80 minutes for a whole hour) proves which side writes which day while the server's clock passes midnight.
 AUDIT_PAGE_REPLICATED=1 makes `default` a Replicated database first, for all of these.
 Needs docker, helm with the chart's subchart vendored under charts/, PyYAML.
 Run: python3 tests/audit-page-table-docker.py [repo-root]     (--render-only: step 1 only, no docker; --self-test: no docker, no helm)
@@ -83,6 +84,8 @@ def self_test():
     t("a day that the report prints twice is read once", named_days(log) == ["2026-12-24", "2026-12-23"])
     cm = {"data": {"1-a.sql": "x", "1-a.lock": "id"}}
     t("the control drops the query id only", without_lock(cm)["data"] == {"1-a.sql": "x"} and "1-a.lock" in cm["data"])
+    t("the hour ahead is a whole hour and the zone makes it midnight or 23:00", all(
+        x[0] % 3600 == 0 and x[0] - time.time() >= 299 and (x[0] // 3600 - int(x[1][7:] or 0)) % 24 == h for h in (0, 23) for x in [hour_ahead(5, h)]))
     t("a day key is a date", bool(re.match(r"^\d{4}-\d{2}-\d{2}$", "2026-12-25")))
     return 0 if ok else 1
 
@@ -143,6 +146,13 @@ def check_render(B, root, docs, docs_off, docs_src):
     check("krateo_audit_page_data" not in src["guard"], "the source view needs nothing but krateo_audit")
     check(rv["query"].count(NEWEST) == 4 and by["view-rv_check-create"]["query"].count(NEWEST) == 2 and by["view-rv_page-modify-query"]["query"].count(NEWEST) == 4
           and NEWEST not in by["backfill-depth"]["query"], "both refreshable views keep to the newest nine days in every read of the two tables that decides what is copied or counted")
+    # the ranges without a gap and without a day that two sides write: refresh, first fill and older days all come from the one place in the template
+    newest = set(re.findall(r"toDate\(Timestamp\) >= toDate\(now\(\)\) - (\d+)", by["backfill-recent"]["each"]))
+    older = set(re.findall(r"toDate\(Timestamp\) <= toDate\(now\(\)\) - (\d+)", by["backfill-depth"]["each"]))
+    let_go = set(re.findall(r"toDate\(now\(\) \+ INTERVAL 1 HOUR\) - (\d+)", rv["query"] + by["view-rv_check-create"]["query"]))
+    check(newest == let_go == {"8"} and older == {"9"}, f"the newest days end where the older ones begin (first fill from {newest}, refresh from {let_go}, older days up to {older})")
+    text = (root / "charts/krateo-observability/files/clickhouse-schema.yaml").read_text()
+    check(not re.search(r"toDate\(now\([^{}]*?\) - \d", text), "the limits are written in the template only, not in the steps")
     check({s["name"] for s in sts if s["pending"]} == {"view-rv_page-create", "view-rv_check-create", "view-krateo_audit_page-table"}
           and all(s["guard"].startswith(s["pending"] + " AND ") for s in sts if s["pending"]),
           "the three steps that wait for a condition carry the same guard without it, so a run can say that they are still to be done")
@@ -737,6 +747,225 @@ def refresh_and_old_days(srv, cm):
             refresh_against_old_day(srv, cm, control, midnight=False)
 
 
+# --- 4: which side writes which day, with a server clock that really passes midnight ------------------------------------
+
+def hour_ahead(minutes, local_hour):
+    """The next whole hour (epoch seconds) that is at least `minutes` away, and the time zone in which it is `local_hour` o'clock."""
+    t = (int(time.time() + minutes * 60) // 3600 + 1) * 3600
+    off = (local_hour - (t // 3600) % 24 + 12) % 24 - 12
+    return t, "Etc/GMT" + (f"{-off:+d}" if off else "")
+
+
+def set_zone(srv, zone):
+    import tempfile
+    d = tempfile.mkdtemp(prefix="ch-zone-")
+    f = os.path.join(d, "zone.xml")
+    with open(f, "w") as fh:
+        fh.write(f"<clickhouse><timezone>{zone}</timezone></clickhouse>\n")
+    os.chmod(f, 0o644)
+    subprocess.run(["docker", "cp", f, f"{srv.name}:/etc/clickhouse-server/config.d/zone.xml"], check=True, capture_output=True)
+    os.unlink(f)
+    os.rmdir(d)
+    return check(srv.restart() and n(srv, "SELECT timezone()") == zone, f"the server's time zone is {zone}; its clock says {n(srv, 'SELECT toString(now())')}")
+
+
+def put(srv, when, count, tag):
+    """`count` records from the moment `when` (SQL, the server's clock) on, ten milliseconds apart, each with a trace id of its own."""
+    r = srv.cli("INSERT INTO default.krateo_audit (Timestamp, ScopeName, TraceId, LogAttributes) SELECT toDateTime64(" + when + ", 9) + toIntervalMillisecond(10 * number), "
+                f"'github.com/krateo-platformops/snowplow/audit', concat('{tag}-', toString(number)), map('krateo.action', '{tag}', 'user.name', concat('user', toString(number % 7)), "
+                f"'http.request.method', 'GET', 'krateo.audit.verb', 'get') FROM numbers({count})")
+    if not r[0]:
+        check(False, f"(setup) records {tag}: {r}")
+
+
+def put_days(srv, days):
+    srv.s("TRUNCATE TABLE default.krateo_audit")
+    for b in days:
+        put(srv, f"toStartOfDay(now()) - INTERVAL {b} DAY + INTERVAL 12 HOUR", 45, f"base{b}")
+
+
+def same(srv):
+    """Source and table, all ages: rows, distinct records, and what only one of them holds."""
+    q = lambda tab: n(srv, f"SELECT concat(toString(count()), '/', toString(uniqExact(Timestamp, TraceId))) FROM default.{tab}")
+    a, b = q("krateo_audit"), q("krateo_audit_page_data")
+    diff = lambda x, y: n(srv, f"SELECT count() FROM (SELECT Timestamp, TraceId FROM default.{x} EXCEPT SELECT Timestamp, TraceId FROM default.{y})")
+    x, y = diff("krateo_audit", "krateo_audit_page_data"), diff("krateo_audit_page_data", "krateo_audit")
+    return a == b and x == "0" and y == "0" and a.split("/")[0] == a.split("/")[1], f"rows/distinct: source {a}, table {b}; only in source {x}, only in table {y}"
+
+
+def next_refresh(srv, limit=400):
+    """Waits for a refresh of rv_page that started after this call and has ended."""
+    t = n(srv, "SELECT toString(now())")
+    seen = "SELECT count() FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page' AND last_success_time - toIntervalMillisecond(ifNull(last_success_duration_ms, 0)) > toDateTime('" + t + "')"
+    return wait_until(lambda: n(srv, seen) == "1", limit, 1)
+
+
+def slow_case(cm, control, per_row, fill=None):
+    """The chart's steps with a slow refresh (a pause per row that it copies) and, with `fill`, slow fills. control: the two views without their limit to the newest days."""
+    long_sleep = " SETTINGS function_sleep_max_microseconds_per_block = 600000000"
+    d = dict(cm["data"])
+    for k in d:
+        if "-view-rv_" in k and k.endswith((".sql", ".pending")) and control:
+            d[k] = d[k].replace(NEWEST, "")
+        if k.endswith("-view-rv_page-create.sql"):
+            check(d[k].count("\nCOMMENT '") == 1, "the test finds the end of rv_page's SELECT")
+            d[k] = d[k].replace("\nCOMMENT '", f" AND sleepEachRow({per_row}) = 0{long_sleep}\nCOMMENT '")
+        if fill and "-backfill-" in k and k.endswith(".sql") and not k.endswith((".guard.sql", ".each.sql")):
+            d[k] = d[k].rstrip() + f" AND sleepEachRow({fill}) = 0{long_sleep}"
+    return dict(cm, data=d)
+
+
+def verdict(srv, label, control, rc, log, since):
+    """The comparison three times: when the overlap has ended, after the next refresh, after the next run. The control has to hold rows twice each time."""
+    # a refresh that is under way copies nothing more after the one that follows it has ended
+    waited_, out = next_refresh(srv), []
+    out.append(("after the overlap", same(srv)))
+    waited_2 = next_refresh(srv)
+    out.append(("after the next refresh", same(srv)))
+    rc2, log2 = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+    waited_3 = next_refresh(srv)
+    out.append(("after the next run", same(srv)))
+    for when, (ok, msg) in out:
+        info(f"RESULT {label}, {when}: {msg}")
+    good = check(None not in (waited_, waited_2, waited_3), f"{label}: the refresh goes on ({waited_}, {waited_2}, {waited_3} s)")
+    doubled = extra_days(srv)
+    if control:
+        good &= check(all(not ok for _, (ok, _) in out) and doubled != [] and rc2 == 1 and named_days(log2) != [],
+                      f"{label}: a day is there twice and stays so, and the CronJob's run names it ({doubled}, rc {rc2}), so the check of the chart can be red")
+    else:
+        good &= check(all(ok for _, (ok, _) in out) and doubled == [], f"{label}: every record is in the table once, each time")
+        good &= check(rc == 0 and rc2 == 0, f"{label}: both runs exit 0 ({rc}, {rc2})")
+    if not good:
+        show_run(srv, log + "\n--- the next run\n" + log2, since)
+
+
+def refreshing(srv):
+    """A refresh of rv_page has been running for a second (one that copies nothing ends at once)."""
+    run = lambda: n(srv, "SELECT status FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'") == "Running"
+
+    def twice():
+        if not run():
+            return False
+        time.sleep(1)
+        return run()
+    return wait_until(twice, 3 * EVERY, 0.2)
+
+
+def empty_newest_days(srv, cm, control):
+    """The newest nine days hold nothing; a run makes everything and fills an older day while the first refresh is at work."""
+    label = f"newest nine days empty{', control without the limit' if control else ''}"
+    put_days(srv, [10])
+    drop_page(srv)
+    srv.load_schema(slow_case(cm, control, 0.3, 0.27))
+    since = mark(srv)
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    verdict(srv, label, control, rc, log, since)
+
+
+def after_a_pause(srv, cm, control):
+    """The last record is ten days old and the table lacks the last 15; the refresh and a run start together. Then records arrive again."""
+    label = f"after a pause of ten days{', control without the limit' if control else ''}"
+    put_days(srv, [10, 11, 12])
+    drop_page(srv)
+    srv.load_schema(cm)
+    srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    srv.s("DROP VIEW default.rv_page SYNC")
+    srv.load_schema(slow_case(cm, control, 3))
+    rc0, _ = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    ok, msg = same(srv)
+    if not check(rc0 == 0 and ok, f"{label}: (setup) the table is complete before the last records ({msg})"):
+        return
+    since = mark(srv)
+    put(srv, "toStartOfDay(now()) - INTERVAL 10 DAY + INTERVAL 13 HOUR", 15, "beforepause")
+    if control:
+        check(refreshing(srv) is not None, f"{label}: (setup) the refresh is copying")
+    else:
+        time.sleep(EVERY + 2)
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+    if not control:
+        put(srv, "now()", 15, "afterpause")
+        got = wait_until(lambda: n(srv, "SELECT count() FROM default.krateo_audit_page_data WHERE c_action = 'afterpause'") == "15", 180)
+        check(got is not None, f"{label}: the first new records reach the table ({got} s)")
+    verdict(srv, label, control, rc, log, since)
+
+
+def until(srv, t, before):
+    """Sleeps until `before` seconds before the epoch second t."""
+    left = t - before - time.time()
+    if not check(left > 0, f"(setup) there is time before the hour ({left:.0f} s)"):
+        return False
+    time.sleep(left)
+    return True
+
+
+def day_passes(srv, cm, control, t, what):
+    """what "midnight": a refresh that began before midnight is still copying the day that turns nine days old, and a run that began before midnight reaches the older days
+    after it. what "release": the same at 23:00, when the views let go of that day."""
+    label = f"{'a day turns nine days old at midnight' if what == 'midnight' else 'the views let go of a day at 23:00'}{', control without the limit' if control else ''}"
+    put_days(srv, range(0, 13))
+    drop_page(srv)
+    srv.load_schema(slow_case(cm, control, 6))   # 15 late records: a refresh of 90 s
+    rc0, _ = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    ok, msg = same(srv)
+    day = n(srv, "SELECT toString(toDate(now()) - 8)")
+    if not check(rc0 == 0 and ok, f"{label}: (setup) the table is complete ({msg})") or not until(srv, t, 57):
+        return
+    since = mark(srv)
+    put(srv, f"toStartOfDay(toDateTime('{day} 12:00:00')) + INTERVAL 86390 SECOND", 15, "late")   # from 23:59:50 on, so the check sees them until ten seconds before midnight
+    until(srv, t, 1)
+    busy = n(srv, "SELECT status FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'")
+    start = n(srv, "SELECT toString(now())")
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+    end = n(srv, "SELECT toString(now())")
+    info(f"{label}: the run went from {start} to {end}; the refresh was {busy} when it began; day {day}")
+    check(start[:13] != end[:13], f"{label}: (setup) the hour passed during the run ({start}, {end})")
+    if control or what == "release":
+        check(busy == "Running", f"{label}: (setup) a refresh was copying when the hour passed ({busy})")
+    verdict(srv, label, control, rc, log, since)
+    check(n(srv, "SELECT count() FROM default.krateo_audit_page_data WHERE c_action = 'late'") == ("30" if control else "15"), f"{label}: the late records are in the table {'twice' if control else 'once'}")
+
+
+def list_before_midnight(srv, cm, t):
+    """A run over dropped tables makes its list of days before midnight; the oldest of them turns nine days old before rv_page is created."""
+    label = "a day turns nine days old between the list and the creation of rv_page"
+    put_days(srv, range(0, 13))
+    drop_page(srv)
+    srv.load_schema(slow_case(cm, False, 0.3, 0.12))   # nine days of 45 records: about 49 s of filling
+    day = n(srv, "SELECT toString(toDate(now()) - 8)")
+    if not until(srv, t, 30):
+        return
+    since = mark(srv)
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    srv.s("SYSTEM FLUSH LOGS")
+    first = n(srv, f"SELECT toString(min(event_time)) FROM system.query_log WHERE query_id = '{LOCK_ID}' AND type = 'QueryStart' AND query_kind = 'Insert' AND event_time_microseconds >= toDateTime64('{since}', 6)")
+    made = n(srv, f"SELECT toString(min(event_time)) FROM system.query_log WHERE query_id = '{LOCK_ID}' AND type = 'QueryStart' AND query_kind = 'Create' AND event_time_microseconds >= toDateTime64('{since}', 6)")
+    check(first[:10] < made[:10] and f"backfill-recent: day {day} filled" in log, f"{label}: (setup) the list was made before midnight (first INSERT {first}), rv_page after it ({made}), and {day} was on the list")
+    verdict(srv, label, False, rc, log, since)
+
+
+def days_and_clock(B, srv, cm, mode, replicated):
+    """AUDIT_PAGE_DAYS=control|chart|list|release. The server gets a time zone in which the next whole hour is midnight (release: 23:00); the clock is the real one."""
+    if not check(mode in ("control", "chart", "list", "release"), f"AUDIT_PAGE_DAYS is control, chart, list or release ({mode})"):
+        return
+    t, zone = hour_ahead(20 if mode in ("control", "chart") else 6, 23 if mode == "release" else 0)
+    if not set_zone(srv, zone):
+        return
+    if replicated:
+        make_replicated(srv)
+    srv.load_schema(cm)
+    rc, _ = srv.apply()
+    check(rc == 0, "the first apply exits 0")
+    if mode in ("control", "chart"):
+        empty_newest_days(srv, cm, mode == "control")
+        after_a_pause(srv, cm, mode == "control")
+        day_passes(srv, cm, mode == "control", t, "midnight")
+    elif mode == "release":
+        day_passes(srv, cm, False, t, "release")
+    else:
+        list_before_midnight(srv, cm, t)
+    info(f"RESULT days, {mode}: ended")
+
+
 def concurrent_fill(srv, cm, reps):
     """AUDIT_PAGE_CONCURRENT=K: overlapping runs, K repetitions of each case, each with a control that must double."""
     if not check(reps >= 1, f"at least one repetition ({reps})"):
@@ -757,6 +986,9 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
     srv, files = B.start(chc)
     try:
         if not check(srv.ready(), "ClickHouse answers"):
+            return
+        if os.environ.get("AUDIT_PAGE_DAYS"):
+            days_and_clock(B, srv, cm, os.environ["AUDIT_PAGE_DAYS"], bool(os.environ.get("AUDIT_PAGE_REPLICATED")))
             return
         if os.environ.get("AUDIT_PAGE_REPLICATED"):
             make_replicated(srv)

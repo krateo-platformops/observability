@@ -38,7 +38,7 @@ audit insert is not slowed, refused or written twice because of it.
    only while `rv_page` does not exist: afterwards the refresh heals those days itself and a second writer would copy rows twice;
 4. `rv_page` and `rv_check` are created, only when step 3 left no differing day, so `page_check` shows real differences from its first row and the alerts
    are quiet during the roll;
-5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day. The refresh does not write those days, see below;
+5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day. The refresh does not write those days (see "Who writes which day");
 6. the switch: `CREATE OR REPLACE VIEW krateo_audit_page ... FROM krateo_audit_page_data`, atomic. With `auditPage.read: auto` only when every day is filled,
    both refreshable views exist and the newest three checks show no difference.
 7. the report (CronJob runs only): a day whose table holds more rows than the audit log. It changes nothing. The run ends red with the day, both numbers and the
@@ -64,11 +64,24 @@ waiting in all it leaves the step to the other run, says so in its log and ends 
 time: it is free when the query has ended, also when the client or the pod that sent it is gone. It needs no table and no right either. It holds on one ClickHouse
 server, as the table does (a plain `MergeTree`, also where the database `default` is Replicated).
 
-### The refresh and the older days
+### Who writes which day
 
-`rv_page` and `rv_check` keep to the newest nine days (today and eight back) and step 5 to the days before them, so the two never write the same day. One hour before
-midnight, by the server's clock, the views let go of the oldest of the nine, so that no refresh is still writing it when it becomes a day of step 5. A record that arrives
-late for that day in this hour is not counted by the check and reaches the table with the first run of the CronJob after midnight.
+Every day of the table has one writer at a time. The limits are set in one place (`templates/clickhouse-schema.yaml`); days and hours are those of the server's clock.
+
+| Days | Writer |
+|---|---|
+| today and the eight days before, while `rv_page` does not exist | the fill of step 3 (one statement at a time, see the query id above) |
+| the same days, once `rv_page` exists | the refresh (`rv_page`) |
+| nine days back and older, down to `auditPage.depthDays` | the fill of step 5 |
+
+A day passes from the refresh to the fill like this. At 23:00, one hour before it becomes nine days old, `rv_page` and `rv_check` let go of it: a refresh that starts
+from then on does not touch it, and one that started before has the hour to end. From midnight on it belongs to the fill, and the next run of the CronJob (at most 15
+minutes later) copies whatever the table lacks of it. In the hour between nobody writes the day: a record that arrives eight days late in that hour is in `krateo_audit`,
+is not counted by the check, and reaches the table with that run. The check and the refresh use the same limit, so a day in that hour raises no alert.
+
+After a pause of more than nine days the same rule holds: the fill completes the days up to the pause, and the refresh goes on with the first new record.
+The rule rests on one assumption: a single refresh ends within an hour. It copies what is new and at most the days that differ. A day that holds rows twice for any reason
+is named by the CronJob's report, see above.
 
 A server restarted onto an empty volume starts again at step 1 and the view returns to `krateo_audit`: the page never reads an empty table.
 
