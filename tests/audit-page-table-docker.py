@@ -592,7 +592,10 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
         recent = [l for l in days_log if "backfill-recent" in l]
         deep = [l for l in days_log if "backfill-depth" in l]
         check(len(recent) >= 8 and len(deep) >= 3, f"the newest days and the older days were filled one per INSERT ({len(recent)} + {len(deep)})")
-        check(recent and recent[0].split("day ")[1].startswith(now.strftime("%Y-%m-%d")), "newest day first")
+        # the newest records are three hours old: before 03:00 UTC their day is yesterday
+        recent_days = [l.split("day ")[1][:10] for l in recent]
+        newest = (now - dt.timedelta(hours=3)).strftime("%Y-%m-%d")
+        check(recent_days[:1] == [newest] and recent_days == sorted(recent_days, reverse=True), f"newest day first ({newest}), then backwards")
         order = [l for l in log.splitlines() if "applied" in l or "filled" in l]
         pos = lambda pat: next((i for i, l in enumerate(order) if pat in l), -1)
         check(pos("backfill-recent") < pos("view-rv_page-create") < pos("backfill-depth"), "the fill of the newest days is done before rv_page starts; the older days after it")
