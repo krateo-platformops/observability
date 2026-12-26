@@ -21,6 +21,10 @@ containers:
         value: {{ .query | quote }}
       - name: SCHEMA_RUN
         value: {{ .run | default "job" | quote }}
+      {{- with .warnSeconds }}
+      - name: SCHEMA_WARN_SECONDS
+        value: {{ . | quote }}
+      {{- end }}
       {{- if .tls.enabled }}
       - name: CH_PORT
         value: {{ .tls.port | default 9440 | quote }}

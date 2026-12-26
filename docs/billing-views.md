@@ -29,7 +29,7 @@ retries, and guarded by a `SELECT` on the system tables, so a run against a comp
 | 1 | database `cmp` | Atomic |
 | 2 | database `showback` | Atomic |
 | 3 | `showback.usage_records` | `ReplacingMergeTree(ingested_at)`, the DDL of the showback component (`ddl/001_usage_records.sql`, column `blueprint`), byte for byte, including the three trailing columns of showback 0.10.0 (composition-level showback): `composition_id`, `blueprint_version`, `class`. On an existing table the chart adds nothing: showback's own startup migration adds them (`ALTER ADD COLUMN`, granted to `showback_app`) |
-| 4 | `cmp.health_records` | `ReplacingMergeTree(checked_at)`, the DDL of cmp-usage-collector (`TableDDL`, column `blueprint`), byte for byte |
+| 4 | `cmp.health_records` | `ReplacingMergeTree(checked_at)`, the DDL of cmp-usage-collector (`TableDDL`, column `blueprint`), byte for byte, plus an expiry: rows are deleted `global.otelRetention.healthDays` (400) days after `checked_at` ([configuration](configuration.md)). The collector's own statement has no expiry |
 | 5 | view `showback.mv_otel_usage_gauge` | gauge and capacity usage, from `default.otel_metrics_gauge` |
 | 6 | view `showback.mv_otel_usage_sum` | delta, monotonic counters, from `default.otel_metrics_sum` |
 | 7 | view `cmp.mv_otel_health` | `krateo.service.health.status`, from `default.otel_metrics_gauge` |

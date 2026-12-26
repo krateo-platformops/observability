@@ -6,6 +6,8 @@
 #   guard  a SELECT that returns 1 when the step still has to run and 0 when the schema already has what it makes. A step whose guard
 #          returns 0 issues NO DDL, so a run against a complete schema writes nothing to the Replicated `default` database's DDL log.
 #   query  the one statement
+#   warn   true: the step changes nothing. Its query returns one line that says what is not as expected; the line is written as a warning and the run
+#          does not fail (`report` does the same and ends the run red)
 # `kind: view` steps are expanded by the template into create / modify / comment steps; see there.
 - name: database-cmp
   guard: "SELECT count() = 0 FROM system.databases WHERE name = 'cmp'"
@@ -450,7 +452,16 @@
 - name: table-cmp.health_records
   guard: "SELECT count() = 0 FROM system.tables WHERE database = 'cmp' AND name = 'health_records'"
   query: |
-    CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String), tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String), status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String, checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at) PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)
+    CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String, org LowCardinality(String), tenant LowCardinality(String), blueprint LowCardinality(String), component LowCardinality(String), status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String, checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at) PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id) TTL toDateTime(checked_at) + toIntervalDay({{ .healthTtlDays }})
+
+# cmp.health_records that exists without the expiry above (made before 0.1.132, or by the collector that fills it) or with another one: nothing is
+# changed, one WARN line says what was found, what is expected and the statement to run by hand. A user who wrote `checked_at + INTERVAL n DAY`
+# has the same expiry, so that form counts as well.
+- name: expiry-cmp.health_records
+  warn: true
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'cmp' AND name = 'health_records' AND extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') NOT IN ('toDateTime(checked_at) + toIntervalDay({{ .healthTtlDays }})', 'checked_at + toIntervalDay({{ .healthTtlDays }})')"
+  query: |
+    SELECT concat('table cmp.health_records: expiry found: ', if(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') = '', 'none', extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')), ', expected: toDateTime(checked_at) + toIntervalDay({{ .healthTtlDays }}) (global.otelRetention.healthDays). Nothing was changed. To set it by hand, as a user that may alter the table (rows older than {{ .healthTtlDays }} days are then deleted): ALTER TABLE cmp.health_records MODIFY TTL toDateTime(checked_at) + toIntervalDay({{ .healthTtlDays }})') FROM system.tables WHERE database = 'cmp' AND name = 'health_records'
 
 # krateo_maintenance_windows: the planned maintenance windows an administrator declared (docs/maintenance-windows.md), one row per
 # STATE of a window, written by the sync CronJob (templates/maintenance-sync.yaml). The latest row of a uid (synced_at) is its state:

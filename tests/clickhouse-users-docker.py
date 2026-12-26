@@ -459,9 +459,11 @@ def check_render(root, docs):
     qs = [cm["data"][k] for k in cmk]
     check(qs[0].strip() == CMP_STEP and qs[-1].strip() == LLM_USAGE_STEP,
           "the schema ConfigMap: CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
-    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ", x)
-              for x in qs),
-          "every schema statement is a CREATE ... IF NOT EXISTS, the dedup window ALTER, ADD COLUMN IF NOT EXISTS TimestampTime, a view's MODIFY QUERY / COMMENT / REFRESH, or (0.1.129) the audit page's day INSERT and its one view's CREATE OR REPLACE (nothing drops)")
+    faults = schema_faults(cm["data"])
+    check(faults == [], f"every schema statement is a CREATE ... IF NOT EXISTS, the dedup window ALTER, ADD COLUMN IF NOT EXISTS TimestampTime, a view's MODIFY QUERY / COMMENT / REFRESH, or (0.1.129) the audit page's day INSERT and its one view's CREATE OR REPLACE or (0.1.132) the one line about the expiry of cmp.health_records (nothing drops) ({faults})")
+    for what, change, key in schema_controls(cm["data"]):
+        got = schema_faults({**cm["data"], **change})
+        check(got == [key], f"(control) refused, and by name: {what} ({got})")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for n_, u in users.items() if u.get("grants") and n_ not in ("showback_app", "chart_ddl")),
           "no user but showback_app and chart_ddl is granted CREATE DATABASE")
@@ -504,6 +506,50 @@ def check_render(root, docs):
 
 
 DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
+
+
+SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ")
+# The one step that only warns, whole: anything else in it, or any other step of that kind, is refused.
+EXPIRY = "toDateTime(checked_at) + toIntervalDay(400)"
+FOUND = "extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')"
+EXPIRY_LINE = (f"SELECT concat('table cmp.health_records: expiry found: ', if({FOUND} = '', 'none', {FOUND}), ', expected: {EXPIRY} (global.otelRetention.healthDays). "
+               "Nothing was changed. To set it by hand, as a user that may alter the table (rows older than 400 days are then deleted): "
+               f"ALTER TABLE cmp.health_records MODIFY TTL {EXPIRY}') FROM system.tables WHERE database = 'cmp' AND name = 'health_records'")
+
+
+def schema_faults(data):
+    """The statements of the schema ConfigMap that are not on the list: what the Job may run, so that nothing is deleted or changed unnoticed."""
+    bad = []
+    for k in sorted(data):
+        if not k.endswith(".sql") or k.endswith((".guard.sql", ".each.sql")):
+            continue
+        step, text = k[:-len(".sql")], data[k].strip()
+        if step + ".report" in data:
+            ok = text.startswith("SELECT ")
+        elif step + ".warn" in data:
+            ok = re.fullmatch(r"\d+-expiry-cmp\.health_records", step) is not None and text == EXPIRY_LINE
+        else:
+            ok = SCHEMA_STATEMENT.match(text) is not None
+        if not ok:
+            bad.append(k)
+    return bad
+
+
+def schema_controls(data):
+    """(what, the change to the ConfigMap, the key that must be refused)"""
+    warn = next((k[:-len(".warn")] for k in sorted(data) if k.endswith(".warn")), "none")
+    ttl = f"ALTER TABLE cmp.health_records MODIFY TTL {EXPIRY}"
+    new = "999-control.sql"
+    return [
+        ("a step that changes an expiry", {new: ttl}, new),
+        ("a step that changes the expiry of a collector table", {new: "ALTER TABLE default.otel_logs MODIFY TTL toDateTime(Timestamp) + toIntervalDay(1)"}, new),
+        ("a step that deletes rows by ALTER", {new: "ALTER TABLE cmp.health_records DELETE WHERE 1"}, new),
+        ("a step that deletes rows by DELETE", {new: "DELETE FROM cmp.health_records WHERE 1"}, new),
+        ("the warning step with the ALTER as its statement", {warn + ".sql": ttl}, warn + ".sql"),
+        ("the warning step with a second statement behind its own", {warn + ".sql": EXPIRY_LINE + "; " + ttl}, warn + ".sql"),
+        ("another step that is marked as a warning", {new: EXPIRY_LINE, "999-control.warn": "true"}, new),
+        ("the line as a step that is not marked as a warning", {new: EXPIRY_LINE}, new),
+    ]
 
 
 def check_default_user(root, open_docs, closed_docs):

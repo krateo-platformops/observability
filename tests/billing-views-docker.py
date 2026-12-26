@@ -20,12 +20,16 @@ What it holds (docs/billing-views.md is the contract):
        - sandbox: a row of tenant sandbox-test with a run id lands with the tag sandbox_run_id (tags sorted); NEGATIVE CONTROLS: a run id with
          another tenant, a bp-sbx-* namespace without a run id, a sandbox health row (and every older exclusion), each beside a production twin;
        - idempotence, health with latest-status semantics, a failing METRIC view not stopping ingestion (and the audit side staying strict);
+       - cmp.health_records expires global.otelRetention.healthDays after checked_at: a new table has the TTL (400 days, or the value), an old row is
+         gone after OPTIMIZE FINAL and a new one stays; a table that exists without it, or with another period, is left as it is and the run says
+         so in one WARN line whose statement, run by hand, puts it right (CONTROL: without the step there is no line);
        - chart_ddl holds exactly its grants and is refused everything else; billing-mv-definer holds exactly its four grants, the inserters
          cannot write the targets, the views say SQL SECURITY DEFINER, the views still write with the definer limited to localhost.
 
 Needs docker, helm with the chart's subchart vendored under charts/ (nothing is downloaded), PyYAML.
 Run: python3 tests/billing-views-docker.py [repo-root]
      --render-only   step 1 only (no docker)
+     --health-only   step 1 and the expiry of cmp.health_records only
      --self-test     the helpers' own controls (no docker, no helm)
 Exit 0 = every check passed, 1 = at least one did not.
 """
@@ -76,6 +80,7 @@ HEALTH_DDL = ("CREATE TABLE IF NOT EXISTS cmp.health_records ( record_id String,
               " status Enum8('OK' = 1, 'Warning' = 2, 'Critical' = 3, 'Unknown' = 4), reason String,"
               " checked_at DateTime64(3, 'UTC') DEFAULT now64(3)) ENGINE = ReplacingMergeTree(checked_at)"
               " PARTITION BY toYYYYMM(checked_at) ORDER BY (org, tenant, blueprint, component, record_id)")
+HEALTH_TTL = " TTL toDateTime(checked_at) + toIntervalDay(%d)"  # the chart's one addition to that DDL (global.otelRetention.healthDays, 400 by default)
 # The diagnostic the docs give for production rows the views cannot attribute (no krateo.tenant).
 DIAGNOSTIC = ("SELECT count() FROM default.otel_metrics_gauge WHERE startsWith(MetricName, 'krateo.usage.') "
               "AND ResourceAttributes['krateo.sandbox.run_id'] = '' AND ResourceAttributes['krateo.tenant'] = ''")
@@ -200,7 +205,7 @@ def check_render(root, docs):
     # The collector tables (otel_*, krateo_audit, the trace-id lookup table and its view, their window and column steps) come from the same Job
     # since 0.1.122; tests/otel-dedup-window-docker.py holds their DDL. This test is about the billing and health objects.
     COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_",
-                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
+                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-", "expiry-cmp.health_records")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
     q = [s for s in scripts if not re.sub(r"^\d+-", "", s["name"]).startswith(COLLECTOR) and "non_replicated_deduplication_window" not in s["query"]
          and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"] and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
@@ -239,8 +244,10 @@ def check_render(root, docs):
                   f"{v}: admits a run-tagged row only for tenant sandbox-test (tag sandbox_run_id); the bp-sbx-% belt stays for rows without a run id")
     tbl = {n: next(x["query"] for x in q if f"EXISTS {n} " in x["query"]) for k, n in names if k == "TABLE"}
     norm = lambda x: re.sub(r"\s+", " ", x).strip()
-    check(norm(tbl["showback.usage_records"]) == SHOWBACK_DDL and norm(tbl["cmp.health_records"]) == HEALTH_DDL,
-          "the two target tables are created with exactly their owners' DDL (ReplacingMergeTree on ingested_at and checked_at)")
+    check(norm(tbl["showback.usage_records"]) == SHOWBACK_DDL and norm(tbl["cmp.health_records"]) == HEALTH_DDL + HEALTH_TTL % 400,
+          "the two target tables are created with exactly their owners' DDL (ReplacingMergeTree on ingested_at and checked_at), health_records with an expiry of 400 days")
+    check(sorted(k for k in cm["data"] if k.endswith(".warn")) == [k for k in cm["data"] if k.endswith("-expiry-cmp.health_records.warn")] != [],
+          "exactly one step only warns: the one about the expiry of cmp.health_records")
     u = users.get(DEFINER, {})
     g = u.get("grants") or []
     check(u.get("password_sha256_hex") == {"@from_env": DEFINER_ENV} and u.get("profile") == "default"
@@ -416,7 +423,7 @@ def ddl_since(srv, t):
 
 def run_checks(srv, sv, scripts, cm):
     GAUGE, SUM = "otel_metrics_gauge", "otel_metrics_sum"
-    T = dt.datetime(2026, 11, 30, 12, 0, 0)
+    T = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(days=2)).replace(hour=12, minute=0, second=0, microsecond=0)  # not a fixed date: health records expire
     ts = lambda t: t.strftime("%Y-%m-%d %H:%M:%S.000")
 
     print("\n== first apply: no metric tables yet, as on a fresh install")
@@ -841,6 +848,101 @@ def run_checks(srv, sv, scripts, cm):
           f"the views still write usage_records with {DEFINER} limited to localhost")
 
 
+WARN = re.compile(r"^schema: WARN table cmp\.health_records: expiry found: (.+), expected: (.+) \(global\.otelRetention\.healthDays\)\. Nothing was changed\. .*: "
+                  r"(ALTER TABLE cmp\.health_records MODIFY TTL .+)$", re.M)
+
+
+def health_expiry(srv, root):
+    """global.otelRetention.healthDays on the server of run_checks, with the Job's own script as chart_ddl."""
+    print("\n== cmp.health_records expires after global.otelRetention.healthDays")
+    ttl = lambda: srv.s("SELECT extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') FROM system.tables WHERE database = 'cmp' AND name = 'health_records'")
+    text = lambda: srv.s("SELECT create_table_query FROM system.tables WHERE database = 'cmp' AND name = 'health_records'")
+    want = lambda days: f"toDateTime(checked_at) + toIntervalDay({days})"
+
+    def cm_for(*extra):
+        return schema_cm(render(root, "--set", "global.otelDedup.window=0", "--set", "global.clickhouseDefaultUser.closed=false", *extra))
+
+    def run(cm, **env):
+        """(exit code, log, the WARN lines as (found, expected, statement), DDL statements chart_ddl issued)"""
+        srv.load_schema(cm)
+        time.sleep(1.1)
+        t = srv.s("SELECT toUnixTimestamp(now())")
+        rc, log = srv.apply(extra_env=env)
+        return rc, log, WARN.findall(log), ddl_since(srv, t)
+
+    def new_table(ddl=None):
+        check(srv.cli("DROP TABLE IF EXISTS cmp.health_records SYNC")[0], "(setup) cmp.health_records dropped")
+        if ddl:
+            check(srv.cli(ddl, "usage_collector")[0], "(setup) cmp.health_records made by the collector's login with the collector's own DDL, without an expiry")
+
+    def old_and_new():
+        """Rows on both sides of 400 days, then OPTIMIZE FINAL: the components that are left."""
+        rows = [("old", 401), ("older", 800), ("inside", 399), ("today", 0)]
+        srv.cli("TRUNCATE TABLE cmp.health_records")
+        for c, d in rows:
+            check(srv.cli(f"INSERT INTO cmp.health_records (record_id, org, tenant, blueprint, component, status, reason, checked_at) SELECT '{c}', 'o', 't', 'b', '{c}', 'OK', '', now64(3) - toIntervalDay({d})")[0],
+                  f"(setup) a row {d} days old")
+        for _ in range(3):   # a merge that runs in the background at that moment can make one OPTIMIZE a no-op
+            check(srv.cli("OPTIMIZE TABLE cmp.health_records FINAL")[0], "OPTIMIZE TABLE cmp.health_records FINAL")
+            time.sleep(1)
+        return srv.s("SELECT arrayStringConcat(arraySort(groupArray(component)), ',') FROM cmp.health_records")
+
+    default, short = cm_for(), cm_for("--set", "global.otelRetention.healthDays=30")
+    new_table()
+    rc, log, warns, _ = run(default)
+    check(rc == 0 and ttl() == want(400) and "WARN" not in log and "warnings" not in log, f"a new table has the expiry {want(400)} and the run warns of nothing ({ttl()}; {log.strip().splitlines()[-1]})")
+    got = old_and_new()
+    check(got == "inside,today", f"after OPTIMIZE FINAL the rows of 401 and 800 days are gone, those of 399 days and of today are there ({got})")
+
+    before = text()
+    rc, log, warns, ddl = run(short)
+    check(rc == 0 and len(warns) == 1 and warns[0] == (want(400), want(30), f"ALTER TABLE cmp.health_records MODIFY TTL {want(30)}"),
+          f"healthDays 30 on a table with 400: the run exits 0 with one WARN line (found, expected, statement) ({warns})")
+    check(text() == before and ddl == "0" and log.strip().splitlines()[-1].endswith(", warnings 1"), f"the table is unchanged, no DDL was issued, the last line counts the warning ({log.strip().splitlines()[-1]})")
+    new_table()
+    rc, log, warns, _ = run(short)
+    check(rc == 0 and ttl() == want(30) and not warns, f"healthDays 30 on a new table: its expiry is 30 days ({ttl()})")
+
+    new_table(HEALTH_DDL)
+    before = text()
+    check(" TTL " not in before, "(control) that table has no expiry")
+    got = old_and_new()
+    check(got == "inside,old,older,today", f"(control) without the expiry OPTIMIZE FINAL keeps all four rows ({got})")
+    rc, log, warns, ddl = run(default)
+    check(rc == 0 and len(warns) == 1 and warns[0][:2] == ("none", want(400)), f"a table without an expiry: the run exits 0 with one WARN line, found: none ({warns})")
+    check(text() == before and ddl == "0", "the table is unchanged and no DDL was issued")
+    check(srv.s("SELECT count() FROM cmp.health_records") == "4", "its rows are all still there")
+    silent = {"data": {k: v for k, v in default["data"].items() if "-expiry-cmp.health_records." not in k}}
+    rc, log, none, _ = run(silent)
+    check(rc == 0 and len(silent["data"]) == len(default["data"]) - 3 and not none, "(control) without the step's three files the same run writes no such line, so the check above would be red")
+
+    # once a day from the CronJob: the first run of a UTC day has started less than SCHEMA_WARN_SECONDS after midnight
+    while not 120 < time.time() % 86400 < 86400 - 120:
+        time.sleep(10)   # not across midnight
+    since = int(time.time() % 86400)
+    for what, env, line in (("the CronJob's first run of the day", {"SCHEMA_RUN": "cronjob", "SCHEMA_WARN_SECONDS": str(since + 100)}, True),
+                            ("a later run of the CronJob", {"SCHEMA_RUN": "cronjob", "SCHEMA_WARN_SECONDS": str(since - 60)}, False),
+                            ("the Job at the same time of day", {"SCHEMA_RUN": "job", "SCHEMA_WARN_SECONDS": str(since - 60)}, True),
+                            ("a CronJob with another form of schedule", {"SCHEMA_RUN": "cronjob"}, True)):
+        rc, log, got, ddl = run(default, **env)
+        last = log.strip().splitlines()[-1]
+        end = ", warnings 1" if line else ", not as expected 1 (named once a day)"
+        check(rc == 0 and len(got) == int(line) and ("WARN" in log) == line and last.endswith(end) and ddl == "0" and text() == before,
+              f"{what} {'writes the line' if line else 'writes no WARN line and says in its last line that something is not as expected'} ({last})")
+
+    statement = warns[0][2] if warns else "SELECT throwIf(1)"
+    check(srv.cli(statement)[0] and ttl() == want(400), f"the statement of the line, run by hand as it stands, sets the expiry ({ttl()})")
+    rc, log, warns, _ = run(default)
+    check(rc == 0 and "WARN" not in log, "the next run warns of nothing")
+    check(srv.cli("ALTER TABLE cmp.health_records MODIFY TTL checked_at + INTERVAL 400 DAY")[0], "(setup) the same period written without toDateTime")
+    rc, log, warns, _ = run(default)
+    check(rc == 0 and "WARN" not in log, f"the same period in the other form is not warned of ({ttl()})")
+
+    for bad in ("0", "1.5", "-1"):
+        r = subprocess.run(["helm", "template", "t", str(root / CHART), "-n", "krateo-system", "--set", f"global.otelRetention.healthDays={bad}"], capture_output=True, text=True)
+        check(r.returncode != 0 and "healthDays" in r.stderr, f"healthDays {bad} is refused by the schema, by name")
+
+
 def main():
     argv = sys.argv[1:]
     args = [a for a in argv if not a.startswith("--")]
@@ -860,7 +962,14 @@ def main():
         scripts = steps_of(cm)
         srv, files = start(chc)
         try:
-            run_checks(srv, sv, scripts, cm)
+            if "--health-only" in argv:
+                check(srv.ready(), "ClickHouse answered")
+                srv.load_schema(cm)
+                rc, log = srv.apply()
+                check(rc == 0, f"the first apply exits 0 ({log.strip().splitlines()[-1] if log.strip() else ''})")
+            else:
+                run_checks(srv, sv, scripts, cm)
+            health_expiry(srv, root)
         finally:
             if failures:
                 subprocess.run(["docker", "logs", "--tail", "60", srv.name])

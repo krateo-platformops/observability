@@ -78,6 +78,12 @@
               "minimum": 1,
               "maximum": 36500,
               "description": "krateo_audit. Keep equal to the retention of krateo-audit-worm."
+            },
+            "healthDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500,
+              "description": "cmp.health_records, counted from checked_at."
             }
           }
         },
