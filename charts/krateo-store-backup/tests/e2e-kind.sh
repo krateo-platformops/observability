@@ -40,6 +40,13 @@ k() { kubectl --context "$CTX" -n $NS "$@"; }
 FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+# A command's whole output is read into a variable first and judged then: a reader at the end of a pipe that stops at its first match (grep -q) can end the
+# command before it, and with pipefail the pipe's result is then the command's, not the reader's.
+# seek TEXT ERE: 0 = it is there, 1 = it is not, 2 = there is nothing to judge (an empty output) or grep refused the expression.
+seek() { [ -n "$1" ] || return 2; grep -qE -e "$2" <<<"$1"; }
+# absent TEXT ERE GOOD BAD: passes only for an output that was read and does not hold the text. planted TEXT ERE WHAT: its control, the same search finds the text where it is.
+absent() { seek "$1" "$2"; case $? in 1) pass "$3" ;; 0) fail "$4" ;; *) fail "$3: NOT JUDGED, the output is empty or the expression is wrong" ;; esac; }
+planted() { if seek "$1" "$2"; then pass "CONTROL the same search finds $3"; else fail "CONTROL the same search does not find $3"; fi; }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 step() { echo; echo "== $* =="; }
 CH() { k exec deploy/clickhouse -- clickhouse-client --user admin --password "$CHPW" -q "$1"; }
@@ -224,8 +231,18 @@ expect "$(field b3 reason)" "store_credentials" "with the reason store_credentia
 expect "$(S3 s3api list-objects-v2 --bucket $BUCKET --query 'length(Contents)' --output text)" "$BEFORE" "and the store is unchanged"
 
 step "F. No key in an argument"
-if k get cronjob $REL-audit -o json | grep -q "$S3SECRET"; then fail "the CronJob holds the secret key"; else pass "the CronJob object holds no secret key (by secretKeyRef only)"; fi
-if k get pod -l krateo.io/backup-set=audit -o json | grep -q "$S3SECRET"; then fail "a pod holds the secret key in its spec"; else pass "no pod spec holds the secret key"; fi
+# Both keys of the runs above: the right one, and the wrong one of step E, which is what the CronJob points to now. An object that was read names its secretKeyRef: a list with
+# no pod in it is an output too, and says nothing about a pod.
+KEYS="$S3SECRET|wrongwrongwrongwrong"
+no_key() { # NAME GOOD BAD GET-ARGUMENTS...
+  local name="$1" good="$2" bad="$3" json; shift 3
+  json=$(k get "$@" -o json) || { fail "$good: NOT JUDGED, $name could not be read"; return; }
+  seek "$json" '"secretKeyRef"' || { fail "$good: NOT JUDGED, $name has no secretKeyRef"; return; }
+  absent "$json" "$KEYS" "$good" "$bad"
+  planted "${json/\"secretKeyRef\"/\"$S3SECRET\"}" "$KEYS" "a key written into $name"
+}
+no_key "the CronJob" "the CronJob object holds no secret key (by secretKeyRef only)" "the CronJob holds the secret key" cronjob "$REL-audit"
+no_key "the pods" "no pod spec holds the secret key" "a pod holds the secret key in its spec" pod -l krateo.io/backup-set=audit
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
