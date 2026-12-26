@@ -241,8 +241,8 @@ data:
       _e=$(printf '%s' "${6:-}" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ' | cut -c1-200)
       _m=""; [ "$1" != "krateo-audit-verifier" ] || _m=$(printf ',"krateo.audit.verify.mode":"%s"' "${VERIFY_MODE:-full}")
       _m="$_m${7:-}"
-      printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"krateo.audit.integrity","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"%s}}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "$1" "$2" "$_e" "$_m"
+      printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"%s","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"%s}}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "${EVENT:-krateo.audit.integrity}" "$1" "$2" "$_e" "$_m"
       LINE_WRITTEN=1
     }
 
@@ -1595,3 +1595,279 @@ data:
         EVENT=krateo.audit.checkpoint emit krateo-audit-sealer "$REASON" WARN 13 "audit signed head not written: $REASON" ",'krateo.audit.signer.reason','$REASON'"
         exit 0 ;;
     esac
+  compare.sh: |
+    #!/bin/sh
+    # Compares the source table with the sealed copy for CLOSED hours and says, per day: equal / rows missing in the source / rows only in the source / rows different.
+    # Counts and hours only, never contents. It reads three tables (source, copy, seal) and writes nothing in any of them; its state is the line it prints, so the night
+    # run's choice of days is a function of the date. See the compare section of values.yaml and of the README.
+    set -eu
+    . /scripts/lib.sh
+    SVC=krateo-audit-comparer
+    EVENT=krateo.audit.compare
+    W=/work
+    SRC={{ .Values.sourceTable }}
+    WORM={{ .Values.wormTable }}
+    SEAL={{ .Values.sealTable }}
+    # COMPARE_MODE: fast (the newest closed hours), night (one slice of the older days) or full (every day from the oldest comparable hour to now, one day at a time; started by hand)
+    MODE=${COMPARE_MODE:-fast}
+    FASTD=${COMPARE_FAST_DAYS:-2}
+    CYCLE=${COMPARE_CYCLE_DAYS:-30}
+    MARGIN=${COMPARE_MARGIN_MINUTES:-120}
+    RECHECK=${COMPARE_RECHECK_SECONDS:-120}
+    SRCRET=${COMPARE_SOURCE_RETENTION_DAYS:-730}
+    ACKS=${COMPARE_ACKS:-}
+    if [ ! -w "$W" ]; then echo "compare: $W is not writable" >&2; exit 1; fi
+    CHERR=$W/ch.err
+    rm -f "$CHERR" "$CHERR.now" "$W"/cmp.*
+    ATTR_SLICE=$MODE
+
+    # line STATUS SEVERITY NUMBER BODY EXTRA: one line, built by the database.
+    line() { emit "$SVC" "$1" "$2" "$3" "$4" ",'krateo.audit.compare.mode','$MODE'${5:-}"; }
+    # local_line STATUS BODY ERROR TABLE CODE: the same line built without the database (a table that cannot be read says so without asking again).
+    local_line() { emit_local "$SVC" "$1" ERROR 17 "$2" "$3" ",\"krateo.audit.compare.mode\":\"$MODE\",\"krateo.audit.compare.table\":\"${4:-none}\",\"krateo.audit.compare.code\":\"${5:-none}\""; }
+    # fail_q TEXT: a query failed. The three outcomes the Alerts tell apart: the login may not read a table, a time limit, anything else.
+    fail_q() {
+      _t=$1
+      _c=$(printf '%s\n' "$_t" | sed -n 's/.*Code: \([0-9][0-9]*\).*/\1/p' | head -1)
+      [ -n "$_c" ] || _c=none
+      _tb=none
+      for _x in "$WORM" "$SEAL" "$SRC"; do
+        if printf '%s\n' "$_t" | grep -q "$_x"; then _tb=$_x; break; fi
+      done
+      if printf '%s\n' "$_t" | grep -q -E 'Code: 497|ACCESS_DENIED'; then
+        local_line compare_not_permitted "the comparer login may not read a table it needs; nothing was compared" "access denied" "$_tb" "$_c"
+      elif is_timeout "$_t"; then
+        local_line compare_timeout "a query ran past its time limit; nothing was concluded" "a time limit ended a query" "$_tb" "$_c"
+      else
+        local_line compare_unreadable "a table could not be read; nothing was concluded" "a query failed" "$_tb" "$_c"
+      fi
+      exit 1
+    }
+    # qq SQL FILE: the answer of a query into FILE (TSV); a failed query ends the run with the status that names why.
+    qq() {
+      if ! CHQ -q "$1" > "$2" 2> "$W/cmp.err" < /dev/null; then fail_q "$(head -c 4000 "$W/cmp.err")"; fi
+    }
+    # num NAME VALUE: a whole number, or the run says it could not read the answer.
+    num() {
+      case "$2" in
+        ''|*[!0-9]*) local_line compare_unreadable "a table gave an answer that is not a number; nothing was concluded" "unexpected answer for $1" none none; exit 1 ;;
+      esac
+    }
+    # rfc EPOCH: the instant as RFC 3339, from the database.
+    rfc() { CHQ -q "SELECT formatDateTime(toDateTime($1, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC')"; }
+
+    # The login is optional in the pod (the Secret comes from the stack's own chart): without it the run says so and asks nothing of the database.
+    if [ -z "${CLICKHOUSE_USER:-}" ] || [ -z "${CLICKHOUSE_PASSWORD:-}" ]; then
+      local_line compare_not_permitted "the comparer login is not set up yet; nothing was compared" "no login" none none
+      exit 0
+    fi
+    # A login the server refuses (code 516) is told apart from a server that cannot be reached (store_unreachable): they need different actions.
+    if ! _o=$(CHQ -q "SELECT 1" 2>&1); then
+      if printf '%s\n' "$_o" | grep -q -E 'Code: 516|AUTHENTICATION_FAILED'; then
+        local_line compare_not_permitted "the comparer login was refused; nothing was compared" "login refused" none 516
+        exit 1
+      fi
+      require_store "$SVC"
+    fi
+    for _x in "$SRC" "$WORM" "$SEAL"; do
+      qq "SELECT 1 FROM $_x LIMIT 1 FORMAT TSV" "$W/cmp.probe"
+    done
+
+    # The types of the eight hashed columns in the source and in the copy (a LowCardinality wrapper gives the same text and is not a difference). A time precision or zone that is
+    # not the same gives another text, and then every older row would look different: the line names the columns, so that is what is looked at first. It changes no status.
+    qq "SELECT name FROM (SELECT name, replaceAll(type, 'LowCardinality(String)', 'String') AS t FROM system.columns WHERE database = currentDatabase() AND table = '$SRC' AND name IN ('Timestamp', 'TraceId', 'SpanId', 'SeverityText', 'ServiceName', 'Body', 'ResourceAttributes', 'LogAttributes')) AS s FULL OUTER JOIN (SELECT name, replaceAll(type, 'LowCardinality(String)', 'String') AS t FROM system.columns WHERE database = currentDatabase() AND table = '$WORM' AND name IN ('Timestamp', 'TraceId', 'SpanId', 'SeverityText', 'ServiceName', 'Body', 'ResourceAttributes', 'LogAttributes')) AS c USING (name) WHERE s.t != c.t ORDER BY name FORMAT TSV" "$W/cmp.types"
+    TYPEDIFF=$(tr '\n' ',' < "$W/cmp.types" | sed 's/,$//')
+    [ -n "$TYPEDIFF" ] || TYPEDIFF=none
+
+    qq "SELECT toUnixTimestamp64Nano(max(window_end)), toUnixTimestamp(min(window_start)), count(), toUnixTimestamp(now()) FROM $SEAL FORMAT TSV" "$W/cmp.seal"
+    read -r LSEN OLDS NSEAL NOW < "$W/cmp.seal"
+    num seal_end "$LSEN"; num seal_start "$OLDS"; num seal_count "$NSEAL"; num now "$NOW"
+    qq "SELECT toUnixTimestamp(ingested_at) FROM $WORM ORDER BY ingested_at LIMIT 1 FORMAT TSV" "$W/cmp.t0"
+    TFIRST=$(cat "$W/cmp.t0")
+
+    # nothing REASON: no closed hour to compare is its own status, never "equal".
+    nothing() {
+      line compare_nothing_to_compare INFO 9 "audit compare had nothing closed to compare" ",'krateo.audit.compare.reason','$1','krateo.audit.compare.hours_compared','0'"
+      exit 0
+    }
+    [ "$NSEAL" != "0" ] || nothing no_seal
+    [ -n "$TFIRST" ] || nothing no_copy_rows
+    num copy_first "$TFIRST"
+    LSE=$((LSEN / 1000000000))
+    MARG=$((MARGIN * 60))
+    # The newest hour that can be called closed: its end, and the margin, are not after the newest sealed window or after now.
+    UP=$NOW
+    [ "$LSE" -ge "$UP" ] || UP=$LSE
+    HI=$(( (UP - MARG) / 3600 * 3600 ))
+    # The oldest hour that can be compared: the source may have dropped older rows itself (its retention less two days), the copy may have expired the oldest sealed
+    # windows, and hours before the copy began have no copy to compare with (the hour of the first copy row is left out too).
+    F_TTL=$(( (NOW - (SRCRET - 2) * 86400 + 3599) / 3600 * 3600 ))
+    F_EXP=$(( (OLDS + 3599) / 3600 * 3600 ))
+    F_COPY=$(( TFIRST / 3600 * 3600 + 3600 ))
+    FLOOR=$F_TTL; FLOORNAME=ttl
+    if [ "$F_EXP" -gt "$FLOOR" ]; then FLOOR=$F_EXP; FLOORNAME=copy_expired; fi
+    if [ "$F_COPY" -gt "$FLOOR" ]; then FLOOR=$F_COPY; FLOORNAME=before_copy; fi
+    FASTLO=$(( (NOW - FASTD * 86400) / 3600 * 3600 ))
+    [ "$FASTLO" -le "$HI" ] || FASTLO=$HI
+
+    # The ranges this run compares, [A, B) pairs, one per line. The fast run: the newest closed hours. The night run: of the days older than that, those whose day number
+    # leaves the same remainder, divided by the cycle, as today's: every older day comes round once in CYCLE nights, with nothing remembered between runs.
+    : > "$W/cmp.ranges"
+    if [ "$MODE" = "fast" ]; then
+      LO=$FASTLO
+      [ "$LO" -ge "$FLOOR" ] || LO=$FLOOR
+      [ "$LO" -ge "$HI" ] || printf '%s %s\n' "$LO" "$HI" > "$W/cmp.ranges"
+    elif [ "$MODE" = "full" ]; then
+      ATTR_SLICE=full
+      D=$(( FLOOR / 86400 ))
+      while [ $(( D * 86400 )) -lt "$HI" ]; do
+        A=$(( D * 86400 ))
+        B=$(( A + 86400 ))
+        [ "$A" -ge "$FLOOR" ] || A=$FLOOR
+        [ "$B" -le "$HI" ] || B=$HI
+        [ "$A" -ge "$B" ] || printf '%s %s\n' "$A" "$B" >> "$W/cmp.ranges"
+        D=$(( D + 1 ))
+      done
+    else
+      K=$(( (NOW / 86400) % CYCLE ))
+      ATTR_SLICE="$K/$CYCLE"
+      D=$(( FLOOR / 86400 ))
+      while [ $(( D * 86400 )) -lt "$FASTLO" ]; do
+        if [ $(( D % CYCLE )) -eq "$K" ]; then
+          A=$(( D * 86400 ))
+          B=$(( A + 86400 ))
+          [ "$A" -ge "$FLOOR" ] || A=$FLOOR
+          [ "$B" -le "$FASTLO" ] || B=$FASTLO
+          [ "$A" -ge "$B" ] || printf '%s %s\n' "$A" "$B" >> "$W/cmp.ranges"
+        fi
+        D=$(( D + 1 ))
+      done
+    fi
+    [ -s "$W/cmp.ranges" ] || nothing no_closed_hours
+    RANGE_FROM=$(head -1 "$W/cmp.ranges" | cut -d' ' -f1)
+    RANGE_TO=$(tail -1 "$W/cmp.ranges" | cut -d' ' -f2)
+    # pred_of: the time test over the ranges read from the input, the same text for both tables.
+    pred_of() {
+      awk '{ printf "%s(Timestamp >= fromUnixTimestamp64Nano(toInt64(%s) * 1000000000) AND Timestamp < fromUnixTimestamp64Nano(toInt64(%s) * 1000000000))", (NR > 1 ? " OR " : ""), $1, $2 }'
+    }
+
+    XS="{{ include "krateo-audit-worm.rowHash" . }}"
+    # hourq FILE: per hour of the ranges, both tables side by side: hour, rows in the source, rows in the copy, 1 when count and both sums over the row hash are equal,
+    # and whether every copy row of the hour is sealed (its ingestion is not after the newest sealed window). The sums are over the first 16 and the next 16 hex digits of the
+    # hash, which do not depend on the order of the rows. An hour with no row on one side counts 0 there.
+    hourq() {
+      qq "SELECT h, s.n, c.n, toUInt8(s.n = c.n AND s.a = c.a AND s.b = c.b), c.sealed FROM (SELECT intDiv(toUnixTimestamp(Timestamp), 3600) * 3600 AS h, count() AS n, sum(reinterpretAsUInt64(unhex(substring($XS, 1, 16)))) AS a, sum(reinterpretAsUInt64(unhex(substring($XS, 17, 16)))) AS b FROM $SRC WHERE ($PRED) GROUP BY h) AS s FULL OUTER JOIN (SELECT intDiv(toUnixTimestamp(Timestamp), 3600) * 3600 AS h, count() AS n, sum(reinterpretAsUInt64(unhex(substring(row_hash, 1, 16)))) AS a, sum(reinterpretAsUInt64(unhex(substring(row_hash, 17, 16)))) AS b, toUInt8(max(ingested_at) <= fromUnixTimestamp64Nano($LSEN)) AS sealed FROM $WORM WHERE ($PRED) GROUP BY h) AS c USING (h) ORDER BY h FORMAT TSV" "$1"
+    }
+    # classify HOURS DIFFS SUM DAYS: the hours to look at closer (one per line, with 1 when a copy row of the hour is not sealed yet, else 0) into DIFFS: an hour whose count or sums
+    # differ, and every hour with an unsealed copy row. SUM gets: hours decided (all copy rows sealed), hours with an unsealed copy row (only "missing in the source" is decided in
+    # those), rows of the source and of the copy. DAYS gets the days seen, appended.
+    classify() {
+      : > "$2"
+      awk -F'\t' -v out="$2" -v dayf="$4" '
+        { day[int($1 / 86400)] = 1; sr += $2; cr += $3
+          if ($3 > 0 && $5 == 0) { un++; print $1 "\t1" > out; next }
+          hc++
+          if ($4 == 0) print $1 "\t0" > out }
+        END { for (d in day) print d >> dayf; printf "%d %d %d %d\n", hc + 0, un + 0, sr + 0, cr + 0 }' "$1" > "$3"
+    }
+
+    # pipeline: the hours of PRED, compared; what differs goes on into cmp.bad and the totals.
+    HC=0; UNSEALED=0; SROWS=0; CROWS=0; RECHECKED_EQUAL=0
+    TAB=$(printf '\t')
+    pipeline() {
+      hourq "$W/cmp.h1"
+      classify "$W/cmp.h1" "$W/cmp.diff1" "$W/cmp.sum" "$W/cmp.days"
+      read -r _hc _un _sr _cr < "$W/cmp.sum"
+      HC=$((HC + _hc)); UNSEALED=$((UNSEALED + _un)); SROWS=$((SROWS + _sr)); CROWS=$((CROWS + _cr))
+      : > "$W/cmp.diff"
+      if [ -s "$W/cmp.diff1" ]; then
+        # Two queries read the two tables: a block inserted between them looks like a difference. Read once more, later, and call only what differs both times.
+        sleep "$RECHECK"
+        hourq "$W/cmp.h2"
+        classify "$W/cmp.h2" "$W/cmp.diff2" "$W/cmp.sum2" /dev/null
+        awk -F'\t' 'NR == FNR { a[$1] = $2; next } ($1 in a) { print $1 "\t" a[$1] }' "$W/cmp.diff2" "$W/cmp.diff1" > "$W/cmp.diff"
+        _n1=$(wc -l < "$W/cmp.diff1" | tr -d ' ')
+        _n2=$(wc -l < "$W/cmp.diff" | tr -d ' ')
+        RECHECKED_EQUAL=$((RECHECKED_EQUAL + _n1 - _n2))
+      fi
+      # The hours that differ, read row by row INSIDE the server and only counted: a hash in both with another number of rows is a duplicate; a hash in one table only is a row
+      # missing in the source (copy only) or only in the source; a pair of such rows with the same time and ids is one row different. In an hour with an unsealed copy row only the
+      # sealed copy rows are read, and what is only in the source is left undecided: every sealed copy row must be in the source, whatever else has arrived.
+      while IFS="$TAB" read -r H PART; do
+        [ -n "$H" ] || continue
+        HP="Timestamp >= fromUnixTimestamp64Nano(toInt64($H) * 1000000000) AND Timestamp < fromUnixTimestamp64Nano(toInt64($H + 3600) * 1000000000)"
+        CP=""
+        [ "$PART" != "1" ] || CP=" AND ingested_at <= fromUnixTimestamp64Nano($LSEN)"
+        qq "WITH s AS (SELECT $XS AS hh, any(concat(toString(Timestamp), '|', TraceId, '|', SpanId)) AS k, count() AS n FROM $SRC WHERE $HP GROUP BY hh), c AS (SELECT row_hash AS hh, any(concat(toString(Timestamp), '|', TraceId, '|', SpanId)) AS k, count() AS n FROM $WORM WHERE $HP$CP GROUP BY hh), d AS (SELECT hh, s.k AS sk, c.k AS ck, s.n AS sn, c.n AS cn FROM s FULL OUTER JOIN c USING (hh) WHERE s.n != c.n) SELECT sumIf(abs(toInt64(sn) - toInt64(cn)), sn > 0 AND cn > 0), sumIf(cn, sn = 0), sumIf(sn, cn = 0), (SELECT count() FROM (SELECT DISTINCT ck FROM d WHERE sn = 0) WHERE ck IN (SELECT sk FROM d WHERE cn = 0)) FROM d FORMAT TSV" "$W/cmp.d"
+        { printf '%s\t' "$H"; tr -d '\n' < "$W/cmp.d"; printf '\t%s\n' "${PART:-0}"; } >> "$W/cmp.bad"
+      done < "$W/cmp.diff"
+    }
+
+    : > "$W/cmp.bad"
+    : > "$W/cmp.days"
+    if [ "$MODE" = "full" ]; then
+      # day by day: one query pair for the hours of a day, not one for the whole table
+      while read -r _a _b <&3; do
+        PRED=$(printf '%s %s\n' "$_a" "$_b" | pred_of)
+        pipeline
+      done 3< "$W/cmp.ranges"
+    else
+      PRED=$(pred_of < "$W/cmp.ranges")
+      pipeline
+    fi
+    DAYS=0
+    [ ! -s "$W/cmp.days" ] || DAYS=$(sort -u "$W/cmp.days" | wc -l | tr -d ' ')
+    # a range with no hour that has rows compared nothing: that is its own status, never "equal"
+    [ $((HC + UNSEALED)) != 0 ] || nothing no_hours_with_rows
+
+    # The acknowledged gaps (from:to:most missing:most only:most different, the hours as seconds): what lies in one and stays within its numbers is counted as acknowledged,
+    # not as a difference; more than a number in that period is alarm again, all of it. One line out: rows missing in the source, only in the source, different, duplicates,
+    # acknowledged rows, days with an unexplained difference by class, days that are not equal, the first hour with an unexplained difference.
+    awk -F'\t' -v acks="$ACKS" '
+      BEGIN { na = split(acks, A, " "); for (i = 1; i <= na; i++) { split(A[i], P, ":"); af[i] = P[1]; at[i] = P[2]; gm[i] = P[3]; go[i] = P[4]; gd[i] = P[5] } }
+      { d = $5; if (d > $3) d = $3; if (d > $4) d = $4; n++; H[n] = $1; MI[n] = $3 - d; ON[n] = $4 - d; DI[n] = d; DU[n] = $2; g = 0
+        if ($6 == 1) { ON[n] = 0; DU[n] = 0 }
+        for (i = 1; i <= na; i++) if ($1 >= af[i] && $1 < at[i]) { g = i; break }
+        G[n] = g; if (g) { sm[g] += MI[n]; so[g] += ON[n]; sd[g] += DI[n] } }
+      END {
+        for (j = 1; j <= n; j++) {
+          dd = int(H[j] / 86400); g = G[j]; tot = MI[j] + ON[j] + DI[j]
+          dup += DU[j]; if (DU[j] > 0) nd[dd] = 1
+          if (g && sm[g] <= gm[g] && so[g] <= go[g] && sd[g] <= gd[g]) { ra += tot; if (tot > 0) nd[dd] = 1; continue }
+          rm += MI[j]; ro += ON[j]; rd += DI[j]
+          if (MI[j] > 0) { dm[dd] = 1; nd[dd] = 1 }
+          if (ON[j] > 0) { dn[dd] = 1; nd[dd] = 1 }
+          if (DI[j] > 0) { dx[dd] = 1; nd[dd] = 1 }
+          if (tot > 0 && (first == 0 || H[j] < first)) first = H[j]
+        }
+        for (x in dm) cdm++
+        for (x in dn) cdn++
+        for (x in dx) cdx++
+        for (x in nd) cnd++
+        printf "%d %d %d %d %d %d %d %d %d %d\n", rm + 0, ro + 0, rd + 0, dup + 0, ra + 0, cdm + 0, cdn + 0, cdx + 0, cnd + 0, first + 0 }' "$W/cmp.bad" > "$W/cmp.final"
+    read -r RM RO RD RDUP RACK DM DN DX DNE FIRST < "$W/cmp.final"
+
+    RF=$(rfc "$RANGE_FROM")
+    RT=$(rfc "$RANGE_TO")
+    FIRSTTXT=none
+    [ "$FIRST" = "0" ] || FIRSTTXT=$(rfc "$FIRST")
+    DEQ=$((DAYS - DNE))
+    EX=",'krateo.audit.compare.slice','$ATTR_SLICE','krateo.audit.compare.range_from','$RF','krateo.audit.compare.range_to','$RT','krateo.audit.compare.floor','$FLOORNAME','krateo.audit.compare.column_types_differ','$TYPEDIFF'"
+    EX="$EX,'krateo.audit.compare.hours_compared','$HC','krateo.audit.compare.hours_skipped_unsealed','$UNSEALED','krateo.audit.compare.hours_rechecked_equal','$RECHECKED_EQUAL'"
+    EX="$EX,'krateo.audit.compare.rows_source','$SROWS','krateo.audit.compare.rows_copy','$CROWS'"
+    EX="$EX,'krateo.audit.compare.days_checked','$DAYS','krateo.audit.compare.days_equal','$DEQ','krateo.audit.compare.days_missing_in_source','$DM','krateo.audit.compare.days_only_in_source','$DN','krateo.audit.compare.days_different','$DX'"
+    EX="$EX,'krateo.audit.compare.rows_missing_in_source','$RM','krateo.audit.compare.rows_only_in_source','$RO','krateo.audit.compare.rows_different','$RD'"
+    EX="$EX,'krateo.audit.compare.rows_duplicates','$RDUP','krateo.audit.compare.rows_acknowledged','$RACK','krateo.audit.compare.first_bad_hour','$FIRSTTXT'"
+    if [ "$RDUP" != "0" ]; then
+      # the same row twice on one side is not a changed row: a note, and the run goes on
+      line compare_duplicates WARN 13 "audit compare found rows present a different number of times in the two tables: $RDUP" "$EX"
+    fi
+    TYPETXT=""
+    [ "$TYPEDIFF" = "none" ] || TYPETXT=". The type of a hashed column differs between the tables ($TYPEDIFF): look at that first, a changed type changes the hash of every older row"
+    if [ $((RM + RO + RD)) -gt 0 ]; then
+      # the serious case first: rows the copy holds and the source no longer has
+      line compare_mismatch ERROR 17 "audit source differs from the sealed copy: rows the source no longer has $RM, rows only in the source $RO, rows different $RD$TYPETXT" "$EX"
+      exit 1
+    fi
+    line ok INFO 9 "audit source equals the sealed copy for the compared hours" "$EX"
+    exit 0

@@ -85,6 +85,7 @@ From 0.1.4 the chart ships two, both on the verifier's line; 0.2.0 adds `store-u
 |---|---|---|---|
 | `krateo-audit-worm-chain-not-ok` | Critical | A run reports `tampered`, `unprotected`, `unsealed` or `stale` | The chain is damaged or sealing stopped |
 | `krateo-audit-worm-verifier-silent` | High | An hour has no verifier line at all (from 0.2.0; before, no `ok` line) | **Unverified, not tampered.** The verifier stopped or timed out |
+| `krateo-audit-worm-compare-mismatch` | Critical | The compare finds a difference between the source table and the sealed copy (0.2.8, below) | A row the copy holds is gone or changed in the source, or the source holds one the copy does not |
 
 From 0.1.14 each carries `spec.severity`, which incidents copy; it needs alert-provider-crd 0.2.94 or later.
 `helm unittest` fails if an Alert of this chart has none.
@@ -513,6 +514,66 @@ From 0.2.1 the server decides. The seal table carries `non_replicated_deduplicat
 A table made by an earlier release gets the setting from the first run, which needs the right `ALTER MODIFY SETTING` on the seal table. Without the right the run does **not** stop sealing: it seals as before and says `seal_unguarded` (WARN) once per run, which means nothing guards against two sealers at the same time (so do not start a seal by hand), and a number that does come out twice is still reported at once by the read-back, as `seal_not_unique`. When the right is given, the next run sets the setting and the warning goes away. A fresh installation has the setting from the start.
 
 **Repairing a chain that broke this way** (only a person with write access to the seal table can; suspend the schedules first). Find the numbers that appear twice: `SELECT seal_seq, count() FROM <seal table> GROUP BY seal_seq HAVING count() > 1`. Each of the two rows was written with its own `krateo.audit.seal` line in the telemetry (`seal_seq`, `seal_hash`), so both are witnessed. Keep one row per number and delete the other: the next seal's window starts at the kept row's `window_end`, so the rows of the deleted window are covered by it. Seals written after the doubled number chain to one of the two rows and may have to go as well; do not delete anything you cannot match to a witness line. Then run `verify`. What stays provable: every row still hashes to its `row_hash`; every seal before the doubled number still recomputes; if the signed head is on, every copy up to the last signed seal still verifies. What does not: a deleted seal row looks the same whether it was a duplicate or an attempt to hide one, so the deletion and its reason belong in your records, next to the two witness lines.
+
+## The compare of the source table with the copy (0.2.8)
+
+The copy is written by a view from the source table (`krateo_audit`), and the seal and the verifier read the copy. The compare reads both, for hours that are closed and sealed, and says
+**per day**: equal, rows missing in the source, rows only in the source, rows different. It gives counts and the first hour, never contents. It has its own status line (event
+`krateo.audit.compare`, service `krateo-audit-comparer`), its own statuses and its own Alerts, and it writes nothing: not in either table, not anywhere else.
+
+**How.** The copy keeps a hash of every row, made from the original columns (and not from the time of ingestion). The compare computes the same hash over the source's rows and compares, hour by
+hour, the number of rows and two sums over the hash (the sums do not depend on the order of the rows). Where an hour is equal, that is all. Where it differs, the hour is read again after
+`compare.recheckSeconds` (a block inserted between the two reads of the two tables would look like a difference), and what still differs is read row by row **inside the server** and counted:
+a hash only in the copy is a row missing in the source; a hash only in the source is a row only in the source; a pair of those with the same time and ids is one row different. The copy's
+stored hash is taken as it is: the verifier already shows that the stored hash is the hash of the stored content. Reading the source costs the whole of Body and the maps for the hours compared;
+reading the copy costs the time and the hash.
+The hash is over the text of the columns as the source table stores them: a row inserted with another time precision or map order is converted to the table's before the view hashes it. Before comparing, the job reads the types of the eight hashed columns of both tables (a `LowCardinality` wrapper gives the same text and is not a difference). If one differs, for example a time precision changed on the source after the rows were hashed, every older row would look different: the line says which column in `column_types_differ`, and the `compare_mismatch` text says to look at it first. It changes no status, so a type cannot be changed to silence the compare. The row hash contains the record's time as text in the server's time zone: keep the ClickHouse server on UTC, and don't change its time zone later, because every older row would then hash differently.
+
+**Two speeds, nothing remembered.** The fast run (`compare.fast.schedule`, every hour) compares the closed hours of the newest `compare.fastDays` days. The night run
+(`compare.night.schedule`) compares, of the older days, those whose day number leaves the same remainder, divided by `compare.cycleDays`, as today's day number: each older day comes round
+once in `cycleDays` nights, if the night run runs; the line says which slice it did (`slice`, `range_from`, `range_to`). Nothing is kept between runs.
+An hour is closed when its end and `compare.marginMinutes` are not after the end of the newest sealed window or after now. In an hour that holds a copy row no seal covers yet, every
+sealed copy row must still be in the source, and that is counted; what is only in the source is left undecided until a seal covers the rest (`hours_skipped_unsealed` counts those hours).
+
+**The full run.** `compare.full` is a third CronJob, `<release>-compare-full`, suspended and started by hand: `kubectl create job --from=cronjob/<release>-compare-full <name>`. It compares every day
+from the oldest comparable hour up to now, **one day at a time** (not in one query), and writes its line with `mode` `full`. After a settled case (a restore, a time the view was missing):
+acknowledge the difference in `compare.acknowledgedGaps`, then run the full comparison once. Its own limits are `compare.full.activeDeadlineSeconds` and `compare.full.queryTimeoutSeconds`.
+
+**Needs the login.** The compare needs the ClickHouse login `audit_comparer`, created by krateo-observability 0.1.129. The pod's reference to that Secret may be missing (only the compare's; the seal and verify pods stay hard on theirs). Until the login exists, every run reports `compare_not_permitted` ("the comparer login is not set up yet"), compares nothing and exits 0, so no Job fails; `compare-unhealthy` opens after `compare.unhealthyAfterSeconds`. A login the server refuses reports `compare_not_permitted` too, with the text "the comparer login was refused" (code 516) and exit 1: the Secret is there, its password or user is wrong.
+
+**What is not a difference.** The compare skips, and says on the line which bound applies (`floor`): hours older than `compare.sourceRetentionDays` less two days (the source drops rows by itself),
+hours before the oldest retained sealed window (the copy expires by whole windows), and hours up to the one in which the copy began. A row present a different number of times in the two
+tables (the same row inserted twice) is counted as `rows_duplicates` with a WARN line (`compare_duplicates`) and is not a difference. A known difference, such as a restore from backup of either table or a
+time the view was missing, is declared in `compare.acknowledgedGaps` with its hours and the most rows of each kind it may hold: more than a number in that period is alarm again, in full.
+
+**Rights.** One ClickHouse login, `audit_comparer` (`compare.credentialsSecret`), with SELECT on the source, the copy and the seal table, in the read-only profile of the verifier. Without the
+grant the job says `compare_not_permitted`.
+
+| Status | Severity | Means |
+|---|---|---|
+| `ok` | INFO | every compared hour is equal |
+| `compare_mismatch` | ERROR | a difference: `rows_missing_in_source` (first), `rows_only_in_source`, `rows_different`. The Job fails |
+| `compare_duplicates` | WARN | rows present a different number of times; the run goes on |
+| `compare_nothing_to_compare` | INFO | no closed hour in this run's range (`reason`) |
+| `compare_not_permitted` | ERROR | the login may not read a table (the line names it); or the login is not set up yet (exit 0); or the server refused it (code 516) |
+| `compare_timeout` | ERROR | a query ran past `compare.queryTimeoutSeconds` |
+| `compare_unreadable` | ERROR | a table could not be read, or an answer was not a number |
+
+The line carries, under `krateo.audit.compare.`: `mode`, `slice`, `range_from`, `range_to`, `floor`, `hours_compared`, `hours_skipped_unsealed`, `hours_rechecked_equal`, `rows_source`, `rows_copy`,
+`days_checked`, `days_equal`, `days_missing_in_source`, `days_only_in_source`, `days_different`, `rows_missing_in_source`, `rows_only_in_source`, `rows_different`, `rows_duplicates`,
+`rows_acknowledged`, `first_bad_hour`, `column_types_differ`.
+
+| Alert | Severity | Fires when |
+|---|---|---|
+| `krateo-audit-worm-compare-mismatch` | Critical | a line of the last `cycleDays` + 1 days says `compare_mismatch` and is newer than the last line of a full run that said `ok`. A clean night does not end it (the night run looks at one slice); a full run that finishes `ok` does, and a mismatch after it opens it again. With no full run it holds until a whole cycle has gone by with none |
+| `krateo-audit-worm-compare-unhealthy` | High | `compare_not_permitted`, `compare_timeout` or `compare_unreadable` within `compare.unhealthyAfterSeconds` (a day), nothing has compared within it, and the oldest line of the compare within `compare.unhealthyLookbackSeconds` (7 days, at least twice the first) is at least that old: bad for a day, never in the first hours of an installation |
+| `krateo-audit-worm-compare-silent` | High | no line of the fast run for `compare.silentAfterSeconds` |
+
+**What it costs.** With R rows a day, B the average bytes a row of the source (Body and maps), V the rate at which one query reads and hashes them and C the rate at which it reads the copy (about
+80 bytes a row), D days take `D * R * (B / V + 80 / C)`, and each hour that differs adds about `(R / 24) * (B + 80) / V`. The memory is a grouping by hour (24 groups a day), not rows. The numbers for 1, 35 and 730 days are measured with
+`tests/measure-compare.py` (a table of calculated figures, to be replaced by measured ones).
+
+**What it does not prove.** It finds a difference between the two tables; it cannot tell which one is right, and it sees nothing that was changed in both tables before the next signed head.
 
 ## What it can't see
 

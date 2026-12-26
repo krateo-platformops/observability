@@ -195,6 +195,63 @@ verify:
     # An Alert fires when there has been no full pass with a clean chain for this long (an absence Alert, a gate over this many hours: on a fresh install it holds until the first full pass has run).
     maxAgeHours: 48
 
+# THE COMPARE (0.2.8). The copy is written by a view from the source table, and seal and verify read only the copy: a row changed or deleted in the source afterwards is
+# reported by nothing else. This job compares the two for closed, sealed hours and says, per day, equal / rows missing in the source / rows only in the source / rows
+# different, with counts and the first hour, never contents. It reads the source table, the copy and the seal table, with its own read-only ClickHouse login (it writes nothing,
+# in either table or anywhere else, and keeps no table), so the run is one line and no state: which days a night covers follows from the date.
+# The comparison uses the copy's stored row hash (the verifier proves the stored hash is the content's hash) against the same hash computed over the source's rows, per hour
+# (count and two sums over the hash, which do not depend on order); only an hour that differs is read row by row, inside the server, and counted.
+compare:
+  enabled: true
+  # The three tables the job takes, nothing more; sourceTable, wormTable and sealTable (above) name them.
+  # Two speeds, as the verifier's. The fast run, every hour, compares the closed hours of the newest fastDays days. The night run compares, of the older days, every day
+  # whose day number gives the remainder of the date's day number divided by cycleDays: each older day comes round once in cycleDays nights (if the nightly run runs).
+  fastDays: 2
+  cycleDays: 30
+  # An hour is closed when its end, and this many minutes, are not after the end of the newest sealed window or after now, and every copy row of the hour is sealed: a row
+  # still in flight, or one that arrived after the last seal, cannot make a difference.
+  marginMinutes: 120
+  # When a difference is found, the same hours are read once more after this many seconds before it is called: the two tables are read by two queries, and a block inserted
+  # between them looks like a difference for one run.
+  recheckSeconds: 120
+  # Days after which the source drops a row itself (krateo-observability's global.otelRetention.auditDays, 732 by default, counted from the row's own time). Hours older than this
+  # less two days are not compared: the source may have dropped their rows already.
+  sourceRetentionDays: 730
+  # Differences that are known and wanted, per period, as the verifier's acknowledged forks: a restore from backup of either table, or a time the view was missing. Each entry
+  # covers the hours from `from` up to (not including) `to` (UTC, RFC 3339, whole hours) and at most the numbers given: more than a number in that period is alarm again, so an
+  # acknowledgement cannot hide a deletion. reason is a short text (3-200 characters).
+  #   - from: "2027-02-01T00:00:00Z"
+  #     to: "2027-02-02T00:00:00Z"
+  #     reason: "source restored from backup of 2027-01-31"
+  #     maxMissingInSource: 0
+  #     maxOnlyInSource: 1200
+  #     maxDifferent: 0
+  acknowledgedGaps: []
+  # ClickHouse user audit_comparer (krateo-observability: SELECT on the three tables, in the read-only profile).
+  credentialsSecret: clickhouse-audit-comparer-credentials
+  # The longest ONE ClickHouse query of the compare may run (see seal.queryTimeoutSeconds). A query that runs past it ends the run with status compare_timeout.
+  queryTimeoutSeconds: 600
+  # Minute 13: the sealer runs at 0, 15, 30 and 45 and the verifier at 7. The night run is in UTC, away from the full verify (04:37) and the backups (03:00).
+  fast:
+    schedule: "13 * * * *"
+    activeDeadlineSeconds: 1800
+  night:
+    schedule: "41 2 * * *"
+    activeDeadlineSeconds: 14400
+  # The full run compares every day from the oldest comparable hour up to now, one day at a time. Its CronJob is suspended and is started by hand
+  # (kubectl create job --from=cronjob/<name>-compare-full). It is for after a settled case: acknowledge the difference in acknowledgedGaps, run the full comparison once. A full run
+  # that finishes ok ends the mismatch Alert for the lines before it; a difference found later opens it again.
+  full:
+    activeDeadlineSeconds: 86400
+    queryTimeoutSeconds: 1800
+  # The Alerts fire on a mismatch for as long as a line of the last cycleDays + 1 days has one (a night's other days do not make it vanish), and on a job that has said
+  # compare_timeout, compare_unreadable or compare_not_permitted for this many seconds without an ok line since (a second, lower Alert); and when no line has come for silentAfterSeconds.
+  silentAfterSeconds: 5400
+  unhealthyAfterSeconds: 86400
+  # compare-unhealthy also needs the oldest line of the compare within this look-back to be at least unhealthyAfterSeconds old: "bad for a day", so the first hours of a new installation (a first run
+  # before the login exists) open nothing. At least twice unhealthyAfterSeconds (the render says otherwise); the log keeps its rows 7 days, a shorter retention than unhealthyAfterSeconds silences the Alert.
+  unhealthyLookbackSeconds: 604800
+
 # One Alert on a status other than ok, and one on an hour with no ok, which covers a verifier that
 # stopped or timed out. Needs the Alert CRD from alert-provider-crd, so install this chart after it.
 alerts:

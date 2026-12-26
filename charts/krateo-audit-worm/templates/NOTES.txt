@@ -16,6 +16,11 @@ alerts.enabled is false, so nothing watches this line. A verifier that stops wil
 
 Note: the seal CronJob creates the WORM objects on its first run (no Helm hook).
 Rows written to {{ .Values.sourceTable }} before that run are not sealed.
+{{- if .Values.compare.enabled }}
+
+The compare of the source table with the copy needs the ClickHouse login audit_comparer, created by krateo-observability 0.1.129 (Secret {{ .Values.compare.credentialsSecret }}); until that Secret exists its pods do not start.
+After a settled case: acknowledge it in compare.acknowledgedGaps, then run the full comparison once: kubectl create job --from=cronjob/{{ include "krateo-audit-worm.fullname" . }}-compare-full <name>.
+{{- end }}
 {{- if .Values.export.enabled }}
 
 Daily export: {{ .Values.export.schedule }} to bucket {{ .Values.export.s3.bucket }} under {{ .Values.export.s3.prefix }}/ ({{ if .Values.export.lock.enabled }}locked {{ .Values.export.lock.mode }} for {{ .Values.export.lock.retentionDays }} days after each day's end{{ else }}unlocked: the objects are written once, with no retention{{ end }}).

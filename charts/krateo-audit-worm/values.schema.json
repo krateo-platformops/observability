@@ -1269,6 +1269,146 @@
     },
     "fullnameOverride": {
       "type": "string"
+    },
+    "compare": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "fastDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
+        },
+        "cycleDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 365
+        },
+        "marginMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1440
+        },
+        "recheckSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "sourceRetentionDays": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 3660
+        },
+        "credentialsSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "queryTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "silentAfterSeconds": {
+          "type": "integer",
+          "minimum": 900
+        },
+        "unhealthyAfterSeconds": {
+          "type": "integer",
+          "minimum": 3600
+        },
+        "unhealthyLookbackSeconds": {
+          "type": "integer",
+          "minimum": 7200
+        },
+        "fast": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "schedule": {
+              "type": "string",
+              "minLength": 1
+            },
+            "activeDeadlineSeconds": {
+              "type": "integer",
+              "minimum": 120
+            }
+          }
+        },
+        "night": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "schedule": {
+              "type": "string",
+              "minLength": 1
+            },
+            "activeDeadlineSeconds": {
+              "type": "integer",
+              "minimum": 120
+            }
+          }
+        },
+        "acknowledgedGaps": {
+          "type": "array",
+          "maxItems": 50,
+          "description": "Differences between the source table and the copy that are known and wanted (a restore from backup of either table, a time the view was missing). Each entry covers whole hours from `from` up to (not including) `to`, and at most the numbers given: more in that period is alarm again, so an acknowledgement cannot hide a deletion.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "from",
+              "to",
+              "reason",
+              "maxMissingInSource",
+              "maxOnlyInSource",
+              "maxDifferent"
+            ],
+            "properties": {
+              "from": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00Z$"
+              },
+              "to": {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:00:00Z$"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 200
+              },
+              "maxMissingInSource": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "maxOnlyInSource": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "maxDifferent": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "full": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "activeDeadlineSeconds": {
+              "type": "integer",
+              "minimum": 120
+            },
+            "queryTimeoutSeconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        }
+      }
     }
   }
 }
