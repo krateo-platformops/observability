@@ -96,12 +96,12 @@ tests:
       maintenanceSync.enabled: false
     asserts:
       - hasDocuments: {count: 66}
-  - it: "it is not rendered with the schema applier off (61 Alerts)"
+  - it: "it is not rendered with the schema applier off (63 Alerts)"
     template: default-alerts.yaml
     set:
       schemaApplier.enabled: false
     asserts:
-      - hasDocuments: {count: 61}
+      - hasDocuments: {count: 63}
   - it: openMaxHours below 1 is refused by the schema
     template: default-alerts.yaml
     set:
