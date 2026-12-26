@@ -120,10 +120,11 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
       - name: Chart 0.3.5 for the controls
-        uses: actions/checkout@v7
-        with:
-          ref: refs/tags/krateo-llm-usage-writer-0.3.5
-          path: writer-0.3.5
+        run: |
+          set -eu
+          git fetch --no-tags --depth 1 origin refs/tags/krateo-llm-usage-writer-0.3.5
+          mkdir writer-0.3.5
+          git archive FETCH_HEAD charts/krateo-llm-usage-writer | tar -x -C writer-0.3.5
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
