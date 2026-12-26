@@ -70,7 +70,7 @@ import docker_guard  # noqa: E402,F401  (every docker call has a time limit and 
 
 CLUSTER = "tship-" + uuid.uuid4().hex[:6]
 OCI = "oci://ghcr.io/krateo-platformops/charts"
-SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.67", "0.1.63", "0.36.0"
+SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.69", "0.1.63", "0.36.0"
 # SHIPPER_VERSION is the newest published otel-collector-daemonset; tests/tenant-shipper-pin.py fails a pull request that leaves it behind.
 # The shipper chart: the published OCI artifact, or (SHIPPER_CHART=<dir>) this checkout's, which is what a pull request
 # that changes the chart runs against.
