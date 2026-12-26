@@ -40,6 +40,8 @@ CONTAINER_LOG = {
     "sre-maintenance-window-open-too-long", "sre-collector-queue-filling",
     "sre-collector-audit-queue-copy-gone",
     "sre-collector-requests-refused",
+    "sre-snowplow-register-filling", "sre-snowplow-register-full",
+    "sre-snowplow-object-not-refreshed", "sre-snowplow-api-server-unreachable",
     "sre-llm-usage-not-accepted", "sre-llm-usage-record-refused",
     "sre-certificate-authority-expires-soon", "sre-certificate-authority-expires-very-soon", "sre-certificate-authority-not-readable",
     "sre-authn-not-running", "sre-authn-signing-key-changed",

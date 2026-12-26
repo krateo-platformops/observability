@@ -17,8 +17,8 @@ from drifting apart:
    ownership metadata when it applies them).
 3. References. Every rendered metric Alert names a rendered Metric (alert-provider refuses one whose
    Metric is missing).
-4. Counts and gates. Default render: 67 Alerts (the core tier) and 12 Metrics; with defaultAlerts.extended,
-   74 Alerts; with defaultAlerts.gates.certificateAuthorities, 3 more of each (70 and 77); with defaultAlerts.gates.authnRunningLine, 2 more (69); with defaultAlerts.enabled=false, none of either.
+4. Counts and gates. Default render: 73 Alerts (the core tier) and 13 Metrics; with defaultAlerts.extended,
+   80 Alerts; with defaultAlerts.gates.certificateAuthorities, 3 more of each (76 and 83); with defaultAlerts.gates.authnRunningLine, 2 more (75); with defaultAlerts.enabled=false, none of either.
 5. Threshold. The `threshold` of every rendered Alert is a YAML number, and only the ratio alert's is a
    fraction.
 
@@ -41,11 +41,11 @@ STANDARD_LABELS = {
     "krateo.io/defaults-set": "krateo-observability",
 }
 COUNTS = {  # (Alerts, Metrics)
-    "default": (67, 12),
-    "extended": (74, 12),
-    "authorities": (70, 12),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
-    "extended+authorities": (77, 12),
-    "authn": (69, 12),  # with defaultAlerts.gates.authnRunningLine: the two authn alerts
+    "default": (73, 13),
+    "extended": (80, 13),
+    "authorities": (76, 13),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
+    "extended+authorities": (83, 13),
+    "authn": (75, 13),  # with defaultAlerts.gates.authnRunningLine: the two authn alerts
     "disabled": (0, 0),
 }
 
