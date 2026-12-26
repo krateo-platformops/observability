@@ -24,6 +24,7 @@ import uuid
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import ch_ready  # noqa: E402  (ready = the final server, not the one the image's entrypoint starts for the setup)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
@@ -80,10 +81,7 @@ def main():
     name = "stcaal-" + uuid.uuid4().hex[:6]
     sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-e", "CLICKHOUSE_USER=default", "-e", "CLICKHOUSE_PASSWORD=", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", CH_IMAGE)
     try:
-        for _ in range(120):
-            if sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout.strip() == "1":
-                break
-            time.sleep(1)
+        ch_ready.wait(name, lambda: sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout)
         q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String, ServiceName LowCardinality(String), ResourceAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
 
         def row(body, age_min, ns=NS, source=None):
