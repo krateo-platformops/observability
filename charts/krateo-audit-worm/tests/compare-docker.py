@@ -157,7 +157,8 @@ with tempfile.TemporaryDirectory() as tmp:
         return ok_
 
     H = lambda k: f"toStartOfHour(now64(9)) - toIntervalHour({k})"          # k hours before this hour began
-    DAY = lambda k: f"toStartOfDay(now64(9)) - toIntervalDay({k}) + toIntervalHour(5)"
+    # 05:00 UTC, k days before the day of `at`. The day is a UTC day, as in compare.sh: on the server's clock (Rome) it is already the next one from 23:00 (in summer 22:00) to 24:00 UTC.
+    DAY = lambda k, at="now64(9)": f"toStartOfDay({at}, 'UTC') - toIntervalDay({k}) + toIntervalHour(5)"
     count = lambda t: ch(f"SELECT count() FROM {t}")
     mutate = lambda tag, new: ch(f"ALTER TABLE krateo_audit UPDATE Body = '{new}' WHERE Body = '{tag}' SETTINGS mutations_sync = 2")
     remove = lambda cond: ch(f"ALTER TABLE krateo_audit DELETE WHERE {cond} SETTINGS mutations_sync = 2")
@@ -554,30 +555,52 @@ with tempfile.TemporaryDirectory() as tmp:
 
     @scenario
     def slices():
-        # the night run takes the days whose number leaves the same remainder: a change on that day is found, one on another day is not, and the line says which slice it was
+        # the night run takes the days whose number leaves the same remainder: a change on that day is found, one on another day is not, and the line says which slice it was.
+        # The clock of the script is set: midnight cannot fall between two of its runs, and the moments around UTC midnight, when the day in Rome is already the next one, run every time.
+        path, clock = tmp / "scripts" / "compare.sh", "toUnixTimestamp(now())"
+        script = path.read_text()
+        n = script.count(clock)
+        check(n == 1, "(setup) NOT JUDGED unless the script reads the clock in exactly one place", n)
+        if n != 1:
+            return
+        now = int(ch("SELECT toUnixTimestamp(now())"))
+        last = lambda h, m, sec: now - (now - (h * 3600 + m * 60 + sec)) % 86400      # the newest moment with this time of day, in UTC
+        try:
+            for name, t in (("now", now), ("23:00:52 UTC", last(23, 0, 52)), ("23:59:59 UTC", last(23, 59, 59)), ("00:00:01 UTC", last(0, 0, 1))):
+                path.write_text(script.replace(clock, str(t)))
+                slices_at(name, t)
+        finally:
+            path.write_text(script)
+
+    def slices_at(name, t):
         fresh()
         for k in (3, 4, 5):
-            put(f"d{k}", DAY(k), n=2)
+            put(f"d{k}", DAY(k, f"toDateTime64({t}, 9)"), n=2)
         seal()
-        r0 = run_compare(mode="night", cycle=3)
-        check(r0["status"] == "ok" and re.fullmatch(r"[0-2]/3", f(r0, "slice") or ""), "the night run says which slice it covered", r0["attrs"])
-        if not r0["status"] == "ok":
+        today = t // 86400
+        days = ch("SELECT arrayStringConcat(arraySort(groupUniqArray(toString(intDiv(toUnixTimestamp(Timestamp), 86400)))), ' ') FROM krateo_audit")
+        want = " ".join(str(today - k) for k in (5, 4, 3))
+        check(days == want, f"(setup) {name}: NOT JUDGED unless the rows are 3, 4 and 5 UTC days old", (days, want))
+        if days != want:
             return
-        kk = int(f(r0, "slice").split("/")[0])
-        today = int(ch("SELECT intDiv(toUnixTimestamp(now()), 86400)"))
-        mine = next(k for k in (3, 4, 5) if (today - k) % 3 == kk)
-        other = next(k for k in (3, 4, 5) if (today - k) % 3 != kk)
+        r0 = run_compare(mode="night", cycle=3)
+        check(r0["status"] == "ok" and f(r0, "slice") == f"{today % 3}/3", f"{name}: the night run says which slice it covered, the one of the UTC day", (r0["status"], r0["attrs"]))
+        if r0["status"] != "ok":
+            return
+        mine = next(k for k in (3, 4, 5) if (today - k) % 3 == today % 3)
+        other = next(k for k in (3, 4, 5) if (today - k) % 3 != today % 3)
         remove(f"Body = 'd{other}-0'")
         r = run_compare(mode="night", cycle=3)
-        check(r["status"] == "ok", "a deleted row on a day that is not in today's slice is not looked at (the night run)", (r["status"], r["attrs"]))
+        check(r["status"] == "ok", f"{name}: a deleted row on a day that is not in today's slice is not looked at (the night run)", (r["status"], r["attrs"]))
         r = run_compare(mode="fast")
-        check(r["status"] == "ok" and f(r, "hours_compared") in ("0", None) or r["status"] == "compare_nothing_to_compare", "and the fast run (the newest two days) does not look at it either", (r["status"], r["attrs"]))
+        check(r["status"] == "ok" and f(r, "hours_compared") in ("0", None) or r["status"] == "compare_nothing_to_compare", f"{name}: and the fast run (the newest two days) does not look at it either", (r["status"], r["attrs"]))
         remove(f"Body = 'd{mine}-0'")
         r = run_compare(mode="night", cycle=3)
-        check(r["status"] == "compare_mismatch" and f(r, "rows_missing_in_source") == "1", "a deleted row on a day in today's slice is found by the night run", (r["status"], r["attrs"]))
+        day = datetime.datetime.fromtimestamp((today - mine) * 86400, datetime.timezone.utc).strftime("%Y-%m-%dT05:00:00Z")
+        check(r["status"] == "compare_mismatch" and f(r, "rows_missing_in_source") == "1" and f(r, "first_bad_hour") == day, f"{name}: a deleted row on a day in today's slice is found by the night run, on that day", (r["status"], f(r, "first_bad_hour"), day))
         # CONTROL: with a cycle of 1 every day is in the slice
         r = run_compare(mode="night", cycle=1)
-        check(r["status"] == "compare_mismatch" and f(r, "rows_missing_in_source") == "2", "CONTROL a cycle of 1 compares every older day: both deletions", (r["status"], r["attrs"]))
+        check(r["status"] == "compare_mismatch" and f(r, "rows_missing_in_source") == "2", f"{name}: CONTROL a cycle of 1 compares every older day: both deletions", (r["status"], r["attrs"]))
 
     # mutant name: (what is broken, [(old, new)] in compare.sh, [scenarios that cover it], a substring of the check that must go red)
     MUTANTS = {
@@ -594,6 +617,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "acks-without-caps": ("an acknowledged period hides everything in it, whatever its numbers", [("if (g && sm[g] <= gm[g] && so[g] <= go[g] && sd[g] <= gd[g])", "if (g)")], ["acknowledged"], "more than the acknowledged number"),
         "copy-first": ("the copy's first hour is compared too", [("F_COPY=$(( TFIRST / 3600 * 3600 + 3600 ))", "F_COPY=0")], ["before_the_copy"], "rows from before the copy began"),
         "all-days": ("the night run takes every day, not today's slice", [("if [ $(( D % CYCLE )) -eq \"$K\" ]; then", "if true; then")], ["slices"], "not in today's slice"),
+        "local-day": ("today's slice is the one of a clock an hour ahead of UTC", [("K=$(( (NOW / 86400) % CYCLE ))", "K=$(( ((NOW + 3600) / 86400) % CYCLE ))")], ["slices"], "the one of the UTC day"),
         "duplicates-are-differences": ("a row present a different number of times is a difference", [("rm += MI[j]; ro += ON[j]; rd += DI[j]", "rm += MI[j] + DU[j]; ro += ON[j]; rd += DI[j]")], ["duplicates"], "counted as a duplicate"),
     }
 
