@@ -285,7 +285,7 @@ class Server:
         self.name, self.pws = name, pws
 
     def cli(self, sql, user="default", stdin=None, settings=()):
-        cmd = ["docker", "exec", "-i", self.name, "clickhouse-client", "--user", user, f"--password={self.pws[user]}", *settings, "-q", sql]
+        cmd = ["docker", "exec", *(["-i"] if stdin is not None else []), self.name, "clickhouse-client", "--user", user, f"--password={self.pws[user]}", *settings, "-q", sql]
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:300])

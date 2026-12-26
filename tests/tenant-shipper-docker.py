@@ -430,7 +430,7 @@ def part1_restart(env, relay_a):
 # --- part 2 --------------------------------------------------------------------------------------
 
 def ch_exec(name, sql, stdin=None, user=None, password=None):
-    cmd = ["docker", "exec", "-i", name, "clickhouse-client"]
+    cmd = ["docker", "exec", *(["-i"] if stdin is not None else []), name, "clickhouse-client"]
     if user:
         cmd += ["--user", user, f"--password={password}"]  # one argument: a urlsafe password may start with "-"
     cmd += ["-q", sql]

@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return r.returncode == 0, r.stderr[:300]
 
     def ch(q, user="admin", pw="admin", stdin=None, args=()):
-        r = sh("docker", "exec", "-i", srv, "clickhouse-client", "--user", user, "--password", pw, *args, "-q", q, check=False, input=stdin)
+        r = sh("docker", "exec", *(["-i"] if stdin is not None else []), srv, "clickhouse-client", "--user", user, "--password", pw, *args, "-q", q, check=False, input=stdin)
         m = re.search(r"Code: (\d+)", r.stderr)
         return r.stdout.strip() if r.returncode == 0 else "ERR " + (m.group(1) if m else r.stderr[:120])
 

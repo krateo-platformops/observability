@@ -139,7 +139,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return r.stdout.strip() if r.returncode == 0 else "ERR " + r.stderr.strip()[:200]
 
     def bao(*args, token="root-" + ID, inp=None):
-        r = sh("docker", "exec", "-i", "-e", "BAO_ADDR=http://127.0.0.1:8200", "-e", f"BAO_TOKEN={token}", BAO, "bao", *args, check=False, inp=inp)
+        r = sh("docker", "exec", *(["-i"] if inp is not None else []), "-e", "BAO_ADDR=http://127.0.0.1:8200", "-e", f"BAO_TOKEN={token}", BAO, "bao", *args, check=False, inp=inp)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
 
     # ---- the key service ------------------------------------------------------------------------------------------------------

@@ -600,7 +600,7 @@ def s4():
     wrong = ST["wrong"] = run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "/dev/null",
                 "-subj", "/CN=wrong", "-days", "1", check_=False).stdout
     k("exec", "-i", "tls-client", "--", "sh", "-c", "cat > /tmp/wrong.crt", input_=wrong or "x", check_=False)
-    k("exec", "-i", "tls-client", "--", "sh", "-c", "printf '%s' '<clickhouse><openSSL><client><caConfig>/tmp/wrong.crt</caConfig></client></openSSL></clickhouse>' > /tmp/wrong.xml", check_=False)
+    k("exec", "tls-client", "--", "sh", "-c", "printf '%s' '<clickhouse><openSSL><client><caConfig>/tmp/wrong.crt</caConfig></client></openSSL></clickhouse>' > /tmp/wrong.xml", check_=False)
     rc, out, err = cc(["--secure", "--config-file", "/tmp/wrong.xml"])
     check(rc != 0, f"4. a wrong CA is refused (rc {rc}, {err[-100:]})")
     rc, out, err = cc([], port="9000")

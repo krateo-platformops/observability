@@ -125,7 +125,7 @@ class CH:
         self.name = name
 
     def run(self, sql="", user=ADMIN, pw=ADMIN_PW, db="default", stdin=None, settings=(), check_rc=True):
-        cmd = ["docker", "exec", "-i", self.name, "clickhouse-client", "--user", user, "--password", pw,
+        cmd = ["docker", "exec", *(["-i"] if stdin is not None else []), self.name, "clickhouse-client", "--user", user, "--password", pw,
                "--database", db, "--history_file=/dev/null", *settings]
         if sql:
             cmd += ["-q", sql]

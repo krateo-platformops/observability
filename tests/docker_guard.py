@@ -12,6 +12,9 @@ A test whose file name ends in -kind.py has the table times 4.
 DOCKER_GUARD_LIMIT=N sets it for every call (the self-test uses 2); DOCKER_GUARD_SCALE=N multiplies the table (a machine test with a long single call: 10);
 `with docker_guard.limit(600):` sets it for the docker calls inside the block, in this thread.
 
+A `docker exec -i` whose stdin is not given is refused before it starts: it would hand the test's own stdin to the program in the container, and a program that reads
+until the end of its input (clickhouse-client does for an INSERT) then waits for a stream that is not the test's to end. Pass -i only with input=, or with a stdin=.
+
 A call that passes its limit is NOT repeated (a repeat would hide the cause). The program prints, each line masked of passwords and tokens: the command, how long it
 ran, `docker ps -a`, the state and `docker top` of the container the command names, and for a ClickHouse container the queries it is running (a second exec with its own
 short limit). Then it prints a line that begins with "HANG:" and exits with status 1 at once, without running the test's own clean-up (which would call docker again).
@@ -76,6 +79,22 @@ def subcommand(argv):
             continue
         return t
     return ""
+
+
+def exec_interactive(argv):
+    """True for a `docker exec` with -i (also --interactive, or -i inside a group such as -it) among its own options, before the container's name."""
+    if not is_docker(argv) or subcommand(argv) != "exec":
+        return False
+    i = 1
+    while argv[i] != "exec":
+        i += 2 if argv[i] in _VALUE_FLAGS else 1
+    i += 1
+    while i < len(argv) and argv[i].startswith("-") and argv[i] != "--":
+        t = argv[i]
+        if t in ("--interactive", "--interactive=true") or re.fullmatch(r"-[dit]*i[dit]*", t):
+            return True
+        i += 2 if t in _VALUE_FLAGS else 1
+    return False
 
 
 def limit_for(argv):
@@ -189,6 +208,10 @@ class GuardedPopen(_REAL_POPEN):
         # a shell line is not looked into; the static check (hack/check-test-docker-limit.py) refuses docker inside one
         self._guard_argv = [] if k.get("shell", False) else _argv(args)
         self._guard_t0 = time.monotonic()
+        # Popen(args, bufsize, executable, stdin, ...): run(input=...) gives stdin=PIPE
+        if k.get("stdin", a[2] if len(a) > 2 else None) is None and exec_interactive(self._guard_argv):
+            print(f"REFUSED: docker exec -i without input: leave -i out, or pass input= or stdin= ({mask(' '.join(shlex.quote(x) for x in self._guard_argv))[:300]})", flush=True)
+            raise SystemExit(1)
         super().__init__(args, *a, **k)
 
     def _limit(self, timeout):

@@ -125,5 +125,30 @@ with tempfile.TemporaryDirectory() as d:
     """, limit="", extra_env={"DOCKER_GUARD_SCALE": "10"})
     check("scaled 1200.0" in r.stdout, "DOCKER_GUARD_SCALE multiplies the table", r.stdout)
 
+    # 6. docker exec -i without input is refused before it starts; every other form goes through
+    for what, call in (("run", '["docker", "exec", "-i", "srv1", "cat"], capture_output=True'), ("a group of options", '["docker", "exec", "-it", "srv1", "cat"]'),
+                       ("the long option after another one", '["docker", "exec", "-e", "CHPASS=hunter2", "--interactive", "srv1", "cat"]'), ("input=None", '["docker", "exec", "-i", "srv1", "cat"], input=None')):
+        r, took, calls = child(f"""
+            try:
+                subprocess.run({call})
+            except Exception:
+                print("swallowed")
+            print("after the call: never printed")
+        """)
+        refused = [l for l in r.stdout.splitlines() if l.startswith("REFUSED: docker exec -i without input")]
+        check(r.returncode == 1 and len(refused) == 1 and not calls and "after the call" not in r.stdout and "swallowed" not in r.stdout and "hunter2" not in r.stdout,
+              f"docker exec -i with no input is refused with one sentence and never started ({what})", (r.returncode, r.stdout[-300:], calls))
+    r, took, calls = child("""
+        import docker_guard as g
+        for call, kw in ((["docker", "exec", "-i", "srv1", "sleepy"], dict(input="x", text=True)), (["docker", "exec", "-i", "srv1", "sleepy"], dict(stdin=subprocess.DEVNULL)),
+                         (["docker", "exec", "srv1", "grep", "-i", "x"], {}), (["docker", "exec", "-e", "-i", "srv1", "cat"], {}), (["docker", "run", "--rm", "-i", "x"], {})):
+            try:
+                subprocess.run(call, timeout=1, **kw)
+            except subprocess.TimeoutExpired:
+                print("started")
+    """)
+    check(r.returncode == 0 and r.stdout.count("started") == 5 and "REFUSED" not in r.stdout and len(calls) == 5,
+          "with input, with a stdin, with -i in the container's own command or as a value, and docker run -i, the call is made", (r.returncode, r.stdout[-300:], r.stderr[-300:], calls))
+
 print(f"\n{fails} failed")
 sys.exit(1 if fails else 0)
