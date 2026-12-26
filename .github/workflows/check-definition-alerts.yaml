@@ -15,6 +15,7 @@
 #  5. a composition whose chart is refused is sre-krateo-composition-refused's and not also
 #     sre-krateo-composition-observe-failure's (tests/composition-refused-alert-docker.py), on the table the chart's own statement makes.
 #  6. sre-job-failed counts a Job past its deadline, and not the same reason on another object (tests/job-failed-alert-docker.py).
+#  7. the usage writer's lines: usage that is not accepted for 30 minutes, per part and per older block, and a refused record (tests/llm-usage-alerts-docker.py).
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
@@ -41,6 +42,7 @@ on:
       - "tests/relay-permission-alerts-docker.py"
       - "tests/composition-refused-alert-docker.py"
       - "tests/job-failed-alert-docker.py"
+      - "tests/llm-usage-alerts-docker.py"
       - "tests/chart_schema.py"
       - "tests/clickhouse_users_expected.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
@@ -69,6 +71,7 @@ on:
       - "tests/relay-permission-alerts-docker.py"
       - "tests/composition-refused-alert-docker.py"
       - "tests/job-failed-alert-docker.py"
+      - "tests/llm-usage-alerts-docker.py"
       - "tests/chart_schema.py"
       - "tests/clickhouse_users_expected.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
@@ -140,6 +143,8 @@ jobs:
         run: python3 tests/error-text-forms-docker.py .
       - name: A Job past its deadline is reported, the same reason on another object is not
         run: python3 tests/job-failed-alert-docker.py .
+      - name: LLM usage that does not reach showback, and a refused record
+        run: python3 tests/llm-usage-alerts-docker.py .
       - name: The relay permission alerts, against the lines the relay writes
         run: python3 tests/relay-permission-alerts-docker.py .
       - name: A composition whose chart is refused opens one alert, and one refusal opens none

@@ -44,6 +44,8 @@ sre-gateway-config-skipped: 'a log line written once per config push with a 24 h
 sre-gateway-config-rejected-metric: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-gateway-config-skipped-metric: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-collector-audit-records-lost: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-llm-usage-not-accepted: 'OK also comes when the writer stops or has nothing to send for hours, not only when showback accepts the usage again'
+sre-llm-usage-record-refused: 'OK means that no such line came for 24 hours; a record older than 32 hours is not sent again and stays out'
 sre-audit-queue-not-sent: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-collector-losing-data: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-collector-audit-queue-copy-gone: 'goes quiet 24 hours after the last reading whether or not the volume was drained: OK is no proof that the records were delivered'
