@@ -10,7 +10,7 @@ global:
 # replica — if any replica degrades (e.g. its poller/ClickHouse path), a fixed subset of
 # users gets stuck 503s on /notifications (this is exactly what broke the portal bell).
 # A single hub eliminates the split. HA isn't needed for this lightweight proxy; the
-# poller resumes from lastSeenUnix on restart. (To scale >1 later: gate readiness on
+# poller starts 30 seconds back after a restart. (To scale >1 later: gate readiness on
 # poller health AND add sessionAffinity, or move to a shared event store.)
 replicaCount: 1
 
@@ -19,7 +19,7 @@ image:
   # repository so a mirror/air-gap relocation only swaps the host and preserves the repo path.
   registry: ghcr.io
   repository: krateo-platformops/sse-proxy
-  tag: "1.11.1"
+  tag: "1.11.2"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

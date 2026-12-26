@@ -52,6 +52,8 @@ sre-gateway-config-rejected-metric: {policy: Ignore, why: "the counter of refuse
 sre-gateway-config-skipped-metric: {policy: Ignore, why: "the counter of skipped configuration parts: a content fault, not downtime"}
 sre-collector-audit-records-lost: {policy: Ignore, why: "audit records are gone and that must be heard; a loss that happens inside a window is still a loss"}
 sre-collector-losing-data: {policy: Ignore, why: "records lost after the retries: a loss that happens inside a window is still a loss"}
+sre-llm-usage-not-accepted: {policy: Suppress, why: "an upgrade of showback refuses or misses passes for a while, the usage is sent again, and a failure that stays fires after the window"}
+sre-llm-usage-record-refused: {policy: Suppress, why: "a record is not urgent within a window, and the line holds the alert for 24 hours, so it fires after it"}
 sre-audit-queue-not-sent: {policy: Ignore, why: "records a program could not send must be heard, inside a maintenance window too: planned work does not send them later"}
 sre-collector-queue-filling: {policy: Suppress, why: "a collector's queue fills while ClickHouse restarts or is upgraded; the data is held, not lost"}
 sre-collector-audit-queue-copy-gone: {policy: Suppress, why: "a copy is away while its node is drained or replaced; the records wait on its volume and come back with the pod"}

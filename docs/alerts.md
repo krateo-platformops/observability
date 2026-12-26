@@ -153,6 +153,8 @@ about whether your cluster has that problem.
 | `sre-widget-request-loop` | core | traces, the span `krateo.widget.read.loop` of `krateo-frontend` | above 1 | 15m | n/a (0.1.115, silent until the portal writes the span) |
 | `sre-audit-export-failing` | core | logs, a failure line newer than the recovery line of the same pod (paired by the pod's name, per signal, last 2 h) counted only once it is 5 minutes old, and not for a pod that is gone, or a `dropped: the export queue was full` line of the last 24 h | above 1 | 15m | n/a (0.1.115, silent until core-provider 2.13.185) |
 | `sre-audit-queue-not-sent` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo.audit.queue.not_sent` (per program, namespace, pod and reason) rose in the last 24 h, or the program's own shutdown line `audit queue: records could not be sent before shutdown` (container log) is that new | above 1 | 15m | n/a (0.1.125, silent until a program writes the counter or the line) |
+| `sre-llm-usage-not-accepted` | core | logs, the usage writer's `usage not accepted` lines that span at least 30 minutes with no `usage accepted` after them, per namespace, part and older block (last 3 h) | above 1 | 15m | n/a (0.1.131, silent without krateo-llm-usage-writer 0.4.0) |
+| `sre-llm-usage-record-refused` | core | logs, a `usage record refused` line of the usage writer in the last 24 h | above 1 | 15m | n/a (0.1.131, silent without krateo-llm-usage-writer 0.4.0) |
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
 | `cmp-slo-api-error-ratio` | core | metric `traces.span.metrics.calls` (snowplow), share with `krateo.sli.error` = "true" | above 0.001 | 1h | n/a (0.1.52) |
 | `cmp-slo-metrics-overflow` | core | metric `traces.span.metrics.calls`, overflow rows | above 1 | 1h | n/a (0.1.52) |
@@ -263,6 +265,8 @@ in `values.yaml` and in this table:
 | `sre-alert-refused` | core | Medium | an Alert object exists but nobody evaluates it, so what it watches is unwatched and looks healthy. |
 | `sre-audit-export-failing` | core | High | a program's audit records do not reach the OTLP endpoint for more than 5 minutes; the records of that time may not be stored yet. |
 | `sre-audit-queue-not-sent` | core | High | a program could not send audit records (its export queue counted them as not sent, by reason). |
+| `sre-llm-usage-not-accepted` | core | High | LLM usage does not reach showback, so it is not in the figures and a credit cap does not act on it. |
+| `sre-llm-usage-record-refused` | core | Medium | single records are not in the figures; the rest arrives. |
 | `sre-widget-request-loop` | core | Medium | the portal stopped a widget's request loop: the widget kept sending requests that changed their own parameters, and shows stale data until it is fixed. |
 | `sre-volume-filling` | core | High | a volume is at least 80 percent full and is not yet full; growing it now is a planned change. |
 | `sre-volume-almost-full` | core | Critical | a volume is at least 90 percent full; writes fail soon after. |
@@ -317,6 +321,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-alert-refused` | core | container-log | alert-provider's own `[reconciler] Alert NAME refused: WHY` line (any service name: ServiceName is the instance label, so a hashed release name would blind the alert), `telemetry.source = ''`, with a 24 h look-back gate |
 | `sre-audit-export-failing` | core | container-log | a program's `audit records are not reaching the OTLP endpoint` line newer than its `audit records reach the OTLP endpoint again` line, the lines of one pod paired by the pod's name, per signal, `telemetry.source = ''`, any service name |
 | `sre-audit-queue-not-sent` | core | gate | a gate on `otel_metrics_sum` (a counter series of `krateo.audit.queue.not_sent` rose in the last 24 h, or the shutdown line of the queue was written in that time); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
+| `sre-llm-usage-not-accepted`, `sre-llm-usage-record-refused` | core | gate | the fixed lines of krateo-llm-usage-writer, `telemetry.source = ''`, the exact `msg` and `component`; the rows counted are any log rows |
 | `sre-collector-audit-records-lost`, `sre-collector-losing-data` | core | gate | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h); the rows counted are any log rows. Marked `containerLogs` so that an install with no log collection (a child cluster) does not render them (and, with the marker, they carry the container-log `evidenceWhere`) |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout (`403 Forbidden` too, a refused pass of a controller counted once, 0.1.130), and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout, refused and `DNS lookup failed` text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
@@ -1485,6 +1490,28 @@ second refreshable view fills (`hyperdx` may read it), and on container-log rows
 newest ten checks (the refresh is stopped or failing; the page is stale while it reads the table). `-doubled`: a day holds more rows in the table than in the source in the
 last five minutes (rows copied twice; nothing heals this by itself). `-check-stopped`: the newest check is older than five minutes, or there is none and the table is older than `auditPage.firstFillMinutes` (60 by default; an empty `page_check` is quiet until then, because the schema applier starts the check after the first fill). The audit log itself is
 never touched; the runbooks give the queries and the way back (`auditPage.read: source`).
+
+## `sre-llm-usage-not-accepted` and `sre-llm-usage-record-refused` (0.1.131)
+
+krateo-llm-usage-writer 0.4.0 writes three fixed lines ([llm-usage-writer.md](llm-usage-writer.md#requests-and-refused-records)). Both alerts read the exact `msg` and `component` and nothing else of the text.
+**Without that version they are silent.**
+
+**Not accepted.** A pass has two parts, the current windows and one older block of 2 hours, and writes `usage accepted` or `usage not accepted` for each. The alert fires when the failures after
+the last accepted line span at least 30 minutes. They are compared per namespace and per part: a pod lives for one pass, so its name is no key. Each pass looks at another older block, and a good
+one must not hide a bad one, so an older line counts for all older blocks together and for its own block (`window_start`). When every block fails the alert opens after 30 minutes, when one block
+keeps failing at its second turn, about 85 minutes after the first. A pass with nothing to send writes none of the lines and ends nothing. The alert ends with an accepted line, or when fewer than 30 minutes
+of failures are left in the last 3 hours, which is why OK is not proof.
+
+**What it does not report.** While ClickHouse is away the writer says so (`reason` `clickhouse`), but the line reaches `otel_logs` only when ClickHouse is back, and until then no alert is evaluated. The next pass
+then usually succeeds before HyperDX looks, so this alert is not a report of a ClickHouse outage. A writer that is never started writes nothing.
+
+**A refused record.** The line comes again on each turn of the record's window, for up to 32 hours, so the alert asks only whether there is one in 24 hours and says "at least one record". It names no owner.
+A pass in which nothing at all was accepted blames no record: that is the first alert. While the record's window is one of the newest (about 30 minutes) the pass ends with exit code 3 and its Job fails, so
+`sre-job-failed` can open beside this alert: both come from the same record.
+
+**Catching up is off.** When showback does not let the writer read its sums, the writer sends only the newest windows and says so in a warn line (`catch-up is off: ...`). No alert reads that line.
+
+`tests/llm-usage-alerts-docker.py` runs both over lines as the writer writes them, the clock of a disturbance, both runbook queries, and a counter-test for each term.
 
 ## `sre-job-failed` (0.1.130)
 
