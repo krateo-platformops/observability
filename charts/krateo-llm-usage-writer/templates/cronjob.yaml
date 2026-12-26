@@ -105,7 +105,7 @@ spec:
                       path: token
             - name: work
               emptyDir:
-                sizeLimit: 16Mi
+                sizeLimit: 64Mi   # twice the records of one older block, with room
             {{- if .Values.observed.enabled }}
             # The standard in-cluster layout (token, ca.crt, namespace) for the namespace list only. The token has the API's own
             # audience and is a different token from the one above: showback never sees it and the API never sees the showback

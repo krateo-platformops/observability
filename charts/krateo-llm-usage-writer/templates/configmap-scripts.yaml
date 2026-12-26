@@ -89,23 +89,33 @@ data:
       log error "otel_logs does not exist yet: the collectors create it; the view is created on a later pass" "$(S view "$CH_VIEW")" "$(S table default.otel_logs)"
     else
       log error "creating the view failed" "$(S view "$CH_VIEW")" "$(S error "$(head -c 300 "$ERR")")"
+      # run.sh does not start after this, so the fixed line it writes for a pass that could not read ClickHouse is written here.
+      log error "usage not accepted" "$(S part current)" "$(S reason clickhouse)"
     fi
     exit 4
   run.sh: |
     #!/bin/sh
-    # One pass: read the last LOOKBACK_WINDOWS complete 5-minute windows of the gateway's priced lines from the
-    # view, and POST one record per (owner, tenant, window) to showback in ONE batch. The record's tenant is the owner (the ledger
-    # key); its resourceId is the line's tenant (the instance name), left out when the line has none (the agent gateways). Re-sending a window replaces its
-    # record (showback derives the id from source, org, tenant, blueprint, resourceId, metric and window; an omitted resourceId and an
-    # empty one give the same id), so a late line corrects it.
+    # One pass, two parts. `current`: the last LOOKBACK_WINDOWS complete 5-minute windows, always sent. `older`: one block of OLDER_BLOCK
+    # seconds (2 hours) out of the last 17 (older_block below): the pass asks showback for its sums per owner and metric (GET /v1/usage/sum) and sends
+    # only the records of an owner of which showback has fewer or less, so a window is looked at again until it is 32 hours old. Each part
+    # reads the gateway's priced lines from the view, one record per (owner, tenant, window), and sends in batches, one request at a time. The
+    # record's tenant is the owner (the ledger key); its resourceId is the line's tenant (the instance name), left out when the line has
+    # none (the agent gateways). Re-sending a window replaces its record (showback derives the id from source, org, tenant, blueprint,
+    # resourceId, metric and window; an omitted resourceId and an empty one give the same id), so a late line corrects it. The pass
+    # keeps no state.
     # Lines without an owner are never posted: they are counted per window and logged as "unattributable".
     # Interval-kind cost sources (values costSources, kind interval): their priced records are summed into the same llm_cost_usd
     # records, and the render also posts llm_live_session_seconds (unit s, class live) per (owner, tenant, window), the sum of the
     # records' interval_seconds. An unpriced session counts once in llm_unpriced_requests (observed), by its FIRST record (seq 0).
     #
-    # Exit codes: 0 done (nothing to send counts); 1 retries exhausted (5xx, 408, 429, no answer, unreadable
-    # token); 2 showback refused the token (401, 403): permanent, not retried; 3 showback refused the batch
-    # (another 4xx): permanent, not retried; 4 ClickHouse failed or the view is missing.
+    # FIXED LINES (alerts read them; msg is exact): "usage accepted" (everything of the part is in showback, except records it refused one by
+    # one), "usage not accepted" (at least one record of the part was not taken, or it is not known; reason from a fixed list) and "usage record refused" (one
+    # record, alone in its request, refused with 400 or 413). They carry `part`, and none names an owner or a tenant.
+    #
+    # Exit codes tell about the current windows (and the observed side); the older block tells by its lines only. 0 done (nothing to
+    # send counts); 1 no answer, 5xx, 408, 429 or an unreadable token until the tries or the time ran out; 2 showback refused the token
+    # (401, 403): not retried; 3 showback refused at least one record, or the request (another 4xx): not retried; 4 ClickHouse failed or
+    # the view is missing.
     # LLM_USAGE_NOW (epoch seconds) is a test hook; nothing in the chart sets it.
     set -u
     # The login goes in as the client's own environment, never as an argument (an argument is in the process list).
@@ -157,10 +167,34 @@ data:
       return "$_cq"
     }
 
+    # The time the pass may take, PASS_BUDGET seconds of the real clock from here; the rest of activeDeadlineSeconds is for the pod's start.
+    BEGUN=$(date -u +%s)
+    left() { echo $(( PASS_BUDGET - ( $(date -u +%s) - BEGUN ) )); }
+
     NOW=${LLM_USAGE_NOW:-$(date -u +%s)}
-    END=$(( NOW / W * W ))
-    START=$(( END - LOOKBACK_WINDOWS * W ))
-    log info "pass start" "$(S window_start "$(iso $START)")" "$(N windows "$LOOKBACK_WINDOWS")" "$(S window_end "$(iso $END)")"
+    PASS_END=$(( NOW / W * W ))
+    CURRENT_FROM=$(( PASS_END - LOOKBACK_WINDOWS * W ))
+
+    # The older block of this pass: prints "<from> <end>" (epoch seconds), or nothing. The only place that decides which older windows are
+    # looked at. Of the last OLDER_BLOCKS blocks of OLDER_BLOCK seconds (fixed UTC blocks; the open one counts, cut off where the current
+    # windows begin) it is the one whose number leaves the same remainder as the pass number. OLDER_BLOCKS is prime, so a pass that did
+    # not run, or another schedule, never leaves the same block out for ever.
+    OLDER_BLOCKS=17
+    older_block() {
+      [ "$CATCH_UP" = "true" ] || return 0
+      _c=$(( PASS_END / OLDER_BLOCK ))
+      _b=$(( _c - (_c - PASS_END / W % OLDER_BLOCKS) % OLDER_BLOCKS ))
+      _f=$(( _b * OLDER_BLOCK )); _e=$(( _f + OLDER_BLOCK ))
+      [ "$_e" -gt "$CURRENT_FROM" ] && _e=$CURRENT_FROM
+      if [ "$_e" -gt "$_f" ]; then echo "$_f $_e"; fi
+      return 0
+    }
+
+    # The range a part sends is FROM..END. It reads from START, one window earlier: a call exported twice across the edge counts once.
+    # KEY: an extra first column of the records, only for the older block (compare_older).
+    range() { PART=$1; FROM=$2; END=$3; START=$(( FROM - W )); KEY=""; }
+    range current "$CURRENT_FROM" "$PASS_END"
+    log info "pass start" "$(S window_start "$(iso $FROM)")" "$(N windows "$LOOKBACK_WINDOWS")" "$(S window_end "$(iso $END)")"
 
     mkdir -p /work || exit 4
     # The one place a cost is read: priced and usable means a finite number greater than 0. A cost of exactly 0 is
@@ -183,13 +217,13 @@ data:
     # One call is one row: a line with a non-empty TraceId and SpanId counts once per (TraceId, SpanId) in the read range
     # (the earliest; d marks the others), so an at-least-once OTLP export retry never bills a call twice. A line with an
     # empty TraceId or SpanId is never merged with another: each counts on its own. d lines are counted as duplicates.
-    SRC="SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, tenant AS inst, cost_status AS st, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
+    SRC="SELECT * FROM (SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, tenant AS inst, cost_status AS st, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
                 kind = 'interval' AS iv, seq = '0' AS seq0, toFloat64OrNull(interval_seconds) AS isec,
                 TraceId != '' AND SpanId != '' AND row_number() OVER (PARTITION BY TraceId, SpanId ORDER BY TimestampTime) > 1 AS d
-         FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
+         FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})) WHERE w >= {from:UInt32}"
     # Values reach the query as typed parameters, never as text.
     CHP() {
-      CHQ --param_start="$START" --param_end="$END" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
+      CHQ --param_start="$START" --param_from="$FROM" --param_end="$END" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
         --param_metric="$REC_METRIC" --param_unit="$REC_UNIT" --param_source="$REC_SOURCE" "$@"
     }
 {{- if .Values.observed.enabled }}
@@ -203,6 +237,7 @@ data:
     # with a detail that says which call failed (or that ClickHouse could not be read). observed_at is the END of the newest
     # complete window (data time, never the wall clock).
     # No heartbeat is sent after a 401 or 403: showback refused the identity, so it would refuse these too.
+    # The older block sends its totals to <url>/v1/observed too, but only when records of it were sent, one try, and a failure there is only logged; the heartbeats tell about the current windows only.
     # The tenants: the namespaces matching NS_SELECTOR, named by the value of their TENANT_LABEL label, plus _unknown. The
     # Kubernetes API is read with a second token (KUBE_TOKEN_FILE, the API's own audience) over TLS verified against KUBE_CA_FILE.
     # A failed namespace list never stops the pass: it is logged and only _unknown is reported. KUBE_API is overridable for tests.
@@ -210,9 +245,9 @@ data:
     KUBE_TOKEN_FILE=${KUBE_TOKEN_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/token}
     KUBE_CA_FILE=${KUBE_CA_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}
     OBS_RC=0
-    HB_AT=$(iso $END)
+    HB_AT=$(iso $PASS_END)
 
-    # One request, any path, any body file, up to $3 tries (the retry rules of post_once). Sets CODE and DETAIL; never exits.
+    # One request, any path, any body file, up to $3 tries (the retry rules of post_range). Sets CODE and DETAIL; never exits.
     obs_post() {
       _try=1; _delay=$RETRY_INITIAL_BACKOFF
       while :; do
@@ -300,10 +335,10 @@ data:
       log info "heartbeats sent" "$(N heartbeats "$HB_SENT")" "$(N failed "$HB_FAILED")" "$(S status "$_hs")" "$(S observed_at "$HB_AT")"
     }
 
-    # observed_pass STATE [DETAIL]: STATE is ok when /v1/usage worked (or had nothing to send), unreachable (with a detail naming the failed call) when it did not.
-    # Sets OBS_RC: 0, or the exit code the observed side earns (1 retries exhausted, 2 refused token, 3 refused batch, 4 ClickHouse).
-    observed_pass() {
-      _st=$1; _dt=${2:-}
+    # observed_rows TRIES: the totals of the windows FROM..END. Sets OBS_RC: 0, or the exit code the observed side earns (1 retries
+    # exhausted, 2 refused token, 3 refused batch, 4 ClickHouse), and OBS_DETAIL, what failed.
+    observed_rows() {
+      OBS_RC=0; OBS_DETAIL=""
       CHP --format JSONEachRow -q "
         SELECT feed, tenant, metric, window_start, window_end, quantity, unit FROM (
           SELECT 'llm' AS feed, if(owner = '', '_unknown', owner) AS tenant, 'llm_cost_usd' AS metric,
@@ -321,74 +356,347 @@ data:
       _crc=$?
       if [ $_crc -ne 0 ]; then
         log error "clickhouse query failed" "$(N exit_code $_crc)" "$(S error "$(head -c 300 /work/ch.err)")"
-        OBS_RC=4
-        heartbeat_all unreachable "clickhouse query failed"
+        OBS_RC=4; OBS_DETAIL="clickhouse query failed"
         return 0
       fi
       OBS_ROWS=$(wc -l < /work/observed.jsonl | tr -d ' ')
       if [ "$OBS_ROWS" -gt 0 ]; then
         { printf '{"rows":['; paste -sd, /work/observed.jsonl | tr -d '\n'; printf ']}'; } > /work/observed.json
-        obs_post /v1/observed /work/observed.json "$RETRY_ATTEMPTS"
+        obs_post /v1/observed /work/observed.json "$1"
         case $CODE in
           2??)
-            log info "observed rows sent" "$(N rows "$OBS_ROWS")" "$(N http_status "$CODE")" "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")" ;;
+            log info "observed rows sent" "$(N rows "$OBS_ROWS")" "$(N http_status "$CODE")" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" ;;
           401|403)
             log error "showback refused the service account token: no heartbeat is sent" "$(S path /v1/observed)" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-            OBS_RC=2
-            return 0 ;;
+            OBS_RC=2 ;;
           4??)
             log error "showback refused the observed rows: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-            OBS_RC=3; _st=unreachable; _dt="POST /v1/observed refused (http $CODE)" ;;
+            OBS_RC=3; OBS_DETAIL="POST /v1/observed refused (http $CODE)" ;;
           *)
-            log error "observed rows not sent" "$(N http_status "$CODE")" "$(N attempts "$RETRY_ATTEMPTS")" "$(S response "$DETAIL")"
-            OBS_RC=1; _st=unreachable; _dt="POST /v1/observed failed after retries (http $CODE)" ;;
+            log error "observed rows not sent" "$(N http_status "$CODE")" "$(N attempts "$1")" "$(S response "$DETAIL")"
+            OBS_RC=1; OBS_DETAIL="POST /v1/observed failed after retries (http $CODE)" ;;
         esac
       else
-        log info "no observed rows" "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
+        log info "no observed rows" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")"
       fi
+    }
+
+    # observed_pass STATE [DETAIL]: the current windows' totals, then the heartbeats. STATE is ok when /v1/usage worked (or had nothing to
+    # send), unreachable (with a detail naming the failed call) when it did not.
+    observed_pass() {
+      _st=$1; _dt=${2:-}
+      observed_rows "$RETRY_ATTEMPTS"
+      if [ "$OBS_RC" -eq 2 ]; then return 0; fi
+      if [ "$OBS_RC" -ne 0 ]; then _st=unreachable; _dt=$OBS_DETAIL; fi
       heartbeat_all "$_st" "$_dt"
     }
 {{- end }}
 
-    CHP --format JSONEachRow -q "
-      SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, {metric:String} AS metric,
-             round(sum(c), 12) AS quantity, {unit:String} AS unit,
-             formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
-             formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
-             {source:String} AS source
-      FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/records.jsonl 2> /work/ch.err
-    RC=$?
-{{- if $iv }}
-    # Interval-kind cost sources: one more record per (owner, instance, window), metric llm_live_session_seconds, unit s, class live:
-    # the sum of the interval_seconds of the source's records (priced or not), the same TraceId+SpanId dedupe (NOT d), and only
-    # a usable length (finite, > 0). Posted in the same batch, after the cost records.
-    if [ $RC -eq 0 ]; then
+    # read_records: the records of FROM..END into /work/records.jsonl, one a line. Returns non-zero when ClickHouse did not give them (the
+    # error text is in /work/ch.err).
+    read_records() {
       CHP --format JSONEachRow -q "
-        SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, 'llm_live_session_seconds' AS metric,
+        SELECT $KEY{org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, {metric:String} AS metric,
+               round(sum(c), 12) AS quantity, {unit:String} AS unit,
+               formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
+               formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
+               {source:String} AS source
+        FROM ($SRC) WHERE owner != '' AND $OK GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/records.jsonl 2> /work/ch.err || return
+{{- if $iv }}
+      # Interval-kind cost sources: one more record per (owner, instance, window), metric llm_live_session_seconds, unit s, class live:
+      # the sum of the interval_seconds of the source's records (priced or not), the same TraceId+SpanId dedupe (NOT d), and only
+      # a usable length (finite, > 0). Sent after the cost records.
+      if [ "$PART" = "older" ]; then fit_query || return; fi
+      CHP --format JSONEachRow -q "
+        SELECT $KEY{org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, 'llm_live_session_seconds' AS metric,
                round(sum(isec), 6) AS quantity, 's' AS unit,
                formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
                formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
                {source:String} AS source, 'live' AS class
         FROM ($SRC) WHERE owner != '' AND iv AND NOT d AND isec IS NOT NULL AND isFinite(isec) AND isec > 0
-        GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/live.jsonl 2> /work/ch.err
-      RC=$?
-      if [ $RC -eq 0 ]; then cat /work/live.jsonl >> /work/records.jsonl || RC=4; fi
-    fi
+        GROUP BY w, owner, inst ORDER BY w, owner, inst" > /work/live.jsonl 2> /work/ch.err || return
+      cat /work/live.jsonl >> /work/records.jsonl || return
 {{- end }}
+      # A line with no tenant has an empty resourceId: leave the field out, so those records are what they were before the field
+      # existed (showback derives the same id from an omitted and an empty one). No JSON string can hold the unescaped pattern.
+      sed -i 's/"resourceId":"",//' /work/records.jsonl
+    }
+
+    # fit_query: for the older block, sets CH_QT so that one query and one request still fit in the time left; fails when they do not.
+    # CHQ stops a silent client 15 seconds after the longer of the two ClickHouse limits.
+    fit_query() {
+      CH_QT=$(( $(left) - REQUEST_TIMEOUT - 15 ))
+      if [ "$CH_QT" -lt "$CH_CONNECT_TIMEOUT" ]; then echo "no time left for a query" > /work/ch.err; NO_TIME=1; return 1; fi
+      [ "$CH_QT" -gt "$CH_QUERY_TIMEOUT" ] && CH_QT=$CH_QUERY_TIMEOUT
+      return 0
+    }
+
+    # http_once PATH [BODYFILE]: one request to showback, a POST with a body file, a GET without. Sets CODE: the HTTP status, or 0 when there was
+    # no answer (or no token to send), and HTTP_RC, 0 when the whole answer came. The token is read from its file here, every time: the
+    # kubelet rotates it in place. It is never logged.
+    http_once() {
+      TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
+      if [ -z "$TOKEN" ]; then CODE=0; HTTP_RC=1; DETAIL="token file missing or empty"; return; fi
+      : > /work/resp
+      wget -S -q -T "$REQUEST_TIMEOUT" -O /work/resp \
+        --header "Authorization: Bearer $TOKEN" --header "Content-Type: application/json" \
+        ${2:+--post-file "$2"} "$URL$1" > /work/hdr 2>&1
+      HTTP_RC=$?
+      CODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
+      if [ "$CODE" -eq 0 ] && [ "$HTTP_RC" -eq 0 ]; then CODE=200; fi
+      DETAIL=$(head -c 200 /work/resp 2>/dev/null)
+      TOKEN=""
+    }
+
+    # post_range A B: the records A to B (line numbers) as one array, up to TRIES tries. Sets CODE; NO_TIME=1 when a try no longer fits
+    # in the time left. The first request of the current windows is always made.
+    post_range() {
+      { printf '[' && sed -n "$1,$2p" /work/records.jsonl | paste -sd, - | tr -d '\n' && printf ']'; } > /work/body.json || { CODE=0; DETAIL="the request body could not be written"; return; }
+      _try=1; _delay=$RETRY_INITIAL_BACKOFF
+      while :; do
+        if [ "$(left)" -lt "$REQUEST_TIMEOUT" ] && [ "$PART$REQS" != "current0" ]; then NO_TIME=1; return; fi
+        REQS=$(( REQS + 1 ))
+        http_once /v1/usage /work/body.json
+        case $CODE in 0|408|429|5??) ;; *) return ;; esac
+        if [ "$_try" -ge "$TRIES" ]; then return; fi
+        if [ "$(left)" -lt $(( _delay + REQUEST_TIMEOUT )) ]; then NO_TIME=1; return; fi
+        log warn "retrying" "$(S part "$PART")" "$(N http_status "$CODE")" "$(N attempt "$_try")" "$(N next_delay_seconds "$_delay")" "$(S response "$DETAIL")"
+        sleep "$_delay"
+        _delay=$(( _delay * 2 )); [ "$_delay" -gt "$RETRY_MAX_BACKOFF" ] && _delay=$RETRY_MAX_BACKOFF
+        _try=$(( _try + 1 ))
+      done
+    }
+
+    # send_part TRIES: sends /work/records.jsonl (RECORDS lines, at least one) in batches of at most BATCH_MAX_RECORDS records and
+    # BATCH_MAX_BYTES bytes, one request after the other. A 400 or 413 is showback refusing the whole request because of a record in it (or
+    # its size): the batch is halved until the refused record is alone. All records carry the same source, so a 401 or 403 is about the
+    # account and never halved. SPLIT_REQUESTS bounds the extra requests; it is counted anew for each part, so the older block takes
+    # nothing from the current windows. part_line then writes the part's one fixed line.
+    # Sets WHY (why the part is not accepted, "" when it is), PART_RC (0, or the exit code), OKRECS, REFUSED, REQS, LAST (the last status), BAD (the last status that is not 2xx, 0 when there
+    # is none) and STOP (the reason that ends the part at once, "" when none does).
+    send_part() {
+      TRIES=$1
+      OKRECS=0; REFUSED=0; REQS=0; SPLITS=$SPLIT_REQUESTS; UNSENT=0; LAST=0; BAD=0; STOP=""; PART_RC=0; NO_TIME=0
+      : > /work/refused
+      awk -v n="$BATCH_MAX_RECORDS" -v m="$BATCH_MAX_BYTES" '
+        BEGIN { from = 1; size = 2 }
+        { l = length($0) + 1
+          if (c > 0 && (c >= n || size + l > m)) { print from, NR - 1; from = NR; c = 0; size = 2 }
+          c++; size += l }
+        END { if (c > 0) print from, NR }' /work/records.jsonl > /work/batches
+      while [ -z "$STOP" ] && read -r _a _b <&4; do
+        _stack="$_a:$_b"; _extra=0
+        while [ -n "$_stack" ]; do
+          _r=${_stack%% *}
+          case $_stack in *" "*) _stack=${_stack#* } ;; *) _stack="" ;; esac
+          _a=${_r%:*}; _b=${_r#*:}
+          if [ "$_extra" -eq 1 ]; then
+            if [ "$SPLITS" -le 0 ]; then UNSENT=1; break; fi
+            SPLITS=$(( SPLITS - 1 ))
+          fi
+          _extra=1
+          post_range "$_a" "$_b"
+          if [ "$NO_TIME" -eq 1 ]; then STOP="no time left"; PART_RC=1; break; fi
+          LAST=$CODE
+          case $CODE in 2??) ;; *) BAD=$CODE ;; esac
+          case $CODE in
+            2??) OKRECS=$(( OKRECS + _b - _a + 1 )) ;;
+            400|413)
+              if [ "$_a" -eq "$_b" ]; then
+                REFUSED=$(( REFUSED + 1 ))
+                echo "$_a $CODE" >> /work/refused
+              else
+                _m=$(( (_a + _b) / 2 ))
+                _stack="$_a:$_m $(( _m + 1 )):$_b${_stack:+ $_stack}"
+              fi ;;
+            401|403)
+              log error "showback refused the service account token: permanent, not retried" "$(S part "$PART")" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
+              STOP="account refused"; PART_RC=2; break ;;
+            0|408|429|5??)
+              log error "retries exhausted" "$(S part "$PART")" "$(N http_status "$CODE")" "$(N attempts "$TRIES")" "$(S response "$DETAIL")"
+              STOP="no answer or a server error"; PART_RC=1; break ;;
+            *)
+              log error "showback refused the batch: permanent, not retried" "$(S part "$PART")" "$(N http_status "$CODE")"
+              STOP="request refused"; PART_RC=3; break ;;
+          esac
+        done
+      done 4< /work/batches
+
+      WHY=$STOP
+      if [ -z "$STOP" ]; then
+        if [ $(( OKRECS + TAKEN )) -eq 0 ]; then WHY="every record refused"
+        elif [ "$UNSENT" -eq 1 ]; then WHY="too many records refused"; fi
+        if [ -n "$WHY" ] || [ "$REFUSED" -gt 0 ]; then PART_RC=3; fi
+      fi
+      # With nothing accepted at all the fault is not one record's: no record is called refused then. TAKEN counts for the older block, which may
+      # hold the refused record alone: more than 0 when showback takes records otherwise.
+      if [ $(( OKRECS + TAKEN )) -gt 0 ]; then
+        while read -r _n _s <&4; do
+          _t="record not valid"; [ "$_s" = "413" ] && _t="record too large"
+          _j=$(sed -n "${_n}p" /work/records.jsonl)
+          log error "usage record refused" "$(S part "$PART")" \
+            "$(S window_start "$(printf '%s' "$_j" | sed -n 's/.*"windowStart":"\([0-9TZ:-]*\)".*/\1/p')")" \
+            "$(S metric "$(printf '%s' "$_j" | sed -n 's/.*"metric":"\([a-z_]*\)".*/\1/p')")" "$(N http_status "$_s")" "$(S reason "$_t")"
+        done 4< /work/refused
+      fi
+    }
+
+    # part_line: "usage accepted", or "usage not accepted" with WHY.
+    part_line() {
+      if [ -z "$WHY" ]; then
+        log info "usage accepted" "$(S part "$PART")" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N records "$OKRECS")" "$(N requests "$REQS")" "$(N refused "$REFUSED")"
+      else
+        not_accepted "$WHY" "$BAD" "$RECORDS" "$OKRECS"
+      fi
+    }
+
+    # not_accepted REASON HTTP_STATUS RECORDS ACCEPTED: the one fixed line of a part that did not go through.
+    not_accepted() {
+      log error "usage not accepted" "$(S part "$PART")" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N http_status "$2")" "$(S reason "$1")" "$(N records "$3")" "$(N accepted "$4")"
+    }
+
+    # ---- the older block: asked first, sent only where showback has less ----
+    # KEYFN: awk functions that read a line of records.jsonl. The line starts with "k", percent-encoded text, and a quote inside a JSON string
+    # is always escaped, so no owner's name can look like one of these fields.
+    KEYFN='
+      function key(l,  k) {
+        match(l, /^."k":"[^"]*"/); k = substr(l, 7, RLENGTH - 7)
+        match(l, /"metric":"[a-z_]*"/); return k " " substr(l, RSTART + 10, RLENGTH - 11)
+      }
+      function qty(l) { match(l, /"quantity":[0-9.eE+-]*/); return substr(l, RSTART + 11, RLENGTH - 11) + 0 }'
+
+    # ask_sum KEY METRIC: what showback has of one owner and metric in FROM..END (by window start, END not included). Sets CODE and, only for a
+    # 200 that can be read, HAVE_N (records) and HAVE_Q (quantity). 0 records is an answer like any other: nothing is there.
+    ask_sum() {
+      HAVE_N=""; HAVE_Q=""
+      http_once "/v1/usage/sum?$1&metric=$2&from=$(iso "$FROM")&to=$(iso "$END")"
+      if [ "$CODE" -ne 200 ] || [ "$HTTP_RC" -ne 0 ]; then return 0; fi
+      tr -d '\r\n' < /work/resp > /work/sum
+      HAVE_Q=$(sed -n 's/.*"quantity": *\([0-9][0-9.]*\([eE][-+]*[0-9][0-9]*\)*\) *[,}].*/\1/p' /work/sum)
+      if [ -n "$HAVE_Q" ]; then HAVE_N=$(sed -n 's/.*"records": *\([0-9][0-9]*\) *[,}].*/\1/p' /work/sum); fi
+    }
+
+    # judge N Q HAVE_N HAVE_Q: prints more, fewer or equal, what showback has compared with what this pass would send. The number of records is
+    # compared exactly. The quantity is a sum of the same Float64 values in another order: adding n of them is off by at most about
+    # n x 1.1e-16 of the sum on each side, so TOLERANCE (relative) covers more than 40,000 records of one owner in one block and is still
+    # far below any real cost. `more` comes first: where showback has more, sending again would lower a figure.
+    TOLERANCE=1e-11
+    judge() {
+      awk -v n="$1" -v q="$2" -v hn="$3" -v hq="$4" -v t="$TOLERANCE" 'BEGIN {
+        n += 0; q += 0; hn += 0; hq += 0; d = q * t
+        if (hn > n || hq > q + d) print "more"; else if (hn < n || hq < q - d) print "fewer"; else print "equal" }'
+    }
+
+    # first_sum TURN COUNT: how many of COUNT sums are passed over at the start of this turn (they come last). A pass may not get through all of
+    # them (SUM_CALLS, or the time), so the start moves by the golden ratio from one turn of the block to the next. The starts then spread
+    # evenly whatever COUNT is and however far a pass gets: with K sums asked per turn, each one is asked within about 2 x COUNT / K turns.
+    first_sum() { echo $(( $1 * 618034 % 1000000 * $2 / 1000000 )); }
+
+    # compare_older: asks showback for the sum of every owner and metric in records.jsonl, one call at a time, one try each. Leaves in records.jsonl
+    # only the records of those of which showback has fewer or less. Any other answer than a readable 200 means "not known" and sends nothing.
+    # 403 (this account is no reader, or not of this metric) and 404 (a showback without this call) end the questions about the metric.
+    # Sets SUMS, SAME, FEWER, MORE, UNKNOWN, NOT_ASKED (no answer was sought or allowed) and BAD (the last status that made one unknown).
+    compare_older() {
+      SAME=0; FEWER=0; MORE=0; UNKNOWN=0; BAD=0; _off=""; _asked=0; _fails=0
+      awk "$KEYFN"'
+        { k = key($0); if (!(k in n)) o[++c] = k; n[k]++; s[k] += qty($0) }
+        END { for (i = 1; i <= c; i++) printf "%s %d %.17g\n", o[i], n[o[i]], s[o[i]] }' /work/records.jsonl > /work/sums
+      SUMS=$(wc -l < /work/sums | tr -d ' ')
+      _first=$(first_sum $(( PASS_END / W / OLDER_BLOCKS )) "$SUMS")
+      { tail -n +$(( _first + 1 )) /work/sums; head -n "$_first" /work/sums; } > /work/asks
+      : > /work/wanted
+      # _metric, not _m: log() uses _l, _m and _x.
+      while read -r _k _metric _n _q <&4; do
+        case " $_off " in *" $_metric "*) continue ;; esac
+        # Room for this call and for one request with records after it. Two calls in a row without an answer: showback has trouble, stop.
+        if [ "$_asked" -ge "$SUM_CALLS" ] || [ "$_fails" -ge 2 ] || [ "$(left)" -lt $(( 2 * REQUEST_TIMEOUT )) ]; then break; fi
+        _asked=$(( _asked + 1 ))
+        ask_sum "$_k" "$_metric"
+        case $CODE in 0|408|429|5??) _fails=$(( _fails + 1 )) ;; *) _fails=0 ;; esac
+        if [ -n "$HAVE_N" ]; then
+          case $(judge "$_n" "$_q" "$HAVE_N" "$HAVE_Q") in
+            equal) SAME=$(( SAME + 1 )) ;;
+            fewer) FEWER=$(( FEWER + 1 )); echo "$_k $_metric" >> /work/wanted ;;
+            *) MORE=$(( MORE + 1 )) ;;
+          esac
+          continue
+        fi
+        case $CODE in
+          403|404)
+            # One line a pass, and the pass keeps no state, so the clock limits it to one an hour: the pass whose newest window ends on the hour.
+            if [ -z "$_off" ] && [ $(( PASS_END % 3600 )) -eq 0 ]; then
+              log warn "catch-up is off: showback does not let this account read its sums" "$(S part older)" "$(S metric "$_metric")" "$(N http_status "$CODE")"
+            fi
+            _off="$_off $_metric" ;;
+          *)
+            UNKNOWN=$(( UNKNOWN + 1 )); BAD=$CODE
+            if [ "$CODE" -eq 401 ]; then break; fi ;;
+        esac
+      done 4< /work/asks
+      NOT_ASKED=$(( SUMS - SAME - FEWER - MORE - UNKNOWN ))
+      if [ "$FEWER" -gt 0 ]; then
+        awk "$KEYFN"'
+          FILENAME == "/work/wanted" { want[$0] = 1; next }
+          key($0) in want { sub(/"k":"[^"]*",/, ""); print }' /work/wanted /work/records.jsonl > /work/send.jsonl
+        mv /work/send.jsonl /work/records.jsonl
+      fi
+      log info "older windows compared" "$(S part older)" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N sums "$SUMS")" \
+        "$(N equal "$SAME")" "$(N to_send "$FEWER")" "$(N more "$MORE")" "$(N unknown "$UNKNOWN")" "$(N not_asked "$NOT_ASKED")"
+      if [ "$MORE" -gt 0 ]; then
+        log warn "showback has more than the log: not sent" "$(S part older)" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N sums "$MORE")"
+      fi
+    }
+
+    # Older windows, after the current ones: one block, compared first, one try per request, only what fits in the time left. It never sets the
+    # exit code. `usage accepted` says that every sum of the block was compared and that showback has all of it now; with a sum not asked there is
+    # no such line, and with an answer that could not be used the line is `usage not accepted`.
+    older_pass() {
+      OLDER=$(older_block)
+      if [ -z "$OLDER" ]; then return 0; fi
+      range older "${OLDER% *}" "${OLDER#* }"
+      KEY="concat('tenant=', encodeURLComponent(owner), '&source=', encodeURLComponent({source:String})) AS k, "
+      NO_TIME=0
+      if ! { fit_query && read_records; }; then
+        if [ "$NO_TIME" -eq 1 ]; then not_accepted "no time left" 0 0 0; return 0; fi
+        log error "clickhouse query failed" "$(S part older)" "$(S error "$(head -c 300 /work/ch.err)")"
+        not_accepted clickhouse 0 0 0
+        return 0
+      fi
+      if [ ! -s /work/records.jsonl ]; then return 0; fi
+      compare_older
+      # The current windows' accepted records, or, when they held none, the sums that agree.
+      if [ "$RECORDS" -gt 0 ]; then TAKEN=$OKRECS; else TAKEN=$SAME; fi
+      RECORDS=0; OKRECS=0; REQS=0; REFUSED=0; WHY=""; STOP=""
+      _bad=$BAD
+      if [ "$FEWER" -gt 0 ]; then
+        RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
+        send_part 1
+      fi
+      if [ -z "$WHY" ] && [ "$UNKNOWN" -gt 0 ]; then WHY="sums not readable"; BAD=$_bad; fi
+      if [ -n "$WHY" ] || [ "$NOT_ASKED" -eq 0 ]; then part_line; fi
+{{- if .Values.observed.enabled }}
+      # The block's totals only when records of it were sent: every row sent again is written again. Not after a 401 or 403 on the observed
+      # side in this pass: it needs a right of its own, and it would be refused again.
+      if [ "$OKRECS" -gt 0 ] && [ -z "$STOP" ] && [ "$OBS_RC" -ne 2 ] && fit_query; then observed_rows 1; fi
+{{- end }}
+      return 0
+    }
+
+    # ---- the current windows ----
+    read_records
+    RC=$?
     if [ $RC -ne 0 ]; then
       if grep -q 'UNKNOWN_TABLE\|Unknown table\|UNKNOWN_DATABASE' /work/ch.err; then
         log error "view missing" "$(S view "$CH_VIEW")" "$(S hint "the initContainer creates it as llm_usage_ddl; krateo-observability >= 0.1.83 provides the user")"
       else
         log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
       fi
+      not_accepted clickhouse 0 0 0
 {{- if .Values.observed.enabled }}
       heartbeat_all unreachable "clickhouse could not be read (see the error line)"
 {{- end }}
       exit 4
     fi
-    # A line with no tenant has an empty resourceId: leave the field out, so those records are what they were before the field
-    # existed (showback derives the same id from an omitted and an empty one). No JSON string can hold the unescaped pattern.
-    sed -i 's/"resourceId":"",//' /work/records.jsonl || exit 4
 
     # Per window: what is NOT posted. Duplicate lines (same TraceId and SpanId), Lines without an owner (unattributable), lines whose cost is 0 or absent with model
     # tokens (unpriced), lines with a 0 or no cost and no tokens (not a model call: counted, not warned) and lines whose cost
@@ -401,6 +709,7 @@ data:
     RC=$?
     if [ $RC -ne 0 ]; then
       log error "clickhouse query failed" "$(N exit_code $RC)" "$(S error "$(head -c 300 /work/ch.err)")"
+      not_accepted clickhouse 0 0 0
 {{- if .Values.observed.enabled }}
       heartbeat_all unreachable "clickhouse could not be read (see the error line)"
 {{- end }}
@@ -425,68 +734,28 @@ data:
     done < /work/counts.tsv
 
     RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
+    STOP=""; PART_RC=0; TAKEN=0
     if [ "$RECORDS" -eq 0 ]; then
       log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")"
-{{- if .Values.observed.enabled }}
-      observed_pass ok
-      exit "$OBS_RC"
-{{- else }}
-      exit 0
-{{- end }}
-    fi
-    { printf '['; paste -sd, /work/records.jsonl | tr -d '\n'; printf ']'; } > /work/body.json
-
-    # One request. Sets CODE: the HTTP status, or 0 when there was no answer (or no token to send). The token is
-    # read from its file here, every time: the kubelet rotates it in place. It is never logged.
-    post_once() {
-      TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
-      if [ -z "$TOKEN" ]; then CODE=0; DETAIL="token file missing or empty"; return; fi
-      : > /work/resp
-      wget -S -q -T "$REQUEST_TIMEOUT" -O /work/resp \
-        --header "Authorization: Bearer $TOKEN" --header "Content-Type: application/json" \
-        --post-file /work/body.json "$URL/v1/usage" > /work/hdr 2>&1
-      _rc=$?
-      CODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
-      if [ "$CODE" -eq 0 ] && [ $_rc -eq 0 ]; then CODE=200; fi
-      DETAIL=$(head -c 200 /work/resp 2>/dev/null)
-      TOKEN=""
-    }
-
-    ATTEMPT=1; DELAY=$RETRY_INITIAL_BACKOFF
-    while :; do
-      post_once
-      case $CODE in
-        2??)
-          log info "posted" "$(N records "$RECORDS")" "$(N http_status "$CODE")" "$(N lines "$LINES")" \
-            "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")" "$(N attempts "$ATTEMPT")" \
-            "$(S window_start "$(iso $START)")" "$(S window_end "$(iso $END)")"
-{{- if .Values.observed.enabled }}
-          observed_pass ok
-          exit "$OBS_RC" ;;
-{{- else }}
-          exit 0 ;;
-{{- end }}
-        401|403)
-          log error "showback refused the service account token: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-          exit 2 ;;
-        0|408|429|5??) ;;
-        *)
-          log error "showback refused the batch: permanent, not retried" "$(N http_status "$CODE")" "$(S response "$DETAIL")"
-{{- if .Values.observed.enabled }}
-          observed_pass unreachable "POST /v1/usage refused (http $CODE)"
-{{- end }}
-          exit 3 ;;
-      esac
-      if [ "$ATTEMPT" -ge "$RETRY_ATTEMPTS" ]; then
-        log error "retries exhausted" "$(N http_status "$CODE")" "$(N attempts "$ATTEMPT")" "$(S response "$DETAIL")"
-{{- if .Values.observed.enabled }}
-        observed_pass unreachable "POST /v1/usage failed after retries (http $CODE)"
-{{- end }}
-        exit 1
+    else
+      send_part "$RETRY_ATTEMPTS"
+      part_line
+      if [ "$PART_RC" -eq 0 ]; then
+        log info "posted" "$(N records "$OKRECS")" "$(N http_status "$LAST")" "$(N lines "$LINES")" \
+          "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")" "$(N attempts "$REQS")" \
+          "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")"
       fi
-      log warn "retrying" "$(N http_status "$CODE")" "$(N attempt "$ATTEMPT")" "$(N next_delay_seconds "$DELAY")" "$(S response "$DETAIL")"
-      sleep "$DELAY"
-      DELAY=$(( DELAY * 2 )); [ "$DELAY" -gt "$RETRY_MAX_BACKOFF" ] && DELAY=$RETRY_MAX_BACKOFF
-      ATTEMPT=$(( ATTEMPT + 1 ))
-    done
+    fi
+    EXIT=$PART_RC
+{{- if .Values.observed.enabled }}
+    case $PART_RC in
+      0) observed_pass ok; EXIT=$OBS_RC ;;
+      1) observed_pass unreachable "POST /v1/usage failed after retries (http $BAD)" ;;
+      3) observed_pass unreachable "POST /v1/usage refused (http $BAD)" ;;
+    esac
+{{- end }}
+
+    # What stopped the current windows (the account, no answer, the time) would stop the older block too: it has its turn again later.
+    if [ -z "$STOP" ]; then older_pass; fi
+    exit "$EXIT"
 {{- end }}

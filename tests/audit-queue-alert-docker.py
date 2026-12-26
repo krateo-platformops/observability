@@ -16,12 +16,14 @@ Run: python3 tests/audit-queue-alert-docker.py [repo-root]   (needs docker and P
 import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import ch_ready  # noqa: E402  (ready = the final server, not the one the image's entrypoint starts for the setup)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
@@ -69,17 +71,39 @@ def put(ch, pod, reason, start_h, from_h, to_h, value, service="snowplow", ns="k
           f"toDateTime64({T_ZERO - int(start_h * 3600)}, 9), now64(9) - toIntervalSecond({int(from_h * 3600)} - number * 600), '{metric}', {value} FROM numbers({n})")
 
 
+def ready_control():
+    """The setup server of the image answers too, and it is not the final one: ch_ready tells them apart (an init script holds the setup for a few seconds)."""
+    name = "streadyc-" + uuid.uuid4().hex[:6]
+    with tempfile.TemporaryDirectory() as d:
+        script = pathlib.Path(d) / "hold.sh"
+        script.write_text("#!/bin/bash\nsleep 8\n")
+        script.chmod(0o755)
+        pathlib.Path(d).chmod(0o755)
+        sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-v", f"{d}:/docker-entrypoint-initdb.d:ro", CH_IMAGE)
+        try:
+            early = False
+            for _ in range(300):
+                # the answer first, then process 1: an early answer counts only when the entrypoint is still there afterwards
+                if sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout.strip() == "1":
+                    early = not ch_ready.is_final(name)
+                    break
+                time.sleep(0.2)
+            check(early, "control: the setup server answers SELECT 1 while process 1 is still the entrypoint")
+            ch_ready.wait(name, lambda: sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout)
+            check(ch_ready.is_final(name), "after the wait process 1 is the server")
+        finally:
+            sh("docker", "rm", "-fv", name, check=False)
+
+
 def main():
     a = alert()
     check(a["severity"] == "High" and a["maintenancePolicy"] == "Ignore" and a["threshold"] == 1 and a["thresholdType"] == "above", "High, Ignore, above 1 like sre-audit-export-failing")
     where = a["where"]
+    ready_control()
     name = "stauditq-" + uuid.uuid4().hex[:6]
     sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-e", "CLICKHOUSE_USER=default", "-e", "CLICKHOUSE_PASSWORD=", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", CH_IMAGE)
     try:
-        for _ in range(120):
-            if sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout.strip() == "1":
-                break
-            time.sleep(1)
+        ch_ready.wait(name, lambda: sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout)
         q(name, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), Attributes Map(LowCardinality(String), String), "
                 "StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) ENGINE = MergeTree PARTITION BY toDate(TimeUnix) "
                 "ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))")

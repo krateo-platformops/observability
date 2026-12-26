@@ -40,6 +40,7 @@ CONTAINER_LOG = {
     "sre-maintenance-window-open-too-long", "sre-collector-queue-filling",
     "sre-collector-audit-queue-copy-gone",
     "sre-collector-requests-refused",
+    "sre-llm-usage-not-accepted", "sre-llm-usage-record-refused",
     "sre-certificate-authority-expires-soon", "sre-certificate-authority-expires-very-soon", "sre-certificate-authority-not-readable",
     "sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-audit-page-check-stopped",
 }
