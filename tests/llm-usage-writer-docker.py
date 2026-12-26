@@ -22,6 +22,8 @@ uid 65534 on a read-only root) and tests/fixtures/fake-showback.py, which refuse
   3. The client. The token is read from its file on every request (the fake rotates it after each request and refuses
      a stale one); 503 is retried and then succeeds; 401 and 403 are not retried and exit 2; another 4xx exits 3;
      retries run out with exit 1; an unreachable showback and a missing token file are retryable, never a hang.
+These passes send the current windows only (CATCH_UP=false), so the exact requests do not depend on the hour of the run. The older
+block, refused records and the time limit are in tests/llm-usage-writer-catchup-docker.py.
 Credentials are generated here and never printed.
 
 Run: python3 tests/llm-usage-writer-docker.py [repo-root]
@@ -403,7 +405,7 @@ def main():
             name = f"llm-writer-run-{PID}-{seq[0]}"
             e = {**(_base or base_env), "CH_HOST": "llm-ch", "CH_PORT": "9000", "SHOWBACK_URL": f"http://{FAKE_ALIAS}:8080",
                  "RETRY_INITIAL_BACKOFF": "1", "RETRY_MAX_BACKOFF": "2", "REQUEST_TIMEOUT": "5",
-                 "LLM_USAGE_NOW": str(now), **env}
+                 "LLM_USAGE_NOW": str(now), "CATCH_UP": "false", **env}
             cmd = ["docker", "run", "--rm", "--name", name, "--network", NET, "--user", "65534", "--read-only",
                    "--tmpfs", "/work:rw,mode=1777", "--env-file", str(wenv),
                    "-v", f"{_script or script}:/scripts/run.sh:ro", "-v", f"{tok}:/var/run/secrets/showback:ro",
@@ -689,9 +691,13 @@ def main():
             check(rc == 2 and len(reqs) == 1 and any(l.get("level") == "error" and l.get("http_status") == code for l in logs),
                   f"{code}: not retried (one request), error logged, exit 2 (exit {rc}, {len(reqs)} requests)")
         check(all("tok-200" not in json.dumps(l) for l in logs), "the token is not in any log line")
+        set_scenario(statuses=[404])
+        rc, logs, err = run_writer()
+        check(rc == 3 and len(requests_seen()) == 1, f"404: not retried and not halved, exit 3 (exit {rc})")
         set_scenario(statuses=[400])
         rc, logs, err = run_writer()
-        check(rc == 3 and len(requests_seen()) == 1, f"400: permanent, not retried, exit 3 (exit {rc})")
+        got = [(r["status"], len(json.loads(r["body"]))) for r in requests_seen()]
+        check(rc == 0 and got == [(400, 9), (202, 5), (202, 4)], f"400: the 9 records are sent again in two halves, exit 0 ({got}, exit {rc})")
         set_scenario(statuses=[503] * 6)
         rc, logs, err = run_writer(RETRY_ATTEMPTS="3")
         check(rc == 1 and len(requests_seen()) == 3 and any(l.get("msg") == "retries exhausted" for l in logs),
@@ -717,7 +723,9 @@ def main():
         set_scenario(validate=True)
         rc, logs, err = run_writer(REC_BLUEPRINT="")
         rq = requests_seen()
-        check(rc == 3 and [r["status"] for r in rq] == [400], "an empty blueprint is a 400, not retried, exit 3 (the schema refuses it before it can be sent)")
+        check(rc == 3 and {r["status"] for r in rq} == {400} and [l.get("reason") for l in logs if l.get("msg") == "usage not accepted"] == ["every record refused"]
+              and not any(l.get("msg") == "usage record refused" for l in logs),
+              f"an empty blueprint is a 400 for every record: one 'usage not accepted', no record is called refused, exit 3 (the schema refuses it before it can be sent) ({len(rq)} requests, exit {rc})")
         # The ledger: a window sent again REPLACES its record (the id includes the source), and a late line corrects it.
         def ledger():
             return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{fake_port}/ledger", timeout=5).read())

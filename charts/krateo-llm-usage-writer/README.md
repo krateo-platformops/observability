@@ -11,7 +11,7 @@ ClickHouse access and what is and is not in the ledger are in
 |---|---|
 | `krateo-llm-usage-writer` ServiceAccount | the identity showback authorizes; its default token is not mounted |
 | `…-scripts` ConfigMap | `ddl.sh` (the initContainer) and `run.sh` (the job) |
-| `krateo-llm-usage-writer` CronJob | every 5 minutes (`concurrencyPolicy: Forbid`): one pass, one POST |
+| `krateo-llm-usage-writer` CronJob | every 5 minutes (`concurrencyPolicy: Forbid`): one pass: the last 6 windows, then what showback does not have of one older block of 2 hours |
 
 The pod mounts a projected token (audience `showback`, 3600 s) at `/var/run/secrets/showback/token`; the
 script reads it again for every request. It runs on the ClickHouse client image, like
@@ -30,13 +30,35 @@ script reads it again for every request. It runs on the ClickHouse client image,
 | `record.*` | `gateway`, blueprint `_gateway`, `llm_cost_usd`, `USD` | blueprint, metric and unit are fixed (the schema refuses any other value: showback's price list matches them exactly and never rates a different one); `source` may differ; target showback >= 0.4.0 |
 | `schedule` | `*/5 * * * *` | |
 | `lookbackWindows` | `6` | complete 5-minute windows re-sent on every pass |
-| `retry.*`, `requestTimeoutSeconds` | 5 tries, 2 s doubling to 30 s, 20 s | retryable failures only |
+| `catchUp.enabled` | `true` | every pass also compares one older block out of the last 17 with showback's sums and sends the records of an owner of which showback has less, until a window is 32 hours old. Needs a reader entry in showback, see [Catching up](#catching-up) |
+| `catchUp.blockHours`, `catchUp.maxSumCalls` | `2`, `200` | the length of a block (a window is looked at until it is 16 times this old), and the most sums one pass asks for, one at a time |
+| `batch.maxRecords`, `batch.maxBytes`, `batch.splitRequests` | `500`, `1048576`, `40` | the size of one request, and the most extra requests per part of a pass to find a record showback refuses. See [Requests and refused records](../../docs/llm-usage-writer.md#requests-and-refused-records) |
+| `retry.*`, `requestTimeoutSeconds` | 5 tries, 2 s doubling to 30 s, 20 s | retryable failures of the current windows only; the older block gets one try per request |
+| `concurrencyPolicy` | `Forbid` | the only value the schema accepts |
+| `activeDeadlineSeconds` | `240` | the script itself uses at most 5/8 of it |
 | `observed.enabled` | `false` | per-window gateway totals (`POST /v1/observed`) and a heartbeat per tenant (`POST /v1/heartbeat`) on every pass; renders a ClusterRole and binding (`get`, `list` on `namespaces`) and a second projected token. With it off the render is unchanged. See [Observed totals and heartbeats](#observed-totals-and-heartbeats) |
 | `tenants.namespaceSelector`, `tenants.userLabel` | `krateo.io/tenant=true`, `krateo.io/tenant-user` | used only with `observed.enabled`: the namespaces that are tenants and the label whose value names the tenant |
 | `image`, `resources` | the ClickHouse client of `krateo-portal-rollup` | |
 
 `helm unittest charts/krateo-llm-usage-writer` runs the render and schema tests;
 `python3 tests/llm-usage-writer-docker.py .` runs the script against a real ClickHouse and a fake showback.
+
+## Catching up
+
+Windows that did not reach showback during a disturbance are found by asking showback for its sums (`GET /v1/usage/sum`). It answers only an account that
+its value `auth.readers` names, so add this entry there:
+
+```yaml
+auth:
+  readers:
+    # ... the entries that are already there ...
+    - user: system:serviceaccount:<namespace of this chart>:krateo-llm-usage-writer
+      metrics: [llm_cost_usd, llm_live_session_seconds]
+```
+
+`auth.readers` is a list, and Helm replaces a list as a whole: ADD the entry to those already there, or the other readers lose their right. Without
+the entry the writer sends only the current windows and says so in its log (`catch-up is off: showback does not let this account read its sums`).
+How it works and what to know before changing `showback.org` or `record.source`: [Older windows](../../docs/llm-usage-writer.md#older-windows).
 
 ## Unpriced lines
 

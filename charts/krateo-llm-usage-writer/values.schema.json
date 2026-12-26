@@ -324,10 +324,55 @@
     "concurrencyPolicy": {
       "type": "string",
       "enum": [
-        "Forbid",
-        "Allow",
-        "Replace"
-      ]
+        "Forbid"
+      ],
+      "description": "Forbid only: showback gets one request at a time, so two passes never run together."
+    },
+    "catchUp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "true: every pass also compares one block out of the last 17 with showback's sums, a different one each time, and sends the records of an owner of which showback has less. false: only the current windows."
+        },
+        "blockHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "The length of one older block, in hours. A window is looked at until it is 16 times this old (2: 32 hours)."
+        },
+        "maxSumCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "description": "The most sums (GET /v1/usage/sum, one per owner and metric) one pass asks showback for, one at a time."
+        }
+      }
+    },
+    "batch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxRecords": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "description": "The most records in one request."
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 16777216,
+          "description": "The most bytes in one request. showback takes at most 32 MiB."
+        },
+        "splitRequests": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200,
+          "description": "The most extra requests one part of a pass may use to find the records showback refuses (about 18 for one record in 500). 0 = a refused request is not halved."
+        }
+      }
     },
     "activeDeadlineSeconds": {
       "type": "integer",

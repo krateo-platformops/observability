@@ -43,6 +43,10 @@ check(valid({"enabled": True, "showback": {"url": ""}}), "an explicit empty url 
 check(valid({"enabled": True, "showback": {"url": "https://s.example.org:9443/base"}}), "control: an https url with a path is valid")
 check(not valid({"enabled": True, "showback": {"url": "ftp://x"}}), "must-reject: ftp url")
 check(not valid({"enabled": True, "showback": {"url": "http://showback.krateo-system.svc:8080/"}}), "must-reject: trailing slash")
+check(valid({"enabled": True, "catchUp": {"enabled": False}, "batch": {"maxRecords": 100}}), "a sparse batch and catchUp are valid")
+check(not valid({"catchUp": {"blockHours": 0}}) and not valid({"catchUp": {"maxSumCalls": 0}}) and valid({"catchUp": {"blockHours": 1}}), "must-reject: a block of 0 hours, 0 sums per pass")
+check(not valid({"batch": {"maxBytes": 33554432}}), "must-reject: a request size above 16 MiB")
+check(not valid({"concurrencyPolicy": "Allow"}) and valid({"concurrencyPolicy": "Forbid"}), "must-reject: a concurrencyPolicy other than Forbid")
 check(not valid({"enabled": True, "bogus": 1}), "control: the closed root still rejects an unknown key")
 
 

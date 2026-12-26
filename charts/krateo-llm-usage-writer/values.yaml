@@ -115,8 +115,32 @@ tenants:
 schedule: "*/5 * * * *"
 lookbackWindows: 6
 
+# Older windows, after the current ones: every pass also looks at ONE block of `blockHours` hours out of the last 17, a different one each time. For each owner and
+# metric it asks showback for the sum of the block (GET /v1/usage/sum) and sends that owner's records only when showback has fewer records or
+# a smaller quantity; in normal operation nothing older is sent. On the default schedule each block has its turn about every 85 minutes, until
+# its windows are 32 hours old (16 x blockHours). A window that did not reach showback during a disturbance arrives this way, and a line that
+# arrives late corrects its window. The writer keeps no state for it.
+# NEEDS an entry for this ServiceAccount in showback's auth.readers (docs/llm-usage-writer.md, "Older windows"). Without it (403), or with a showback
+# that has no such call (404), only the current windows are sent, a warn line says so at most once an hour, and the exit code does not change.
+# `maxSumCalls`: the most sums one pass asks for, one at a time; each turn of a block starts at another owner, so none is always left out.
+# enabled: false = only the current windows.
+catchUp:
+  enabled: true
+  blockHours: 2
+  maxSumCalls: 200
+
+# One request holds at most `maxRecords` records and `maxBytes` bytes, whichever comes first; the requests of a pass go one after the
+# other. showback takes at most 32 MiB per request, so stay far below it (the schema's maximum is 16 MiB). When showback refuses a request
+# with 400 or 413 it is halved until the refused record is alone, and all the others go through; `splitRequests` is the most extra
+# requests this may take in one part of a pass (the current windows, the older block), about 18 for one refused record in 500.
+batch:
+  maxRecords: 500
+  maxBytes: 1048576
+  splitRequests: 40
+
 # A retryable failure (5xx, 408, 429, connection error, unreadable token) is tried again with a doubling delay,
-# capped, up to `attempts` tries in all; then the run exits non-zero. 401, 403 and other 4xx never retry.
+# capped, up to `attempts` tries in all, as long as the pass has time; then the run exits non-zero. 401, 403 and other 4xx never retry.
+# The older block gets one try per request: it has its turn again.
 retry:
   attempts: 5
   initialBackoffSeconds: 2
@@ -133,8 +157,10 @@ serviceAccount:
   name: krateo-llm-usage-writer
 
 # A failed run should surface as the workload being unhealthy, not vanish silently.
+# Forbid is the only value the schema accepts: showback gets one request at a time.
 concurrencyPolicy: Forbid
-# A pass is one query and one POST; it is cut off well before the next one starts.
+# A pass is cut off well before the next one starts. The script itself uses at most 5/8 of this (150 s): the current windows first, the
+# older block only in what is left. The rest is for the start of the pod and its initContainer.
 activeDeadlineSeconds: 240
 successfulJobsHistoryLimit: 1
 failedJobsHistoryLimit: 3

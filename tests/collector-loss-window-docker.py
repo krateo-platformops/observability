@@ -24,6 +24,7 @@ import uuid
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import ch_ready  # noqa: E402  (ready = the final server, not the one the image's entrypoint starts for the setup)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
@@ -87,10 +88,7 @@ def main():
     name = "stloss-" + uuid.uuid4().hex[:6]
     sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-e", "CLICKHOUSE_USER=default", "-e", "CLICKHOUSE_PASSWORD=", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", CH_IMAGE)
     try:
-        for _ in range(120):
-            if sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout.strip() == "1":
-                break
-            time.sleep(1)
+        ch_ready.wait(name, lambda: sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout)
         # the contrib clickhouse exporter's own layout for the sum table (columns used here), partitioned by day
         q(name, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), Attributes Map(LowCardinality(String), String), "
                 "StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) ENGINE = MergeTree PARTITION BY toDate(TimeUnix) "
