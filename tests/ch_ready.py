@@ -7,10 +7,13 @@ that then repeats it finds its own table ("already exists"). So a container is r
     import ch_ready
     ch_ready.wait(name, lambda: <run "SELECT 1", return its output>)
 """
+import pathlib
 import subprocess
+import sys
 import time
 
-import docker_guard  # noqa: F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 
 def is_final(name):
