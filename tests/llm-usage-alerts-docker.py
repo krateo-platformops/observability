@@ -135,7 +135,7 @@ def main():
         fires("the accepted part does not end the other's failure", fail35 + every(35, 0, good, part="older"), True)
         fires("another component's line with the same words", every(35.5, 0.5, bad, component="another"), False)
         fires("the lines of catching up that are no result", [line(m, x, "older") for m in range(35, -1, -5) for x in ("older windows compared", "catch-up is off: showback does not let this account read its sums")], False)
-        fires("the words in another field", every(35.5, 0.5, bad, msg="pass ended", note="usage not accepted"), False)
+        fires("the words in another field", every(35.5, 0.5, lambda m: line(m, "pass ended", note="usage not accepted")), False)
         fires("the line under another telemetry.source", every(35.5, 0.5, bad, source="k8s-events"), False)
         fires("failures that ended 3 hours ago", every(230, 181, bad), False)
 
