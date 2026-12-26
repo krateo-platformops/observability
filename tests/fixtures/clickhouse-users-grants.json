@@ -42,7 +42,7 @@
     ],
     "backup": [
       {
-        "query": "GRANT BACKUP, SELECT ON showback.*, BACKUP, SELECT ON default.krateo_audit, BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm, BACKUP, SELECT ON default.krateo_audit_checkpoint, BACKUP, SELECT ON default.krateo_audit_export, BACKUP, SELECT ON default.krateo_audit_export_verify, READ, WRITE ON S3, SELECT ON system.backups"
+        "query": "GRANT BACKUP, SELECT ON showback.*, BACKUP, SELECT ON default.krateo_audit, BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm, BACKUP, SELECT ON default.krateo_audit_checkpoint, BACKUP, SELECT ON default.krateo_audit_export, BACKUP, SELECT ON default.krateo_audit_export_verify, READ, WRITE ON S3, SELECT ON system.backups, BACKUP, SELECT ON krateo_security.krateo_security_logs"
       }
     ],
     "billing-mv-definer": [
@@ -52,7 +52,7 @@
     ],
     "chart_ddl": [
       {
-        "query": "GRANT CREATE DATABASE ON cmp.*, CREATE DATABASE ON showback.*, CREATE DATABASE ON llm_usage.*, CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING ON default.otel_logs, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_traces, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_gauge, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_sum, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_histogram, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_summary, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, CREATE TABLE, SELECT, INSERT ON showback.usage_records, CREATE TABLE, SELECT, INSERT ON cmp.health_records, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_gauge, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_sum, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON cmp.mv_otel_health, SET DEFINER ON `billing-mv-definer`, CREATE TABLE ON default.krateo_maintenance_windows, CREATE TABLE ON default.krateo_audit, CREATE TABLE ON default.otel_traces_trace_id_ts, CREATE VIEW ON default.otel_traces_trace_id_ts_mv, SELECT ON default.otel_traces, SELECT, INSERT ON default.otel_traces_trace_id_ts"
+        "query": "GRANT CREATE DATABASE ON cmp.*, CREATE DATABASE ON showback.*, CREATE DATABASE ON llm_usage.*, CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING ON default.otel_logs, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_traces, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_gauge, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_sum, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_histogram, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_exponential_histogram, CREATE TABLE, ALTER MODIFY SETTING ON default.otel_metrics_summary, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, CREATE TABLE, SELECT, INSERT ON showback.usage_records, CREATE TABLE, SELECT, INSERT ON cmp.health_records, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_gauge, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON showback.mv_otel_usage_sum, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON cmp.mv_otel_health, SET DEFINER ON `billing-mv-definer`, CREATE TABLE ON default.krateo_maintenance_windows, CREATE TABLE ON default.krateo_audit, CREATE TABLE ON default.otel_traces_trace_id_ts, CREATE VIEW ON default.otel_traces_trace_id_ts_mv, SELECT ON default.otel_traces, SELECT, INSERT ON default.otel_traces_trace_id_ts, CREATE DATABASE ON krateo_security.*, CREATE TABLE, SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs, CREATE TABLE, SELECT, INSERT ON default.security_log_check, SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON krateo_security.rv_security_log_check, CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_security_rows, CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_otel_rows, SET DEFINER ON security_check"
       }
     ],
     "chlog-writer": [
@@ -82,7 +82,7 @@
     ],
     "hyperdx": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows, SELECT ON default.page_check"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows, SELECT ON default.page_check, SELECT ON default.security_log_check"
       }
     ],
     "llm_usage_ddl": [
@@ -122,7 +122,7 @@
     ],
     "page_ddl": [
       {
-        "query": "GRANT SELECT ON default.krateo_audit, CREATE TABLE, SELECT, INSERT ON default.krateo_audit_page_data, CREATE TABLE, SELECT, INSERT ON default.page_check, CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON default.krateo_audit_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_check, SET DEFINER ON page_feed, SET DEFINER ON page_view"
+        "query": "GRANT SELECT ON default.krateo_audit, CREATE TABLE, SELECT, INSERT ON default.krateo_audit_page_data, CREATE TABLE, SELECT, INSERT ON default.page_check, CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON default.krateo_audit_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_check, SET DEFINER ON page_feed, SET DEFINER ON page_view, DROP VIEW ON default.rv_page, DROP VIEW ON default.rv_check"
       }
     ],
     "page_feed": [
@@ -143,6 +143,21 @@
     "sandbox-reader": [
       {
         "query": "GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram"
+      }
+    ],
+    "security_check": [
+      {
+        "query": "GRANT SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs, SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs, SELECT, INSERT ON default.security_log_check, SELECT ON krateo_security.v_security_rows, SELECT ON krateo_security.v_otel_rows"
+      }
+    ],
+    "security_reader": [
+      {
+        "query": "GRANT SELECT ON krateo_security.krateo_security_logs"
+      }
+    ],
+    "security_writer": [
+      {
+        "query": "GRANT INSERT ON krateo_security.krateo_security_logs"
       }
     ],
     "showback_app": [
@@ -235,6 +250,7 @@
       "GRANT SELECT, BACKUP ON default.krateo_audit_export_verify TO backup",
       "GRANT SELECT, BACKUP ON default.krateo_audit_seal TO backup",
       "GRANT SELECT, BACKUP ON default.krateo_audit_worm TO backup",
+      "GRANT SELECT, BACKUP ON krateo_security.krateo_security_logs TO backup",
       "GRANT SELECT, BACKUP ON showback.* TO backup",
       "GRANT SELECT ON system.backups TO backup"
     ],
@@ -251,7 +267,7 @@
       "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW ON cmp.mv_otel_health TO chart_ddl",
       "GRANT CREATE TABLE ON default.krateo_audit TO chart_ddl",
       "GRANT CREATE TABLE ON default.krateo_maintenance_windows TO chart_ddl",
-      "GRANT ALTER ADD COLUMN, ALTER SETTINGS, CREATE TABLE ON default.otel_logs TO chart_ddl",
+      "GRANT ALTER ADD COLUMN, ALTER SETTINGS, CREATE TABLE, SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs TO chart_ddl",
       "GRANT ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_exponential_histogram TO chart_ddl",
       "GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_gauge TO chart_ddl",
       "GRANT ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_histogram TO chart_ddl",
@@ -260,7 +276,14 @@
       "GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_traces TO chart_ddl",
       "GRANT SELECT, INSERT, CREATE TABLE ON default.otel_traces_trace_id_ts TO chart_ddl",
       "GRANT CREATE VIEW ON default.otel_traces_trace_id_ts_mv TO chart_ddl",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.security_log_check TO chart_ddl",
+      "GRANT CREATE DATABASE ON krateo_security.* TO chart_ddl",
+      "GRANT CREATE TABLE, SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs TO chart_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW ON krateo_security.rv_security_log_check TO chart_ddl",
+      "GRANT SELECT, CREATE VIEW, DROP VIEW ON krateo_security.v_otel_rows TO chart_ddl",
+      "GRANT SELECT, CREATE VIEW, DROP VIEW ON krateo_security.v_security_rows TO chart_ddl",
       "GRANT CREATE DATABASE ON llm_usage.* TO chart_ddl",
+      "GRANT SET DEFINER ON security_check TO chart_ddl",
       "GRANT CREATE DATABASE ON showback.* TO chart_ddl",
       "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW ON showback.mv_otel_usage_gauge TO chart_ddl",
       "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW ON showback.mv_otel_usage_sum TO chart_ddl",
@@ -296,6 +319,7 @@
       "GRANT SELECT ON default.otel_metrics_sum TO hyperdx",
       "GRANT SELECT ON default.otel_traces TO hyperdx",
       "GRANT SELECT ON default.page_check TO hyperdx",
+      "GRANT SELECT ON default.security_log_check TO hyperdx",
       "GRANT SELECT ON system.data_skipping_indices TO hyperdx"
     ],
     "llm_usage_ddl": [
@@ -338,8 +362,8 @@
       "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW, DROP VIEW ON default.krateo_audit_page TO page_ddl",
       "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_page_data TO page_ddl",
       "GRANT SELECT, INSERT, CREATE TABLE ON default.page_check TO page_ddl",
-      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW ON default.rv_check TO page_ddl",
-      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW ON default.rv_page TO page_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW, DROP VIEW ON default.rv_check TO page_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW, DROP VIEW ON default.rv_page TO page_ddl",
       "GRANT SET DEFINER ON page_feed TO page_ddl",
       "GRANT SET DEFINER ON page_view TO page_ddl"
     ],
@@ -372,6 +396,19 @@
       "GRANT SELECT ON default.otel_metrics_gauge TO `sandbox-reader`",
       "GRANT SELECT ON default.otel_metrics_histogram TO `sandbox-reader`",
       "GRANT SELECT ON default.otel_metrics_sum TO `sandbox-reader`"
+    ],
+    "security_check": [
+      "GRANT SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs TO security_check",
+      "GRANT SELECT, INSERT ON default.security_log_check TO security_check",
+      "GRANT SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs TO security_check",
+      "GRANT SELECT ON krateo_security.v_otel_rows TO security_check",
+      "GRANT SELECT ON krateo_security.v_security_rows TO security_check"
+    ],
+    "security_reader": [
+      "GRANT SELECT ON krateo_security.krateo_security_logs TO security_reader"
+    ],
+    "security_writer": [
+      "GRANT INSERT ON krateo_security.krateo_security_logs TO security_writer"
     ],
     "showback_app": [
       "GRANT SYSTEM RELOAD DICTIONARY ON *.* TO showback_app",

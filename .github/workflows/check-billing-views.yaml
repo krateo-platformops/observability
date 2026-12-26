@@ -9,6 +9,7 @@
 # SECURITY DEFINER; no backfill.
 # The same job also runs tests/audit-page-table-docker.py (0.1.129, docs/audit-page-table.md): the Audit page's prepared table, its views and its
 # alerts on the same server image (a step of this workflow, not a workflow of its own: GitHub allows 50 referenced workflows).
+# And tests/security-log-table-docker.py (0.1.134, docs/security-log-table.md): the table for security logs, its logins, its expiry and its check.
 #
 # A separate workflow, like check-sandbox-verdict: lint.yaml is the org-wide canonical chart lint.
 
@@ -20,10 +21,12 @@ on:
       - "charts/krateo-observability/**"
       - "tests/billing-views-docker.py"
       - "tests/audit-page-table-docker.py"
+      - "tests/security-log-table-docker.py"
       - "tests/vendored.py"
       - "tests/sandbox-verdict-docker.py"
       - "docs/billing-views.md"
       - "docs/audit-page-table.md"
+      - "docs/security-log-table.md"
       - ".github/workflows/check-billing-views.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
@@ -33,6 +36,7 @@ on:
       - "charts/krateo-observability/**"
       - "tests/billing-views-docker.py"
       - "tests/audit-page-table-docker.py"
+      - "tests/security-log-table-docker.py"
       - "tests/vendored.py"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
@@ -83,3 +87,9 @@ jobs:
         env:
           AUDIT_PAGE_CONCURRENT: "2"
         run: python3 tests/audit-page-table-docker.py .
+      - name: The table for security logs on ClickHouse 26.10.3.7
+        run: python3 tests/security-log-table-docker.py .
+      - name: The table for security logs beside a Replicated default database
+        env:
+          SECURITY_LOG_REPLICATED: "1"
+        run: python3 tests/security-log-table-docker.py .

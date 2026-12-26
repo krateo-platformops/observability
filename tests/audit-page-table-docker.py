@@ -5,7 +5,8 @@ users, schema and alerts.
 What it holds:
   1. Render: the page's steps exist, in order, only with auditPage.enabled; each names the login page_ddl (file <n>-<step>.login) and has a guard that
      is a SELECT; the two fills carry their `each` query; auditPage.read source renders the way back (no refreshable views, no fill, no switch);
-     the Job and CronJob carry PAGE_DDL_USER and PAGE_DDL_PASSWORD only with the page; chart_ddl has NO right on krateo_audit; the three alerts exist
+     auditPage.enabled false renders the three steps that remove the views and nothing else of the page; the Job and CronJob carry PAGE_DDL_USER and
+     PAGE_DDL_PASSWORD either way; chart_ddl has NO right on krateo_audit; the three alerts exist
      with the page and are gone without it; the doc exists and names the alerts and the values.
   2. A real server (the render's users and schema, run by the Job's own script):
        - the first apply on an empty krateo_audit makes everything; the page's view reads krateo_audit (the way it did before the table);
@@ -15,7 +16,7 @@ What it holds:
        - after three clean checks the next apply switches the view to the table (read auto); until then it reads krateo_audit;
        - a new record reaches the page within a few refresh intervals; a late record (three days old) is healed by the refresh; nothing is copied twice;
        - a run against a complete schema issues no DDL; read source puts the view back and read auto switches again;
-       - rights: the portal's login reads the view and page_check and not the table; page_ddl cannot DROP (but the page's view, which CREATE OR REPLACE VIEW needs), TRUNCATE, ALTER DELETE or read other tables;
+       - rights: the portal's login reads the view and page_check and not the table; page_ddl cannot DROP a table (but the page's three views), TRUNCATE, ALTER DELETE or read other tables;
          chart_ddl cannot read krateo_audit; the two definers read and write exactly what they were given;
        - the three alert conditions, as rendered, are quiet when healthy and fire when the check stops, when the table holds more than the source and
          when the feed stops.
@@ -165,7 +166,12 @@ def check_render(B, root, docs, docs_off, docs_src):
     check(names_src == ["table-krateo_audit_page_data", "table-page_check", "view-krateo_audit_page-back"],
           f"read source: tables and the view back over krateo_audit, no refresh views, no fill, no switch (got {names_src})")
     sts_off = steps(B.schema_cm(docs_off))
-    check(not page_steps(sts_off) and not any(s["each"] for s in sts_off), "auditPage.enabled false: no page step at all")
+    off = [(s["name"], s["query"].strip()) for s in page_steps(sts_off)]
+    check(off == [(f"view-{v}-remove", f"DROP VIEW IF EXISTS default.{v} SYNC") for v in ("rv_page", "rv_check", "krateo_audit_page")] and not any(s["each"] for s in sts_off),
+          f"auditPage.enabled false: the three views are removed, the refreshable ones first, and no other page step is there ({off})")
+    drops = lambda some: [s["name"] for s in some if re.search(r"\b(DROP|TRUNCATE|DETACH)\b", s["query"], re.I)]   # a word of its own: the setting ttl_only_drop_parts is no statement
+    check(len(drops(sts_off)) == 3, f"(control) with the page off the search for statements that remove something finds the three steps ({drops(sts_off)})")
+    check(drops(sts + sts_src) == [], f"with the page on, in either read mode, no step drops anything ({drops(sts + sts_src)})")
 
     def job_pod_env(dd):
         cmx = B.schema_cm(dd)
@@ -180,7 +186,7 @@ def check_render(B, root, docs, docs_off, docs_src):
     ref = lambda e, n: ((e.get(n) or {}).get("valueFrom") or {}).get("secretKeyRef")
     check(ref(e_on, "PAGE_DDL_USER") == {"name": "clickhouse-page-ddl-credentials", "key": "username"}
           and ref(e_on, "PAGE_DDL_PASSWORD") == {"name": "clickhouse-page-ddl-credentials", "key": "password"}, "the Job's pod has page_ddl's user and password from its own Secret")
-    check("PAGE_DDL_USER" not in e_off and "PAGE_DDL_PASSWORD" not in e_off, "without the page the pod does not carry page_ddl")
+    check({"PAGE_DDL_USER", "PAGE_DDL_PASSWORD"} <= set(e_off), "without the page the pod carries page_ddl too (it removes the views)")
     check(ref(e_on, "CLICKHOUSE_PASSWORD") == {"name": "clickhouse-chart-ddl-credentials", "key": "password"}, "chart_ddl's login is the same as before")
     cj = next(x for x in docs if x["kind"] == "CronJob" and x["metadata"]["name"] == "krateo-observability-clickhouse-schema")
     cenv = {e["name"] for e in cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]}
@@ -260,6 +266,14 @@ def equal_to_source(srv, upto="now() - INTERVAL 2 MINUTE"):
                f"WHERE Timestamp < {upto} EXCEPT SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'], LogAttributes['user.name'] FROM default.krateo_audit "
                f"WHERE Timestamp < {upto})")
     return a == b and x == "0" and y == "0", f"source {a}, table {b}, only in source {x}, only in table {y}"
+
+
+def differing(srv, upto="now() - INTERVAL 2 MINUTE"):
+    """The rows behind the last two numbers of equal_to_source: (side, action, user, trace) of what only one of the two holds."""
+    src = f"SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'] AS a, LogAttributes['user.name'] AS u FROM default.krateo_audit WHERE Timestamp < {upto}"
+    tab = f"SELECT Timestamp, ScopeName, TraceId, c_action AS a, c_user_name AS u FROM default.krateo_audit_page_data WHERE Timestamp < {upto}"
+    out = n(srv, f"SELECT 'source' AS side, a, u, TraceId, Timestamp FROM ({src} EXCEPT {tab}) UNION ALL SELECT 'table' AS side, a, u, TraceId, Timestamp FROM ({tab} EXCEPT {src}) LIMIT 40")
+    return sorted(tuple(l.split("\t")) for l in out.splitlines())   # sorted here: ORDER BY after a UNION ALL orders its last part only
 
 
 def view_reads(srv):
@@ -1031,7 +1045,51 @@ def concurrent_fill(srv, cm, reps):
     refresh_and_old_days(srv, cm)
 
 
-def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill1440):
+PAGE_OBJECTS = ("krateo_audit", "krateo_audit_page", "krateo_audit_page_data", "page_check", "rv_check", "rv_page")
+
+
+def page_objects(srv):
+    return n(srv, "SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database = 'default' AND name IN "
+                  f"({', '.join(repr(x) for x in PAGE_OBJECTS)})").split(",")
+
+
+def page_off_and_on(srv, cm, cm_off):
+    """auditPage.enabled false on a server that has the page, a second run, and the page on again. Counts are of the two tables, which stay."""
+    tables = ["krateo_audit", "krateo_audit_page_data", "page_check"]
+    count = lambda t: int(n(srv, f"SELECT count() FROM default.{t}"))
+    check(page_objects(srv) == sorted(PAGE_OBJECTS), "before: the three tables and the three views exist")
+    # the counter-test: the statement goes through the login's rights, so a login without them leaves the view
+    ok, out = srv.cli("DROP VIEW IF EXISTS default.rv_page SYNC", "chart_ddl")
+    check(not ok and "rv_page" in page_objects(srv), f"(control) chart_ddl may not drop the page's view ({out[:80]})")
+    # one record is known to differ: 'sel1' was copied while the SELECT of the refreshable view was changed (upper), and a copied row keeps its value
+    differ = differing(srv)
+    check([d[:3] for d in differ] == [("source", "sel1", "userz"), ("table", "sel1", "USERZ")], f"before: the table equals the source but for the one record copied under the changed SELECT ({differ})")
+    audit, data = count("krateo_audit"), count("krateo_audit_page_data")
+    srv.load_schema(cm_off)
+    rc, log = srv.apply()
+    check(rc == 0 and page_objects(srv) == tables, f"auditPage.enabled false: the three views are gone and the tables are there (rc {rc}, {page_objects(srv)})")
+    check(count("krateo_audit") == audit and count("krateo_audit_page_data") >= data, "no row of the audit log or of the page's table is gone")
+    before = count("page_check")
+    time.sleep(3 * EVERY)
+    check(count("page_check") == before, f"nothing refreshes any more ({before} rows in page_check, {count('page_check')} after three intervals)")
+    t = mark(srv)
+    rc, log = srv.apply()
+    no_ddl(srv, t, rc, "a second run with the page off")
+    plant(srv, [row_json(tsfmt(dt.datetime.utcnow() - dt.timedelta(hours=6, minutes=i)), "whileoff", "userw") for i in range(7)])
+    off_rows = lambda: n(srv, "SELECT count() FROM default.krateo_audit_page_data WHERE c_action = 'whileoff'")
+    time.sleep(2 * EVERY)
+    check(off_rows() == "0", f"with the page off, records that arrive are not copied ({off_rows()} of 7)")
+    srv.load_schema(cm)
+    rc, log = srv.apply()
+    check(rc == 0 and page_objects(srv) == sorted(PAGE_OBJECTS), f"the page on again: the views are back (rc {rc}, {page_objects(srv)})")
+    got = wait_until(lambda: off_rows() == "7", 4 * EVERY + 20)
+    check(got is not None, f"the seven records that arrived while the page was off are in the table, once each ({off_rows()}, {got} s)")
+    a, b = (n(srv, f"SELECT count() FROM default.{t} WHERE Timestamp < now() - INTERVAL 2 MINUTE") for t in ("krateo_audit", "krateo_audit_page_data"))
+    after = differing(srv)
+    check(a == b and after == differ, f"and the table equals the source as before the switch: source {a}, table {b}, the same one record differs ({after})")
+
+
+def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill1440, cm_off):
     srv, files = B.start(chc)
     try:
         if not check(srv.ready(), "ClickHouse answers"):
@@ -1221,7 +1279,7 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
         check(sn("SELECT count() FROM default.krateo_audit", "snowplow_reader")[0], "snowplow_reader still reads krateo_audit (the portal's way back)")
         r = sn("SELECT count() FROM default.krateo_audit", "chart_ddl")
         check(r[0] is False and r[1] == "497", f"chart_ddl cannot read krateo_audit ({r[1]})")
-        for sql, what in (("DROP TABLE default.krateo_audit_page_data", "DROP TABLE"), ("DROP VIEW default.rv_page", "DROP VIEW"), ("DROP VIEW default.rv_check", "DROP VIEW rv_check"), ("DROP TABLE default.krateo_audit", "DROP TABLE krateo_audit"),
+        for sql, what in (("DROP TABLE default.krateo_audit_page_data", "DROP TABLE"), ("DROP TABLE default.krateo_audit", "DROP TABLE krateo_audit"),
                           ("DROP TABLE default.krateo_audit_worm", "DROP TABLE krateo_audit_worm"), ("DROP TABLE default.page_check", "DROP TABLE page_check"),
                           ("DROP VIEW default.krateo_audit_page_data", "DROP VIEW on the table behind the view"), ("TRUNCATE TABLE default.page_check", "TRUNCATE"),
                           ("ALTER TABLE default.krateo_audit_page_data DELETE WHERE 1", "ALTER DELETE"), ("SELECT count() FROM default.otel_logs", "SELECT on otel_logs"),
@@ -1297,6 +1355,7 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
         srv.s("SYSTEM START VIEW default.rv_page")
         got = wait_until(lambda: fire["sre-audit-page-table-behind"]() == "0", 240, 5)
         check(got is not None, f"the feed started again: it catches up and the alert is quiet after {got} s")
+        page_off_and_on(srv, cm, cm_off)
         # --- rows copied twice. The check (rv_check) compares the newest eight days only, so the two cases pin the limit down: first five double rows in a day OLDER
         #     than eight days (the alert must stay quiet: a documented limit, not chance), then in a named day INSIDE the window (it must fire). The planted state is read back
         #     before waiting; a day that does not hold what the case needs makes the case NOT JUDGED (a failure with that word), never a quiet pass.
@@ -1368,7 +1427,7 @@ def main():
     where_fill1, where_fill1440 = where_with(1), where_with(1440)
     if "--render-only" not in argv:
         chc = next(x for x in docs if x["kind"] == "ClickHouseCluster")
-        run_server(B, root, chc, B.schema_cm(docs), B.schema_cm(docs_src), B.schema_cm(docs_chg), alerts, where_fill1, where_fill1440)
+        run_server(B, root, chc, B.schema_cm(docs), B.schema_cm(docs_src), B.schema_cm(docs_chg), alerts, where_fill1, where_fill1440, B.schema_cm(docs_off))
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
 

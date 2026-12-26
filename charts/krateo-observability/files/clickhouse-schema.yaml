@@ -3,6 +3,7 @@
 # per statement. One list, in apply order. Each step:
 #   name   the step's name, in the Job's log
 #   when   `dedup`: rendered only when global.otelDedup.window > 0
+#          `auditPage`, `auditPageTable`, `auditPageSource`, `auditPageOff`: by auditPage.enabled and .read; `securityLogs`: when it is enabled
 #   guard  a SELECT that returns 1 when the step still has to run and 0 when the schema already has what it makes. A step whose guard
 #          returns 0 issues NO DDL, so a run against a complete schema writes nothing to the Replicated `default` database's DDL log.
 #   query  the one statement
@@ -742,6 +743,150 @@
   guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit', 'krateo_audit_page_data')) = 2 AND (SELECT count() FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING t > s)) > 0"
   query: |
     SELECT concat('day ', toString(d), ' table ', toString(t), ' audit log ', toString(s)) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING t > s) ORDER BY d DESC LIMIT 5
+
+# auditPage.enabled: false (0.1.134): the three views of the audit page are removed. The two tables (krateo_audit_page_data, page_check) and krateo_audit
+# stay as they are, and switching the page on again makes the views anew. By name, one statement each, and only while the view exists; DROP VIEW refuses
+# a table. The refreshable views go first, so that none is at work while the page's view goes.
+- name: view-rv_page-remove
+  when: auditPageOff
+  login: page_ddl
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_page' AND engine = 'MaterializedView'"
+  query: |
+    DROP VIEW IF EXISTS default.rv_page SYNC
+
+- name: view-rv_check-remove
+  when: auditPageOff
+  login: page_ddl
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_check' AND engine = 'MaterializedView'"
+  query: |
+    DROP VIEW IF EXISTS default.rv_check SYNC
+
+- name: view-krateo_audit_page-remove
+  when: auditPageOff
+  login: page_ddl
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page' AND engine = 'View'"
+  query: |
+    DROP VIEW IF EXISTS default.krateo_audit_page SYNC
+
+# The table for security logs (0.1.134, values securityLogs, docs/security-log-table.md): in a database of its own, so that no login with a right on
+# default.* reads it. The columns a collector writes are those of otel_logs. Two are computed from the row's attributes and never written:
+#   Source  the attribute krateo.security.source, the name of the source in securityLogs.sources
+#   Class   'B' only when the attribute krateo.security.class is exactly B (kept securityLogOrdinaryDays); everything else is 'A' (securityLogDays)
+# One partition per day and class, so that a part holds one class and expires whole.
+- name: database-krateo_security
+  when: securityLogs
+  guard: "SELECT count() = 0 FROM system.databases WHERE name = 'krateo_security'"
+  query: |
+    CREATE DATABASE IF NOT EXISTS krateo_security ENGINE = Atomic
+
+- name: table-krateo_security_logs
+  when: securityLogs
+  guard: "SELECT count() = 0 FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs'"
+  query: |
+    CREATE TABLE IF NOT EXISTS krateo_security.krateo_security_logs (
+        `Timestamp` DateTime64(9) COMMENT 'Event timestamp with nanosecond precision' CODEC(Delta(8), ZSTD(1)),
+        `TimestampTime` DateTime DEFAULT toDateTime(Timestamp),
+        `TraceId` String COMMENT 'W3C trace identifier' CODEC(ZSTD(1)),
+        `SpanId` String COMMENT 'W3C span identifier' CODEC(ZSTD(1)),
+        `TraceFlags` UInt8 COMMENT 'W3C trace flags',
+        `SeverityText` LowCardinality(String) COMMENT 'Log severity as text' CODEC(ZSTD(1)),
+        `SeverityNumber` UInt8 COMMENT 'Log severity as number (1-24)',
+        `ServiceName` LowCardinality(String) COMMENT 'Service that emitted the log' CODEC(ZSTD(1)),
+        `Body` String COMMENT 'Log message body' CODEC(ZSTD(1)),
+        `ResourceSchemaUrl` LowCardinality(String) COMMENT 'Schema URL for the resource' CODEC(ZSTD(1)),
+        `ResourceAttributes` Map(LowCardinality(String), String) COMMENT 'Resource attributes as key-value pairs' CODEC(ZSTD(1)),
+        `ScopeSchemaUrl` LowCardinality(String) COMMENT 'Schema URL for the instrumentation scope' CODEC(ZSTD(1)),
+        `ScopeName` String COMMENT 'Instrumentation scope name' CODEC(ZSTD(1)),
+        `ScopeVersion` LowCardinality(String) COMMENT 'Instrumentation scope version' CODEC(ZSTD(1)),
+        `ScopeAttributes` Map(LowCardinality(String), String) COMMENT 'Instrumentation scope attributes' CODEC(ZSTD(1)),
+        `LogAttributes` Map(LowCardinality(String), String) COMMENT 'Log record attributes' CODEC(ZSTD(1)),
+        `EventName` String COMMENT 'Event name for log records representing events' CODEC(ZSTD(1)),
+        `Source` LowCardinality(String) MATERIALIZED LogAttributes['krateo.security.source'] CODEC(ZSTD(1)),
+        `Class` LowCardinality(String) MATERIALIZED if(LogAttributes['krateo.security.class'] = 'B', 'B', 'A') CODEC(ZSTD(1)),
+
+        INDEX idx_trace_id TraceId TYPE text(tokenizer = 'array'),
+        INDEX idx_log_attr_key mapKeys(LogAttributes) TYPE text(tokenizer = 'array'),
+        INDEX idx_log_attr_value mapValues(LogAttributes) TYPE text(tokenizer = 'array')
+
+    ) ENGINE = MergeTree()
+    PARTITION BY (toDate(Timestamp), Class)
+    ORDER BY (toStartOfFiveMinutes(Timestamp), Source, Timestamp)
+    TTL toDateTime(Timestamp) + toIntervalDay(if(Class = 'B', {{ .secOrdinary }}, {{ .secDays }}))
+    SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1{{ if gt (int .window) 0 }}, non_replicated_deduplication_window = {{ .window }}{{ end }}
+
+# A table that exists with other periods is not altered (a shorter one deletes rows): one WARN line says what was found and the statement to run by hand.
+# The two numbers of the expression are compared, not its text, which the server writes in its own form.
+- name: expiry-krateo_security_logs
+  when: securityLogs
+  warn: true
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs' AND extractAll(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)'), '[0-9]+') != ['{{ .secOrdinary }}', '{{ .secDays }}']"
+  query: |
+    SELECT concat('table krateo_security.krateo_security_logs: expiry found: ', if(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') = '', 'none', extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')), ', expected: {{ .secOrdinary }} days for class B and {{ .secDays }} for every other row (global.otelRetention.securityLogOrdinaryDays, securityLogDays). Nothing was changed. To set it by hand, as a user that may alter the table (rows older than that are then deleted): ALTER TABLE krateo_security.krateo_security_logs MODIFY TTL toDateTime(Timestamp) + toIntervalDay(if(Class = \'B\', {{ .secOrdinary }}, {{ .secDays }}))') FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs' AND extractAll(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)'), '[0-9]+') != ['{{ .secOrdinary }}', '{{ .secDays }}'] FORMAT TSVRaw
+
+# The check table: one row per EXPECTED source and run, names, times and counts only, no content of a log. It is in `default`, where the login that
+# evaluates the alerts reads.
+- name: table-security_log_check
+  when: securityLogs
+  guard: "SELECT count() = 0 FROM system.tables WHERE database = 'default' AND name = 'security_log_check'"
+  query: |
+    CREATE TABLE IF NOT EXISTS default.security_log_check (
+        `checked_at` DateTime('UTC'),
+        `source` LowCardinality(String),
+        `max_silence_seconds` UInt32 COMMENT '0 = no limit',
+        `last_row` DateTime('UTC') COMMENT 'newest row in krateo_security_logs; 1970-01-01 = none in the time searched',
+        `rows_security` UInt64 COMMENT 'rows of the compared hour in krateo_security_logs',
+        `rows_otel_logs` UInt64 COMMENT 'rows of the compared hour in otel_logs, recognised by securityLogs.sources[].otelLogs; 0 when the source is not compared'
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(checked_at)
+    ORDER BY (source, checked_at)
+    TTL checked_at + toIntervalDay(30)
+    SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1
+
+# Two narrow views that the check reads instead of the tables: ClickHouse demands SELECT on every table or view a materialized view names, whole and not by
+# column, of whoever creates it. Over these two, the creator and the definer hold the needed columns of the two tables and no more.
+- name: view-v_security_rows
+  kind: replace-view
+  when: securityLogs
+  view: krateo_security.v_security_rows
+  definer: security_check
+  replace: absent-or-changed
+  needs: [krateo_security.krateo_security_logs]
+  body: |
+    SELECT Timestamp, Source FROM krateo_security.krateo_security_logs
+
+# The setting keeps the query to the granted columns: with it on, ClickHouse reads one key of the map as a column of its own, which the grant does not name.
+- name: view-v_otel_rows
+  kind: replace-view
+  when: securityLogs
+  view: krateo_security.v_otel_rows
+  definer: security_check
+  replace: absent-or-changed
+  needs: [otel_logs]
+  body: |
+    SELECT Timestamp, {{ .secMatch }} AS name FROM default.otel_logs
+    SETTINGS optimize_functions_to_subcolumns = 0
+
+# The compared hour ends ten minutes ago, so that a row under way to one of the two tables is not counted as missing.
+- name: view-rv_security_log_check
+  kind: view
+  when: securityLogs
+  view: krateo_security.rv_security_log_check
+  target: default.security_log_check
+  definer: security_check
+  refresh: "EVERY {{ .secEvery }} SECOND APPEND"
+  needs: [security_log_check, krateo_security.v_security_rows, krateo_security.v_otel_rows]
+  body: |
+    SELECT now('UTC') AS checked_at, s.name AS source, s.allowed AS max_silence_seconds, w.last_row AS last_row, w.n AS rows_security, l.n AS rows_otel_logs
+    FROM (SELECT tupleElement(e, 1) AS name, tupleElement(e, 2) AS allowed FROM (SELECT arrayJoin([{{ .secExpected }}]) AS e)) AS s
+    LEFT JOIN (
+        SELECT toString(Source) AS name, toDateTime(max(Timestamp), 'UTC') AS last_row, countIf(Timestamp >= toStartOfMinute(now()) - INTERVAL 70 MINUTE AND Timestamp < toStartOfMinute(now()) - INTERVAL 10 MINUTE) AS n
+        FROM krateo_security.v_security_rows WHERE Timestamp >= now() - INTERVAL {{ .secLookBack }} SECOND GROUP BY name
+    ) AS w ON w.name = s.name
+    LEFT JOIN (
+        SELECT name, count() AS n FROM (
+            SELECT name FROM krateo_security.v_otel_rows WHERE Timestamp >= toStartOfMinute(now()) - INTERVAL 70 MINUTE AND Timestamp < toStartOfMinute(now()) - INTERVAL 10 MINUTE
+        ) WHERE name != '' GROUP BY name
+    ) AS l ON l.name = s.name
 
 - name: database-llm_usage
   guard: "SELECT count() = 0 FROM system.databases WHERE name = 'llm_usage'"

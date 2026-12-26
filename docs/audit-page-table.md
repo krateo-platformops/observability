@@ -97,7 +97,7 @@ While the view reads `krateo_audit`, records that are identical in all their val
 
 | Value | Default | Meaning |
 |---|---|---|
-| `auditPage.enabled` | `true` | `false` renders none of it; the page reads `krateo_audit` as before. Needs `schemaApplier.enabled`. |
+| `auditPage.enabled` | `true` | `false`: the applier makes none of it and removes the three views (since 0.1.134); the two tables stay. Needs `schemaApplier.enabled`. See "The way back". |
 | `auditPage.read` | `auto` | `auto`: switch when the table is complete and checked. `source`: the view reads `krateo_audit` (the way back). `table`: switch as soon as the table is complete, without the checks (tests). |
 | `auditPage.depthDays` | `35` | how many days back the table is filled: the page's longest range (30) plus five. |
 | `auditPage.refreshSeconds` | `30` | how often the two views run. The alerts' times scale with it (ten runs). |
@@ -109,7 +109,7 @@ One roll of ClickHouse (four new password variables with the read-only comparer 
 
 | Login | Rights |
 |---|---|
-| `page_ddl` | the schema Job's second login, for the page's steps only: SELECT on `krateo_audit`; SELECT, INSERT and CREATE TABLE on the table and `page_check`; CREATE VIEW, ALTER VIEW MODIFY QUERY and ALTER MODIFY COMMENT on the three views, ALTER VIEW MODIFY REFRESH on the two refreshable views; DROP VIEW on `krateo_audit_page` only (ClickHouse demands it for `CREATE OR REPLACE VIEW`, the atomic switch of the view's definition); SET DEFINER on `page_feed` and `page_view`. No DROP on any other object, no TRUNCATE, ALTER DELETE or UPDATE; nothing on `system`. If the view were ever dropped, the page's statements fail until the next run of the schema CronJob (at most 15 minutes), which creates the view again over `krateo_audit` and, when the table is complete and checked, switches it back. |
+| `page_ddl` | the schema Job's second login, for the page's steps only: SELECT on `krateo_audit`; SELECT, INSERT and CREATE TABLE on the table and `page_check`; CREATE VIEW, ALTER VIEW MODIFY QUERY and ALTER MODIFY COMMENT on the three views, ALTER VIEW MODIFY REFRESH on the two refreshable views; DROP VIEW on `krateo_audit_page` (ClickHouse demands it for `CREATE OR REPLACE VIEW`, the atomic switch of the view's definition) and, since 0.1.134, on the two refreshable views (for `auditPage.enabled: false`); SET DEFINER on `page_feed` and `page_view`. No DROP on any other object, no TRUNCATE, ALTER DELETE or UPDATE; nothing on `system`. If the view were ever dropped, the page's statements fail until the next run of the schema CronJob (at most 15 minutes), which creates the view again over `krateo_audit` and, when the table is complete and checked, switches it back. |
 | `page_feed` | the definer of `rv_page` and `rv_check`: SELECT on `krateo_audit`; SELECT and INSERT on the table and `page_check`. Localhost only, never logs in. |
 | `page_view` | the definer of the view: SELECT on `krateo_audit` and the table. Localhost only, never logs in. |
 | `chart_ddl` | unchanged: it still has no right on `krateo_audit` other than CREATE TABLE. |
@@ -138,7 +138,10 @@ Each alone; `krateo_audit` is not changed by any of them.
 
 - the page reads `krateo_audit` again: `auditPage.read: source`. The schema CronJob replaces the view within its schedule; the page keeps working;
 - stop the feed: `SYSTEM STOP VIEW rv_page` and `rv_check`, as an operator (`page_ddl` has no right to). The first two alerts fire: read from the source first;
-- remove everything: a chart version without the page, then DROP by an operator. `helm uninstall` does not remove the objects (they are made by SQL, not by
+- remove the three views: `auditPage.enabled: false` (since 0.1.134). The schema Job drops `rv_page`, `rv_check` and `krateo_audit_page`, the refreshable ones first. **Whatever
+  reads `krateo_audit_page` must read `krateo_audit` before**, or its statements fail. `krateo_audit_page_data`, `page_check` and `krateo_audit` stay as they are, and
+  `auditPage.enabled: true` makes the views again and fills what is missing;
+- remove the two tables as well: the step before, then DROP by an operator. `helm uninstall` does not remove the objects (they are made by SQL, not by
   the manifest); a reinstall finds them in place.
 
 ## Tests
