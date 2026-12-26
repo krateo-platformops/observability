@@ -17,7 +17,8 @@ until the end of its input (clickhouse-client does for an INSERT) then waits for
 
 A call that passes its limit is NOT repeated (a repeat would hide the cause). The program prints, each line masked of passwords and tokens: the command, how long it
 ran, `docker ps -a`, the state and `docker top` of the container the command names, and for a ClickHouse container the queries it is running (a second exec with its own
-short limit). Then it prints a line that begins with "HANG:" and exits with status 1 at once, without running the test's own clean-up (which would call docker again).
+short limit). The call is still running while this is read, and is killed right after, also when the report fails. Then the program prints a line that begins with
+"HANG:" and exits with status 1 at once, without running the test's own clean-up (which would call docker again).
 Output is line-buffered from the moment this module is imported, so what a test said before the stop is there.
 """
 import contextlib
@@ -128,8 +129,9 @@ def limit(seconds):
         _local.limit = before
 
 
-def _q(cmd, secs=REPORT_LIMIT):
+def _q(cmd, secs=None):
     """One command of the report, with its own limit, never through the guard."""
+    secs = secs or REPORT_LIMIT
     try:
         p = _REAL_POPEN(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
     except OSError as e:
@@ -186,11 +188,16 @@ def report(argv, seconds, started, ran):
 
 def _hang(popen, argv, seconds):
     ran = time.monotonic() - popen._guard_t0
+    # the picture first: a killed docker call closes the stdin of its program, which may then end before anybody has looked. The kill comes whatever the report does
     try:
-        popen.kill()
-    except OSError:
-        pass
-    text = report(argv, seconds, popen._guard_t0, ran)
+        text = report(argv, seconds, popen._guard_t0, ran)
+    except Exception as e:   # noqa: BLE001
+        text = f"(the report failed: {mask(str(e))})"
+    finally:
+        try:
+            popen.kill()
+        except OSError:
+            pass
     sys.stdout.write("\n" + text + "\n")
     sys.stdout.write(f"HANG: {mask(' '.join(argv[:3]))} ... did not finish in {seconds:g} s. The state above is all there is: the call is not repeated.\n")
     sys.stdout.flush()

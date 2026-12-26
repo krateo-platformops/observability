@@ -28,10 +28,13 @@ echo "$*" >> "$FAKE_LOG"
 case "$1" in
   ps) printf 'srv1\\tclickhouse/clickhouse-server:1\\tUp 2 minutes\\n' ;;
   inspect) case "$*" in *Config.Image*) echo clickhouse/clickhouse-server:1 ;; *) echo '{"Status":"running","Running":true}' ;; esac ;;
-  top) echo 'PID COMMAND'; echo '1 clickhouse-client --user u --password hunter2' ;;
+  top) [ -z "$FAKE_SLOW" ] || exec sleep 30; echo 'PID COMMAND'; echo '1 clickhouse-client --user u --password hunter2' ;;
   quick) exit 0 ;;
   three) sleep 3 ;;
-  exec) case "$*" in *system.processes*) printf 'qid1\\tu\\t5.1\\tSELECT sleep(100)\\n' ;; *) exec sleep 30 ;; esac ;;
+  exec) case "$*" in *system.processes*) printf 'qid1\\tu\\t5.1\\tSELECT sleep(100)\\n'
+      # the hanging call's own query, for as long as that call is alive (a killed one that nobody has waited for is a Z)
+      case "$(ps -o stat= -p "$(cat "$FAKE_LOG.pid")" 2>/dev/null)" in ""|Z*) ;; *) printf 'qid2\\tu\\t2.0\\tINSERT the hanging one\\n' ;; esac ;;
+    *) echo $$ > "$FAKE_LOG.pid"; exec sleep 30 ;; esac ;;
   *) exec sleep 30 ;;
 esac
 """
@@ -77,6 +80,29 @@ with tempfile.TemporaryDirectory() as d:
     n_hung = sum(1 for l in calls if l.startswith("exec") and "-q SELECT 1" in l)
     check(n_hung == 1, "the hung call was made once: it is not repeated", (n_hung, calls))
     check(r.stdout.count("HANG:") == 1, "one HANG line", out[-300:])
+
+    # the report is read while the call is alive, and the call is killed afterwards, also when the report stands still or fails
+    def hung_call_alive():
+        stat = subprocess.run(["ps", "-o", "stat=", "-p", pathlib.Path(f"{log}.pid").read_text().strip()], capture_output=True, text=True).stdout.strip()
+        return bool(stat) and not stat.startswith("Z")
+
+    check("INSERT the hanging one" in out, "the hanging query is in the picture: the report is read before the call is killed", out[-600:])
+    check(not hung_call_alive(), "and the call is killed after the report")
+    HANGING = 'subprocess.run(["docker", "exec", "srv1", "clickhouse-client", "-q", "INSERT"], capture_output=True)'
+    r, took, calls = child(f"""
+        docker_guard.REPORT_LIMIT = 1
+        {HANGING}
+    """, extra_env={"FAKE_SLOW": "1"})
+    check(r.returncode == 1 and "HANG:" in r.stdout and "ran past its own limit of 1 s" in r.stdout and took < 25 and not hung_call_alive(),
+          "a report command that stands still is given up at its own limit, and the call is killed all the same", (r.returncode, took, r.stdout[-400:]))
+    r, took, calls = child(f"""
+        def broken(*a):
+            raise ValueError("no report")
+        docker_guard.report = broken
+        {HANGING}
+    """)
+    check(r.returncode == 1 and "HANG:" in r.stdout and "the report failed: no report" in r.stdout and not hung_call_alive(),
+          "a report that fails does not keep the call alive either", (r.returncode, r.stdout[-400:], r.stderr[-300:]))
 
     # 2. calls that are fine are left alone
     r, took, calls = child("""
