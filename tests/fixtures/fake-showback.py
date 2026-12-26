@@ -32,11 +32,20 @@ What it adds for the test:
       "before": T, "before_status": N   a request that holds a record whose windowStart is before T answers N;
       "delay": S               every request is answered after S seconds;
       "hang_at": N             the N-th request of the scenario gets no answer for "hang_seconds" and stores nothing;
-  - /state/requests.jsonl: one line per request, with the raw body.
+  - /state/requests.jsonl: one line per POST, with the raw body.
+GET /v1/usage/sum?tenant=&metric=&source=&from=&to= answers as showback 0.13.3 does: the records of the ledger whose window starts in [from, to), each id once,
+over every org (org is no parameter); 400 for an unknown parameter, one given twice, a missing one or a bad range; 401 without the token; 403 for a metric the
+account may not read; 409 when the records have two units; nothing there is a 200 with quantity 0, records 0 and an empty unit. Its requests go to
+/state/sums.jsonl (path, tenant, metric, status). Scenario keys:
+      "readable": [..]     the metrics of the account's reader entry (default: both the writer sends; [] = no entry);
+      "sum_status": N      every sum answers N, or only those of the tenants in "sum_tenants";
+      "sum_body": TEXT     the same with a 200 and this text;
+      "sum_factor": F      the quantity is multiplied by F (a sum made in another order differs in its last digits).
 """
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -109,7 +118,45 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, [v for _, v in sorted(HEARTBEATS.items())])
         if self.path.startswith("/api/v1/namespaces"):
             return self.namespaces()
+        if self.path.startswith("/v1/usage/sum"):
+            return self.usage_sum()
         self.reply(200 if self.path == "/healthz" else 404, {})
+
+    def usage_sum(self):
+        sc = scenario()
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=True)
+        tenant, metric = q.get("tenant", [""])[0], q.get("metric", [""])[0]
+        want = current_token()
+        when = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+        text = None
+        if not want or self.headers.get("Authorization", "") != f"Bearer {want}":
+            code, out = 401, {"error": "invalid token"}
+        elif metric not in sc.get("readable", ["llm_cost_usd", "llm_live_session_seconds"]):
+            code, out = 403, {"error": "not a reader"}
+        elif (set(q) - {"tenant", "metric", "source", "from", "to"} or any(len(v) != 1 or len(v[0]) > 256 for v in q.values())
+              or not tenant or not metric or not all(re.fullmatch(when, q.get(k, [""])[0]) for k in ("from", "to")) or q["from"][0] >= q["to"][0]):
+            code, out = 400, {"error": "bad query"}
+        elif (sc.get("sum_status") or sc.get("sum_body") is not None) and tenant in sc.get("sum_tenants", [tenant]):
+            code, out, text = sc.get("sum_status", 200), {"error": "scripted"}, sc.get("sum_body")
+        else:
+            src = q.get("source", [""])[0]
+            recs = [r for r in list(LEDGER.values()) if r["tenant"] == tenant and r["metric"] == metric and (not src or r.get("source") == src)
+                    and q["from"][0] <= r["windowStart"] < q["to"][0]]
+            units = sorted({r.get("unit", "") for r in recs})
+            if len(units) > 1:
+                code, out = 409, {"error": "different units"}
+            else:
+                total = sum(r["quantity"] for r in reversed(recs)) * sc.get("sum_factor", 1)
+                code, out = 200, {"tenant": tenant, "metric": metric, "source": src, "from": q["from"][0], "to": q["to"][0], "quantity": total,
+                                  "unit": units[0] if units else "", "records": len(recs)}
+        with open(f"{STATE}/sums.jsonl", "a") as f:
+            f.write(json.dumps({"path": self.path, "tenant": tenant, "metric": metric, "status": code}) + "\n")
+        if text is None:
+            return self.reply(code, out)
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(text.encode())))
+        self.end_headers()
+        self.wfile.write(text.encode())
 
     def namespaces(self):
         sc = scenario()

@@ -165,6 +165,12 @@ tests:
           content: {name: CATCH_UP, value: "true"}
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: OLDER_BLOCK, value: "7200"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SUM_CALLS, value: "200"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
           content: {name: BATCH_MAX_RECORDS, value: "500"}
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
@@ -179,6 +185,8 @@ tests:
     set:
       enabled: true
       catchUp.enabled: false
+      catchUp.blockHours: 3
+      catchUp.maxSumCalls: 50
       batch.maxRecords: 100
       batch.maxBytes: 16777216
       batch.splitRequests: 0
@@ -188,6 +196,12 @@ tests:
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
           content: {name: CATCH_UP, value: "false"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: OLDER_BLOCK, value: "10800"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SUM_CALLS, value: "50"}
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
           content: {name: BATCH_MAX_RECORDS, value: "100"}
@@ -200,6 +214,28 @@ tests:
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
           content: {name: PASS_BUDGET, value: "125"}
+  - it: asks showback for the sums of an older block with GET, one owner and metric at a time, before anything of it is sent
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'http_once "/v1/usage/sum\?\$1&metric=\$2&from='
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: '\n  compare_older\n(.*\n)+    send_part 1\n'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'log warn "catch-up is off: showback does not let this account read its sums"'
+  - it: refuses an older block longer than 8 hours
+    set:
+      enabled: true
+      catchUp.blockHours: 9
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "blockHours"
   - it: refuses a request size above 16 MiB
     set:
       enabled: true
@@ -316,7 +352,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'post_once\(\) \{\n\s+TOKEN=\$\(cat "\$TOKEN_FILE"'
+          pattern: 'http_once\(\) \{\n\s+TOKEN=\$\(cat "\$TOKEN_FILE"'
       - notMatchRegex:
           path: data["run.sh"]
           pattern: 'log [a-z]+ .*\$TOKEN'
@@ -951,7 +987,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'post_once\(\) \{\n\s+TOKEN=\$\(cat "\$TOKEN_FILE"'
+          pattern: 'http_once\(\) \{\n\s+TOKEN=\$\(cat "\$TOKEN_FILE"'
       - matchRegex:
           path: data["run.sh"]
           pattern: "WHERE owner != '' AND \\$OK GROUP BY w, owner, inst"

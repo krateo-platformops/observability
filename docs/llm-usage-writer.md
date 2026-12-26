@@ -56,22 +56,61 @@ One record per (owner, tenant, 5-minute window), in JSON arrays (see [Requests a
 - The field names are showback's (`internal/store/types.go`, which rejects a field it does not know).
 
 Schedule: every 5 minutes, `concurrencyPolicy: Forbid`. Every pass sends the last `lookbackWindows` (6) COMPLETE
-windows, the newest ending at now floored to 5 minutes, so a line that arrives late corrects its window. Then it sends one
-older block. The script uses at most 5/8 of `activeDeadlineSeconds` (150 of 240 seconds) and starts no request that no longer
+windows, the newest ending at now floored to 5 minutes, so a line that arrives late corrects its window. Then it looks at one
+older block and sends what showback does not have of it. The script uses at most 5/8 of `activeDeadlineSeconds` (150 of 240 seconds) and starts no request that no longer
 fits; the current windows go first.
 
 ## Older windows
 
-After the current windows every pass sends ONE block of 2 hours (fixed UTC blocks) out of the last 17, a different one each time:
-the block whose number leaves the same remainder by 17 as the number of the pass. On the default schedule every block has its turn
-about every 85 minutes, so a window is sent again until it is 32 hours old. The writer keeps no state for this and asks showback
-nothing: a record that is sent again replaces itself. It follows that
+After the current windows every pass looks at ONE block of 2 hours (`catchUp.blockHours`; fixed UTC blocks) out of the last 17, a different one each
+time: the block whose number leaves the same remainder by 17 as the number of the pass. On the default schedule every block has its turn about every
+85 minutes, so a window is looked at again until it is 32 hours old. The writer keeps no state for this.
 
-- windows that did not reach showback during a disturbance arrive within about 85 minutes after its end, if it was not longer than a day;
-- a line that arrives late corrects its window for 32 hours;
-- turning the writer on (or updating it from a version before 0.4.0) also sends the windows of the last 32 hours that `otel_logs` holds;
-- after a change of `showback.org` or `record.source`, which are part of the record's id, the windows of up to 34 hours are sent under the new
-  id and stay under the old one. Set `catchUp.enabled: false` for the change, and leave it so for 34 hours.
+**showback is asked first, and only a difference is sent.** showback writes a record that is sent again as a new row, changed or not. So for each owner and
+metric of the block the pass asks for the sum showback has (`GET /v1/usage/sum`, by window start, for the writer's `source`) and compares it with what it
+would send. The number of records is compared exactly. The quantity may differ by 1e-11 of itself: both sides add the same floating-point numbers in another
+order, which moves the last digits by at most about n x 1.1e-16 on each side for n records, so this covers more than 40,000 records of one owner in one block and no real cost.
+
+| showback has | the pass |
+|---|---|
+| the same | sends nothing of this owner |
+| fewer records or a smaller quantity (200 with 0 records: nothing is there) | sends all records of this owner and metric in the block; those that are there replace themselves |
+| more records or a larger quantity (lines of the source expired or were deleted) | sends nothing, also when something else is missing; one warn line for the block, `showback has more than the log: not sent`, with the number of sums and no name |
+| an answer other than a 200 that can be read (400, 401, 409, 5xx, none) | does not know, sends nothing because of it, and logs `usage not accepted` with the reason `sums not readable` |
+| 403 or 404 | catching up is off for this metric, see below |
+
+It follows that windows that did not reach showback during a disturbance arrive within about 85 minutes after its end, if it was not longer than a day; a
+line that arrives late corrects its window for 32 hours; and in normal operation no row of an older window is written. One line per pass tells what was
+found: `older windows compared` (`sums`, `equal`, `to_send`, `more`, `unknown`, `not_asked`).
+
+**The right to read.** showback answers only an account named in its value `auth.readers`:
+
+```yaml
+- user: system:serviceaccount:<namespace of this chart>:krateo-llm-usage-writer
+  metrics: [llm_cost_usd, llm_live_session_seconds]
+```
+
+`auth.readers` is a list and is replaced as a whole: ADD the entry to those already there. Without it (403), or with a showback that has no such call
+(404), the pass sends only the current windows and its exit code does not change. The warn line `catch-up is off: showback does not let this account read its
+sums` (with `metric` and `http_status`) is written at most once an hour, by the pass whose newest window ends on the hour; a schedule that has no such pass shows
+it only as `not_asked` in `older windows compared`.
+
+**The limit.** One question at a time, at most `catchUp.maxSumCalls` (200) per pass, and none that no longer fits in the time. When a block has more sums than
+that, each turn of the block starts at another place of the list: the start moves by the golden ratio, calculated from the clock, so the starts spread evenly and no
+owner is always left out. With K sums per pass and N in the block each has its turn within about 2 N / K turns, and a block has about 22 turns; so 200 a pass is
+enough for about 2000 owners with usage in the same 2 hours. After a disturbance of a whole day the oldest windows have only 8 hours, 5 turns, left: there it is enough for about 500. Until every
+sum of the block was asked in one pass, the block gets no `usage accepted` line.
+
+**What to know**
+
+- **Turning the writer on, or updating it from a version before 0.4.0,** also sends the windows of the last 32 hours that `otel_logs` holds and showback does not have.
+- **`showback.org` and `record.source` are part of a record's identity.** After a change of one of them the windows of the last 32 hours are sent under the new one and stay under the
+  old one: they are there twice. Set `catchUp.enabled: false` for the change, and leave it so for 34 hours.
+- **One org per showback.** The sum cannot be asked for one org: it covers all orgs with this owner's name and source. With several in one showback a gap can stay hidden, or showback seems to have
+  more. Catching up needs one org per showback, or owner names that differ between the orgs.
+- **Deleting a person's rows in showback:** delete the lines in the source log (`otel_logs`) first, or wait until they are 34 hours old. Otherwise the writer finds them missing and sends them again.
+- **A record that showback refuses** stays missing there, so the records of its owner in that block are sent at each turn, for up to 32 hours.
+- With `observed.enabled` the block's totals are sent only in a pass that also sent records of it.
 
 `catchUp.enabled: false` leaves only the current windows. A Job started by hand can run at the same time as a scheduled one;
 that costs requests and changes no figure.
@@ -83,7 +122,8 @@ showback takes at most 32 MiB and checks every record of a request before it sto
 request (400). The writer then halves the request until that record is alone: all the others go through, and the record is
 logged as `usage record refused`. `batch.splitRequests` (40) bounds the extra requests, separately for the current windows and for the older
 block; one refused record in 500 takes about 18. When nothing at all is accepted, no single record is at fault: the pass logs `usage not accepted`
-and no `usage record refused`. A refused record is sent again on every turn of its window, so it has one line each time.
+and no `usage record refused`. A refused record is sent again on every turn of its window, so it has one line each time. In the older
+block a refused record can be the only one that is sent; it is named as refused when showback took records in the current windows, or, when those held none, agrees on another sum.
 
 All records carry the same `source` (`record.source`), so a 403 is about the account or that source, never about one record: it is not halved.
 
@@ -91,13 +131,13 @@ Three log lines are fixed, for alerts. None names an owner or a tenant:
 
 | `msg` | meaning | fields |
 |---|---|---|
-| `usage accepted` | everything of this part is in showback, except the `refused` records | `part`, `window_start`, `window_end`, `records`, `requests`, `refused` |
-| `usage not accepted` | at least one record of this part was not taken; its windows are sent again on their next turn | `part`, `window_start`, `window_end`, `http_status`, `reason`, `records`, `accepted` |
+| `usage accepted` | everything of this part is in showback, except the `refused` records; for an older block every sum was compared, and `records` is what had to be sent (0 when it agreed) | `part`, `window_start`, `window_end`, `records`, `requests`, `refused` |
+| `usage not accepted` | at least one record of this part was not taken, or it is not known whether showback has it; its windows are sent again on their next turn | `part`, `window_start`, `window_end`, `http_status`, `reason`, `records`, `accepted` |
 | `usage record refused` | one record, alone in its request, was refused | `part`, `window_start`, `metric`, `http_status`, `reason` |
 
 `part` is `current` or `older`. The reasons of `usage not accepted`: `account refused` (401, 403), `no answer or a server error`, `no time left`,
-`every record refused`, `too many records refused` (more than `batch.splitRequests` could tell apart), `request refused` (another 4xx) and
-`clickhouse`. Those of `usage record refused`: `record not valid` (400) and `record too large` (413); showback's own log has the rest.
+`every record refused`, `too many records refused` (more than `batch.splitRequests` could tell apart), `request refused` (another 4xx),
+`sums not readable` (only `older`) and `clickhouse`. Those of `usage record refused`: `record not valid` (400) and `record too large` (413); showback's own log has the rest.
 A part with nothing to send writes none of the three. While ClickHouse cannot be reached the line with `clickhouse` waits in the
 pod's log and reaches `otel_logs` when ClickHouse is back.
 
@@ -114,7 +154,7 @@ policies emit `owner`, every priced line is unattributable.
 Namespace `krateo-system`, ServiceAccount `krateo-llm-usage-writer`, whose default token is not mounted. The
 Pod holds one projected token, audience `showback`, `expirationSeconds: 3600`, at
 `/var/run/secrets/showback/token`, and the script reads the file again for **every request** (the kubelet
-rewrites it before it expires). showback must list the ServiceAccount as a writer for source `gateway`.
+rewrites it before it expires). showback must list the ServiceAccount as a writer for source `gateway`, and as a reader for [older windows](#older-windows).
 
 | answer | what the run does | exit |
 |---|---|---|
@@ -126,7 +166,8 @@ rewrites it before it expires). showback must list the ServiceAccount as a write
 | ClickHouse error, or the view is missing | logged | 4 |
 
 The exit code tells about the current windows (and the observed side). The older block gets one try per request, is left out when
-the current windows were stopped by the account, a missing answer or the time, and tells by its log lines only. No credential is ever logged.
+the current windows were stopped by the account, a missing answer or the time, and tells by its log lines only. So a refused
+record makes the Jobs exit 3 while its window is a current one, about 30 minutes; after that the lines tell. No credential is ever logged.
 
 ## ClickHouse access
 
@@ -231,7 +272,7 @@ windows and the same `lookbackWindows` re-send, so a window's `window_end` is id
    - `llm_unpriced_requests` (`request`): the count of lines with model tokens and no usable price (the lines the pass logs
      as `unpriced`: tokens > 0 and a cost of 0 or none, or a `cost_status` of `unpriced` or `missing`), deduped the same way.
    - An owner-less line is tenant `_unknown`. The rows are sent even when `/v1/usage` had nothing to send.
-   - The older block's totals are sent too, with one try; a failure there is only logged. The heartbeats tell about the current windows.
+   - The older block's totals are sent too when records of it were sent, with one try; a failure there is only logged. The heartbeats tell about the current windows.
 2. **A heartbeat per tenant**: `POST <showback.url>/v1/heartbeat` once per tenant, after the two POSTs,
    `{"feed":"llm","tenant":T,"observed_at":…,"status":S}` (plus `"detail"` when the status is not `ok`). The tenants are the
    namespaces matching the label selector `tenants.namespaceSelector` (default `krateo.io/tenant=true`), each named by the
@@ -275,5 +316,5 @@ projected token volume and the CronJob when enabled, `showback.url` required whe
 `python3 tests/llm-usage-writer-docker.py .` (Docker: ClickHouse 26.10.3.7 with the rendered users, the chart's
 own script and client image, and a fake showback that refuses what showback 0.3.0 refuses) and
 `python3 tests/llm-usage-writer-catchup-docker.py .` (Docker: disturbances of 2 and 23 hours, refused records, passes that are stopped halfway,
-the time limit; each with a control that must come out differently). All run in
+the time limit, the comparison with showback's sums; each with a control that must come out differently). All run in
 `.github/workflows/check-llm-usage-writer.yaml`.

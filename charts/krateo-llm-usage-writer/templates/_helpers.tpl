@@ -120,6 +120,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.lookbackWindows | quote }}
 - name: CATCH_UP
   value: {{ .Values.catchUp.enabled | quote }}
+- name: OLDER_BLOCK
+  value: {{ mul (int64 .Values.catchUp.blockHours) 3600 | quote }}
+- name: SUM_CALLS
+  value: {{ int64 .Values.catchUp.maxSumCalls | quote }}
 - name: BATCH_MAX_RECORDS
   value: {{ int64 .Values.batch.maxRecords | quote }}
 - name: BATCH_MAX_BYTES

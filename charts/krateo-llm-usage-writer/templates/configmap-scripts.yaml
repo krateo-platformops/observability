@@ -95,9 +95,10 @@ data:
     exit 4
   run.sh: |
     #!/bin/sh
-    # One pass, two parts. `current`: the last LOOKBACK_WINDOWS complete 5-minute windows. `older`: one block of 2 hours out of the
-    # last 17 (older_block below), so every window is sent again on a later pass until it is 32 hours old. Each part reads the gateway's
-    # priced lines from the view and sends one record per (owner, tenant, window) to showback, in batches, one request at a time. The
+    # One pass, two parts. `current`: the last LOOKBACK_WINDOWS complete 5-minute windows, always sent. `older`: one block of OLDER_BLOCK
+    # seconds (2 hours) out of the last 17 (older_block below): the pass asks showback for its sums per owner and metric (GET /v1/usage/sum) and sends
+    # only the records of an owner of which showback has fewer or less, so a window is looked at again until it is 32 hours old. Each part
+    # reads the gateway's priced lines from the view, one record per (owner, tenant, window), and sends in batches, one request at a time. The
     # record's tenant is the owner (the ledger key); its resourceId is the line's tenant (the instance name), left out when the line has
     # none (the agent gateways). Re-sending a window replaces its record (showback derives the id from source, org, tenant, blueprint,
     # resourceId, metric and window; an omitted resourceId and an empty one give the same id), so a late line corrects it. The pass
@@ -108,7 +109,7 @@ data:
     # records' interval_seconds. An unpriced session counts once in llm_unpriced_requests (observed), by its FIRST record (seq 0).
     #
     # FIXED LINES (alerts read them; msg is exact): "usage accepted" (everything of the part is in showback, except records it refused one by
-    # one), "usage not accepted" (at least one record of the part was not taken; reason from a fixed list) and "usage record refused" (one
+    # one), "usage not accepted" (at least one record of the part was not taken, or it is not known; reason from a fixed list) and "usage record refused" (one
     # record, alone in its request, refused with 400 or 413). They carry `part`, and none names an owner or a tenant.
     #
     # Exit codes tell about the current windows (and the observed side); the older block tells by its lines only. 0 done (nothing to
@@ -175,10 +176,9 @@ data:
     CURRENT_FROM=$(( PASS_END - LOOKBACK_WINDOWS * W ))
 
     # The older block of this pass: prints "<from> <end>" (epoch seconds), or nothing. The only place that decides which older windows are
-    # sent. Of the last OLDER_BLOCKS blocks of OLDER_BLOCK seconds (fixed UTC blocks; the open one counts, cut off where the current
+    # looked at. Of the last OLDER_BLOCKS blocks of OLDER_BLOCK seconds (fixed UTC blocks; the open one counts, cut off where the current
     # windows begin) it is the one whose number leaves the same remainder as the pass number. OLDER_BLOCKS is prime, so a pass that did
     # not run, or another schedule, never leaves the same block out for ever.
-    OLDER_BLOCK=7200
     OLDER_BLOCKS=17
     older_block() {
       [ "$CATCH_UP" = "true" ] || return 0
@@ -191,7 +191,8 @@ data:
     }
 
     # The range a part sends is FROM..END. It reads from START, one window earlier: a call exported twice across the edge counts once.
-    range() { PART=$1; FROM=$2; END=$3; START=$(( FROM - W )); }
+    # KEY: an extra first column of the records, only for the older block (compare_older).
+    range() { PART=$1; FROM=$2; END=$3; START=$(( FROM - W )); KEY=""; }
     range current "$CURRENT_FROM" "$PASS_END"
     log info "pass start" "$(S window_start "$(iso $FROM)")" "$(N windows "$LOOKBACK_WINDOWS")" "$(S window_end "$(iso $END)")"
 
@@ -236,7 +237,7 @@ data:
     # with a detail that says which call failed (or that ClickHouse could not be read). observed_at is the END of the newest
     # complete window (data time, never the wall clock).
     # No heartbeat is sent after a 401 or 403: showback refused the identity, so it would refuse these too.
-    # The older block sends its totals to <url>/v1/observed too, one try, and a failure there is only logged; the heartbeats tell about the current windows only.
+    # The older block sends its totals to <url>/v1/observed too, but only when records of it were sent, one try, and a failure there is only logged; the heartbeats tell about the current windows only.
     # The tenants: the namespaces matching NS_SELECTOR, named by the value of their TENANT_LABEL label, plus _unknown. The
     # Kubernetes API is read with a second token (KUBE_TOKEN_FILE, the API's own audience) over TLS verified against KUBE_CA_FILE.
     # A failed namespace list never stops the pass: it is logged and only _unknown is reported. KUBE_API is overridable for tests.
@@ -246,7 +247,7 @@ data:
     OBS_RC=0
     HB_AT=$(iso $PASS_END)
 
-    # One request, any path, any body file, up to $3 tries (the retry rules of post_once). Sets CODE and DETAIL; never exits.
+    # One request, any path, any body file, up to $3 tries (the retry rules of post_range). Sets CODE and DETAIL; never exits.
     obs_post() {
       _try=1; _delay=$RETRY_INITIAL_BACKOFF
       while :; do
@@ -395,7 +396,7 @@ data:
     # error text is in /work/ch.err).
     read_records() {
       CHP --format JSONEachRow -q "
-        SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, {metric:String} AS metric,
+        SELECT $KEY{org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, {metric:String} AS metric,
                round(sum(c), 12) AS quantity, {unit:String} AS unit,
                formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
                formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
@@ -407,7 +408,7 @@ data:
       # a usable length (finite, > 0). Sent after the cost records.
       if [ "$PART" = "older" ]; then fit_query || return; fi
       CHP --format JSONEachRow -q "
-        SELECT {org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, 'llm_live_session_seconds' AS metric,
+        SELECT $KEY{org:String} AS org, owner AS tenant, {blueprint:String} AS blueprint, inst AS resourceId, 'llm_live_session_seconds' AS metric,
                round(sum(isec), 6) AS quantity, 's' AS unit,
                formatDateTime(toDateTime(w, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowStart,
                formatDateTime(toDateTime(w + $W, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC') AS windowEnd,
@@ -430,18 +431,19 @@ data:
       return 0
     }
 
-    # One request with /work/body.json. Sets CODE: the HTTP status, or 0 when there was no answer (or no token to send). The token is
-    # read from its file here, every time: the kubelet rotates it in place. It is never logged.
-    post_once() {
+    # http_once PATH [BODYFILE]: one request to showback, a POST with a body file, a GET without. Sets CODE: the HTTP status, or 0 when there was
+    # no answer (or no token to send), and HTTP_RC, 0 when the whole answer came. The token is read from its file here, every time: the
+    # kubelet rotates it in place. It is never logged.
+    http_once() {
       TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null | tr -d ' \r\n\t')
-      if [ -z "$TOKEN" ]; then CODE=0; DETAIL="token file missing or empty"; return; fi
+      if [ -z "$TOKEN" ]; then CODE=0; HTTP_RC=1; DETAIL="token file missing or empty"; return; fi
       : > /work/resp
       wget -S -q -T "$REQUEST_TIMEOUT" -O /work/resp \
         --header "Authorization: Bearer $TOKEN" --header "Content-Type: application/json" \
-        --post-file /work/body.json "$URL/v1/usage" > /work/hdr 2>&1
-      _rc=$?
+        ${2:+--post-file "$2"} "$URL$1" > /work/hdr 2>&1
+      HTTP_RC=$?
       CODE=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^HTTP\/[0-9.]+$/ && $(i+1) ~ /^[0-9][0-9][0-9]$/) c = $(i+1) } END { print c + 0 }' /work/hdr)
-      if [ "$CODE" -eq 0 ] && [ $_rc -eq 0 ]; then CODE=200; fi
+      if [ "$CODE" -eq 0 ] && [ "$HTTP_RC" -eq 0 ]; then CODE=200; fi
       DETAIL=$(head -c 200 /work/resp 2>/dev/null)
       TOKEN=""
     }
@@ -454,7 +456,7 @@ data:
       while :; do
         if [ "$(left)" -lt "$REQUEST_TIMEOUT" ] && [ "$PART$REQS" != "current0" ]; then NO_TIME=1; return; fi
         REQS=$(( REQS + 1 ))
-        post_once
+        http_once /v1/usage /work/body.json
         case $CODE in 0|408|429|5??) ;; *) return ;; esac
         if [ "$_try" -ge "$TRIES" ]; then return; fi
         if [ "$(left)" -lt $(( _delay + REQUEST_TIMEOUT )) ]; then NO_TIME=1; return; fi
@@ -469,8 +471,8 @@ data:
     # BATCH_MAX_BYTES bytes, one request after the other. A 400 or 413 is showback refusing the whole request because of a record in it (or
     # its size): the batch is halved until the refused record is alone. All records carry the same source, so a 401 or 403 is about the
     # account and never halved. SPLIT_REQUESTS bounds the extra requests; it is counted anew for each part, so the older block takes
-    # nothing from the current windows. Ends with exactly one "usage accepted" or "usage not accepted".
-    # Sets PART_RC (0, or the exit code), OKRECS, REFUSED, REQS, LAST (the last status), BAD (the last status that is not 2xx, 0 when there
+    # nothing from the current windows. part_line then writes the part's one fixed line.
+    # Sets WHY (why the part is not accepted, "" when it is), PART_RC (0, or the exit code), OKRECS, REFUSED, REQS, LAST (the last status), BAD (the last status that is not 2xx, 0 when there
     # is none) and STOP (the reason that ends the part at once, "" when none does).
     send_part() {
       TRIES=$1
@@ -520,14 +522,15 @@ data:
         done
       done 4< /work/batches
 
-      _why=$STOP
+      WHY=$STOP
       if [ -z "$STOP" ]; then
-        if [ "$OKRECS" -eq 0 ]; then _why="every record refused"
-        elif [ "$UNSENT" -eq 1 ]; then _why="too many records refused"; fi
-        if [ -n "$_why" ] || [ "$REFUSED" -gt 0 ]; then PART_RC=3; fi
+        if [ $(( OKRECS + TAKEN )) -eq 0 ]; then WHY="every record refused"
+        elif [ "$UNSENT" -eq 1 ]; then WHY="too many records refused"; fi
+        if [ -n "$WHY" ] || [ "$REFUSED" -gt 0 ]; then PART_RC=3; fi
       fi
-      # With nothing accepted at all the fault is not one record's: no record is called refused then.
-      if [ "$OKRECS" -gt 0 ]; then
+      # With nothing accepted at all the fault is not one record's: no record is called refused then. TAKEN counts for the older block, which may
+      # hold the refused record alone: more than 0 when showback takes records otherwise.
+      if [ $(( OKRECS + TAKEN )) -gt 0 ]; then
         while read -r _n _s <&4; do
           _t="record not valid"; [ "$_s" = "413" ] && _t="record too large"
           _j=$(sed -n "${_n}p" /work/records.jsonl)
@@ -536,10 +539,14 @@ data:
             "$(S metric "$(printf '%s' "$_j" | sed -n 's/.*"metric":"\([a-z_]*\)".*/\1/p')")" "$(N http_status "$_s")" "$(S reason "$_t")"
         done 4< /work/refused
       fi
-      if [ -z "$_why" ]; then
+    }
+
+    # part_line: "usage accepted", or "usage not accepted" with WHY.
+    part_line() {
+      if [ -z "$WHY" ]; then
         log info "usage accepted" "$(S part "$PART")" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N records "$OKRECS")" "$(N requests "$REQS")" "$(N refused "$REFUSED")"
       else
-        not_accepted "$_why" "$BAD" "$RECORDS" "$OKRECS"
+        not_accepted "$WHY" "$BAD" "$RECORDS" "$OKRECS"
       fi
     }
 
@@ -548,11 +555,105 @@ data:
       log error "usage not accepted" "$(S part "$PART")" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N http_status "$2")" "$(S reason "$1")" "$(N records "$3")" "$(N accepted "$4")"
     }
 
-    # Older windows, after the current ones: one block, one try per request, only what fits in the time left. It never sets the exit code.
+    # ---- the older block: asked first, sent only where showback has less ----
+    # KEYFN: awk functions that read a line of records.jsonl. The line starts with "k", percent-encoded text, and a quote inside a JSON string
+    # is always escaped, so no owner's name can look like one of these fields.
+    KEYFN='
+      function key(l,  k) {
+        match(l, /^."k":"[^"]*"/); k = substr(l, 7, RLENGTH - 7)
+        match(l, /"metric":"[a-z_]*"/); return k " " substr(l, RSTART + 10, RLENGTH - 11)
+      }
+      function qty(l) { match(l, /"quantity":[0-9.eE+-]*/); return substr(l, RSTART + 11, RLENGTH - 11) + 0 }'
+
+    # ask_sum KEY METRIC: what showback has of one owner and metric in FROM..END (by window start, END not included). Sets CODE and, only for a
+    # 200 that can be read, HAVE_N (records) and HAVE_Q (quantity). 0 records is an answer like any other: nothing is there.
+    ask_sum() {
+      HAVE_N=""; HAVE_Q=""
+      http_once "/v1/usage/sum?$1&metric=$2&from=$(iso "$FROM")&to=$(iso "$END")"
+      if [ "$CODE" -ne 200 ] || [ "$HTTP_RC" -ne 0 ]; then return 0; fi
+      tr -d '\r\n' < /work/resp > /work/sum
+      HAVE_Q=$(sed -n 's/.*"quantity": *\([0-9][0-9.]*\([eE][-+]*[0-9][0-9]*\)*\) *[,}].*/\1/p' /work/sum)
+      if [ -n "$HAVE_Q" ]; then HAVE_N=$(sed -n 's/.*"records": *\([0-9][0-9]*\) *[,}].*/\1/p' /work/sum); fi
+    }
+
+    # judge N Q HAVE_N HAVE_Q: prints more, fewer or equal, what showback has compared with what this pass would send. The number of records is
+    # compared exactly. The quantity is a sum of the same Float64 values in another order: adding n of them is off by at most about
+    # n x 1.1e-16 of the sum on each side, so TOLERANCE (relative) covers more than 40,000 records of one owner in one block and is still
+    # far below any real cost. `more` comes first: where showback has more, sending again would lower a figure.
+    TOLERANCE=1e-11
+    judge() {
+      awk -v n="$1" -v q="$2" -v hn="$3" -v hq="$4" -v t="$TOLERANCE" 'BEGIN {
+        n += 0; q += 0; hn += 0; hq += 0; d = q * t
+        if (hn > n || hq > q + d) print "more"; else if (hn < n || hq < q - d) print "fewer"; else print "equal" }'
+    }
+
+    # first_sum TURN COUNT: how many of COUNT sums are passed over at the start of this turn (they come last). A pass may not get through all of
+    # them (SUM_CALLS, or the time), so the start moves by the golden ratio from one turn of the block to the next. The starts then spread
+    # evenly whatever COUNT is and however far a pass gets: with K sums asked per turn, each one is asked within about 2 x COUNT / K turns.
+    first_sum() { echo $(( $1 * 618034 % 1000000 * $2 / 1000000 )); }
+
+    # compare_older: asks showback for the sum of every owner and metric in records.jsonl, one call at a time, one try each. Leaves in records.jsonl
+    # only the records of those of which showback has fewer or less. Any other answer than a readable 200 means "not known" and sends nothing.
+    # 403 (this account is no reader, or not of this metric) and 404 (a showback without this call) end the questions about the metric.
+    # Sets SUMS, SAME, FEWER, MORE, UNKNOWN, NOT_ASKED (no answer was sought or allowed) and BAD (the last status that made one unknown).
+    compare_older() {
+      SAME=0; FEWER=0; MORE=0; UNKNOWN=0; BAD=0; _off=""; _asked=0; _fails=0
+      awk "$KEYFN"'
+        { k = key($0); if (!(k in n)) o[++c] = k; n[k]++; s[k] += qty($0) }
+        END { for (i = 1; i <= c; i++) printf "%s %d %.17g\n", o[i], n[o[i]], s[o[i]] }' /work/records.jsonl > /work/sums
+      SUMS=$(wc -l < /work/sums | tr -d ' ')
+      _first=$(first_sum $(( PASS_END / W / OLDER_BLOCKS )) "$SUMS")
+      { tail -n +$(( _first + 1 )) /work/sums; head -n "$_first" /work/sums; } > /work/asks
+      : > /work/wanted
+      while read -r _k _m _n _q <&4; do
+        case " $_off " in *" $_m "*) continue ;; esac
+        # Room for this call and for one request with records after it. Two calls in a row without an answer: showback has trouble, stop.
+        if [ "$_asked" -ge "$SUM_CALLS" ] || [ "$_fails" -ge 2 ] || [ "$(left)" -lt $(( 2 * REQUEST_TIMEOUT )) ]; then break; fi
+        _asked=$(( _asked + 1 ))
+        ask_sum "$_k" "$_m"
+        case $CODE in 0|408|429|5??) _fails=$(( _fails + 1 )) ;; *) _fails=0 ;; esac
+        if [ -n "$HAVE_N" ]; then
+          case $(judge "$_n" "$_q" "$HAVE_N" "$HAVE_Q") in
+            equal) SAME=$(( SAME + 1 )) ;;
+            fewer) FEWER=$(( FEWER + 1 )); echo "$_k $_m" >> /work/wanted ;;
+            *) MORE=$(( MORE + 1 )) ;;
+          esac
+          continue
+        fi
+        case $CODE in
+          403|404)
+            # One line a pass, and the pass keeps no state, so the clock limits it to one an hour: the pass whose newest window ends on the hour.
+            if [ -z "$_off" ] && [ $(( PASS_END % 3600 )) -eq 0 ]; then
+              log warn "catch-up is off: showback does not let this account read its sums" "$(S part older)" "$(S metric "$_m")" "$(N http_status "$CODE")"
+            fi
+            _off="$_off $_m" ;;
+          *)
+            UNKNOWN=$(( UNKNOWN + 1 )); BAD=$CODE
+            if [ "$CODE" -eq 401 ]; then break; fi ;;
+        esac
+      done 4< /work/asks
+      NOT_ASKED=$(( SUMS - SAME - FEWER - MORE - UNKNOWN ))
+      if [ "$FEWER" -gt 0 ]; then
+        awk "$KEYFN"'
+          FILENAME == "/work/wanted" { want[$0] = 1; next }
+          key($0) in want { sub(/"k":"[^"]*",/, ""); print }' /work/wanted /work/records.jsonl > /work/send.jsonl
+        mv /work/send.jsonl /work/records.jsonl
+      fi
+      log info "older windows compared" "$(S part older)" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N sums "$SUMS")" \
+        "$(N equal "$SAME")" "$(N to_send "$FEWER")" "$(N more "$MORE")" "$(N unknown "$UNKNOWN")" "$(N not_asked "$NOT_ASKED")"
+      if [ "$MORE" -gt 0 ]; then
+        log warn "showback has more than the log: not sent" "$(S part older)" "$(S window_start "$(iso $FROM)")" "$(S window_end "$(iso $END)")" "$(N sums "$MORE")"
+      fi
+    }
+
+    # Older windows, after the current ones: one block, compared first, one try per request, only what fits in the time left. It never sets the
+    # exit code. `usage accepted` says that every sum of the block was compared and that showback has all of it now; with a sum not asked there is
+    # no such line, and with an answer that could not be used the line is `usage not accepted`.
     older_pass() {
       OLDER=$(older_block)
       if [ -z "$OLDER" ]; then return 0; fi
       range older "${OLDER% *}" "${OLDER#* }"
+      KEY="concat('tenant=', encodeURLComponent(owner), '&source=', encodeURLComponent({source:String})) AS k, "
       NO_TIME=0
       if ! { fit_query && read_records; }; then
         if [ "$NO_TIME" -eq 1 ]; then not_accepted "no time left" 0 0 0; return 0; fi
@@ -560,14 +661,22 @@ data:
         not_accepted clickhouse 0 0 0
         return 0
       fi
-      RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
-      if [ "$RECORDS" -gt 0 ]; then
+      if [ ! -s /work/records.jsonl ]; then return 0; fi
+      compare_older
+      # The current windows' accepted records, or, when they held none, the sums that agree.
+      if [ "$RECORDS" -gt 0 ]; then TAKEN=$OKRECS; else TAKEN=$SAME; fi
+      RECORDS=0; OKRECS=0; REQS=0; REFUSED=0; WHY=""; STOP=""
+      _bad=$BAD
+      if [ "$FEWER" -gt 0 ]; then
+        RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
         send_part 1
-        if [ -n "$STOP" ]; then return 0; fi
       fi
+      if [ -z "$WHY" ] && [ "$UNKNOWN" -gt 0 ]; then WHY="sums not readable"; BAD=$_bad; fi
+      if [ -n "$WHY" ] || [ "$NOT_ASKED" -eq 0 ]; then part_line; fi
 {{- if .Values.observed.enabled }}
-      # Not after a 401 or 403 on the observed side in this pass: it needs a right of its own, and it would be refused again.
-      if [ "$OBS_RC" -ne 2 ] && fit_query; then observed_rows 1; fi
+      # The block's totals only when records of it were sent: every row sent again is written again. Not after a 401 or 403 on the observed
+      # side in this pass: it needs a right of its own, and it would be refused again.
+      if [ "$OKRECS" -gt 0 ] && [ -z "$STOP" ] && [ "$OBS_RC" -ne 2 ] && fit_query; then observed_rows 1; fi
 {{- end }}
       return 0
     }
@@ -624,11 +733,12 @@ data:
     done < /work/counts.tsv
 
     RECORDS=$(wc -l < /work/records.jsonl | tr -d ' ')
-    STOP=""; PART_RC=0
+    STOP=""; PART_RC=0; TAKEN=0
     if [ "$RECORDS" -eq 0 ]; then
       log info "nothing to send" "$(N lines "$LINES")" "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")"
     else
       send_part "$RETRY_ATTEMPTS"
+      part_line
       if [ "$PART_RC" -eq 0 ]; then
         log info "posted" "$(N records "$OKRECS")" "$(N http_status "$LAST")" "$(N lines "$LINES")" \
           "$(N unattributable_lines "$UNATTR")" "$(N unpriced_lines "$UNPRICED")" "$(N not_model_call_lines "$NOMODEL")" "$(N unusable_cost_lines "$UNUSABLE")" "$(N duplicate_lines "$DUPS")" "$(N attempts "$REQS")" \

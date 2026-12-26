@@ -69,15 +69,18 @@ type: application
 # composition was resumed. The ClickHouse login reaches clickhouse-client as CLICKHOUSE_USER and CLICKHOUSE_PASSWORD in its environment, not as --user and --password arguments
 # (an argument is visible in the process list). Nothing else in the render changes.
 # 0.3.5: clickhouse.tls (false by default; the render is then byte for byte what it was): the jobs connect to the encrypted native port with the CA from a ConfigMap, the client config is secure and strict and trusts only that CA. One definition for every chart that runs clickhouse-client (hack/templates/_clickhouse-client-tls.tpl).
-# 0.4.0: every pass sends, after the current windows, one block of 2 hours out of the last 17, a different one each time (catchUp.enabled, default true): on the
-# default schedule a window is sent again about every 85 minutes until it is 32 hours old, so windows that did not reach showback during a disturbance arrive
-# afterwards and a late line corrects its window for that long. No state is kept; showback replaces a record that is sent again. When the writer is updated or turned on,
-# the windows of the last 32 hours that otel_logs holds are sent. The records go in requests of at most batch.maxRecords (500) records and batch.maxBytes (1 MiB), one
-# after the other; a request refused with 400 or 413 is halved until the refused record is alone (at most batch.splitRequests, 40, extra requests per part of a pass) and
-# all the others go through. 401 and 403 are not halved. Fixed log lines for alerts: "usage accepted", "usage not accepted" (with a reason from a fixed list) and "usage
-# record refused", with the field `part` (current, older) and no owner. The script uses at most 5/8 of activeDeadlineSeconds and starts no request that no longer fits. The
-# exit code tells about the current windows and the observed side. A read starts one window earlier than what is sent, so a call exported twice across the edge counts once.
-# concurrencyPolicy accepts only Forbid. New values: catchUp.enabled, batch.maxRecords, batch.maxBytes, batch.splitRequests.
+# 0.4.0: after the current windows every pass looks at one block of catchUp.blockHours (2) hours out of the last 17, a different one each time (catchUp.enabled, default true), so
+# on the default schedule a window is looked at again about every 85 minutes until it is 32 hours old. For each owner and metric the pass asks showback for the sum of the block
+# (GET /v1/usage/sum, at most catchUp.maxSumCalls, 200, one at a time) and sends that owner's records only when showback has fewer records or a smaller quantity. Windows that did not
+# reach showback during a disturbance arrive this way, a late line corrects its window, and in normal operation nothing older is sent. No state is kept. It needs an entry for the
+# ServiceAccount in showback's auth.readers (metrics llm_cost_usd and llm_live_session_seconds); without it, or with a showback without that call, only the current windows are sent and a
+# warn line says so. When the writer is updated or turned on with the entry in place, the windows of the last 32 hours that otel_logs holds are sent. The records go in requests of at
+# most batch.maxRecords (500) records and batch.maxBytes (1 MiB), one after the other; a request refused with 400 or 413 is halved until the refused record is alone (at most
+# batch.splitRequests, 40, extra requests per part of a pass) and all the others go through. 401 and 403 are not halved. Fixed log lines for alerts: "usage accepted", "usage not
+# accepted" (with a reason from a fixed list) and "usage record refused", with the field `part` (current, older) and no owner. The script uses at most 5/8 of activeDeadlineSeconds and
+# starts no request that no longer fits. The exit code tells about the current windows and the observed side. A read starts one window earlier than what is sent, so a call exported
+# twice across the edge counts once. concurrencyPolicy accepts only Forbid. The /work emptyDir may hold 64Mi. New values: catchUp.enabled, catchUp.blockHours, catchUp.maxSumCalls,
+# batch.maxRecords, batch.maxBytes, batch.splitRequests.
 version: 0.4.0
 keywords:
   - llm

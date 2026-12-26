@@ -334,7 +334,19 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "true: every pass also sends one 2-hour block out of the last 17, a different one each time, so a window is sent again until it is 32 hours old. false: only the current windows."
+          "description": "true: every pass also compares one block out of the last 17 with showback's sums, a different one each time, and sends the records of an owner of which showback has less. false: only the current windows."
+        },
+        "blockHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "description": "The length of one older block, in hours. A window is looked at until it is 16 times this old (2: 32 hours)."
+        },
+        "maxSumCalls": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "description": "The most sums (GET /v1/usage/sum, one per owner and metric) one pass asks showback for, one at a time."
         }
       }
     },
