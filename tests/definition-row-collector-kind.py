@@ -21,9 +21,15 @@ Expected:
      line is allowed there and its number is printed), and the where still counts exactly "waits";
   6. CONTROL, so a pass is not an alert that reads something else: the same where over the same rows with status.scaleToZero cut out (what the 0.3.37
      trim wrote) counts none.
+  7. THE POD READINGS sre-audit-export-failing relies on (0.1.130). Beside the definitions, two Deployments and a Job of a tiny image are made. In
+     ClickHouse the gauge k8s.pod.phase arrives from this collector (the cluster collector's k8s_cluster receiver) with k8s.namespace.name and
+     k8s.pod.name, value 2 (Running), a point at least every 60 seconds for a running pod and for a Job pod, and a DELETED pod has no point
+     any more 2 minutes after it is gone while the other pod still has some. Then the alert's own where, with its 15 minutes shortened to 2 (the
+     only change), is run over a failure line of each pod: the deleted pod's line no longer holds the alert, the running pod's line does, and
+     with no pod name in the line it holds. This is the place where a collector update that drops the metric shows.
 Not covered: core-provider itself (the block is made by hand, in the shape of 2.13.193).
 
-Where it runs: the normal run (about 6 minutes) is a job of .github/workflows/kind-suites.yaml. Two counter-checks are run by hand on a machine, not there: the same run with the collector chart
+Where it runs: the normal run (about 12 minutes) is a job of .github/workflows/kind-suites.yaml. Two counter-checks are run by hand on a machine, not there: the same run with the collector chart
 trimming status as 0.3.37 did (no scaleToZero kept), and with the `where body["status"]["scaleToZero"] != nil` guard taken out of the trim; each must turn the run red, for the reasons rows 2 and 3 name.
 Run: python3 tests/definition-row-collector-kind.py [repo-root] [--keep]     Needs docker, kind, kubectl, helm. Exit 0 = passed.
 """
@@ -47,6 +53,8 @@ DEPL_CHART, OBS_CHART, DEPL = "charts/otel-collector-deployment", "charts/krateo
 NS, CLUSTER = "krateo-system", "defrow-" + uuid.uuid4().hex[:6]
 HOST = "krateo-clickstack-clickhouse-clickhouse-headless"
 ALERT = "sre-krateo-definition-waiting-for-controller"
+EXPORT_ALERT = "sre-audit-export-failing"
+BUSY = os.environ.get("BUSYBOX_IMAGE") or "busybox:1.37.0"
 FAILS = []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="defrow-kind-"))
 KC = str(WORK / "kubeconfig")
@@ -134,12 +142,12 @@ def definition(name, status):
                        "status": status})
 
 
-def alert_where(root):
+def alert_where(root, alert=ALERT):
     out = sh("helm", "template", "x", str(root / OBS_CHART), "-n", NS)
     for d in yaml.safe_load_all(out):
-        if d and d.get("kind") == "Alert" and d["metadata"]["name"] == ALERT:
+        if d and d.get("kind") == "Alert" and d["metadata"]["name"] == alert:
             return d["spec"]["where"]
-    raise SystemExit(f"the chart renders no Alert {ALERT}")
+    raise SystemExit(f"the chart renders no Alert {alert}")
 
 
 def names(where):
@@ -153,16 +161,17 @@ def main():
     require_vendored(str(root / DEPL_CHART))
     require_vendored(str(root / OBS_CHART))
     where = alert_where(root)
+    export_where = alert_where(root, EXPORT_ALERT)
     ch_image = os.environ.get("CLICKHOUSE_IMAGE") or shipped_server_image(root)
     dimg = re.search(r'image:\s*"?([^"\s]+)"?', sh("helm", "template", DEPL, str(root / DEPL_CHART), "-n", NS)).group(1)
-    for i in (ch_image, dimg):
+    for i in (ch_image, dimg, BUSY):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
             sh("docker", "pull", "-q", i)
     print(f"collector image {dimg}; ClickHouse {ch_image}", flush=True)
     try:
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s",
            *(["--image", os.environ["KIND_NODE_IMAGE"]] if os.environ.get("KIND_NODE_IMAGE") else []))
-        for n, i in enumerate((ch_image, dimg)):
+        for n, i in enumerate((ch_image, dimg, BUSY)):
             tar = str(WORK / f"image-{n}.tar")
             plat = sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", i).strip()
             sh("docker", "save", "--platform", plat, "-o", tar, i)
@@ -254,6 +263,58 @@ def main():
         old = ch(f"SELECT count() FROM default.otel_logs_old WHERE ({where.replace('otel_logs', 'default.otel_logs_old')}) AND Timestamp >= now() - INTERVAL 15 MINUTE")
         has = ch(r"""SELECT countIf(position(Body, '"scaleToZero":{') > 0) FROM default.otel_logs_old""")
         check(old == "0" and has == "0", f"CONTROL: over the same rows without status.scaleToZero (the 0.3.37 trim) the where counts {old} and {has} rows still carry the key")
+
+        # 7. the pod readings (k8s.pod.phase) of the cluster collector, and the export alert's proof of a gone pod over them
+        kc("create", "deployment", "phase-keep", "--image", BUSY, "--", "sleep", "3600")
+        kc("create", "deployment", "phase-gone", "--image", BUSY, "--", "sleep", "3600")
+        kc("create", "job", "phase-job", "--image", BUSY, "--", "sleep", "3600")
+        for d in ("phase-keep", "phase-gone"):
+            kc("rollout", "status", f"deploy/{d}", "--timeout=180s")
+        pod_of = lambda label: kc("get", "pod", "-l", label, "-o", "jsonpath={.items[0].metadata.name}").strip()
+        keep, gone, jobpod = pod_of("app=phase-keep"), pod_of("app=phase-gone"), pod_of("job-name=phase-job")
+
+        def points(pod, extra=""):
+            out = ch(f"SELECT toUnixTimestamp(toDateTime(TimeUnix)) FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.pod.phase' AND ResourceAttributes['k8s.namespace.name'] = '{NS}' "
+                     f"AND ResourceAttributes['k8s.pod.name'] = '{pod}' {extra} ORDER BY 1")
+            return [int(x) for x in out.split("\n") if x]
+
+        for _ in range(100):   # about 3 minutes of readings (one every 30 s) for the running pods
+            try:
+                if len(points(keep)) >= 7 and len(points(gone)) >= 7 and points(jobpod):
+                    break
+            except SystemExit:
+                pass
+            time.sleep(5)
+        pk, pg, pj = points(keep), points(gone), points(jobpod)
+        check(len(pk) >= 7 and len(pg) >= 7, f"k8s.pod.phase arrives with k8s.namespace.name and k8s.pod.name: {len(pk)} and {len(pg)} points of the two running pods")
+        gaps = [b - a for a, b in zip(pk, pk[1:])]
+        check(bool(gaps) and max(gaps) <= 60, f"a running pod has a point at least every 60 s (longest gap {max(gaps) if gaps else None} s over {len(pk)} points; the table keeps whole seconds)")
+        vals = ch(f"SELECT groupUniqArray(Value) FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.pod.phase' AND ResourceAttributes['k8s.pod.name'] IN ('{keep}', '{gone}')")
+        check(vals == "[2]", f"a running pod reads 2 (Running): {vals}")
+        check(len(pj) >= 1, f"a Job pod has k8s.pod.phase points too ({len(pj)}): the readiness filter drops k8s.container.ready for it, not this metric")
+        kc("delete", "deployment", "phase-gone", "--wait=true", "--cascade=foreground")
+        kc("wait", "--for=delete", f"pod/{gone}", "--timeout=180s")
+        t_del = int(ch("SELECT toUnixTimestamp(now())"))
+        print(f"pod {gone} gone at {t_del}; waiting 2 minutes and a little for the collector and the batch", flush=True)
+        time.sleep(190)
+        late_gone, late_keep = points(gone, f"AND toUnixTimestamp(toDateTime(TimeUnix)) > {t_del + 120}"), points(keep, f"AND toUnixTimestamp(toDateTime(TimeUnix)) > {t_del + 120}")
+        last = max(points(gone))
+        check(not late_gone, f"a deleted pod has no point any more 2 minutes after it is gone ({len(late_gone)}; its last point was {last - t_del} s from the deletion)")
+        check(bool(late_keep), f"CONTROL: the running pod still has points in that window ({len(late_keep)}), so the collector did not just stop")
+        # the alert's where, its 15 minutes shortened to 2 for the test: a failure line 10 minutes old of each pod
+        short = export_where.replace("INTERVAL 900 SECOND", "INTERVAL 120 SECOND")
+        check(short.count("INTERVAL 120 SECOND") == 2 and short != export_where, "the where's two 15-minute bounds are the only thing shortened")
+
+        def fires_for(pod):
+            row = json.dumps({"level": "ERROR", "msg": "audit records are not reaching the OTLP endpoint", "endpoint": "x", "error": "x", "since": "x"})
+            ch("TRUNCATE TABLE default.otel_logs")   # only the probe's line is read by the where from here on
+            ch(f"INSERT INTO default.otel_logs (Timestamp, ServiceName, Body, ResourceAttributes) VALUES (now64(9) - toIntervalMinute(10), 'phase-probe', '{row}', "
+               f"map('k8s.namespace.name', '{NS}', 'k8s.pod.name', '{pod}', 'telemetry.source', ''))")
+            return int(ch(f"SELECT count() FROM default.otel_logs WHERE ServiceName = 'phase-probe' AND ({short})")) > 0
+
+        check(not fires_for(gone), "the where over the failure line of the DELETED pod: the alert does not hold (the pod is proven gone by the readings)")
+        check(fires_for(keep), "the where over the failure line of the RUNNING pod: the alert holds")
+        check(fires_for(""), "the where over a failure line with no pod name: the alert holds")
     finally:
         print(f"{len(FAILS)} failure(s)")
         if "--keep" not in sys.argv:

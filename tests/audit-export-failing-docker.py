@@ -4,9 +4,9 @@
 From core-provider 2.13.185 (and every composition controller) a program whose audit records cannot reach the OTLP endpoint
 writes ERROR "audit records are not reaching the OTLP endpoint" (endpoint, error, since) when it starts and at most once an
 hour while it lasts, and INFO "audit records reach the OTLP endpoint again" (endpoint, since, failedExports) when it ends.
-The alert fires while a failure line of the last 2 hours is NEWER than the latest recovery line of the SAME service, and only a failure line older than 5 minutes counts (0.1.128): a failure and its recovery a few seconds apart never fire.
+The alert fires while a failure line of the last 2 hours is NEWER than the latest recovery line of the SAME pod, and only a failure line older than 5 minutes counts (0.1.128): a failure and its recovery a few seconds apart never fire.
 A second vocabulary (authn 0.84.0): JSON lines "OTLP export failed" / "OTLP export works again" (only signal audit counts, compared per
-service, namespace and signal) and "audit records dropped: the export queue was full" (red for 24 hours). The runbook's two sum queries
+service, namespace, pod and signal; msg and signal are read and no other field, so any program that writes the two sentences counts) and "audit records dropped: the export queue was full" (red for 24 hours). The runbook's two sum queries
 are run too: recordsLost is the total of the whole outage (highest per outage, never added), recordsDropped is added up.
 
 1. Render: core tier, signal containerLogs, High, above 1 over 15m, a runbook HyperDX accepts, a description that starts by
@@ -22,6 +22,11 @@ are run too: recordsLost is the total of the whole outage (highest per outage, n
    same service in two namespaces, one recovered: fires (the tenant's failure is not hidden by the main platform's recovery)
    not counted: the same text on another telemetry.source; a different sentence
 3. The runbook query, run on the same rows, names the service, the endpoint and the since of the failure line.
+4. Per pod (0.1.130): the group is service, namespace, POD and signal, so one instance's recovery does not hide another's failure, and a
+   pod the cluster collector proves GONE (k8s.pod.phase reported in the last 2 hours, not in the last 15 minutes, other pods of its
+   namespace reported in the last 15 minutes) stops counting. Every other case keeps the 2 hours: no reading of the pod, a cluster collector
+   that is down, a namespace with no other pod reporting, a pod name the log row does not carry. The cases are below; the cost of the where
+   is measured on a table of 12.1 million gauge points (400 pods every 30 s for 7 days, and another metric) and bounded.
 
 Run: python3 tests/audit-export-failing-docker.py [repo-root]
 Needs docker and helm. Exit 0 = every expectation held, 1 = at least one did not.
@@ -38,6 +43,7 @@ import urllib.parse
 import urllib.request
 
 import yaml
+import chart_schema
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
@@ -74,10 +80,13 @@ def render(root):
     check(not any(k in spec for k in ("groupBy", "metricRef", "aggregation", "value", "source", "consecutiveWindows")),
           f"{NAME}: a plain count of log rows")
     where = spec.get("where", "")
-    check(where.startswith("((SELECT count() FROM (SELECT ServiceName, namespace, sig, maxIf(ts, is_fail = 1 AND ts < now() - INTERVAL 300 SECOND) AS failing_at, max(rec_at) AS again_at FROM (")
-          and "PARTITION BY ServiceName, namespace, sig" in where and "HAVING failing_at > again_at)) > 0 OR (SELECT count() FROM otel_logs WHERE" in where
-          and where.endswith("INTERVAL 86400 SECOND) > 0)"),
-          f"{NAME}: the where compares the lines per ServiceName, namespace and signal, lets a failure line count once it is 5 minutes old, and counts the dropped lines of a day")
+    check(where.startswith("((SELECT count() FROM (SELECT ServiceName, namespace, pod, sig, maxIf(ts, is_fail = 1 AND ts < now() - INTERVAL 300 SECOND) AS failing_at, max(rec_at) AS again_at FROM (")
+          and "PARTITION BY ServiceName, namespace, pod, sig" in where and "HAVING failing_at > again_at AND (namespace, pod) NOT IN (SELECT ns, p FROM (" in where
+          and ")) > 0 OR (SELECT count() FROM otel_logs WHERE" in where and where.endswith("INTERVAL 86400 SECOND) > 0)"),
+          f"{NAME}: the where compares the lines per ServiceName, namespace, pod and signal, lets a failure line count once it is 5 minutes old, drops a pod that is gone, and counts the dropped lines of a day")
+    check("MetricName = 'k8s.pod.phase'" in where and "INTERVAL 7200 SECOND GROUP BY ns, p" in where and "last_seen < now() - INTERVAL 900 SECOND AND ns_last >= now() - INTERVAL 900 SECOND" in where,
+          f"{NAME}: a pod is gone when the cluster collector reported it in 2 hours, not in 15 minutes, and reported others of its namespace in 15 minutes")
+    check("otel_metrics_sum" not in where and "container.cpu" not in where, f"{NAME}: the node agents' metrics are not read")
     check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
     check("ServiceName =" not in where, f"{NAME}: not tied to one service name")
     check("INTERVAL 7200 SECOND" in where, f"{NAME}: the window is 2 hours")
@@ -88,7 +97,7 @@ def render(root):
           f"{NAME}: the description starts by saying the evidence is the runbook query")
     m = re.search(r"(SELECT Timestamp, ServiceName, .*? LIMIT 20) \.", rb)
     check(m is not None, f"{NAME}: the runbook carries a ready-to-paste query")
-    lost = re.search(r"(SELECT ServiceName, namespace, sum\(lost\).*?) \. ", rb)
+    lost = re.search(r"(SELECT ServiceName, namespace, sum\(unsent\).*?) \. ", rb)
     drop = re.search(r"(SELECT ServiceName, ResourceAttributes\['k8s.namespace.name'\] AS namespace, sum\(JSONExtractUInt\(Body, 'recordsDropped'\).*?) \. ", rb)
     check(lost is not None and drop is not None, f"{NAME}: the runbook carries the two queries that add the records up")
     return spec, (m.group(1) if m else None), (lost.group(1) if lost else None), (drop.group(1) if drop else None)
@@ -127,11 +136,25 @@ def start(root):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         return None, None
     ch(port, ddl)
+    # the gauge table is the one the chart's schema Job makes (TimeUnix is a DateTime, whole seconds; its own ORDER BY and PARTITION BY), never a copy
+    step = next(v for k, v in chart_schema.collector_schema(root).items() if k.endswith("table-otel_metrics_gauge.sql"))
+    ch(port, re.sub(r"\n\s*TTL [^\n]*", "", step).rstrip().rstrip(";"))
     return port, name
 
 
-def fires(port, where, rows):
+def phase(ts, namespace, pod, metric="k8s.pod.phase", service="otel-collector-deployment"):
+    """One reading of the cluster collector (k8s_cluster, every 30 s): a gauge point of the pod, as the table stores it."""
+    return {"Timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f"), "TimeUnix": ts.strftime("%Y-%m-%d %H:%M:%S"), "ServiceName": service,
+            "MetricName": metric, "Value": 2, "Attributes": {},
+            "ResourceAttributes": {"k8s.namespace.name": namespace, "k8s.pod.name": pod, "k8s.pod.uid": "uid-" + pod}}
+
+
+def fires(port, where, rows, readings=()):
     ch(port, "TRUNCATE TABLE otel_logs")
+    ch(port, "TRUNCATE TABLE otel_metrics_gauge")
+    if readings:
+        ch(port, "INSERT INTO otel_metrics_gauge (ResourceAttributes, ServiceName, MetricName, Attributes, TimeUnix, Value) FORMAT JSONEachRow",
+           "\n".join(json.dumps({k: v for k, v in r.items() if k != "Timestamp"}) for r in readings))
     if rows:
         ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
     return int(ch(port, f"SELECT count() FROM otel_logs WHERE {where}").strip()) > 0
@@ -150,18 +173,33 @@ def main():
             try:
                 now = dt.datetime.now(dt.timezone.utc)
                 ago = lambda **k: now - dt.timedelta(**k)
-                fail = lambda ts, svc, src="", ep="https://collector.example:4318", ns=NS: row(
-                    ts, BAD, svc, src, ns, endpoint=ep, error="connection refused", since=ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
-                ok = lambda ts, svc, src="", ns=NS: row(ts, OK, svc, src, ns, endpoint="https://collector.example:4318",
+                fail = lambda ts, svc, src="", ep="https://collector.example:4318", ns=NS, pod="pod-1": row(
+                    ts, BAD, svc, src, ns, pod=pod, endpoint=ep, error="connection refused", since=ts.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                ok = lambda ts, svc, src="", ns=NS, pod="pod-1": row(ts, OK, svc, src, ns, pod=pod, endpoint="https://collector.example:4318",
                                                   since=ts.strftime("%Y-%m-%dT%H:%M:%SZ"), failedExports=7)
-                axf = lambda ts, lost, signal="audit", ns=NS, svc="authn": row(
-                    ts, "OTLP export failed", svc, "", ns, signal=signal, endpoint="https://collector.example:4318",
+                axf = lambda ts, lost, signal="audit", ns=NS, svc="authn", pod="pod-1": row(
+                    ts, "OTLP export failed", svc, "", ns, pod=pod, signal=signal, endpoint="https://collector.example:4318",
                     errorClass="connection", failures=3, recordsLost=lost, recordsRejected=0)
-                axo = lambda ts, lost, signal="audit", ns=NS, svc="authn": row(
-                    ts, "OTLP export works again", svc, "", ns, signal=signal, endpoint="https://collector.example:4318",
+                axo = lambda ts, lost, signal="audit", ns=NS, svc="authn", pod="pod-1": row(
+                    ts, "OTLP export works again", svc, "", ns, pod=pod, signal=signal, endpoint="https://collector.example:4318",
                     downFor="30m", recordsLost=lost)
                 drop = lambda ts, n, src="", ns=NS, svc="authn": row(
                     ts, "audit records dropped: the export queue was full", svc, src, ns, recordsDropped=n)
+                def raw(ts, text, pod="pod-1"):
+                    """A line of another program exactly as it writes it: the where may read msg and signal, and nothing else of it."""
+                    r = row(ts, "", "another-program", pod=pod)
+                    r["Body"] = text
+                    return r
+                raw_fail = '{"level":"WARN","msg":"OTLP export failed","work_origin":"unknown","signal":"audit","failed_for_seconds":0,"err":"x"}'
+                raw_ok = '{"level":"WARN","msg":"OTLP export works again","signal":"audit","failed_for_seconds":1805}'
+                raw_logs = raw_fail.replace('"signal":"audit"', '"signal":"logs"')
+                def seen(pod, last, first=110, ns=NS, step=0.5):
+                    """The cluster collector reports the pod (k8s.pod.phase) every 30 s, from `first` to `last` minutes ago."""
+                    out, m = [], first
+                    while m >= last:
+                        out.append(phase(ago(minutes=m), ns, pod))
+                        m -= step
+                    return out
                 cases = [
                     ("only failing", [fail(ago(minutes=10), "ctrl-a")], True),
                     ("failing, then recovered", [fail(ago(minutes=40), "ctrl-a"), ok(ago(minutes=10), "ctrl-a")], False),
@@ -189,6 +227,13 @@ def main():
                                                                                   axf(ago(minutes=10), 10, signal="traces")], False),
                     ("authn: the traces recovery does not close an audit failure", [axf(ago(minutes=40), 10), axo(ago(minutes=10), 10, signal="traces")], True),
                     ("authn: a failure line of another namespace stays open", [axf(ago(minutes=40), 10, ns="tenant-a"), axo(ago(minutes=10), 10)], True),
+                    # the same two sentences from another program, with other fields and level WARN (0.1.130)
+                    ("another program: its audit export fails", [raw(ago(minutes=10), raw_fail)], True),
+                    ("another program: the audit export failed and works again", [raw(ago(minutes=40), raw_fail), raw(ago(minutes=9), raw_ok)], False),
+                    ("another program: the same failure with signal logs", [raw(ago(minutes=10), raw_logs)], False),
+                    ("another program: a recovery with signal logs does not close an audit failure", [raw(ago(minutes=40), raw_fail),
+                                                                                                    raw(ago(minutes=9), raw_ok.replace('"signal":"audit"', '"signal":"logs"'))], True),
+                    ("another program: one pod works again, another still fails", [raw(ago(minutes=40), raw_fail), raw(ago(minutes=9), raw_ok, pod="pod-2")], True),
                     # five minutes (0.1.128): only a failure line older than 300 seconds counts; the latest recovery counts at any age
                     ("grace: failed 20 s ago, no recovery yet (checked between the failure and its recovery)", [fail(ago(seconds=20), "ctrl-a")], False),
                     ("grace: failed 4 minutes ago, no recovery", [fail(ago(minutes=4), "ctrl-a")], False),
@@ -218,9 +263,88 @@ def main():
                     ("dropped lines: 23 hours ago still fires", [drop(ago(hours=23), 5)], True),
                     ("dropped lines: 25 hours ago does not fire", [drop(ago(hours=25), 5)], False),
                     ("dropped lines: the same text on another source", [drop(ago(minutes=10), 5, src="k8s-events")], False),
+                    # per pod (0.1.130): one instance's recovery does not hide another's failure
+                    ("pods: pod-1 failing, pod-2 of the same program recovered", [fail(ago(minutes=40), "ctrl-a", pod="pod-1"), ok(ago(minutes=10), "ctrl-a", pod="pod-2")], True),
+                    ("pods: both recovered", [fail(ago(minutes=40), "ctrl-a", pod="pod-1"), ok(ago(minutes=10), "ctrl-a", pod="pod-1"),
+                                              fail(ago(minutes=30), "ctrl-a", pod="pod-2"), ok(ago(minutes=9), "ctrl-a", pod="pod-2")], False),
+                    ("pods: pod-1 recovered, pod-2 never failed", [fail(ago(minutes=40), "ctrl-a", pod="pod-1"), ok(ago(minutes=10), "ctrl-a", pod="pod-1")], False),
+                    ("pods: a recovery of another pod before the failure does not close it", [ok(ago(minutes=40), "ctrl-a", pod="pod-2"), fail(ago(minutes=20), "ctrl-a", pod="pod-1")], True),
+                    ("pods: authn, pod-1 failing, pod-2 works again", [axf(ago(minutes=40), 10, pod="pod-1"), axo(ago(minutes=10), 10, pod="pod-2")], True),
+                    # a pod the cluster collector proves gone stops counting; anything else keeps the 2 hours
+                    ("gone: failed 40 minutes ago, last reported 20 minutes ago, another pod of its namespace reports", [fail(ago(minutes=40), "ctrl-a")], False,
+                     seen("pod-1", 20) + seen("pod-9", 0)),
+                    ("gone: last reported 14 minutes ago (not yet proven)", [fail(ago(minutes=40), "ctrl-a")], True, seen("pod-1", 14) + seen("pod-9", 0)),
+                    ("gone: last reported 16 minutes ago (proven)", [fail(ago(minutes=40), "ctrl-a")], False, seen("pod-1", 16) + seen("pod-9", 0)),
+                    ("gone: still reported (a pod that fails and lives)", [fail(ago(minutes=40), "ctrl-a")], True, seen("pod-1", 0) + seen("pod-9", 0)),
+                    ("gone: the node agent is down and the cluster collector is up (the pod is still reported)", [fail(ago(minutes=40), "ctrl-a")], True,
+                     seen("pod-1", 0) + [phase(ago(minutes=m), NS, "pod-1", metric="container.cpu.time", service="otel-collector-daemonset") for m in (60, 40, 20)]),
+                    ("gone: the cluster collector is down (nobody reported for 20 minutes)", [fail(ago(minutes=40), "ctrl-a")], True, seen("pod-1", 30) + seen("pod-9", 30)),
+                    ("gone: no reading of the pod in 2 hours, others report", [fail(ago(minutes=40), "ctrl-a")], True, seen("pod-9", 0)),
+                    ("gone: the pod's last reading is 3 hours old, others report", [fail(ago(minutes=40), "ctrl-a")], True,
+                     [phase(ago(hours=3), NS, "pod-1")] + seen("pod-9", 0)),
+                    ("gone: no other pod of its namespace reports (only another namespace)", [fail(ago(minutes=40), "ctrl-a")], True,
+                     seen("pod-1", 20) + seen("pod-9", 0, ns="tenant-a")),
+                    ("gone: another pod of its namespace reported only 16 minutes ago", [fail(ago(minutes=40), "ctrl-a")], True, seen("pod-1", 20) + seen("pod-9", 16)),
+                    ("gone: the log row carries no pod name", [fail(ago(minutes=40), "ctrl-a", pod="")], True, seen("pod-1", 20) + seen("pod-9", 0)),
+                    ("gone: readings of another metric of the pod are no proof", [fail(ago(minutes=40), "ctrl-a")], True,
+                     [phase(ago(minutes=m), NS, "pod-1", metric="k8s.container.ready") for m in (60, 40, 20)] + seen("pod-9", 0)),
+                    ("gone: a pod of ANOTHER namespace with the same name is no proof", [fail(ago(minutes=40), "ctrl-a", ns="tenant-a")], True,
+                     seen("pod-1", 20, ns=NS) + seen("pod-9", 0, ns="tenant-a")),
+                    ("gone: one pod gone, another of the same program still failing", [fail(ago(minutes=40), "ctrl-a", pod="pod-1"), fail(ago(minutes=30), "ctrl-a", pod="pod-2")], True,
+                     seen("pod-1", 20) + seen("pod-2", 0) + seen("pod-9", 0)),
+                    ("gone: a finished Job pod that was deleted", [fail(ago(minutes=40), "ctrl-a", pod="job-pod")], False, seen("job-pod", 20) + seen("pod-9", 0)),
+                    ("gone: a finished Job pod that still exists (still reported)", [fail(ago(minutes=40), "ctrl-a", pod="job-pod")], True, seen("job-pod", 0) + seen("pod-9", 0)),
+                    ("gone: dropped lines are not affected", [drop(ago(minutes=10), 5)], True, seen("pod-1", 20) + seen("pod-9", 0)),
+                    # a crash loop keeps its pod name; a Deployment whose new pods never become ready makes new names
+                    ("crash loop: the same pod, a failure line at every start, reported", [fail(ago(minutes=60), "ctrl-a"), fail(ago(minutes=30), "ctrl-a"), fail(ago(minutes=6), "ctrl-a")], True,
+                     seen("pod-1", 0)),
+                    ("crash loop: new pod names, the old ones gone, the newest reported", [fail(ago(minutes=50), "ctrl-a", pod="pod-1"), fail(ago(minutes=30), "ctrl-a", pod="pod-2"),
+                                                                                       fail(ago(minutes=7), "ctrl-a", pod="pod-3")], True,
+                     seen("pod-1", 40) + seen("pod-2", 20) + seen("pod-3", 0) + seen("pod-9", 0)),
+                    ("replacement: the old pod gone 16 minutes, the new pod's failure 6 minutes old (the successor started 10 minutes after): no gap", [fail(ago(minutes=30), "ctrl-a", pod="pod-1"), fail(ago(minutes=6), "ctrl-a", pod="pod-2")], True,
+                     seen("pod-1", 16) + seen("pod-2", 0) + seen("pod-9", 0)),
+                    ("replacement: the old pod gone 14 minutes (not yet proven), the new pod's failure 3 minutes old: no gap", [fail(ago(minutes=30), "ctrl-a", pod="pod-1"), fail(ago(minutes=3), "ctrl-a", pod="pod-2")], True,
+                     seen("pod-1", 14) + seen("pod-2", 0) + seen("pod-9", 0)),
+                    ("replacement: the old pod gone 16 minutes, the new pod's failure only 3 minutes old (the successor started 13 minutes after): a GAP of 3 minutes (a successor later than 10 minutes)", [fail(ago(minutes=30), "ctrl-a", pod="pod-1"), fail(ago(minutes=3), "ctrl-a", pod="pod-2")], False,
+                     seen("pod-1", 16) + seen("pod-2", 0) + seen("pod-9", 0)),
+                    # a quiet pod that fails writes one line an hour and is still reported
+                    ("quiet but failing: lines 100 and 40 minutes ago, reported", [fail(ago(minutes=100), "ctrl-a"), fail(ago(minutes=40), "ctrl-a")], True, seen("pod-1", 0)),
                 ]
-                for label, rows, want in cases:
-                    check(fires(port, where, rows) == want, f"{label}: {'fires' if want else 'does not fire'}")
+                for case in cases:
+                    label, rows, want = case[:3]
+                    check(fires(port, where, rows, case[3] if len(case) > 3 else ()) == want, f"{label}: {'fires' if want else 'does not fire'}")
+                # counter-tests: the where with one term changed gives the other answer on the same line, so the term is what decides
+                any_signal = where.replace(" AND JSONExtractString(Body, 'signal') = 'audit'", "")
+                check(any_signal != where and fires(port, any_signal, [raw(ago(minutes=10), raw_logs)]), "counter-test: without its signal terms the where fires on the line with signal logs")
+                other_msg = where.replace("'OTLP export failed'", "'OTLP export did not work'")
+                check(other_msg != where and not fires(port, other_msg, [raw(ago(minutes=10), raw_fail)]), "counter-test: with another sentence in the where the other program's failure is silent")
+                per_service = where.replace("PARTITION BY ServiceName, namespace, pod, sig", "PARTITION BY ServiceName, namespace, sig")
+                check(per_service != where and not fires(port, per_service, [raw(ago(minutes=40), raw_fail), raw(ago(minutes=9), raw_ok, pod="pod-2")]),
+                      "counter-test: without the pod in the partition one pod's recovery hides the other's failure")
+                # the cost of the where (0.1.130): a realistic table, the cluster collector's pod readings of 7 days and a day of log rows around the failure lines.
+                # 400 pods x one reading per 30 s x 7 days = 8.1 million points, plus other gauges of the same table that the where must not read.
+                ch(port, "TRUNCATE TABLE otel_metrics_gauge")
+                ch(port, "TRUNCATE TABLE otel_logs")
+                ch(port, "INSERT INTO otel_metrics_gauge (ResourceAttributes, ServiceName, MetricName, Attributes, TimeUnix, Value) "
+                         "SELECT map('k8s.namespace.name', if(number % 400 < 300, 'krateo-system', 'tenant-' || toString(number % 7)), 'k8s.pod.name', 'pod-' || toString(number % 400)), "
+                         "'otel-collector-deployment', 'k8s.pod.phase', map(), now64(9) - toIntervalSecond(intDiv(number, 400) * 30), 2 FROM numbers(8100000)")
+                ch(port, "INSERT INTO otel_metrics_gauge (ResourceAttributes, ServiceName, MetricName, Attributes, TimeUnix, Value) "
+                         "SELECT map('k8s.namespace.name', 'krateo-system', 'k8s.pod.name', 'pod-' || toString(number % 400)), 'otel-collector-daemonset', 'container.cpu.time', map(), "
+                         "now64(9) - toIntervalSecond(intDiv(number, 400) * 60), 1 FROM numbers(4000000)")
+                ch(port, "INSERT INTO otel_logs (Timestamp, ServiceName, Body, ResourceAttributes) SELECT now64(9) - toIntervalSecond(number % 7000), 'ctrl-' || toString(number % 90), "
+                         "'{\"level\":\"INFO\",\"msg\":\"reconciled\"}', map('k8s.namespace.name', 'krateo-system', 'k8s.pod.name', 'pod-' || toString(number % 400), 'telemetry.source', '') FROM numbers(300000)")
+                ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in [fail(ago(minutes=40), "ctrl-a", pod="pod-1"), fail(ago(minutes=30), "ctrl-b", pod="pod-2")]))
+                ch(port, "OPTIMIZE TABLE otel_metrics_gauge FINAL")
+                stats = []
+                for _ in range(3):
+                    t0 = time.time()
+                    res = json.loads(ch(port, f"SELECT count() AS n FROM otel_logs WHERE {where} FORMAT JSON"))
+                    stats.append((time.time() - t0, res["statistics"]["rows_read"], res["statistics"]["bytes_read"], int(res["data"][0]["n"])))
+                best = min(stats)
+                print(f"cost of the where on 12.1 million gauge points and 300 thousand log rows: {best[0]:.2f} s, {best[1]} rows read, {best[2] / 1e6:.1f} MB, count {best[3]}")
+                check(best[3] > 0, "the where still fires on the big table (two failing pods, both reported)")
+                check(best[0] < 3.0, f"the where runs in under 3 seconds on the big table ({best[0]:.2f} s; every 15 minutes is fine, several seconds is not)")
+                check(best[1] < 2_500_000, f"the where reads fewer than 2.5 million rows ({best[1]}): the pod readings of 2 hours, not of the 7 days, and no other gauge")
                 if query:
                     ch(port, "TRUNCATE TABLE otel_logs")
                     rows = [fail(ago(minutes=10), "ctrl-a", ns="tenant-a", ep="https://collector.example:4318"), ok(ago(minutes=5), "ctrl-b")]

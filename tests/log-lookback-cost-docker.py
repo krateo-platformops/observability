@@ -73,7 +73,8 @@ def ddl(root):
     from chart_schema import collector_schema
     data = collector_schema(root)
     q = next(v for k, v in data.items() if k.endswith("-table-otel_logs.sql"))
-    return q.replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE")
+    gauge = next(v for k, v in data.items() if k.endswith("-table-otel_metrics_gauge.sql"))   # sre-audit-export-failing asks it which pods are gone; empty here
+    return [x.replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE") for x in (q, gauge)]
 
 
 def fill(port, rows):
@@ -149,7 +150,8 @@ def main():
             except Exception:
                 time.sleep(1)
         time.sleep(3)
-        ch(port, ddl(root))
+        for statement in ddl(root):
+            ch(port, statement)
         t0 = time.time()
         fill(port, rows)
         total = int(ch(port, "SELECT count() FROM otel_logs").strip())

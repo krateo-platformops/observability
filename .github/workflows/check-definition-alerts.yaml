@@ -12,6 +12,8 @@
 #     `definition refused` line, and counts every other reconcile error
 #     (tests/reconcile-error-dedup-docker.py). Its msg and key names are held to core-provider's log-line
 #     contract at the pinned tag by the gate in 1.
+#  5. a composition whose chart is refused is sre-krateo-composition-refused's and not also
+#     sre-krateo-composition-observe-failure's (tests/composition-refused-alert-docker.py), on the table the chart's own statement makes.
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
@@ -35,6 +37,9 @@ on:
       - "tests/fixtures/image-pull-events-real-node.jsonl"
       - "tests/error-text-forms-docker.py"
       - "tests/relay-permission-alerts-docker.py"
+      - "tests/composition-refused-alert-docker.py"
+      - "tests/chart_schema.py"
+      - "tests/clickhouse_users_expected.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -58,6 +63,9 @@ on:
       - "tests/fixtures/image-pull-events-real-node.jsonl"
       - "tests/error-text-forms-docker.py"
       - "tests/relay-permission-alerts-docker.py"
+      - "tests/composition-refused-alert-docker.py"
+      - "tests/chart_schema.py"
+      - "tests/clickhouse_users_expected.py"
       - "tests/fixtures/cd-ready-reasons-2.13.136-ready-rows.json"
       - "tests/fixtures/engine-log-lines-2.13.153.md"
       - "tests/fixtures/otel_logs.sql"
@@ -127,3 +135,5 @@ jobs:
         run: python3 tests/error-text-forms-docker.py .
       - name: The relay permission alerts, against the lines the relay writes
         run: python3 tests/relay-permission-alerts-docker.py .
+      - name: A composition whose chart is refused opens one alert, and one refusal opens none
+        run: python3 tests/composition-refused-alert-docker.py .

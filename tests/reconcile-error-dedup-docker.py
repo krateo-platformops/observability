@@ -65,7 +65,7 @@ def ts_str(ts):
     return ts.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def line(ts, name, kind="CompositionDefinition", ns=da.NS, service="installer", err="observe failed: x", rid=""):
+def line(ts, name, kind="CompositionDefinition", ns=da.NS, service="installer", err="observe failed: *errors.errorString (its text is not shown here)", rid=""):
     """One core-provider "Reconciler error" line, as the collector writes it."""
     body = {"level": "ERROR", "msg": "Reconciler error", "service": "core-provider", "controllerKind": kind,
             "namespace": ns, "name": name, "err": err, "reconcileID": rid}
@@ -132,8 +132,8 @@ def main():
             case(lines(now, "b3-smoke-a") + refusals(now, "b3-smoke-a", reason=r), f"refused for {r}", False)
         # the 2.13.153 observe-only line, in the exact shape of docs/internals/engine-log-lines.md at that tag
         # (msg, keys and values as for any refusal; reason CreateWithheldByPolicy, verdict failed), and the
-        # illustrative provider-runtime error text it pairs with (the join does not read it). Excluded by the reconcileID join, with no text match.
-        obs_err = "cannot create: management policy is observe-only and the external resource does not exist"
+        # provider-runtime error text it pairs with (the join does not read it). Excluded by the reconcileID join, with no text match.
+        obs_err = "observe failed: external resource does not exist"
         case([line(now - dt.timedelta(seconds=20 + 40 * k), "obs-def", err=obs_err, rid=f"o-{k}") for k in range(MIN)]
              + [refused(now - dt.timedelta(seconds=21 + 40 * k), "obs-def", f"o-{k}", reason="CreateWithheldByPolicy") for k in range(MIN)],
              "an observe-only CreateWithheldByPolicy reconcile with its refusal line", False)
@@ -144,9 +144,9 @@ def main():
         n, names = db.count(where), ch_names(db, where)
         da.check(n == MIN and n >= thr and names == ["transient-def"],
                  f"observe-only refusals beside non-refused errors: {n} rows counted, names {names}, still fires")
-        # the live shape of the error line, long err text
-        long_err = ("observe failed: chart https://example.invalid/ (x) 3.14.0 has no values.schema.json at its root; "
-                    "core-provider needs one to type the composition CRD: file does not exist")
+        # the live shape of the error line, a long err text with the words controllers put in front of it
+        long_err = ("observe failed: the chart's values do not satisfy its values.schema.json; details are not shown here; "
+                    "chart template failed at made-up/templates/widget.yaml:12; its text is not shown here")
         case([line(now - dt.timedelta(seconds=20 + 40 * k), "b3-smoke-a", err=long_err, rid=f"r-{k}") for k in range(MIN)]
              + refusals(now, "b3-smoke-a"), "the live line (long err) with its refusal", False)
         # the entry case: refusal and error in the same minute, before any definitions pull exists

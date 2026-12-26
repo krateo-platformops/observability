@@ -13,6 +13,9 @@ are the supported way to change it:
   3. disabled. A named default is gone and nothing else is.
   4. Refusals. An extra named like a default, two extras with one name, a disabled name that matches no
      default, and a disabled name that is an extra, each FAIL the render with a message naming the entry.
+  8. One composition, one alert. sre-krateo-composition-observe-failure leaves refused compositions out exactly while
+     sre-krateo-composition-refused renders; switched off in any way, its where is the plain one and they count there.
+     Counter-tests: a template that ignores whether that alert renders fails the same expectations.
   5. The schema declares both keys, the item schema is shared with alerts, and an unknown field in an extra
      is rejected.
 
@@ -20,8 +23,10 @@ Run: python3 tests/default-alerts-customise.py [repo-root]     Needs helm (the s
 """
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import yaml
 
@@ -161,6 +166,46 @@ def main():
           "a shipped entry's own metadataAnnotations win over the chart's")
     check(all(got[n]["metadata"]["annotations"] == want[n] for n in base), "adding extras leaves every shipped alert's annotation as it was")
     check(helm(root, *js("extraAlerts", [extra("x-badann", metadataAnnotations={"a": 1})])).returncode != 0, "a non-string annotation value is refused by the schema")
+
+    print("\n== 8. a refused composition is always in one of the two alerts (0.1.130)")
+    REF, OBS, TOKEN = "sre-krateo-composition-refused", "sre-krateo-composition-observe-failure", "%REFUSED_COMPOSITIONS_APART%"
+    entry = next(a for a in da["alerts"] if a["name"] == OBS)
+    check(entry["where"].endswith(TOKEN), f"values.yaml: the where of {OBS} ends with {TOKEN}")
+    plain = entry["where"].replace(TOKEN, "")
+    without = [entry]  # short: the whole list does not fit into one command-line argument
+    copy = {**next(a for a in da["alerts"] if a["name"] == REF), "name": "x-own-refused"}
+    # label, arguments, does the refused alert render
+    states = [("default", [], True), ("extended", ["--set", "defaultAlerts.extended=true"], True), ("another alert disabled", js("disabled", ["sre-krateo-provider-connection-failure"]), True),
+              ("disabled by name", js("disabled", [REF]), False), ("containerLogs false", ["--set", "defaultAlerts.containerLogs=false"], False),
+              ("an own alerts list without it", js("alerts", without), False), ("disabled, with an own copy under another name", js("disabled", [REF]) + js("extraAlerts", [copy]), False)]
+
+    def wrong_states(where_root):
+        """The states in which the observe-failure alert is not what it has to be."""
+        out = []
+        for label, args, on in states:
+            got = alerts(where_root, *args)
+            spec = got[OBS]["spec"]
+            w, d = spec["where"], spec["description"]
+            left_out = w.startswith(plain + " AND (") and "NOT IN (SELECT" in w and "'composition refused'" in w and REF in d
+            counted = w == plain and d == entry["description"]
+            if (REF in got) != on or not (left_out if on else counted) or "%" in w:
+                out.append(label)
+        return out
+
+    bad = wrong_states(root)
+    check(not bad, f"{OBS} leaves refused compositions out while {REF} renders, and has the plain where and description when it does not ({len(states)} states; wrong: {bad})")
+    with tempfile.TemporaryDirectory() as tmp:
+        changed = pathlib.Path(tmp) / "changed"
+        shutil.copytree(root / CHART, changed / CHART)
+        tpl = changed / CHART / "templates" / "default-alerts.yaml"
+        text, cond = tpl.read_text(), f'{{{{- if has "{REF}" $shippedNames }}}}'
+        check(text.count(cond) == 1, "the template asks once whether the alert renders")
+        off = [label for label, _, on in states if not on]
+        for what, new, want in (("always leaves them out", "{{- if true }}", off), ("never leaves them out", "{{- if false }}", [label for label, _, on in states if on]),
+                                ("reads only defaultAlerts.disabled", f'{{{{- if not (has "{REF}" ($.Values.defaultAlerts.disabled | default list)) }}}}', off[1:3])):
+            tpl.write_text(text.replace(cond, new))
+            got = wrong_states(changed)
+            check(got == want, f"counter-test: a template that {what} is found in {want} ({got})")
 
     print(f"\n{len(failures)} failure(s)")
     return 1 if failures else 0
