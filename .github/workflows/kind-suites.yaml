@@ -6,7 +6,8 @@
 #   audit-worm-e2e    charts/krateo-audit-worm/tests/e2e-kind.sh (also signs: an in-cluster OpenBao, its Kubernetes auth, the pods own projected token)
 #   slo-rollup-e2e    charts/krateo-slo-rollup/tests/e2e-kind.sh
 #   store-backup-e2e  charts/krateo-store-backup/tests/e2e-kind.sh (the chart's CronJob against ClickHouse and MinIO)
-#   store-backup-alerts-kind  charts/krateo-store-backup/tests/alerts-through-collector-kind.py (a run's log line through the real node agent)
+#   store-backup-alerts-kind  charts/krateo-store-backup/tests/alerts-through-collector-kind.py (a run's log line through the real node agent;
+#                      also the seal and verify lines of krateo-audit-worm)
 #   clickstack-upgrade tests/clickstack-upgrade-kind.py (creates its own kind cluster; five old charts)
 #   volume-events      tests/volume-events-kind.py (creates its own kind cluster): a real FailedMount event through sre-volume-attach-failure
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
@@ -115,7 +116,8 @@ jobs:
         run: bash charts/krateo-slo-rollup/tests/e2e-kind.sh
 
   # The alerts of krateo-store-backup through the REAL node agent (k8sattributes): which ServiceName a run's log line gets when the
-  # release has an ending, and that the alerts then find it (and do not without the pod annotation). Creates its own kind cluster.
+  # release has an ending, and that the alerts then find it (and do not without the pod annotation). In the same cluster: the lines of krateo-audit-worm's
+  # seal and verify pods. Creates its own kind cluster.
   store-backup-alerts-kind:
     runs-on: ubuntu-latest
     timeout-minutes: 40

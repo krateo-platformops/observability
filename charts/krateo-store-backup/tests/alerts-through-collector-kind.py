@@ -15,7 +15,10 @@ HyperDX's rule (count of rows in the interval where the `where` holds; above is 
            and the `failed` alert does NOT fire (this is the fault, and it shows the test can see it);
   1. the real Job of the set fails by itself (store unreachable): its krateo.backup.run line with result failed is stored under ServiceName
      krateo-store-backup, and `failed` FIRES;
-  2. a pod with the same labels and annotation prints the success line of a run: `failed` clears and `stale` is quiet.
+  2. a pod with the same labels and annotation prints the success line of a run: `failed` clears and `stale` is quiet;
+  3. krateo-audit-worm in the same cluster, as release "krateo-audit-worm-c9d8e7f6" (its Alerts and the queries in its README select on ServiceName too): the
+     real seal Job and the real verify Job each write their line, stored under ServiceName krateo-audit-worm; CONTROL: the same two Jobs with nothing but
+     the annotation taken off are stored under the release name.
 
 Run: python3 charts/krateo-store-backup/tests/alerts-through-collector-kind.py [repo-root] [--keep]     Needs docker, kind, kubectl, helm, PyYAML.
 Exit 0 = all passed.
@@ -50,6 +53,9 @@ REL, REL_CONTROL = "krateo-store-backup-a1b2c3d4", "krateo-store-backup-e5f6a7b8
 CHART = ROOT / "charts" / "krateo-store-backup"
 ANN = "resource.opentelemetry.io/service.name"
 SVC = "krateo-store-backup"
+WORM_REL, WORM_SVC = "krateo-audit-worm-c9d8e7f6", "krateo-audit-worm"
+WORM_CHART = ROOT / "charts" / "krateo-audit-worm"
+WORM_LINES = {"seal": "krateo-audit-sealer", "verify": "krateo-audit-verifier"}   # job: the service.name inside its own line
 FAILS = []
 
 
@@ -182,12 +188,68 @@ def diagnose(job, *secrets_):
     print(redact("\n".join(out), *secrets_), flush=True)
 
 
+def job_end(name, timeout=420):
+    """'succeeded', 'failed', or '' if the Job has not ended in time."""
+    end = time.time() + timeout
+    while time.time() < end:
+        st = json.loads(kbk("get", "job", name, "-o", "json")).get("status", {})
+        if st.get("failed") or st.get("succeeded"):
+            return "failed" if st.get("failed") else "succeeded"
+        time.sleep(5)
+    return ""
+
+
+def worm_values():
+    never = "0 0 31 2 *"   # a date that never comes: only the Jobs made here run
+    f = eik.WORK / "values-worm.yaml"
+    f.write_text(yaml.safe_dump({"clickhouse": {"host": f"ch.{NS}.svc", "credentialsSecret": {"name": "chcreds"}}, "seal": {"schedule": never, "lagSeconds": 5},
+                                 "verify": {"schedule": never, "full": {"schedule": never}}, "compare": {"enabled": False}, "alerts": {"enabled": False}}))
+    return str(f)
+
+
+def worm_images():
+    docs = yaml.safe_load_all(eik.sh("helm", "template", WORM_REL, str(WORM_CHART), "-n", BK, "-f", worm_values()))
+    pods = [d["spec"]["jobTemplate"]["spec"]["template"]["spec"] for d in docs if d and d["kind"] == "CronJob"]
+    return {c["image"] for p in pods for c in p.get("initContainers", []) + p["containers"]}
+
+
+def worm(pw):
+    """krateo-audit-worm's own seal and verify Jobs: the ServiceName their lines are stored under, with the annotation and without it."""
+    print("--- krateo-audit-worm: the real seal and verify jobs", flush=True)
+    eik.helm("install", WORM_REL, str(WORM_CHART), "-n", BK, "-f", worm_values())
+    for annotated in (False, True):
+        for kind, inner in WORM_LINES.items():
+            name = f"worm-{kind}-{'annotated' if annotated else 'control'}"
+            job = json.loads(kbk("create", "job", name, f"--from=cronjob/{WORM_SVC}-{kind}", "--dry-run=client", "-o", "json"))
+            meta = job["spec"]["template"]["metadata"]
+            check(meta["annotations"].get(ANN) == WORM_SVC and meta["labels"]["app.kubernetes.io/instance"] == WORM_REL,
+                  f"{name}: the chart's pod template carries the annotation {WORM_SVC!r} and the instance label {WORM_REL!r}", str(meta))
+            if not annotated:
+                del meta["annotations"][ANN]
+            kbk("apply", "-f", "-", input=json.dumps(job))
+            state = job_end(name)
+            if state != "succeeded":
+                diagnose(name, pw)
+            check(state == "succeeded", f"{name}: the job ends well", state or "no end in time")
+            pods = [p["metadata"]["name"] for p in json.loads(kbk("get", "pods", "-l", f"job-name={name}", "-o", "json"))["items"]]
+            q = ("SELECT DISTINCT ServiceName AS s FROM default.otel_logs WHERE ResourceAttributes['k8s.pod.name'] IN (" + ", ".join(f"'{p}'" for p in pods) + ") "
+                 f"AND JSONExtractString(Body, 'attributes', 'service.name') = '{inner}'")
+            got, end = [], time.time() + 240
+            while pods and not got and time.time() < end:
+                got = sorted(r["s"] for r in eik.ch_rows(q))
+                if not got:
+                    time.sleep(5)
+            want = WORM_SVC if annotated else WORM_REL
+            check(got == [want], (f"the {kind} pod's line is stored under ServiceName {want!r}, not the release name" if annotated
+                                  else f"CONTROL without the annotation the {kind} pod's line is stored under the release name ({want})"), f"{got}, pods {pods}")
+
+
 def main():
     keep = "--keep" in sys.argv
     eik.require_vendored(str(ROOT / "charts" / "otel-collector-daemonset"))
     # every image the Job's pod uses, read from what the chart renders (not written down a second time), and the test's own
     probe = next(d for d in render(REL) if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
-    chart_images = sorted({c["image"] for c in probe.get("initContainers", []) + probe["containers"]})
+    chart_images = sorted({c["image"] for c in probe.get("initContainers", []) + probe["containers"]} | worm_images())
     print("images loaded into the cluster beforehand:", ", ".join([eik.IMG, eik.CH, eik.PY] + chart_images), flush=True)
     for i in [eik.IMG, eik.CH, eik.PY] + chart_images:
         pull(i)
@@ -241,15 +303,7 @@ def main():
         print("--- the real job against a store that does not exist", flush=True)
         eik.helm("install", REL, str(CHART), "-n", BK, "-f", str(eik.WORK / f"values-{REL}.yaml"), "--set", "alerting.enabled=false")
         kbk("create", "job", "first", f"--from=cronjob/{cron['metadata']['name']}")
-        end = time.time() + 420
-        state = ""
-        while time.time() < end:
-            j = json.loads(kbk("get", "job", "first", "-o", "json"))
-            st = j.get("status", {})
-            if st.get("failed") or st.get("succeeded"):
-                state = "failed" if st.get("failed") else "succeeded"
-                break
-            time.sleep(5)
+        state = job_end("first")
         if not state or os.environ.get("SHOW_DIAG"):   # SHOW_DIAG=1 prints it for a Job that did end too, to see its form
             diagnose("first", pw)
         check(state == "failed", "the job of the set fails by itself (its store does not exist)", state or "no end within 420 s")
@@ -274,6 +328,9 @@ def main():
         check(not fire, "failed clears once a later success exists", f"count {n}")
         fire, n = fires(stale)
         check(not fire and n > 0, "stale is quiet (a success within maxAge)", f"count {n}")
+
+        # ---- 3. the same question for krateo-audit-worm
+        worm(pw)
     finally:
         if not keep:
             eik.sh("kind", "delete", "cluster", "--name", eik.CLUSTER, "--kubeconfig", eik.KC, check=False)
