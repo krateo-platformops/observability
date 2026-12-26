@@ -49,6 +49,7 @@ EVERY = 10  # auditPage.refreshSeconds in the server part: ten runs of the check
 LOCK_STEPS = ("backfill-recent", "view-rv_page-create", "backfill-depth")
 LOCK_ID = "krateo-audit-page-fill"
 NEWEST = "toDate(Timestamp) >= toDate(now() + INTERVAL 1 HOUR) - 8 AND "   # what keeps the refresh to the newest nine days
+REFRESH_LIMIT = 1800   # seconds after which the server stops a refresh of rv_page
 
 failures = []
 
@@ -151,6 +152,8 @@ def check_render(B, root, docs, docs_off, docs_src):
     older = set(re.findall(r"toDate\(Timestamp\) <= toDate\(now\(\)\) - (\d+)", by["backfill-depth"]["each"]))
     let_go = set(re.findall(r"toDate\(now\(\) \+ INTERVAL 1 HOUR\) - (\d+)", rv["query"] + by["view-rv_check-create"]["query"]))
     check(newest == let_go == {"8"} and older == {"9"}, f"the newest days end where the older ones begin (first fill from {newest}, refresh from {let_go}, older days up to {older})")
+    check(all(by[x]["query"].count(f"SETTINGS max_execution_time = {REFRESH_LIMIT}") == 1 for x in ("view-rv_page-create", "view-rv_page-modify-query")) and REFRESH_LIMIT < 3600,
+          "the server stops a refresh of rv_page well inside the hour between the two writers of a day")
     text = (root / "charts/krateo-observability/files/clickhouse-schema.yaml").read_text()
     check(not re.search(r"toDate\(now\([^{}]*?\) - \d", text), "the limits are written in the template only, not in the steps")
     check({s["name"] for s in sts if s["pending"]} == {"view-rv_page-create", "view-rv_check-create", "view-krateo_audit_page-table"}
@@ -808,8 +811,11 @@ def slow_case(cm, control, per_row, fill=None):
         if "-view-rv_" in k and k.endswith((".sql", ".pending")) and control:
             d[k] = d[k].replace(NEWEST, "")
         if k.endswith("-view-rv_page-create.sql"):
-            check(d[k].count("\nCOMMENT '") == 1, "the test finds the end of rv_page's SELECT")
-            d[k] = d[k].replace("\nCOMMENT '", f" AND sleepEachRow({per_row}) = 0{long_sleep}\nCOMMENT '")
+            # an older chart has no limit in the view: there the SELECT ends at its COMMENT
+            end = " SETTINGS max_execution_time = " if " SETTINGS max_execution_time = " in d[k] else "\nCOMMENT '"
+            check(d[k].count(end) == 1, "the test finds the end of rv_page's SELECT")
+            slow = f" AND sleepEachRow({per_row}) = 0{long_sleep}"
+            d[k] = d[k].replace(end, slow + (", " + end[len(" SETTINGS "):] if "max_execution_time" in end else end))
         if fill and "-backfill-" in k and k.endswith(".sql") and not k.endswith((".guard.sql", ".each.sql")):
             d[k] = d[k].rstrip() + f" AND sleepEachRow({fill}) = 0{long_sleep}"
     return dict(cm, data=d)
@@ -889,6 +895,31 @@ def after_a_pause(srv, cm, control):
     verdict(srv, label, control, rc, log, since)
 
 
+def refresh_is_stopped(srv, cm):
+    """The limit in rv_page's text is what stops a refresh: with 5 seconds in its place a refresh of 45 ends with ClickHouse's timeout. Then the chart's own view copies the rest."""
+    label = "a refresh that takes too long"
+    put_days(srv, [1, 2, 11])   # not today: it may be shortly after midnight
+    drop_page(srv)
+    srv.load_schema(cm)
+    srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    srv.s("DROP VIEW default.rv_page SYNC")
+    slow = slow_case(cm, False, 3)
+    d = slow["data"]
+    key = next(k for k in d if k.endswith("-view-rv_page-create.sql"))
+    if not check(d[key].count(f"max_execution_time = {REFRESH_LIMIT}") == 1, f"{label}: the test finds the limit in rv_page"):
+        return
+    made = srv.cli(d[key].replace(f"max_execution_time = {REFRESH_LIMIT}", "max_execution_time = 5"), "page_ddl")
+    put(srv, "now()", 15, "toolong")
+    why = lambda: n(srv, "SELECT exception FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'")
+    got = wait_until(lambda: "TIMEOUT_EXCEEDED" in why() or "Code: 159" in why(), 60, 1)
+    info(f"RESULT {label}: stopped after {got} s of waiting: {why()[:200]}")
+    check(made[0] and got is not None, f"{label}: the server stops it ({made})")
+    srv.s("DROP VIEW default.rv_page SYNC")
+    srv.load_schema(cm)
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+    verdict(srv, label, False, rc, log, mark(srv))
+
+
 def until(srv, t, before):
     """Sleeps until `before` seconds before the epoch second t."""
     left = t - before - time.time()
@@ -959,6 +990,8 @@ def days_and_clock(B, srv, cm, mode, replicated):
         empty_newest_days(srv, cm, mode == "control")
         after_a_pause(srv, cm, mode == "control")
         day_passes(srv, cm, mode == "control", t, "midnight")
+        if mode == "chart":
+            refresh_is_stopped(srv, cm)
     elif mode == "release":
         day_passes(srv, cm, False, t, "release")
     else:

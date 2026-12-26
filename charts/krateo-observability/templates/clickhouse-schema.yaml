@@ -36,13 +36,15 @@
 {{- /* Which side writes which day of krateo_audit_page_data: decided here and nowhere else (docs/audit-page-table.md, "Who writes which day").
        pageNewestFrom   the oldest of the newest nine days: the first fill, before rv_page exists.
        pageRefreshFrom  the oldest day of rv_page and rv_check: the same nine days, but the oldest is let go one hour before midnight.
-       pageOlderTo      the newest day of the fill of the older days: the day after midnight that the refresh let go of an hour before. */}}
+       pageOlderTo      the newest day of the fill of the older days: the day after midnight that the refresh let go of an hour before.
+       pageRefreshLimit the server stops a refresh of rv_page after this many seconds: well inside that hour, so none is at work when the fill takes the day. */}}
 {{- $pageDays := 9 }}
 {{- $pageNewestFrom := printf "toDate(now()) - %d" (sub $pageDays 1) }}
 {{- $pageRefreshFrom := printf "toDate(now() + INTERVAL 1 HOUR) - %d" (sub $pageDays 1) }}
 {{- $pageOlderTo := printf "toDate(now()) - %d" $pageDays }}
+{{- $pageRefreshLimit := 1800 }}
 {{- $steps := list }}
-{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays "pageDepth" $pageDepth "pageTtl" (add $pageDepth 2) "pageEvery" $pageEvery "pageRead" $pageRead "pageNewestFrom" $pageNewestFrom "pageRefreshFrom" $pageRefreshFrom "pageOlderTo" $pageOlderTo) | fromYamlArray) }}
+{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays "pageDepth" $pageDepth "pageTtl" (add $pageDepth 2) "pageEvery" $pageEvery "pageRead" $pageRead "pageNewestFrom" $pageNewestFrom "pageRefreshFrom" $pageRefreshFrom "pageOlderTo" $pageOlderTo "pageRefreshLimit" $pageRefreshLimit) | fromYamlArray) }}
 {{- $when := default "" $s.when }}
 {{- $on := true }}
 {{- if eq $when "dedup" }}{{ $on = gt $window 0 }}{{ end }}

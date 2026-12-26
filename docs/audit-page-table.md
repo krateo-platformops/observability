@@ -80,8 +80,11 @@ minutes later) copies whatever the table lacks of it. In the hour between nobody
 is not counted by the check, and reaches the table with that run. The check and the refresh use the same limit, so a day in that hour raises no alert.
 
 After a pause of more than nine days the same rule holds: the fill completes the days up to the pause, and the refresh goes on with the first new record.
-The rule rests on one assumption: a single refresh ends within an hour. It copies what is new and at most the days that differ. A day that holds rows twice for any reason
-is named by the CronJob's report, see above.
+The hour is enough because the server stops a refresh of `rv_page` after 30 minutes (`max_execution_time` in the view); the next refresh copies what is still missing.
+The fill never copies a day again: its INSERT takes only the records whose pair of content hash and number (`c_hash`, `c_rn`) the table does not hold for that day.
+Between 23:00 and midnight a run that has not yet switched the page's view to the table can end with `not yet 1` because of such a late record. That is not an error: the
+first run after midnight fills the day and goes on.
+A day that holds rows twice for any reason is named by the CronJob's report, see above.
 
 A server restarted onto an empty volume starts again at step 1 and the view returns to `krateo_audit`: the page never reads an empty table.
 
