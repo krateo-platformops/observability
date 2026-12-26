@@ -605,17 +605,18 @@ data:
       _first=$(first_sum $(( PASS_END / W / OLDER_BLOCKS )) "$SUMS")
       { tail -n +$(( _first + 1 )) /work/sums; head -n "$_first" /work/sums; } > /work/asks
       : > /work/wanted
-      while read -r _k _m _n _q <&4; do
-        case " $_off " in *" $_m "*) continue ;; esac
+      # _metric, not _m: log() uses _l, _m and _x.
+      while read -r _k _metric _n _q <&4; do
+        case " $_off " in *" $_metric "*) continue ;; esac
         # Room for this call and for one request with records after it. Two calls in a row without an answer: showback has trouble, stop.
         if [ "$_asked" -ge "$SUM_CALLS" ] || [ "$_fails" -ge 2 ] || [ "$(left)" -lt $(( 2 * REQUEST_TIMEOUT )) ]; then break; fi
         _asked=$(( _asked + 1 ))
-        ask_sum "$_k" "$_m"
+        ask_sum "$_k" "$_metric"
         case $CODE in 0|408|429|5??) _fails=$(( _fails + 1 )) ;; *) _fails=0 ;; esac
         if [ -n "$HAVE_N" ]; then
           case $(judge "$_n" "$_q" "$HAVE_N" "$HAVE_Q") in
             equal) SAME=$(( SAME + 1 )) ;;
-            fewer) FEWER=$(( FEWER + 1 )); echo "$_k $_m" >> /work/wanted ;;
+            fewer) FEWER=$(( FEWER + 1 )); echo "$_k $_metric" >> /work/wanted ;;
             *) MORE=$(( MORE + 1 )) ;;
           esac
           continue
@@ -624,9 +625,9 @@ data:
           403|404)
             # One line a pass, and the pass keeps no state, so the clock limits it to one an hour: the pass whose newest window ends on the hour.
             if [ -z "$_off" ] && [ $(( PASS_END % 3600 )) -eq 0 ]; then
-              log warn "catch-up is off: showback does not let this account read its sums" "$(S part older)" "$(S metric "$_m")" "$(N http_status "$CODE")"
+              log warn "catch-up is off: showback does not let this account read its sums" "$(S part older)" "$(S metric "$_metric")" "$(N http_status "$CODE")"
             fi
-            _off="$_off $_m" ;;
+            _off="$_off $_metric" ;;
           *)
             UNKNOWN=$(( UNKNOWN + 1 )); BAD=$CODE
             if [ "$CODE" -eq 401 ]; then break; fi ;;
