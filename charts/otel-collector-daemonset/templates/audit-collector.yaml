@@ -69,8 +69,8 @@
 {{- /* THE QUEUE ON DISK. Every ClickHouse exporter of this pod keeps its sending queue in a file on the pod's own volume, so a record that
        the receiver accepted (the answer to the sender is sent after the queue took it) is still there after the pod is replaced or killed.
        NOT after the loss of the volume itself: there is no second copy. At-least-once: a batch that was being sent when the pod died is
-       sent again, so a record can be stored twice (krateo_audit has no id to drop it by). A full queue or a full file REFUSES (the sender
-       gets Unavailable and repeats). */}}
+       sent again, so a record can be stored twice (krateo_audit has no id to drop it by). A full queue REFUSES (the sender gets
+       Unavailable and repeats); the file's limit is three times the queue, so the queue reaches its limit first. */}}
 {{- $mult := dict "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 }}
 {{- $num := regexFind "^[0-9]+" (toString $disk.size) }}
 {{- $unit := regexFind "(Mi|Gi|Ti)$" (toString $disk.size) }}

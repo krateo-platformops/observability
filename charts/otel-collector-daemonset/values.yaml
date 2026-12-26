@@ -75,7 +75,8 @@ auditCollector:
   # ClickHouse exporter of this pod keeps its sending queue in a file on it. A record that was accepted is still there after the pod is replaced,
   # killed or moved. Not after the loss of the VOLUME (a node's disk, a zone): there is no second copy, and the records on a volume that cannot be
   # attached wait for it. At-least-once: a batch being sent when the pod dies is sent again, so a record can be stored twice (krateo_audit has no
-  # id to drop one by). A full queue or a full file REFUSES: the sender gets Unavailable and repeats. A damaged file
+  # id to drop one by). A full queue REFUSES: the sender gets Unavailable and repeats. The file's limit is three times the queue, so the queue
+  # reaches its limit first. A damaged file
   # (a storage fault: with fsync on a killed pod leaves a readable file) STOPS the collector at start, loudly: it never starts a new empty queue by itself
   # and never deletes the file. Senders are refused and repeat meanwhile. A person looks at the volume, moves the file aside (never deletes it),
   # starts the pod and keeps the file as evidence; the records in it are not in the table (templates/NOTES.txt has the steps).
