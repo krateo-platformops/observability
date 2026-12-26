@@ -802,7 +802,13 @@ defaultAlerts:
 ```
 
 **A long list.** The rule (`where`) of each alert always holds every entry. The description names the entries as long as it fits, with the runbook, in the 4,096 characters
-HyperDX takes; past that it gives their number (0.1.130). The length of the list never makes the chart refuse to render.
+HyperDX takes; past that it gives their number (0.1.130).
+
+**How long the list may be (0.1.133).** HyperDX refuses a condition of more than 10,000 characters, and an alert it refuses does not exist there. So the chart refuses to
+render when the list makes the condition of an alert longer than 9,000 characters, and names the alert. Entries with the same `name` and the same `exceptName` share one
+term in the condition: another namespace adds only the length of its pattern, and several hundred of them fit. An entry with a `name` or an `exceptName` of its own adds about 300
+characters, so about 20 of those fit. An entry whose namespace pattern contains `(?` or `\Q` always has a term of its own. One pattern for all customers
+(`tenant-.+`) needs one entry.
 
 **`exceptName`.** The customer's own workloads are left out completely. The programs WE run inside the customer's platform (the platform's namespace, kyverno, certificate and secret operators) are not: nobody would notice if the alerting there is what fails. RE2 has no negative lookahead, so the exception is a field of its own: an event whose name matches `exceptName` is kept even when namespace and name match. An empty `exceptName` is refused (it is not read as "matches nothing"), and it needs `name`, which is required anyway. No names of ours are in the chart's defaults.
 

@@ -504,6 +504,10 @@ defaultAlerts:
   # does not exist) sre-volume-attach-failure
   # (docs/alerts.md). The alert's description names the entries when the list is not empty (only their number when the text would pass HyperDX's 4096 characters), so silence is not read as health. An extraAlerts entry may carry the marker
   # too; its where must read the event's involvedObject. A metric alert cannot (alert-provider's labels match a value, not a pattern): sre-container-not-ready is not filtered.
+  # How long the list may be (0.1.133): HyperDX refuses a condition of more than 10000 characters, so the chart refuses to render above 9000 and names the
+  # alert. Entries with the same name and the same exceptName share one term, so another namespace adds only the length of its pattern; an entry
+  # with a name or an exceptName of its own adds about 300 characters. So several hundred entries fit when they share name and exceptName, and about 20 when they do
+  # not. A pattern counts as ONE entry, however many namespaces it matches: "tenant-.+" is shorter than a list.
   foreignWorkloads: []
 
   # Ship the default alert set. Requires the Alert and Metric CRDs from alert-provider-crd; set

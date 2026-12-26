@@ -730,7 +730,7 @@
         },
         "foreignWorkloads": {
           "type": "array",
-          "description": "Objects of other platforms that run on this cluster, left out of the alerts that carry skipsForeignWorkloads. An entry is {namespace, name}, each a full-match RE2 pattern, both required; an event is left out only when the involved object's namespace and name match the same entry. Default [] changes nothing.",
+          "description": "Objects of other platforms that run on this cluster, left out of the alerts that carry skipsForeignWorkloads. An entry is {namespace, name}, each a full-match RE2 pattern, both required; an event is left out only when the involved object's namespace and name match the same entry. Default [] changes nothing. The chart refuses a list that makes the condition of an alert longer than 9000 characters.",
           "items": {
             "type": "object",
             "additionalProperties": false,
