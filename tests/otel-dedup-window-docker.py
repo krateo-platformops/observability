@@ -5,12 +5,12 @@ The chart's schema Job (templates/clickhouse-schema.yaml, replacing extraConfig.
 otel_metrics_*) with non_replicated_deduplication_window in their SETTINGS, and ALTERs the setting on a table that already exists. This test
 renders the chart (helm template) and loads those scripts, with the chart's users.d, into the server a production cluster runs.
 
-  A. THE REAL EXPORTER'S TABLES. A plain ClickHouse 26.10.3.7 and ONLY the collector-contrib 0.158.0 collector (the collector charts'
+  A. THE REAL EXPORTER'S TABLES. A plain ClickHouse 26.10.3.7 and ONLY the collector-contrib 0.167.0 collector (the collector charts'
      appVersion) with create_schema true and ttl 168h, as the charts configure the exporter. SHOW CREATE TABLE of the seven tables is
      the reference.
   B. FRESH INSTALL. A ClickHouse with the chart's rendered startup scripts and no table. SHOW CREATE TABLE of every one of the seven must
-     equal the reference plus exactly `non_replicated_deduplication_window = N` (the DRIFT GUARD: a collector bump that changes the
-     exporter's DDL fails here; regenerate the scripts from the new exporter's sqltemplates). The scripts also create krateo_audit and the trace-id lookup table and view (0.1.121), without a window.
+     equal the reference, with the differences named in ACCEPTED taken out, plus exactly `non_replicated_deduplication_window = N` (the DRIFT
+     GUARD: a collector bump that changes the exporter's DDL fails here; name the difference in ACCEPTED or change the scripts). The scripts also create krateo_audit and the trace-id lookup table and view (0.1.121), without a window.
      The collector, started AFTER the server with create_schema false (as the collector charts run since 0.1.121), then writes logs, traces and
      metrics through OTLP and rows land in otel_logs, otel_traces and otel_metrics_gauge; the tables are still the same, and krateo_audit,
      which only the exporter makes, has no window.
@@ -21,7 +21,7 @@ renders the chart (helm template) and loads those scripts, with the chart's user
   E. THE REGRESSION. On B's server: the same block inserted twice leaves ONE copy; a second block sharing one row with the first is kept
      whole; the same under the exporter's async_insert=1, async_insert_deduplicate=0. The control: krateo_audit has no window and stores
      the same block twice.
-  G. THE `TimestampTime` COLUMN (0.1.89). The chart's otel_logs has exactly one column the exporter v0.158.0 does not make:
+  G. THE `TimestampTime` COLUMN (0.1.89). The chart's otel_logs has exactly one column the exporter does not make:
      `TimestampTime DateTime DEFAULT toDateTime(Timestamp)`, right after Timestamp (what older exporters made; our readers select it).
      The drift guard in B allows that one column on otel_logs and nothing else (controls: an extra column, a changed definition, the
      column on another table and a second copy all still fail). Then, with the column list the REAL exporter's INSERT uses (read from
@@ -55,7 +55,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests fo
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
-COLLECTOR_IMAGE = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
+COLLECTOR_IMAGE = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0"
 PID = os.getpid()
 NET = f"dedup-net-{PID}"
 SEVEN = ["otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
@@ -113,6 +113,78 @@ def normalise(table, text):
     if table == "otel_logs" and out.count(EXTRA_COL) == 1:
         out = out.replace(EXTRA_COL, "")
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------- accepted differences --
+# The real exporter (the collector image the charts run) makes the tables with `create_schema` true; our schema Job makes them for the
+# collectors, which run with create_schema false. Where the exporter's own DDL moved away from ours (0.167.0, measured on ClickHouse 26.10),
+# the difference is ACCEPTED here by name, as the exact text on each side. Nothing is ignored in general: each entry must apply exactly once
+# to the exporter's text of its table (else it is stale: red), and after all entries the two texts must be equal (a further difference: red).
+# The tables the Job makes stay as they are; adopting an exporter layout is a change of its own.
+CODEC_NAME = "the codec level: ZSTD(3) in the exporter, ZSTD(1) in our tables"
+TRACES_INDEXES_EXPORTER = """    INDEX idx_trace_id TraceId TYPE text(tokenizer = 'array') GRANULARITY 100000000,
+    INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE text(tokenizer = 'array') GRANULARITY 100000000,
+    INDEX idx_res_attr_items ResourceAttributeItems TYPE text(tokenizer = 'array') GRANULARITY 100000000,
+    INDEX idx_span_attr_key mapKeys(SpanAttributes) TYPE text(tokenizer = 'array') GRANULARITY 100000000,
+    INDEX idx_span_attr_items SpanAttributeItems TYPE text(tokenizer = 'array') GRANULARITY 100000000,
+    INDEX idx_duration Duration TYPE minmax GRANULARITY 1,
+    INDEX idx_lower_span_name lower(SpanName) TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 8
+"""
+TRACES_INDEXES_OURS = """    INDEX idx_trace_id TraceId TYPE bloom_filter(0.001) GRANULARITY 1,
+    INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+    INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+    INDEX idx_span_attr_key mapKeys(SpanAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+    INDEX idx_span_attr_value mapValues(SpanAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+    INDEX idx_duration Duration TYPE minmax GRANULARITY 1
+"""
+DICT_BLOCK = (", text_index_dictionary_block_size = 8192", "")
+ACCEPTED = {
+    "otel_logs": [("the text-index dictionary block size setting (ClickHouse 26.6 and later)", *DICT_BLOCK)],
+    "krateo_audit": [("the text-index dictionary block size setting (ClickHouse 26.6 and later)", *DICT_BLOCK)],
+    "otel_traces": [
+        ("a ScopeAttributes column", "    `ScopeAttributes` Map(LowCardinality(String), String) CODEC(ZSTD(1)),\n", ""),
+        ("Duration with the T64 codec", "`Duration` UInt64 CODEC(T64, ZSTD(1)),", "`Duration` UInt64 CODEC(ZSTD(1)),"),
+        ("two ALIAS columns, ResourceAttributeItems and SpanAttributeItems",
+         "    `ResourceAttributeItems` Array(String) ALIAS arrayMap(kv -> concat(kv.1, '=', kv.2), CAST(ResourceAttributes, 'Array(Tuple(String, String))')),\n"
+         "    `SpanAttributeItems` Array(String) ALIAS arrayMap(kv -> concat(kv.1, '=', kv.2), CAST(SpanAttributes, 'Array(Tuple(String, String))')),\n", ""),
+        ("text indexes instead of bloom filters, and idx_lower_span_name", TRACES_INDEXES_EXPORTER, TRACES_INDEXES_OURS),
+        ("a PRIMARY KEY, and Timestamp at the end of ORDER BY",
+         "PRIMARY KEY (ServiceName, SpanName, toDateTime(Timestamp))\nORDER BY (ServiceName, SpanName, toDateTime(Timestamp), Timestamp)",
+         "ORDER BY (ServiceName, SpanName, toDateTime(Timestamp))"),
+        ("the text-index dictionary block size setting (ClickHouse 26.6 and later)", *DICT_BLOCK),
+    ],
+    "otel_traces_trace_id_ts": [
+        ("Start and End as SimpleAggregateFunction without Delta, and no bloom filter on TraceId",
+         "    `Start` SimpleAggregateFunction(min, DateTime) CODEC(ZSTD(1)),\n    `End` SimpleAggregateFunction(max, DateTime) CODEC(ZSTD(1))\n",
+         "    `Start` DateTime CODEC(Delta(4), ZSTD(1)),\n    `End` DateTime CODEC(Delta(4), ZSTD(1)),\n"
+         "    INDEX idx_trace_id TraceId TYPE bloom_filter(0.01) GRANULARITY 1\n"),
+        ("AggregatingMergeTree, partitioned by week, ordered by TraceId",
+         "ENGINE = AggregatingMergeTree\nPARTITION BY toStartOfWeek(Start)\nORDER BY (TraceId)",
+         "ENGINE = MergeTree\nPARTITION BY toDate(Start)\nORDER BY (TraceId, Start)"),
+    ],
+    "otel_traces_trace_id_ts_mv": [
+        ("Start and End as DateTime, selected with toDateTime()",
+         "    `Start` DateTime,\n    `End` DateTime\n", "    `Start` DateTime64(9),\n    `End` DateTime64(9)\n"),
+        ("min and max of toDateTime(Timestamp)",
+         "    min(toDateTime(Timestamp)) AS Start,\n    max(toDateTime(Timestamp)) AS End",
+         "    min(Timestamp) AS Start,\n    max(Timestamp) AS End"),
+    ],
+}
+
+
+def accepted(table, exporter_text):
+    """(the exporter's text with the named differences taken out, the names that did not apply exactly once)."""
+    out, stale = exporter_text, []
+    levels = set(re.findall(r"ZSTD\((\d+)\)", out))
+    if not table.endswith("_mv") and ("3" not in levels or levels - {"3"} - {"1"}):
+        stale.append(f"{CODEC_NAME} (levels found: {sorted(levels)})")
+    out = out.replace("ZSTD(3)", "ZSTD(1)")
+    for name, theirs, ours in ACCEPTED.get(table, []):
+        if out.count(theirs) != 1:
+            stale.append(name)
+            continue
+        out = out.replace(theirs, ours)
+    return out, stale
 
 
 def show(port, table):
@@ -286,6 +358,20 @@ def main():
         ref = {t: show(pa, t) for t in SEVEN + EXTRA}
         check(all(ref.values()) and all("non_replicated_deduplication_window" not in v for v in ref.values()),
               "[A] reference: SHOW CREATE TABLE of the exporter's seven tables, with no window")
+        # The exporter's text, less the named accepted differences (see ACCEPTED). From here on `ref` is what OUR tables must equal.
+        ref_exporter = ref
+        ref, stale_by_table = {}, {}
+        for tbl, txt in ref_exporter.items():
+            ref[tbl], stale_by_table[tbl] = accepted(tbl, txt or "")
+        for tbl in SEVEN + EXTRA:
+            check(not stale_by_table[tbl], f"[A] every accepted difference is present in the exporter's {tbl}" +
+                  ("" if not stale_by_table[tbl] else ": not found exactly once: " + "; ".join(stale_by_table[tbl])))
+        # Controls: a text that does not carry the differences (ours, as it was) reports every entry stale, and one more difference is not hidden.
+        for tbl in ("otel_traces", "otel_traces_trace_id_ts"):
+            _, stale_ctl = accepted(tbl, ref[tbl])
+            check(len(stale_ctl) == len(ACCEPTED[tbl]) + 1, f"[A] control: {tbl} without the differences reports each accepted entry as missing ({len(stale_ctl)})")
+        extra_line, _ = accepted("otel_logs", ref_exporter["otel_logs"].replace("\nENGINE", "\n    `Unlisted` String,\nENGINE", 1))
+        check(extra_line != ref["otel_logs"], "[A] control: a difference that is not in the list stays a difference")
         check("TYPE text(" in ref["otel_logs"], "[A] the exporter picked the text indexes on 26.10 (what the scripts copy)")
 
         # ----------------------------------------------------------------------------------------- B. fresh install --
@@ -301,14 +387,14 @@ def main():
             check(got is not None and f"non_replicated_deduplication_window = {WINDOW}" in got and same,
                   f"[B] drift guard, {t}: SHOW CREATE TABLE equals the real exporter's plus exactly the window {WINDOW}")
             if got is not None and not same:
-                print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), normalise(t, got).splitlines(), "exporter", "chart", lineterm=""))[:12]))
+                print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), normalise(t, got).splitlines(), "exporter", "chart", lineterm=""))))
         for t in EXTRA:
             got = show(pb, t)
             same = got is not None and normalise(t, got) == ref[t]
             check(same and "non_replicated_deduplication_window" not in got,
                   f"[B] drift guard, {t}: SHOW CREATE TABLE equals the real exporter's, with no window")
             if got is not None and not same:
-                print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), normalise(t, got).splitlines(), "exporter", "chart", lineterm=""))[:12]))
+                print("\n".join(list(difflib.unified_diff(ref[t].splitlines(), normalise(t, got).splitlines(), "exporter", "chart", lineterm=""))))
         logs_text = show(pb, "otel_logs") or ""
         check(logs_text.index("`Timestamp` ") < logs_text.index(EXTRA_COL) < logs_text.index("`TraceId`"),
               "[B] otel_logs: TimestampTime is the second column, right after Timestamp")
@@ -327,6 +413,7 @@ def main():
         check(normalise("otel_logs", logs_text) == ref["otel_logs"], "[B] the allowed difference alone is not drift (control)")
         check(ch(pb, "SELECT count() FROM system.tables WHERE database = 'showback' AND name IN ('mv_otel_usage_gauge', 'mv_otel_usage_sum')") == (True, "2"),
               "[B] the billing views exist after the FIRST start (the metric tables they read are made before them)")
+        before_b = {tbl: show(pb, tbl) for tbl in SEVEN + EXTRA}  # the DDL as the scripts left it, before the collector exists
         coll_b, otlp_port = f"dedup-cb-{PID}", free_port()
         env.collector(coll_b, "dedup-b", otlp_port, create_schema=False)
         check(wait_tables(pb, ["krateo_audit"]), "[B] krateo_audit exists (made by the scripts; the collector runs with create_schema false)")
@@ -339,6 +426,8 @@ def main():
         check(window_of(pb, "krateo_audit") is None, "[B] krateo_audit has no window")
         check(all(show(pb, t) is not None and normalise(t, show(pb, t)) == ref[t] and window_of(pb, t) == WINDOW for t in SEVEN),
               "[B] the seven tables are as the scripts made them")
+        check(all(v is not None for v in before_b.values()) and all(show(pb, tbl) == before_b[tbl] for tbl in SEVEN + EXTRA),
+              "[B] the collector changed no table: SHOW CREATE TABLE of all ten is byte for byte what it was before the collector started")
         now = int(time.time() * 1e9)
         res = {"attributes": [{"key": "service.name", "value": {"stringValue": "dedup-e2e"}}]}
         st = [otlp(otlp_port, "/v1/logs", {"resourceLogs": [{"resource": res, "scopeLogs": [{"logRecords": [

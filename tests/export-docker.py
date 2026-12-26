@@ -53,8 +53,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests fo
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/otel-collector-export"
-# The sender is telemetrygen from the same release train as the collector the chart pins (appVersion 0.158.0).
-TELEMETRYGEN = "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.158.0"
+# The sender is telemetrygen from the same release train as the collector the chart pins (appVersion 0.167.0).
+TELEMETRYGEN = "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.167.0"
 NAMESPACE = "krateo-system"
 
 results = []

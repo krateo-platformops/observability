@@ -28,6 +28,7 @@ opentelemetry-collector:
   replicaCount: 1
   image:
     repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+    tag: "0.167.0"
   command:
     name: otelcol-contrib
   service:
@@ -297,6 +298,10 @@ opentelemetry-collector:
           enabled: true
           num_consumers: 4
           queue_size: 1000
+          # The `batch` processor in front forms the inserts, so the exporter forms none of its own. Said here, not left to the exporter's default,
+          # which depends on its version (hack/check-queue-budget.py asks for it on every ClickHouse exporter).
+          batch:
+            enabled: false
     service:
       # Metrics only. The logs and traces pipelines upstream ships are left out
       # (templates/_collector-config.tpl); a logs or traces export to this gateway has no consumer and

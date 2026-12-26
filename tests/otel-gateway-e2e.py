@@ -81,11 +81,11 @@ PINS = {
     "vcluster": "0.36.0",
     # ClickHouse: the image krateo-observability pins (SELECT version() on a production cluster, 2026-11-11).
     "clickhouse": "clickhouse/clickhouse-server:26.10.3.7",
-    # The collector image the three collector charts pin (appVersion 0.158.0).
-    "collector": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0",
+    # The collector image the three collector charts pin (appVersion 0.167.0).
+    "collector": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0",
     # telemetrygen is released with the collector-contrib: the same version tag, GHCR package of
     # open-telemetry/opentelemetry-collector-contrib (unverified from this workstation; preflight-refs resolves it in CI).
-    "telemetrygen": "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.158.0",
+    "telemetrygen": "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.167.0",
     # network probes, the image the other kind suites use.
     "busybox": "busybox:1.36",
 }

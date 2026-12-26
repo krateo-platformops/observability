@@ -225,21 +225,13 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-# This revision (otel-collector-daemonset 0.1.67), against a base that already has 0.1.66 (the wait for the list of pods): the pod gains the optional CA volume and its mount
-# (ConfigMap krateo-internal-ca, optional: until the ConfigMap exists the pod starts as before, with an empty folder); nothing is removed.
-# One copy per pod template in the render: the node agent or the child's Deployment, and the audit collector when it is on (twice).
-# The 0.1.65 and 0.1.66 entries are gone: the base has them.
-RR_ADD = [
-    '        - mountPath: /etc/clickhouse-ca',
-    '          name: clickhouse-ca',
-    '          readOnly: true',
-    '      - configMap:',
-    '          name: krateo-internal-ca',
-    '          optional: true',
-    '        name: clickhouse-ca',
-]
-INTENDED_ADDED = {"default values": RR_ADD, "auditCollector on": RR_ADD * 2, "child mode": RR_ADD}
-INTENDED_REMOVED = {"default values": [], "auditCollector on": [], "child mode": []}
+# This revision (otel-collector-daemonset 0.1.70): the collector image moves to 0.167.0. One line per pod template in the render: the node agent or the
+# child's Deployment, and the audit collector when it is on. The label app.kubernetes.io/version is the wrapped chart's and does not move.
+# The entries of 0.1.67 and before are gone: the base has them.
+IMAGE = "        image: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:"
+IMG_ADD, IMG_DEL = [IMAGE + "0.167.0"], [IMAGE + "0.158.0"]
+INTENDED_ADDED = {"default values": IMG_ADD, "auditCollector on": IMG_ADD * 2, "child mode": IMG_ADD}
+INTENDED_REMOVED = {"default values": IMG_DEL, "auditCollector on": IMG_DEL * 2, "child mode": IMG_DEL}
 
 
 def without_url_masking(text):
@@ -477,6 +469,7 @@ def test_config_and_pod(new, root):
     q = ch["sending_queue"]
     check(q["enabled"] is True and q["storage"] == "file_storage" and q["queue_size"] == 100 and q["block_on_overflow"] is True,
           f"config: a persistent, bounded sending queue on file_storage that blocks the reader when full ({q})")
+    check(q.get("batch") == {"enabled": False}, "config: the exporter forms no batches of its own, and says so (the batch processor in front does)")
     check("tables" not in raw and not [k for k in ch if k.endswith("_table_name") and k != "logs_table_name"],
           "config: no traces or metrics table is named")
     check(cfg["extensions"]["file_storage"] == {"directory": "/var/lib/otelcol"}, "config: file_storage at /var/lib/otelcol")
@@ -512,7 +505,7 @@ def test_config_and_pod(new, root):
     env = {e["name"]: e for e in ctr["env"]}
     check(env["CH_PASSWORD"]["valueFrom"]["secretKeyRef"] == {"name": "ada-chlog-writer", "key": "password"} and "CH_USERNAME" not in env,
           "pod: the password is read from the named Secret's `password`; the user is not a variable")
-    check(ctr["image"] == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0" and ctr["command"] == ["/otelcol-contrib"],
+    check(ctr["image"] == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0" and ctr["command"] == ["/otelcol-contrib"],
           f"pod: the stock contrib image at appVersion ({ctr['image']})")
     check(ds["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
           and spec["serviceAccountName"] == SHIP, "pod: checksum/config and its own ServiceAccount")

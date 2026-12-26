@@ -29,3 +29,4 @@ tests/audit-reconcile-join-docker.py W3 fixture label: write 3 (ambiguous with w
 tests/audit-reconcile-join-docker.py W4 fixture label: write 4 (cluster-scoped)
 tests/audit-reconcile-join-docker.py W5 fixture label: write 5 (nothing followed)
 tests/audit-reconcile-join-docker.py W6 fixture label: write 6 (pooled and new-cdc spans)
+tests/otel-dedup-window-docker.py T64 name of a ClickHouse column codec, as SHOW CREATE TABLE prints it

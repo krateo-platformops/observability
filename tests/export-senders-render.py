@@ -205,9 +205,9 @@ def gained(on, off):
 
 
 def image_tag(chart_dir):
-    """The image tag a chart's values.yaml pins under opentelemetry-collector.image, or None when it pins none."""
+    """The image tag a chart ships: the one its values.yaml pins under opentelemetry-collector.image, else its appVersion."""
     v = yaml.safe_load((chart_dir / "values.yaml").read_text()) or {}
-    return ((v.get("opentelemetry-collector") or {}).get("image") or {}).get("tag") or None
+    return ((v.get("opentelemetry-collector") or {}).get("image") or {}).get("tag") or str(yaml.safe_load((chart_dir / "Chart.yaml").read_text())["appVersion"])
 
 
 def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
@@ -259,9 +259,8 @@ def off_by_default(base):
             check(False, f"{chart} [{name}]: render failed (new rc {new.returncode}, old rc {old.returncode}): {new.stderr[-200:]}{old.stderr[-200:]}")
             continue
         nv, ov = version(ROOT / "charts" / chart), version(base / "charts" / chart)
-        # A DECLARED change besides the key: a chart whose shipped image tag moved (otel-collector-deployment, to the first
-        # Krateo collector build that has the otlp exporter). The new tag is read back as the branch point's, in the new render
-        # only, so the image tag is the one thing this lets through; both tags are read from the two values files, not written here.
+        # A DECLARED change besides the key: a chart whose shipped image tag moved (a collector update). The new tag is read back as the branch point's, in the new render
+        # only, so the image tag is the one thing this lets through; both tags are read from the two charts, not written here.
         nt, ot = image_tag(ROOT / "charts" / chart), image_tag(base / "charts" / chart)
         if nt and ot and nt != ot:
             check(nt in new.stdout and ot in old.stdout, f"{chart} [{name}]: the image tag moved {ot} -> {nt} and each render carries its own")
@@ -419,7 +418,7 @@ def on(base):
         check(ac2["service"]["pipelines"]["logs/audit"]["exporters"] == ["clickhouse/audit"], "audit collector without auditEndpoint: logs/audit forwards nothing")
 
     print("--- 2b. deployment and tailsampling")
-    for chart_name, pipes, extra_vals in ((DEP, ["logs", "logs/definitions", "metrics"], {"opentelemetry-collector": {"image": {"repository": "otel/opentelemetry-collector-contrib", "tag": "0.158.0"}}}),
+    for chart_name, pipes, extra_vals in ((DEP, ["logs", "logs/definitions", "metrics"], {"opentelemetry-collector": {"image": {"repository": "otel/opentelemetry-collector-contrib", "tag": "0.167.0"}}}),
                                           (TS, ["traces"], {})):
         c = ROOT / "charts" / chart_name
         off = relay(helm(c, [extra_vals] if extra_vals else []))

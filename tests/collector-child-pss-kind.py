@@ -68,7 +68,7 @@ spec:
 K8S_CLUSTER_ROWS = "SELECT count() FROM default.otel_metrics_gauge WHERE ScopeName LIKE '%k8sclusterreceiver%'"
 NS, REL, CTRL, CLUSTER = "krateo-system", "child", "control", "child-" + uuid.uuid4().hex[:6]
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
-IMG = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
+IMG = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0"
 FAILS = []
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="child-pss-kind-"))
 KC = str(WORK / "kubeconfig")

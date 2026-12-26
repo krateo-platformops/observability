@@ -79,7 +79,7 @@ EXPECT = {"kindnet": {"agent-host": "marked", "agent-local": "verified", "centra
           "calico": {"agent-host": None, "agent-local": None, "central": None},
           "cilium": {"agent-host": "verified", "agent-local": "verified", "central": None}}[CNI if CNI in ("kindnet", "canal", "calico", "cilium") else "calico"]
 CLUSTER = "idt-" + uuid.uuid4().hex[:6]
-IMG = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
+IMG = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0"
 CH = os.environ.get("CLICKHOUSE_IMAGE", "clickhouse/clickhouse-server:26.10.3.7")
 PY = "python:3.12-alpine"
 MARK = "krateo.identity.unverified"
@@ -1194,6 +1194,8 @@ def main():
     else:
         require_vendored(str(root / "charts" / "otel-collector-daemonset"))
     print(f"cni={CNI} chart={CHART_REF} mode={MODE} phases={PHASES}", flush=True)
+    if not PHASES:
+        raise SystemExit("PHASES names no phase: nothing would be tested")
     for i in (IMG, CH, PY):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
             sh("docker", "pull", "-q", i)

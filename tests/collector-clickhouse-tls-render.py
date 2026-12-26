@@ -180,7 +180,7 @@ _rc, _out, _err = render_chart("otel-collector-deployment", switch_only("otel-co
 check(_rc != 0 and "serverName" in _err and "no key for it" in _err, "deployment (Krateo image): serverName is refused (the exporter has no key for it)")
 # the same chart with a collector image whose exporter has the tls key (contrib): the CA file in the exporter
 _v = switch_only("otel-collector-deployment")
-_v["opentelemetry-collector"]["image"] = {"repository": "otel/opentelemetry-collector-contrib", "tag": "0.158.0"}
+_v["opentelemetry-collector"]["image"] = {"repository": "otel/opentelemetry-collector-contrib", "tag": "0.167.0"}
 _rc, _out, _err = render_chart("otel-collector-deployment", _v)
 check(_rc == 0 and exporters_of(_out) and all(e["tls"]["ca_file"] == "/etc/clickhouse-ca/ca.crt" for e in exporters_of(_out)), "deployment (contrib image): tls.ca_file on every exporter, as in the other charts")
 _rc, _out, _err = render_chart("otel-collector-tailsampling", switch_only("otel-collector-tailsampling", serverName="db.example"))

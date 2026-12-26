@@ -76,7 +76,7 @@ def image_of(docs):
     raise SystemExit("no workload in the render")
 
 
-# The OTLP/gRPC exporter's type name, per chart: the contrib 0.158.0 image of the daemonset and the tail sampler lists it as
+# The OTLP/gRPC exporter's type name, per chart: the contrib 0.167.0 image of the daemonset and the tail sampler lists it as
 # `otlp_grpc` (`otlp` is a deprecated alias there that the components gate does not match); the Krateo collector of the
 # deployment chart (core v0.118.0 and its successors built on it) still calls it `otlp`.
 EXPORTER_TYPE = {"otel-collector-daemonset": "otlp_grpc", "otel-collector-tailsampling": "otlp_grpc", "otel-collector-deployment": "otlp"}

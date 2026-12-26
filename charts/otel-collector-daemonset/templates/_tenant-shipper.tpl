@@ -244,6 +244,9 @@ exporters:
       queue_size: 100
       block_on_overflow: true
       storage: file_storage
+      {{- /* the batch processor in front forms the inserts; said here, not left to the exporter's default */}}
+      batch:
+        enabled: false
 service:
   extensions:
     - health_check

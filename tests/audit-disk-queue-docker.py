@@ -50,6 +50,14 @@ import chart_schema  # noqa: E402
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
 SCALE = float(os.environ.get("SCALE", "1"))
 ONLY = [s for s in os.environ.get("ONLY", "").split(",") if s]
+CASES = []  # every case main() came by, chosen or not
+
+
+def chosen(name):
+    CASES.append(name)
+    return not ONLY or name in ONLY
+
+
 RUN = uuid.uuid4().hex[:8]
 PID = os.getpid()
 failures = []
@@ -393,7 +401,7 @@ def run_scenario(name, disk, action, n=1, size=0, rate=20, extra=(), tmpfs=None,
 
 
 def scenario(name, action, control_must_lose, must_refuse=False, **kw):
-    if ONLY and name not in ONLY:
+    if not chosen(name):
         return
     print(f"--- {name}", flush=True)
     res = {}
@@ -490,7 +498,7 @@ def a_full(st, sd):
 
 
 def special(name, fn):
-    if ONLY and name not in ONLY:
+    if not chosen(name):
         return
     print(f"--- {name}", flush=True)
     stack = Stack(name.lower(), True)
@@ -681,7 +689,7 @@ def nodecrash():
     suspended without flushing (`dmsetup suspend --noflush --nolockfs`: every write that has not reached the device stays out) and the device is copied;
     the container is killed, the copy is mounted (the journal is replayed, as after a power cut), a collector starts on it and ClickHouse comes back.
     Every record the sender saw accepted BEFORE the suspension must be stored. Rounds: 10 with fsync on, 5 as the control with fsync off."""
-    if ONLY and "NODECRASH" not in ONLY:
+    if not chosen("NODECRASH"):
         return
     print("--- NODECRASH", flush=True)
     tools = sh("sh", "-c", "command -v dmsetup losetup mkfs.ext4 >/dev/null && sudo -n true && sudo modprobe dm_mod; echo $?").stdout.strip().endswith("0")
@@ -780,7 +788,7 @@ def big_file(cfg):
 def ratio(_unused=None):
     """RATIO: how big is the queue FILE when the queue (32 MiB of requests, ClickHouse away) has just refused? bbolt works in 4 KiB pages, so small requests
     take more room than their bytes. Printed per request size: file size / queue bytes. The chart's rule is file limit = 3 x queueBytes: the largest ratio must stay below 3."""
-    if ONLY and "RATIO" not in ONLY:
+    if not chosen("RATIO"):
         return
     print("--- RATIO", flush=True)
     worst = 0.0
@@ -850,6 +858,9 @@ def main():
     special("G", g)
     special("H", h)
     special("COST", cost)
+    unknown = [s for s in ONLY if s not in CASES]
+    if unknown:
+        check(False, f"ONLY names cases that do not exist: {', '.join(unknown)} (there are {', '.join(CASES)})")
     print()
     print("figures above are the evidence; FAIL lines name the case.", flush=True)
     sys.exit(1 if failures else 0)

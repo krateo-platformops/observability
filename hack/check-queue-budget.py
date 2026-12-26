@@ -17,9 +17,12 @@ Renders the three collector charts that own ClickHouse exporters and asserts, pe
   7. the audit collector with its queue ON DISK (otel-collector-daemonset auditCollector.queue.disk.enabled): every ClickHouse exporter of the audit pod keeps its
      byte queue on file_storage, and the sum of the exporters' files (max_size) x 3 (the live file, compaction's copy, one set of files a person moved aside after damage) is at most the volume's size;
   6. the sum of the byte queues of one pod, counted at HEAP_FACTOR times their size and added to BASE_MIB, stays under 90 % of the container
-     memory limit (no out-of-memory kill). HEAP_FACTOR and BASE_MIB are estimates: the flood test of the release measures them.
+     memory limit (no out-of-memory kill). HEAP_FACTOR and BASE_MIB are estimates: the flood test of the release measures them;
+  8. every ClickHouse exporter of every collector chart NAMES its batch setting (sending_queue.batch), in every shape that renders one: either complete
+     (sizer, min_size, max_size, flush_timeout), or `enabled: false` with a batch processor in every pipeline that writes to it. The exporter's default
+     depends on its version. The deployment chart's Krateo build does not know the key: there it must be absent.
 Needs helm. Run from the repository root."""
-import pathlib, re, subprocess, sys
+import copy, pathlib, re, subprocess, sys
 import yaml
 
 HEAP_FACTOR = 3
@@ -47,6 +50,72 @@ def render(root, chart):
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     wl = next(d for d in docs if d["kind"] in ("Deployment", "DaemonSet"))
     return yaml.safe_load(cm["data"]["relay"]), wl["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+
+
+SHIPPER = ["hostAgent.enabled=false", "global.compositionId=c0ffee", "tenantShipper.enabled=true", "tenantShipper.name=child-a", "tenantShipper.tenantNamespace=tenant-a",
+           "tenantShipper.childName=a", "tenantShipper.endpoint=ch.tenant-a.svc:9000", "tenantShipper.secretName=tenant-a-credentials"]
+# (chart, shape, helm arguments, how many collector configs with a ClickHouse exporter the render must have)
+SHAPES = [
+    ("otel-collector-daemonset", "default", [], 1),
+    ("otel-collector-daemonset", "audit collector", ["--set", "auditCollector.enabled=true"], 2),
+    ("otel-collector-daemonset", "audit collector, queue on disk", ["--set", "auditCollector.enabled=true", "--set", "auditCollector.queue.disk.enabled=true"], 2),
+    ("otel-collector-daemonset", "child mode", ["-f", "tests/fixtures/collector-child-values.yaml"], 1),
+    ("otel-collector-daemonset", "tenant shipper", [x for v in SHIPPER for x in ("--set", v)], 1),
+    ("otel-collector-deployment", "default", [], 1),
+    ("otel-collector-tailsampling", "default", [], 1),
+    ("otel-collector-gateway", "default", [], 1),
+    ("otel-collector-export", "ci values", ["-f", "charts/otel-collector-export/ci/default-values.yaml"], 0),
+]
+
+
+def is_ch(name):
+    return name == "clickhouse" or name.startswith("clickhouse/")
+
+
+def batch_faults(cfg, krateo_build):
+    """What is wrong with the batch setting of the ClickHouse exporters of one collector config ([] = nothing)."""
+    out = []
+    for name, e in sorted((cfg.get("exporters") or {}).items()):
+        if not is_ch(name):
+            continue
+        q = e.get("sending_queue") or {}
+        b = q.get("batch")
+        if krateo_build:
+            if "batch" in q:
+                out.append(f"{name}: sending_queue.batch is set, and this image does not know it")
+        elif not isinstance(b, dict):
+            out.append(f"{name}: sending_queue.batch is not named")
+        elif b.get("enabled") is False:
+            bare = [n for n, p in cfg["service"]["pipelines"].items() if name in p["exporters"]
+                    and not any(x == "batch" or x.startswith("batch/") for x in p.get("processors") or [])]
+            if bare:
+                out.append(f"{name}: batch is off and no batch processor stands in {', '.join(bare)}")
+        elif not {"sizer", "min_size", "max_size", "flush_timeout"} <= set(b):
+            out.append(f"{name}: batch is not complete ({sorted(b)})")
+    return out
+
+
+def batch_named(root):
+    on_disk = {p.parent.name for p in (root / "charts").glob("otel-collector-*/Chart.yaml")}
+    check(on_disk == {s[0] for s in SHAPES}, f"batch setting: every collector chart is looked at ({', '.join(sorted(on_disk))})")
+    for chart, shape, args, want in SHAPES:
+        args = [str(root / a) if args[i - 1:i] == ["-f"] else a for i, a in enumerate(args)]
+        out = subprocess.run(["helm", "template", "t", str(root / "charts" / chart), "-n", "krateo-system", *args], capture_output=True, text=True, check=True).stdout
+        docs = [d for d in yaml.safe_load_all(out) if d]
+        cfgs = [yaml.safe_load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in (d.get("data") or {})]
+        cfgs = [c for c in cfgs if any(is_ch(n) for n in c.get("exporters") or {})]
+        images = {c["image"] for d in docs if d["kind"] in ("Deployment", "DaemonSet", "StatefulSet") for c in d["spec"]["template"]["spec"]["containers"]}
+        krateo = any("krateo-platformops/otel-collector:" in i for i in images)
+        faults = [f for c in cfgs for f in batch_faults(c, krateo)]
+        check(len(cfgs) == want and not faults, f"batch setting: {chart} [{shape}]: named on every ClickHouse exporter ({len(cfgs)} configs, want {want}; {'; '.join(faults) or 'no fault'})")
+        if cfgs and not krateo:
+            name = next(n for n in sorted(cfgs[0]["exporters"]) if is_ch(n))
+            unnamed, bare = copy.deepcopy(cfgs[0]), copy.deepcopy(cfgs[0])
+            unnamed["exporters"][name]["sending_queue"].pop("batch", None)
+            bare["exporters"][name]["sending_queue"]["batch"] = {"enabled": False}
+            for p in bare["service"]["pipelines"].values():
+                p["processors"] = [x for x in p.get("processors") or [] if x != "batch" and not x.startswith("batch/")]
+            check(bool(batch_faults(unnamed, False)) and bool(batch_faults(bare, False)), f"batch setting: control: {chart} [{shape}]: an unnamed setting, and off with no batch processor, are found")
 
 
 def audit_disk(root):
@@ -140,6 +209,7 @@ def main():
             print(f"     {chart}: queues {total:.0f} MiB, estimated heap when full {heap:.0f} MiB, soft limit {soft:.0f} MiB, container {lim:.0f} MiB")
             check(heap <= 0.9 * lim, f"{chart}: the full queues leave the pod under 90 % of its limit")
     audit_disk(root)
+    batch_named(root)
     sys.exit(1 if fails else 0)
 
 

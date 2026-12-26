@@ -166,6 +166,7 @@ opentelemetry-collector:
 
   image:
     repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+    tag: "0.167.0"
 
   # Root, and nothing beyond it (Diego, 2026-11-23). kubelet creates the checkpoint hostPath as
   # root:root 0755, so a non-root agent cannot write it. Everything else root could use is taken
