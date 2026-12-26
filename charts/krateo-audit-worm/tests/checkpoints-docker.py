@@ -1086,15 +1086,15 @@ with tempfile.TemporaryDirectory() as tmp:
         run_step(CH_IMAGE, "seal", {**cpe, **ch_env(), "LAG_SECONDS": "0"}, work="work")
         sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "cp -a /t/work/. /t/work2/", check=False)   # the second pod read the same head
         newest, hr = top(), head()
-        for w in ("work", "work2"):
-            run_step(BAO_IMAGE, "sign", env, [TOK], work=w)
-            run_step(SSL_IMAGE, "check", cpe, [KEYS], network=False, work=w)
+        for wdir in ("work", "work2"):
+            run_step(BAO_IMAGE, "sign", env, [TOK], work=wdir)
+            run_step(SSL_IMAGE, "check", cpe, [KEYS], network=False, work=wdir)
         pA = run_step(BAO_IMAGE, "put", env, [TOK], work="work")
         pB = run_step(BAO_IMAGE, "put", env, [TOK], work="work2")
         check("is now seal" in pA[1] and "head_race" not in pA[1], "the first pod writes the head", pA[1][-300:])
         check("head_race" in pB[1] and "is now seal" not in pB[1], "the second pod, with the version it read, loses the check-and-set and writes nothing", pB[1][-300:])
-        for w in ("work", "work2"):
-            run_step(CH_IMAGE, "copy", {**cpe, **ch_env()}, work=w)
+        for wdir in ("work", "work2"):
+            run_step(CH_IMAGE, "copy", {**cpe, **ch_env()}, work=wdir)
         fA = run_step(CH_IMAGE, "finish", {**cpe, **ch_env()}, work="work")
         fB = run_step(CH_IMAGE, "finish", {**cpe, **ch_env()}, work="work2")
         check(ncopies(newest) == 1 and head()["seq"] == newest and head()["version"] == hr["version"] + 1, "exactly one head advance and one copy for the seal both pods tried to sign", (ncopies(newest), head()["version"], hr["version"]))
@@ -1273,16 +1273,16 @@ with tempfile.TemporaryDirectory() as tmp:
         print("== the copy and its log line, compared as the README describes it ==", flush=True)
         for _ in range(20):   # about three signatures in four hold one
             p = sign_one("a head for the log line")
-            rec = head()["data"]
-            if "/" in rec["signature"]:
+            rec_line = head()["data"]
+            if "/" in rec_line["signature"]:
                 break
         # BEGIN line comparison
         lines = [x for x in p["copy"][1].splitlines() if '"krateo.audit.checkpoint.signature"' in x]
-        check("/" in rec["signature"] and len(lines) == 1, "(setup) one log line, its signature holds a slash", (rec["signature"], lines))
+        check("/" in rec_line["signature"] and len(lines) == 1, "(setup) one log line, its signature holds a slash", (rec_line["signature"], lines))
         line = lines[0] if lines else "{}"
-        check(rec["signature"] not in line and rec["signature"].replace("/", "\\/") in line and json.loads(line)["attributes"]["krateo.audit.checkpoint.signature"] == rec["signature"],
+        check(rec_line["signature"] not in line and rec_line["signature"].replace("/", "\\/") in line and json.loads(line)["attributes"]["krateo.audit.checkpoint.signature"] == rec_line["signature"],
               "CONTROL the raw line does not hold the signature as it is, the decoded one does", line[-300:])
-        cid = q(f"SELECT lower(hex(SHA256(concat(message, signature)))) FROM krateo_audit_checkpoint WHERE seal_seq = {rec['seq']} AND signature = '{rec['signature']}'")
+        cid = q(f"SELECT lower(hex(SHA256(concat(message, signature)))) FROM krateo_audit_checkpoint WHERE seal_seq = {rec_line['seq']} AND signature = '{rec_line['signature']}'")
         lq = readme_line_query(cid)
         check(bool(lq) and len(cid) == 64, "the README holds the query for the log line", cid)
         q("DROP TABLE IF EXISTS otel_logs")
@@ -1305,7 +1305,7 @@ with tempfile.TemporaryDirectory() as tmp:
             check(line.count(old) == 1 and len(new) == len(old), f"(setup) one character of {field} is changed", (old, new))
             return line.replace(old, new)
 
-        good = (str(rec["seq"]), rec["signature"], "1")
+        good = (str(rec_line["seq"]), rec_line["signature"], "1")
         check(compared(line) == [good], "the real line: one row, the signature decoded, line_is_the_copy = 1", compared(line))
         for field in ("krateo.audit.checkpoint.signature", "krateo.audit.checkpoint.key_fp", "krateo.audit.checkpoint.key_id"):
             r_ = compared(changed(field))
