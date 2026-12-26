@@ -350,7 +350,56 @@ def schema_job_logs(kube, tail=60):
                 print("       | " + _MASK.sub(lambda m: m.group(1) + "***", line)[:400])
 
 
-def wait(what, fn, timeout=900, every=5):
+def pod_report(kube, ns, name, tail=40):
+    """Prints why a pod is not where a test wants it: its phase and conditions, the state of each container, its events and the last log lines.
+    Read only. No Secret is read, a container's environment and command are left out, and values after password/token/secret/key words are masked."""
+    def clean(text):
+        return _MASK.sub(lambda m: m.group(1) + "***", str(text).replace("\n", " "))[:400]
+
+    def ask(*args):
+        try:
+            return kube.k("-n", ns, *args, check_=False, timeout=30)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(args, 1, "", "kubectl gave no answer in 30 s")
+
+    print(f"     pod {ns}/{name}, now {time.strftime('%H:%M:%S', time.gmtime())}Z:")
+    r = ask("get", "pod", name, "-o", "json")
+    if r.returncode != 0:
+        print(f"       cannot be read: {clean(r.stderr.strip())}")
+    else:
+        p = json.loads(r.stdout)
+        st = p.get("status") or {}
+        print(f"       phase {st.get('phase')} {clean(st.get('reason') or '')} {clean(st.get('message') or '')}, node {(p.get('spec') or {}).get('nodeName')}, started {st.get('startTime')}")
+        for c in st.get("conditions") or []:
+            print(f"       condition {c.get('type')}={c.get('status')} since {c.get('lastTransitionTime')} {c.get('reason') or ''} {clean(c.get('message') or '')}")
+        for c in (st.get("initContainerStatuses") or []) + (st.get("containerStatuses") or []):
+            print(f"       container {c.get('name')}: image {c.get('image')}, ready {c.get('ready')}, restarts {c.get('restartCount')}, state {clean(json.dumps(c.get('state') or {}))}"
+                  f", before that {clean(json.dumps(c.get('lastState') or {}))}")
+    r = ask("get", "events", "--field-selector", f"involvedObject.kind=Pod,involvedObject.name={name}", "-o", "json")
+    if r.returncode != 0:
+        print(f"       events cannot be read: {clean(r.stderr.strip())}")
+    else:
+        evs = sorted(json.loads(r.stdout)["items"], key=lambda e: e.get("lastTimestamp") or e.get("eventTime") or "")
+        print(f"       {len(evs)} event(s), the last 15:")
+        for e in evs[-15:]:
+            print(f"       | {e.get('lastTimestamp') or e.get('eventTime')} x{e.get('count') or 1} {e.get('type')} {e.get('reason')}: {clean(e.get('message') or '')}")
+    for before in ((), ("--previous",)):
+        r = ask("logs", name, "--all-containers", "--prefix", f"--tail={tail}", *before)
+        if before and not r.stdout:
+            continue    # no container ran before the ones of now
+        print(f"       log{' of the containers before' if before else ''}, the last {tail} lines of each container" + (f": cannot be read: {clean(r.stderr.strip())}" if r.returncode else ":"))
+        for line in r.stdout.splitlines():
+            print("       | " + clean(line))
+    sys.stdout.flush()
+
+
+def pods_of(kube, *names):
+    """A report for wait(): the named pods of the test's namespace."""
+    return lambda: [pod_report(kube, NS, n) for n in names]
+
+
+def wait(what, fn, timeout=900, every=5, report=None):
+    """Waits until fn() is true. When the time is up, `report` (if any) prints what explains it, before the error."""
     end = time.time() + timeout
     last = None
     while time.time() < end:
@@ -361,6 +410,12 @@ def wait(what, fn, timeout=900, every=5):
         except Exception as e:  # noqa: BLE001 -- polled until the deadline
             last = e
         time.sleep(every)
+    if report:
+        print(f"     {what}: not after {timeout} s; what the cluster says:", flush=True)
+        try:
+            report()
+        except Exception as e:  # noqa: BLE001 -- a report that fails must not hide the wait that ended
+            print(f"     (the report failed: {type(e).__name__}: {e})", flush=True)
     raise SystemExit(f"timed out waiting for {what} (last: {last})")
 
 
@@ -818,18 +873,34 @@ def preload_images(new_chart):
     return [RECEIVER_IMAGE] + ([m.group(1).strip("\"'")] if m else [])
 
 
-def preload(img):
-    """Pull on the host (three tries) unless already there, then load into the kind node. A failed pull stays a warning: the node pulls
-    on its own, as before; but a pull that worked is never left to the node."""
-    for attempt in range(3):
-        if run("docker", "image", "inspect", img, check_=False).returncode == 0:
-            break
-        run("docker", "pull", img, check_=False, timeout=600)
-        time.sleep(5 * attempt)
+def load_into_node(img):
+    """Load an image of the host into the kind node and print how it went. One platform only: `kind load docker-image` imports every platform an index
+    names, and fails on those that were never pulled (Docker's containerd image store). A failed load stays a warning: the node pulls the image itself."""
+    plat = run("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", img).stdout.strip()
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory() as d:
+        tar = str(pathlib.Path(d) / "image.tar")
+        r = run("docker", "save", "--platform", plat, "-o", tar, img, check_=False, timeout=600)
+        if r.returncode == 0:
+            r = run("kind", "load", "image-archive", "--name", CLUSTER, tar, check_=False, timeout=900)
+    if r.returncode == 0:
+        print(f"     {img} ({plat}) is loaded into the node ({time.monotonic() - t0:.0f} s)", flush=True)
     else:
-        print(f"WARN  could not pull {img} on the host; the node will pull it itself", flush=True)
-        return
-    run("kind", "load", "docker-image", img, "--name", CLUSTER, check_=False, timeout=900)
+        print(f"WARN  could not load {img} ({plat}) into the node; the node will pull it itself: {(r.stderr or r.stdout).strip()[-600:]}", flush=True)
+
+
+def preload(img):
+    """Pull on the host (three tries) unless already there, then load into the kind node. A failed pull stays a warning: the node pulls the image itself."""
+    for attempt in range(4):
+        if run("docker", "image", "inspect", img, check_=False).returncode == 0:
+            return load_into_node(img)
+        if attempt == 3:
+            break
+        time.sleep(5 * attempt)
+        r = run("docker", "pull", "-q", img, check_=False, timeout=600)
+        if r.returncode != 0:
+            print(f"     pull of {img} on the host, try {attempt + 1} of 3: {r.stderr.strip()[-300:]}", flush=True)
+    print(f"WARN  could not pull {img} on the host; the node will pull it itself", flush=True)
 
 
 def start_receiver(kube):
@@ -838,8 +909,16 @@ def start_receiver(kube):
         "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "otlp-receiver", "namespace": "default"},
         "spec": {"hostNetwork": True, "containers": [{
             "name": "r", "image": RECEIVER_IMAGE, "imagePullPolicy": "IfNotPresent", "command": ["python", "-u", "-c", RECEIVER_SCRIPT]}]}}))
+
+    def report():
+        pod_report(kube, "default", "otlp-receiver")
+        r = run("docker", "exec", f"{CLUSTER}-control-plane", "crictl", "images", check_=False, timeout=30)
+        repo = RECEIVER_IMAGE.split(":")[0]
+        found = [" ".join(x.split()) for x in r.stdout.splitlines() if repo in x]
+        print(f"     images in the node with {repo!r} in the name: {found or 'none'}{'' if r.returncode == 0 else ' (' + r.stderr.strip()[-200:] + ')'}", flush=True)
+
     wait("the OTLP receiver listens", lambda: "listening" in kube.k("logs", "otlp-receiver", "-n", "default", check_=False).stdout,
-         timeout=300)
+         timeout=300, report=report)
 
 
 def receiver_posts(kube):
@@ -2084,8 +2163,56 @@ def change_problems(cr, old, new, names):
         SCHEMA_JOB[0] = False
 
 
+def report_self_test():
+    """A wait that runs out over a pod whose image cannot be pulled: the report names the reason, and no value of the environment or of a password. Returns the failures."""
+    import contextlib
+    import io
+    pod = {"spec": {"nodeName": "node-1", "containers": [{"name": "r", "env": [{"name": "SOME_SETTING", "value": "env-value-not-shown"}]}]},
+           "status": {"phase": "Pending", "conditions": [{"type": "Ready", "status": "False", "reason": "ContainersNotReady", "message": "containers with unready status: [r]"}],
+                      "containerStatuses": [{"name": "r", "image": "example/r:1", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "ImagePullBackOff"}}}]}}
+    event = {"lastTimestamp": "2026-01-01T00:00:00Z", "type": "Warning", "reason": "Failed", "count": 3, "message": "failed to pull image: 429 Too Many Requests"}
+
+    class Fake:
+        def __init__(self, broken=False):
+            self.broken, self.calls = broken, []
+
+        def k(self, *a, **kw):
+            self.calls.append(a)
+            if self.broken:
+                raise subprocess.TimeoutExpired("kubectl", 30)
+            if "logs" in a:
+                rc, out, err = (1, "", "no previous container") if "--previous" in a else (0, "[pod/r] login with password=log-value-not-shown\n", "")
+            else:
+                rc, out, err = 0, json.dumps({"items": [event]} if "events" in a else pod), ""
+            return subprocess.CompletedProcess(a, rc, out, err)
+
+    def ended(report):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                wait("a pod", lambda: False, timeout=0.01, every=0.01, report=report)
+                end = ""
+            except SystemExit as e:
+                end = str(e)
+        return out.getvalue(), end
+
+    good, broken = Fake(), Fake(broken=True)
+    text, end = ended(lambda: pod_report(good, "default", "r"))
+    text2, end2 = ended(lambda: pod_report(broken, "default", "r"))
+    text3, end3 = ended(lambda: 1 / 0)
+    cases = [("the report names the phase, the container's reason, the event and the log", all(x in text for x in ("Pending", "ContainersNotReady", "ImagePullBackOff", "x3 Warning Failed", "429 Too Many", "login with password="))),
+             ("no value of the environment or of a password is printed", "not-shown" not in text),
+             ("the wait still ends with its own error", end.startswith("timed out waiting for a pod")),
+             ("the report asks for the pod, its events and its log, nothing else", {x for a in good.calls for x in a if x in ("pod", "events", "logs", "secret", "describe", "exec")} == {"pod", "events", "logs"}),
+             ("a cluster that gives no answer is said, and the wait ends with its own error", "gave no answer" in text2 and end2.startswith("timed out")),
+             ("a report that fails does not hide the wait", "the report failed: ZeroDivisionError" in text3 and end3.startswith("timed out"))]
+    for what, ok in cases:
+        print(f"{'ok  ' if ok else 'FAIL'} report: {what}")
+    return sum(not ok for _, ok in cases)
+
+
 def self_test():
-    """Planted controls for the spec comparison (change_problems, logger_problems); no cluster needed."""
+    """Planted controls for the spec comparison (change_problems, logger_problems) and for the report of a wait that runs out; no cluster needed."""
     import copy
     ch_old = {"containerTemplate": {"image": "x", "env": [{"name": "A", "value": "1"}]},
               "settings": {"extraUsersConfig": {"users": {"app": {"p": 1}}}, "extraConfig": {"logger": dict(LOGGER), "keep": 1}},
@@ -3037,6 +3164,7 @@ def self_test():
         ok = (not probs) == want_ok
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {'accepted' if not probs else 'refused (' + probs[0] + ')'}")
+    bad += report_self_test()
     print(f"{bad} failure(s)")
     return 1 if bad else 0
 
@@ -3138,7 +3266,7 @@ def port_open(kube, port):
 
 
 def roll_to(kube, uid_before, what):
-    wait(f"{what}: a new ClickHouse pod, Ready", lambda: (lambda u: bool(u) and u[0] != uid_before and pod_ready(kube, CH_POD))(pod_uids(kube).get(CH_POD)), timeout=900)
+    wait(f"{what}: a new ClickHouse pod, Ready", lambda: (lambda u: bool(u) and u[0] != uid_before and pod_ready(kube, CH_POD))(pod_uids(kube).get(CH_POD)), timeout=900, report=pods_of(kube, CH_POD))
     time.sleep(15)
 
 
@@ -3301,20 +3429,21 @@ def tls_phase(kube, new, values, tmp, ca, wrong_ca, names, leaf):
     print("     RESULT last events:\n       " + "\n       ".join(e[:200] for e in ev))
     r = upgrade(*on, check_=False)
     check(r.returncode == 0, "helm upgrade back to the right Secret succeeds")
-    wait("ClickHouse Ready with the right Secret again", lambda: pod_ready(kube, CH_POD) and port_open(kube, 9440), timeout=900)
+    wait("ClickHouse Ready with the right Secret again", lambda: pod_ready(kube, CH_POD) and port_open(kube, 9440), timeout=900, report=pods_of(kube, CH_POD))
     check(True, "the server is back with the right Secret")
     r = upgrade(check_=False)
     check(r.returncode == 0, "helm upgrade with the TLS values removed succeeds")
     uid = pod_uids(kube)[CH_POD][0]
-    wait("ClickHouse Ready, plain", lambda: pod_ready(kube, CH_POD) and port_open(kube, 9000) and not port_open(kube, 9440), timeout=900)
+    wait("ClickHouse Ready, plain", lambda: pod_ready(kube, CH_POD) and port_open(kube, 9000) and not port_open(kube, 9440), timeout=900, report=pods_of(kube, CH_POD))
 
 
 def wait_stack(kube):
-    wait("ClickHouse Ready", lambda: pod_ready(kube, CH_POD))
-    wait("Keeper Ready", lambda: pod_ready(kube, "krateo-clickstack-keeper-keeper-0-0"))
-    wait("MongoDB Ready", lambda: pod_ready(kube, "krateo-clickstack-mongodb-0"))
+    wait("ClickHouse Ready", lambda: pod_ready(kube, CH_POD), report=pods_of(kube, CH_POD))
+    wait("Keeper Ready", lambda: pod_ready(kube, KEEPER_POD), report=pods_of(kube, KEEPER_POD))
+    wait("MongoDB Ready", lambda: pod_ready(kube, "krateo-clickstack-mongodb-0"), report=pods_of(kube, "krateo-clickstack-mongodb-0"))
     wait("HyperDX rolled out", lambda: kube.kn("rollout", "status", "deploy/krateo-clickstack", "--timeout=10s",
-                                               check_=False).returncode == 0, timeout=900)
+                                               check_=False).returncode == 0, timeout=900,
+         report=lambda: pods_of(kube, *[p["metadata"]["name"] for p in hyperdx_pod(kube)])())
 
 
 def main():
@@ -3365,7 +3494,7 @@ def main():
     try:
         for img in (f"docker.hyperdx.io/hyperdx/hyperdx:{a.old_tag}", f"docker.hyperdx.io/hyperdx/hyperdx:{NEW_TAG}"):
             if run("docker", "image", "inspect", img, check_=False).returncode == 0:
-                run("kind", "load", "docker-image", img, "--name", CLUSTER, check_=False, timeout=900)
+                load_into_node(img)
         kube.k("create", "namespace", NS)
         for op in ("clickhouse-operator", "mongodb-operator"):
             require_vendored(str(root / "charts" / op))
@@ -3525,7 +3654,7 @@ def main():
         pods = wait("one HyperDX pod", lambda: (lambda p: p if len(p) == 1 else None)(hyperdx_pod(kube)), timeout=300)
         p = pods[0]
         name = p["metadata"]["name"]
-        wait("HyperDX Ready", lambda: pod_ready(kube, name), timeout=600)
+        wait("HyperDX Ready", lambda: pod_ready(kube, name), timeout=600, report=pods_of(kube, name))
         cache_after = wait("mongod reports its WiredTiger cache (new chart)", lambda: mongod_cache_bytes(kube), timeout=300, every=10)
         cp = cache_problems(cache_after)
         check(not cp, f"new chart: mongod's WiredTiger cache is {cache_after} bytes, the 256 MiB default ({'; '.join(cp) or 'ok'})")
@@ -3855,7 +3984,7 @@ def main():
         lp = logger_problems(cr)
         check(not lp, f"ClickHouseCluster has ONE logger definition: spec.settings.logger {LOGGER}, none in extraConfig ({'; '.join(lp) or 'ok'})")
         # The effective outcome, read from the server (cat only): ONE <logger> in the merged config, none in extraConfig.
-        wait("ClickHouse Ready for the config read", lambda: pod_ready(kube, CH_POD), timeout=600)
+        wait("ClickHouse Ready for the config read", lambda: pod_ready(kube, CH_POD), timeout=600, report=pods_of(kube, CH_POD))
         for what, path, fn in (("merged config", PREPROCESSED_CONFIG, effective_logger_problems),
                                ("extraConfig file", EXTRA_CONFIG, extra_config_logger_problems)):
             r = kube.kn("exec", CH_POD, "-c", "clickhouse-server", "--", "cat", path, check_=False)
@@ -3864,7 +3993,7 @@ def main():
                                                               else "no logger key") + ("" if not lp2 else f" ({'; '.join(lp2)})"))
         # 0.1.118: Keeper's FINISHED configuration on the running pod, read only (cat): no send_crash_reports there, or enabled false. By the source it is
         # off when the block is missing; this measures it. A file that cannot be read is a failure, not a pass.
-        wait("Keeper Ready for the config read", lambda: pod_ready(kube, KEEPER_POD), timeout=600)
+        wait("Keeper Ready for the config read", lambda: pod_ready(kube, KEEPER_POD), timeout=600, report=pods_of(kube, KEEPER_POD))
         r = kube.kn("exec", KEEPER_POD, "--", "sh", "-c", f"for f in {KEEPER_CONFIGS}; do [ -f \"$f\" ] && cat \"$f\" && exit 0; done; exit 3", check_=False)
         kp = keeper_crash_report_problems(r.stdout) if r.returncode == 0 else [f"cannot read Keeper's finished configuration ({KEEPER_CONFIGS}): {r.stderr.strip()[-200:] or 'no such file'}"]
         check(not kp, "Keeper's finished configuration sends no crash reports (no send_crash_reports, or enabled false)" + ("" if not kp else f" ({'; '.join(kp)})"))

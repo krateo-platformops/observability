@@ -70,6 +70,9 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+from fetch_url import fetch  # noqa: E402  (a few tries for a busy server, then red)
+
 # --- PINS: every tool and image, and where the version comes from -----------------------------------------------
 PINS = {
     # kind binary: v0.31.0 from .github/actions/install-kind in the workflow (printed at start); only the node image is pinned here.
@@ -77,6 +80,7 @@ PINS = {
     "node": "kindest/node:v1.32.0",
     # Calico manifest, a tagged release of projectcalico/calico (3.29.1 supports Kubernetes 1.30 to 1.32).
     "calico": "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml",
+    "calico_sha256": "ef325a26cb4e0a2d386d0e512c0cf4fd0fa935ac25777b41b0d3737153025a1c",  # of that file, read 2026-12-26
     # vcluster chart from https://charts.loft.sh, the version tests/tenant-shipper-kind.py already runs.
     "vcluster": "0.36.0",
     # ClickHouse: the image krateo-observability pins (SELECT version() on a production cluster, 2026-11-11).
@@ -292,7 +296,9 @@ def make_cluster():
                    "  podSubnet: 192.168.0.0/16\nnodes:\n  - role: control-plane\n")
     run("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--config", str(cfg), "--image", PINS["node"],
         "--wait", "60s", check_=False)  # not Ready until a CNI is: --wait only bounds the control plane
-    kh("apply", "-f", PINS["calico"])
+    manifest = WORK / "calico.yaml"
+    manifest.write_bytes(fetch(PINS["calico"], sha256=PINS["calico_sha256"]))
+    kh("apply", "-f", str(manifest))
     kh("-n", "kube-system", "rollout", "status", "ds/calico-node", "--timeout=300s")
     kh("-n", "kube-system", "rollout", "status", "deploy/calico-kube-controllers", "--timeout=300s")
     kh("wait", "--for=condition=Ready", "node", "--all", "--timeout=300s")

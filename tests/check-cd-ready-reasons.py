@@ -33,6 +33,7 @@ Run: python3 tests/check-cd-ready-reasons.py [--online]
 """
 import copy
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -226,7 +227,9 @@ rc, out = with_table(variant(add("mystery", "Odd", status="False")))
 check("a verdict the gate does not know is refused", rc == 1 and "mystery" in out, out)
 rc, out = with_table("<html>not json</html>")
 check("a table that is not JSON is refused", rc == 1, out)
+os.environ["FETCH_PAUSES"] = "0 0"  # nobody listens there: no need to wait between the tries
 rc, out = run("--url", "http://127.0.0.1:9/cd-ready-reasons.json")
+del os.environ["FETCH_PAUSES"]
 check("a URL that cannot be fetched is refused", rc == 1 and "cannot fetch" in out, out)
 if "--online" in sys.argv:
     rc, out = run()
