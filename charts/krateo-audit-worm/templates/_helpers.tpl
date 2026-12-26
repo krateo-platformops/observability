@@ -138,6 +138,13 @@ endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails 
   value: {{ .Values.checkpoint.graceSeconds | quote }}
 {{- end -}}
 
+{{/* checkpoint.acknowledgedForks as the scripts read it: "seq:sha256 seq:sha256". The seal and the verify job get the same text. */}}
+{{- define "krateo-audit-worm.ackForks" -}}
+{{- $acks := list }}
+{{- range .Values.checkpoint.acknowledgedForks }}{{ $acks = append $acks (printf "%d:%s" (int .seq) .sha256) }}{{ end }}
+{{- join " " $acks }}
+{{- end -}}
+
 {{/* The key service connection of one step: (dict "root" $ "role" <the job's role>). No credential: the service-account token is a file. */}}
 {{- define "krateo-audit-worm.baoEnv" -}}
 {{- $t := .root.Values.checkpoint.signer.transit }}

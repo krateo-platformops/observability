@@ -4,8 +4,8 @@
     keyinfo         key service CLI   service-account token   login, preflight, read the key and the signed head
     seal            ClickHouse client sealer credentials       seal.sh, then decides whether the newest seal is to be signed and builds the one message
     sign            key service CLI   service-account token   sign it
-    check           OpenSSL           nothing                  check the signature against the pinned public key
-    put             key service CLI   service-account token   write the signed head: ONE check-and-set write that already holds the checked signature
+    check           OpenSSL           nothing                  check the signature, and the stored copies above the head, against the pinned public keys
+    put             key service CLI   service-account token   write the signed head: ONE check-and-set write that already holds the checked signature; nothing while a verified copy is above it
     copy            ClickHouse client sealer credentials       keep a copy of the head in the database
     finish          ClickHouse client sealer credentials       the pod's exit (the main container)
   A step that talks to the key service never fails the pod; it records why in work/<step>.status and a failed step stops the later ones. With
@@ -77,6 +77,8 @@ spec:
               env:
                 - name: LAG_SECONDS
                   value: {{ .Values.seal.lagSeconds | quote }}
+                - name: SEAL_ACK_FORKS
+                  value: {{ include "krateo-audit-worm.ackForks" . | quote }}
                 {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
                 {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret "qt" .Values.seal.queryTimeoutSeconds) | nindent 16 }}
               volumeMounts:

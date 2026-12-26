@@ -188,6 +188,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(f(r, "hours_compared") == "3" and f(r, "rows_source") == "9" and f(r, "rows_copy") == "9" and f(r, "days_checked") in ("1", "2") and f(r, "days_equal") == f(r, "days_checked"),
               "equal tables: three hours, nine rows each side, every day equal", r["attrs"])
         check(f(r, "column_types_differ") == "none", "equal tables: the line says no column type differs between the tables", r["attrs"])
+        check(f(r, "server_time_zone") == TZ, f"equal tables: the line names the server's time zone ({TZ})", r["attrs"])
         after = (count("krateo_audit"), count("krateo_audit_worm"), count("krateo_audit_seal"))
         check(before == after, "the compare changed nothing in any of the three tables", (before, after))
         ok_w = ch("INSERT INTO krateo_audit_worm SELECT * FROM krateo_audit_worm LIMIT 1", "audit_comparer", "comparer")

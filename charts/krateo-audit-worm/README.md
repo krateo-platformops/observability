@@ -138,8 +138,8 @@ address, the key, the seal role, the verify role and a dedicated audience; a ren
 | `keyinfo` | `images.keyService` | the pod's service-account token | logs in, checks the key and the token's capabilities (the preflight), reads the key's latest version and public key, and the signed head |
 | `seal` | ClickHouse client | sealer credentials | the seal as before, then decides from the head whether the newest seal is to be signed and builds that one message |
 | `sign` | `images.keyService` | the token | signs it |
-| `check` | `images.openssl` | nothing | checks the signature against the **pinned** public key |
-| `put` | `images.keyService` | the token | writes the head, in one check-and-set against the version `keyinfo` read |
+| `check` | `images.openssl` | nothing | checks the signature against the **pinned** public key, and the stored copies above the head, if there are any |
+| `put` | `images.keyService` | the token | writes the head, in one check-and-set against the version `keyinfo` read; writes nothing while a verified copy is above the head |
 | `copy` | ClickHouse client | sealer credentials | keeps a copy of the head in the database |
 | `finish` | ClickHouse client | sealer credentials | the pod's exit: a tamper-class reason fails the Job |
 
@@ -164,6 +164,12 @@ The verifier **always reads the key service itself**: the head, and the public k
    head that was changed after it was signed does not stop the next signature, because the sealer no longer rereads the history on every run. It is found by
    the verifier's full pass (which rehashes everything, every run) and by the signed heads themselves (the seal the previous head names must still have its hash). The
    first anchor is the one signature that follows a full check of the whole chain.
+   **A copy above the head.** A head is written to the key service before its copy goes into the database. A stored copy whose number is above the head's and that
+   verifies against a pinned key therefore means that the record is older than one it held, or that another pod wrote a newer head a moment ago. The head is read
+   once more to tell the two apart: `head_race` (a warning) or `head_regression`: nothing is signed, the Job fails, on every run until the record is restored
+   ("Recovery of a lost head") or the head is named in `checkpoint.acknowledgedForks`. Sealing goes on. A row that does not verify blocks nothing. At most 200
+   copies are checked in a run, the highest numbers first; more is `head_copies_over_limit`, a warning with the counts, and the run signs if none of the checked
+   ones verifies.
 4. No record: if the database holds copies of heads, `head_missing` (a record deleted for good); with none, the **first anchor** over the newest seal, only if
    the whole chain verifies.
 5. Copy the head into the database (a failed or missing copy is repaired by the next run from the key service's record).
@@ -319,7 +325,7 @@ verifier's own read of the key service failed), `store-unreachable` (High, the d
 | `checkpoint_mismatch` | verify | 1 | `checkpoint-invalid` | a copy of a head that verifies, over a seal that is not what the chain says: the chain was rewritten |
 | `checkpoint_invalid` | verify | 1 | `checkpoint-invalid` | the key service's head does not verify against a pinned key, or the signatures could not be checked at all |
 | `checkpoint_key_changed` | verify | 1 | `checkpoint-invalid` | a pinned public key is not the key service's copy of that version |
-| `head_regression` | verify, seal (event) | 1 | `checkpoint-invalid` | the head's seal is gone from the chain (a shorter chain), or a signed head was left aside (the record was rolled back; the head walk names the head) |
+| `head_regression` | verify, seal (event) | 1 | `checkpoint-invalid` | the head's seal is gone from the chain (a shorter chain), or a signed head was left aside (the record was rolled back; the head walk names the head). From the seal Job: the head's seal is gone, or a stored copy above the head verifies; nothing is signed |
 | `head_detached` | verify, seal (event) | 1 | `checkpoint-invalid` | the chain no longer has the head's hash at the head's number, or the record is not a well-formed message |
 | `head_missing` | verify, seal (event) | 1 | `checkpoint-invalid` | the record's data is gone (deleted, destroyed), or copies exist and the key service has no record |
 | `sign_refused` | seal (event) | 1 (seal) | `checkpoint-invalid` | the chain does not verify, so the newest seal is not signed and the history is not endorsed |
@@ -330,6 +336,7 @@ verifier's own read of the key service failed), `store-unreachable` (High, the d
 | `signer_unavailable` | verify | 0 | `signer-unavailable` | the verifier's OWN read of the key service failed (`krateo.audit.signer.reason`: `unreachable`, `sealed`, `auth_failed`, `policy_denied`, `key_missing`, `request_refused`, `unexpected`); it can say nothing about the head. Not tampering |
 | `anchor_pending` | verify | 0 | none | checkpoints are on, no head and no copy exist, the seals are young: the first seal run writes the anchor |
 | `head_race` | seal (a warning line) | 0 | none | another pod wrote the head first; this one changed nothing |
+| `head_copies_over_limit` | seal (a warning line) | - | none | more stored copies above the head than a run checks: `krateo.audit.checkpoint.copies_above` is how many there are, `krateo.audit.checkpoint.copies_above_checked` how many were checked. Changes no exit code. Look at the rows of the copy table above the head |
 | `not_configured`, `unreachable`, `sealed`, `auth_failed`, `policy_denied`, `key_missing`, `key_wrong_type`, `key_exportable`, `request_refused`, `wrong_version`, `unexpected` | seal (a warning line) | 0 | none | the seal pod could not use the key service: the seal committed, the verifier reads the key service itself and says what it sees |
 | `checkpoint_schema` | seal (event) | 1 (seal) | none | the copy table could not be created (a missing grant): the seal committed, nothing is signed this run; fix the grant |
 | `chain_reset`, `mirroring_restored` | seal (event) | 1 (seal) | none | the seal chain was missing and restarted, or mirroring was off and has been restored (see below): the Job fails |
@@ -452,16 +459,66 @@ The walk works on the copies that are in the table. The daily export keeps its o
 ### Recovery of a lost head
 
 A head that was deleted for good, destroyed or rolled back by the key service's operator is `head_missing` or `head_regression`: nothing is signed until you
-restore it. The database holds copies of every head written; the newest one that verifies is the record to put back. **Before restoring, compare the
-copy's `seal_hash` with the database's seal at that number** (`SELECT seal_hash FROM krateo_audit_seal WHERE seal_seq = <seq>`); and compare the copy with the
-`krateo.audit.checkpoint` log line of that head in the telemetry pipeline, which a database writer did not write. If they agree, the database is the chain
-that was signed:
+restore it (for a rolled-back head: as long as a stored copy above it verifies against a pinned key). Sealing goes on. The database holds copies of every head
+written. **The one to put back is the newest copy whose signature verifies with a pinned key**, not simply the one with the highest number.
 
-    bao kv put -mount=<head.mountPath> -cas=<current version, 0 if none> <head.path> seq=<seq> seal_hash=<its seal_hash> \
-      key_id=<its key id> at=<its signed_at_ns> message_b64=<base64 of its message column> signature=<its signature column>
+**1. List the newest copies.**
 
-If they differ, the database is not what was signed: do not restore the head; treat it as tampering and find the chain you trust first. A soft-deleted
-version is restored with `bao kv undelete`. A restore is a new version in the key service's own history.
+    SELECT lower(hex(SHA256(concat(c.message, c.signature)))) AS copy_id,
+           toUInt64OrZero(extract(c.message, '\nseq=([0-9]+)\n')) AS seq,
+           extract(c.message, '\nkey_id=([^\n]*)\n') AS message_key_id,
+           extract(c.message, '\nkey_fp=([^\n]*)\n') AS message_key_fp,
+           extract(c.message, '\nsigned_at_ns=([0-9]+)\n') AS signed_at_ns,
+           extract(c.message, '\nseal_hash=([0-9a-f]{64})\n') AS copy_seal_hash,
+           copy_seal_hash = s.seal_hash AS copy_is_the_seal
+    FROM krateo_audit_checkpoint AS c
+    LEFT JOIN krateo_audit_seal AS s ON s.seal_seq = toUInt64OrZero(extract(c.message, '\nseq=([0-9]+)\n'))
+    ORDER BY seq DESC, c.signed_at DESC
+    LIMIT 20
+
+The line break before `seal_hash=` belongs to the pattern: the message has a line `prev_seal_hash=` too. Everything is read from the message, because only the message is signed.
+
+**2. Check the signatures, from the top.** `pub.pem` is the entry of `checkpoint.publicKeys` with the row's `message_key_id`; no entry: the copy does not verify.
+`RawBLOB` writes the message byte for byte; any other format adds or changes characters.
+
+    clickhouse-client -q "SELECT message FROM krateo_audit_checkpoint WHERE lower(hex(SHA256(concat(message, signature)))) = '<copy_id>' LIMIT 1 FORMAT RawBLOB" > message.txt
+    clickhouse-client -q "SELECT signature FROM krateo_audit_checkpoint WHERE lower(hex(SHA256(concat(message, signature)))) = '<copy_id>' LIMIT 1 FORMAT RawBLOB" > signature.txt
+    sed 's/^vault:v[0-9]*://' signature.txt | base64 -d > sig.der
+    openssl pkey -pubin -in pub.pem -outform DER | sha256sum | cut -c1-16                  # must be message_key_fp
+    openssl dgst -sha256 -verify pub.pem -signature sig.der message.txt                    # must say: Verified OK
+
+If the key has a `validUntil`, `signed_at_ns` must be before it. The first copy that passes is the one. None of the 20: raise the `LIMIT`.
+
+**3. Compare it.** `copy_is_the_seal` must be 1. Compare it also with the log line of that head (`event.name=krateo.audit.checkpoint`) in the telemetry pipeline,
+which a database writer did not write: `krateo.audit.seal_seq`, `krateo.audit.checkpoint.key_id`, `krateo.audit.checkpoint.key_fp` and `krateo.audit.checkpoint.signature` must be the
+same. Container log lines are kept for 7 days by default: for an older head there is no line to compare with.
+If anything differs, the database is not what was signed: do not restore the head; treat it as tampering and find the chain you trust first.
+
+**4. Write it back.** The version for `-cas` is `current_version` of `bao kv metadata get -mount=<head.mountPath> <head.path>` (0 if there is no record). Take it from the metadata, not from the
+data: a head that was deleted softly has a version but no data.
+
+    bao kv put -mount=<head.mountPath> -cas=<current_version> <head.path> seq=<seq> seal_hash=<copy_seal_hash> \
+      key_id=<message_key_id> at=<signed_at_ns> message_b64="$(base64 < message.txt | tr -d '\n')" signature="$(cat signature.txt)"
+
+A soft-deleted version can also be restored with `bao kv undelete`. A restore is a new version in the key service's own history.
+
+**Restoring the key service from a backup.** The backup holds the head of the day it was made, so the record is older than the chain afterwards. In this order:
+
+1. Suspend the seal CronJob: `kubectl patch cronjob <release>-seal -p '{"spec":{"suspend":true}}'`. Wait until no seal Job runs. The chart renders `suspend: false`:
+   whatever applies the chart again (an upgrade, an operator) resumes it. The refusal above holds in that case too.
+2. Compare the checksum of the backup file. Restore the key service. Wait until every replica is unsealed and one is active. Sign in again: a login from before the restore may be gone.
+   Roles and bindings are as of the day of the backup: check that no right given for an earlier recovery has come back.
+3. Find the newest copy that verifies and compare it (1 to 3 above). Read `current_version` from the metadata.
+4. Assign the login that may read and write this path; the seal Job's own role is not meant for it. Write the copy back (4 above). Take the login away again.
+5. Run the verifier: `kubectl create job --from=cronjob/<release>-verify <name>`. It must say `ok`, or `stale_head` if seals wait for a signature. Anything else: stop here.
+6. Resume the seal CronJob (`"suspend":false`). The next run signs the newest seal.
+
+**If the signing key was newer than the backup** (a key version made after it), that version is gone from the restored service. Do this before step 6:
+
+- Keep its public key in `checkpoint.publicKeys`: the heads it signed still verify with it.
+- Do not rotate that key again: the next version would take the same number with another key. Switch automatic rotation off for it, or it reaches that number by itself.
+- If something recreates declared keys (a reconciler), take the old name out of the declaration first. The lost key must not come back under the same name.
+- Make a key with a new name, allow the seal and verify roles to use it, set `checkpoint.signer.transit.keyName`, and pin its public key. The chain goes on: older heads name the old key, newer ones the new key.
 
 ### What this guarantees, and what it does not
 
@@ -561,7 +618,8 @@ grant the job says `compare_not_permitted`.
 
 The line carries, under `krateo.audit.compare.`: `mode`, `slice`, `range_from`, `range_to`, `floor`, `hours_compared`, `hours_skipped_unsealed`, `hours_rechecked_equal`, `rows_source`, `rows_copy`,
 `days_checked`, `days_equal`, `days_missing_in_source`, `days_only_in_source`, `days_different`, `rows_missing_in_source`, `rows_only_in_source`, `rows_different`, `rows_duplicates`,
-`rows_acknowledged`, `first_bad_hour`, `column_types_differ`.
+`rows_acknowledged`, `first_bad_hour`, `column_types_differ`, `server_time_zone` (the ClickHouse server's time zone, which the text of a row's time is written in;
+`unknown` on a line written before it was read). The lines written without the database (`compare_not_permitted`, `compare_timeout`, `compare_unreadable`) carry `mode`, `table` and `code` only.
 
 | Alert | Severity | Fires when |
 |---|---|---|
