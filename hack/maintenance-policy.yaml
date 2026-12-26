@@ -25,6 +25,7 @@ sre-telemetry-pipeline-stalled: {policy: Suppress, why: "no data is what a store
 sre-alert-provider-stalled: {policy: Suppress, why: "the provider is one of the pods being restarted"}
 sre-krateo-composition-reconcile-error: {policy: Suppress, why: "controllers fail while their targets restart"}
 sre-krateo-composition-observe-failure: {policy: Suppress, why: "same: a target is down"}
+sre-krateo-composition-refused: {policy: Suppress, why: "an upgrade of charts or of chart-inspector refuses compositions for a while, and one that stays refused fires after the window"}
 sre-krateo-provider-connection-failure: {policy: Suppress, why: "a restart of the target system is an ordinary cause, and an expired credential still fires after the window"}
 sre-krateo-definition-not-ready: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
 sre-krateo-definition-stuck-converging: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}

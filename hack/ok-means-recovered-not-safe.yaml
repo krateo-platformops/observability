@@ -23,6 +23,7 @@ sre-node-preempted: 'a one-off event: the row is written at the moment of the fa
 sre-loadbalancer-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
 sre-krateo-composition-reconcile-error: not measured yet, treated as a one-off event (controller back-off up to about 16 minutes)
 sre-krateo-composition-observe-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
+sre-krateo-composition-refused: 'OK also comes when the composition''s controller is at rest or stopped and so writes no line, or when the composition is deleted, not only when its chart is accepted'
 sre-krateo-provider-connection-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
 sre-rest-controller-vendor-5xx: not measured yet, treated as a one-off event
 sre-rest-controller-vendor-5xx-persistent: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'

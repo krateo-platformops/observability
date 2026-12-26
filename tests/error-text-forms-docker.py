@@ -3,7 +3,13 @@
 
 Four alerts (sre-krateo-composition-reconcile-error, sre-rbac-denied-burst, sre-upstream-timeouts, sre-certificate-expiry-warning) count a fault
 whether its text is worded the way it always was or the new way, and leave out an ordinary conflict in both wordings. Every text below is made up.
-Each case that expects silence first shows, on the same rows, that the alert DOES count with another text, so that zero rows cannot pass.
+A case that expects silence stands beside one with another text on the same rows that the alert DOES count, so that zero rows cannot pass.
+
+The new wording comes in two shapes: with the step, the object and `failed: ` in front (`get Widget ns/name failed: 403 Forbidden, widgets`), and bare
+(`403 Forbidden, widgets`), which is the whole `err` of a line a controller writes about its provider's answer. One refused pass of such a controller
+is two lines, the bare one and controller-runtime's `Reconciler error` with `observe failed: ` in front: sre-rbac-denied-burst counts the pair ONCE.
+Counter-tests: the where without the term that leaves the first line out counts the pair twice, and the where without the bare term counts none of the
+lines that have no second one.
 
 Run: python3 tests/error-text-forms-docker.py [repo-root]       (needs Docker, like definition-alerts-docker.py)
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -59,10 +65,54 @@ NEW = {
     "unknown_authority": f"get {OBJ} failed: TLS certificate signed by an unknown authority",
     "wrong_host": f"get {OBJ} failed: TLS certificate does not match the host name",
     "verify_failed": f"get {OBJ} failed: TLS certificate verification failed",
-    "not_tls": f"get {OBJ} failed: the peer does not speak TLS",
+    "not_tls": f"get {OBJ} failed: TLS handshake failed: the peer does not speak TLS",
+    "tls_alert": f"get {OBJ} failed: TLS handshake failed: alert from the peer",
+    "merge": "the patch conflicts with concurrent changes; details are not shown",
     "dns": f"get {OBJ} failed: DNS lookup failed",
     "tls_harmless": f"get {OBJ} succeeded: TLS handshake took 3 ms, the peer speaks TLS 1.3",
 }
+
+# The same texts bare: the whole `err` of the controller's own line.
+BARE = {
+    "forbidden": "403 Forbidden, secrets",
+    "forbidden_nokind": "403 Forbidden",
+    "forbidden_more": "403 Forbidden, secrets; further errors are not shown here",
+    "forbidden_second": "network timeout; 403 Forbidden, secrets",
+    "conflict": "409 Conflict, widgets",
+    "deadline": "deadline exceeded",
+    "canceled": "canceled",
+    "iotimeout": "network timeout",
+    "x509": "TLS certificate is not valid",
+    "not_tls": "TLS handshake failed: the peer does not speak TLS",
+    "tls_alert": "TLS handshake failed: alert from the peer",
+}
+# The controller's own line of a refused pass, and the words `Reconciler error` puts in front of its text.
+PASS = {
+    "Cannot connect to provider": "connect failed: ",
+    "Cannot observe external resource": "observe failed: ",
+    "Cannot create external resource": "create failed: ",
+    "Cannot update external resource": "update failed: ",
+    "Cannot delete external resource": "delete failed: ",
+}
+OWN = {   # lines about the controller's own request: the text has words in front in both lines
+    "Cannot get managed resource": "cannot get managed resource: ",
+    "Cannot add managed resource finalizer": "cannot determine creation result: ",
+    "Cannot remove managed resource finalizer": "cannot update managed resource status: ",
+    "Cannot update managed resource": "cannot update managed resource: ",
+    "cannot update managed resource annotations": "cannot update managed resource annotations: ",
+}
+
+
+def own_line(now, k, msg, text, key="err", request=True):
+    """The controller's own line. A controller on provider-runtime writes the key `request`; one that writes no `Reconciler error` has none."""
+    body = {"time": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "level": "ERROR", "msg": msg, key: text}
+    body.update({"request": {"Namespace": "made-up-ns", "Name": f"w{k}"}} if request else {"kind": "Widget", "namespace": "made-up-ns", "name": f"w{k}"})
+    return da.log_row(now - dt.timedelta(seconds=20 + k), body, "made-up-provider")
+
+
+def reconciler_line(now, k, text, key="err"):
+    return da.log_row(now - dt.timedelta(seconds=20 + k), {"level": "ERROR", "msg": "Reconciler error", "controller": "widget", "controllerKind": "Widget",
+                                                           "namespace": "made-up-ns", "name": f"w{k}", "reconcileID": f"r{k}", key: text}, "made-up-provider")
 
 
 def rows(now, text, n=N, service="made-up-operator", reconciler=False):
@@ -96,6 +146,13 @@ def main():
             got = db.count(where[alert])
             da.check(got == (n if want else 0), f"{alert}: {label}: {got} of {n} lines count (threshold {thr[alert]}), want {n if want else 0}")
 
+        def fires_bare(alert, key, want):
+            """The bare shape as the whole `err` of the controller's own line."""
+            n = max(N, thr[alert])
+            db.load([own_line(now, k, "Cannot observe external resource", BARE[key]) for k in range(n)])
+            got = db.count(where[alert])
+            da.check(got == (n if want else 0), f"{alert}: bare form {BARE[key]!r}: {got} of {n} lines count, want {n if want else 0}")
+
         # 1. Reconciler error: both wordings of an error count; the excluded ones, in both forms, do not.
         for form, tag in ((OLD, "old"), (NEW, "new")):
             fires(RECONCILE, f"{tag} form, an error that is not excluded", form["other"], True, True)
@@ -104,6 +161,11 @@ def main():
         fires(RECONCILE, "old excluded form: context canceled", OLD["canceled"], False, True)
         fires(RECONCILE, "new excluded form: 409 Conflict", NEW["conflict"], False, True)
         fires(RECONCILE, "new excluded form: canceled", NEW["canceled"], False, True)
+        for key in ("conflict", "canceled"):
+            fires(RECONCILE, f"new excluded form behind the step: observe failed: {BARE[key]}", "observe failed: " + BARE[key], False, True)
+        for key in ("forbidden", "deadline", "x509", "tls_alert"):
+            fires(RECONCILE, f"new form behind the step: observe failed: {BARE[key]}", "observe failed: " + BARE[key], True, True)
+        fires(RECONCILE, "a client-side merge conflict is counted, as in the old wording", "update failed: " + NEW["merge"], True, True)
         # a text that merely holds the word is not the class
         fires(RECONCILE, "control: 'canceled' inside a longer word is counted", "the subscription was canceledX by the vendor", True, True)
         fires(RECONCILE, "control: 409 AlreadyExists is not a Conflict", f"create {OBJ} failed: 409 AlreadyExists, widgets", True, True)
@@ -129,6 +191,49 @@ def main():
         fires(RBAC, "new form of a conflict", NEW["conflict"], False)
         fires(RBAC, "new form of another refusal (422 Invalid)", NEW["other"], False)
 
+        # 2b. the bare shape, and one refusal = one count. n refused passes are exactly n, whatever their number of lines.
+        n = thr[RBAC]
+
+        def counted(label, lines, want, w=where[RBAC]):
+            db.load(lines)
+            got = db.count(w)
+            da.check(got == want, f"{RBAC}: {label}: {len(lines)} lines count {got}, want {want}")
+
+        def pairs(msg, lead, text, key="err"):
+            return [x for k in range(n) for x in (own_line(now, k, msg, text, key), reconciler_line(now, k, lead + text, key))]
+
+        for msg, lead in PASS.items():
+            counted(f"a refused pass, '{msg}' (bare) and 'Reconciler error' ('{lead}' in front)", pairs(msg, lead, BARE["forbidden"]), n)
+        counted("the same with the key error", pairs("Cannot observe external resource", "observe failed: ", BARE["forbidden"], "error"), n)
+        for key in ("forbidden_nokind", "forbidden_more"):
+            counted(f"a refused pass, {BARE[key]!r}", pairs("Cannot observe external resource", "observe failed: ", BARE[key]), n)
+        for msg, lead in OWN.items():
+            counted(f"the controller's own request refused, '{msg}' and 'Reconciler error', both with words in front", pairs(msg, lead, NEW["forbidden"]), n)
+        counted("a refused finalizer of the provider (bare; 'Reconciler error' has no 'failed: ' in front of it)",
+                pairs("Cannot remove managed resource finalizer", "cannot update managed resource status: ", BARE["forbidden"]), n)
+        counted("'Cannot disconnect from provider' has no second line", [own_line(now, k, "Cannot disconnect from provider", BARE["forbidden"]) for k in range(n)], n)
+        for key in ("forbidden", "forbidden_nokind", "forbidden_more", "forbidden_second"):
+            counted(f"a controller that writes no 'Reconciler error', {BARE[key]!r}",
+                    [own_line(now, k, "Cannot observe external resource", BARE[key], request=False) for k in range(n)], n)
+        for label, text in (("a web request refused, as the whole text", "HTTP error: 403 Forbidden"), ("a longer sentence", "403 Forbidden by the vendor's gateway"),
+                            ("another number", "1403 Forbidden"), ("a conflict", BARE["conflict"]), ("a timeout", BARE["deadline"])):
+            counted(f"control: {label} ({text!r})", [own_line(now, k, "Cannot observe external resource", text, request=False) for k in range(n)], 0)
+        counted("control: the words in another field than err or error",
+                [da.log_row(now - dt.timedelta(seconds=20 + k), {"level": "INFO", "msg": "403 Forbidden", "note": "403 Forbidden, secrets"}, "made-up-provider") for k in range(n)], 0)
+        # counter-tests: one changed term of the where gives another number on the same lines
+        five = ", ".join(f"'{m}'" for m in PASS)
+        both = where[RBAC].replace(f" AND NOT (JSONHas(Body, 'request') AND JSONExtractString(Body, 'msg') IN ({five}))", "")
+        da.check(both != where[RBAC], f"{RBAC}: the where holds the term that leaves out the first of the two lines (bare)")
+        counted("counter-test: without that term the pair counts twice", pairs("Cannot observe external resource", "observe failed: ", BARE["forbidden"]), 2 * n, both)
+        ten = ", ".join(f"'{m}'" for m in [*PASS, *OWN])
+        both = where[RBAC].replace(f" AND NOT (JSONHas(Body, 'request') AND JSONExtractString(Body, 'msg') IN ({ten}))", "")
+        da.check(both != where[RBAC], f"{RBAC}: the where holds the term that leaves out the first of the two lines (words in front)")
+        counted("counter-test: without that term the controller's own request counts twice", pairs("Cannot get managed resource", "cannot get managed resource: ", NEW["forbidden"]), 2 * n, both)
+        nobare = where[RBAC].replace("(^|; )403 Forbidden($|[,;])", "(^|; )000 Forbidden($|[,;])")
+        da.check(nobare != where[RBAC], f"{RBAC}: the where holds the bare form")
+        counted("counter-test: without the bare form a line with no second one is silent",
+                [own_line(now, k, "Cannot observe external resource", BARE["forbidden"], request=False) for k in range(n)], 0, nobare)
+
         # 3. context deadline exceeded / connection refused
         for key in ("deadline", "iotimeout", "refused"):
             fires(TIMEOUTS, f"old form: {key}", OLD[key], True)
@@ -140,6 +245,9 @@ def main():
         fires(TIMEOUTS, "new form of a conflict", NEW["conflict"], False)
         fires(TIMEOUTS, "new form of another refusal (422 Invalid)", NEW["other"], False)
 
+        for key, want in (("deadline", True), ("iotimeout", True), ("canceled", False), ("forbidden", False), ("conflict", False), ("x509", False), ("tls_alert", False)):
+            fires_bare(TIMEOUTS, key, want)
+
         # 4. the certificate rule: the old x509 text, and the new certificate wordings
         fires(CERT, "old form: x509: certificate", OLD["x509"], True)
         fires(CERT, "new form: TLS certificate is not valid", NEW["x509"], True)
@@ -147,6 +255,9 @@ def main():
         fires(CERT, "new form: TLS certificate does not match the host name", NEW["wrong_host"], True)
         fires(CERT, "new form: TLS certificate verification failed", NEW["verify_failed"], True)
         fires(CERT, "new form: the peer does not speak TLS", NEW["not_tls"], True)
+        for key, want in (("x509", True), ("not_tls", True), ("tls_alert", False), ("iotimeout", False), ("forbidden", False), ("conflict", False)):
+            fires_bare(CERT, key, want)
+        fires(CERT, "control: an alert from the peer is not a statement about a certificate", NEW["tls_alert"], False)
         fires(CERT, "control: a harmless line with TLS in it", NEW["tls_harmless"], False)
         fires(CERT, "control: DNS lookup failed is not a certificate", NEW["dns"], False)
         fires(CERT, "control: the peer-does-not-speak-TLS words in running prose", "the notes say the peer does not speak TLS here", False)

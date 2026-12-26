@@ -183,7 +183,7 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     for f in (jobtok / "ca.crt", jobtok / "token"):
         os.chmod(f, 0o644)
 
-    pw = secrets.token_urlsafe(18)
+    pw = "p" + secrets.token_urlsafe(18)  # begins with a letter: a client reads an argument that begins with "-" as an option
     sh("docker", "network", "create", NET)
     sh("docker", "run", "-d", "--name", CH, "--network", NET, "--network-alias", "ch", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", IMAGE_OF(ctr))
     for alias, ctr_name, port, cert in ((ALIAS, FAKE, 8443, "good"), (ALIAS + "2", FAKE_BAD, 8444, "bad")):
@@ -203,7 +203,7 @@ def run(work, ctr, ddl, grant_sql, sync_script):
     def ch(sql, user=None, password=None, fmt=None, check_rc=True):
         args = ["docker", "exec", CH, "clickhouse-client"]
         if user:
-            args += ["--user", user, "--password", password]
+            args += ["--user", user, f"--password={password}"]  # one argument, whatever the password begins with
         if fmt:
             args += ["--format", fmt]
         r = subprocess.run(args + ["--query", sql], capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -576,6 +576,13 @@ def run(work, ctr, ddl, grant_sql, sync_script):
 
     # ---- 10. least privilege
     print("== what maintenance_sync may do")
+
+    def why(r, *hide):
+        """The end of a check's message when it fails: the return code and the first line of stderr, without the passwords."""
+        line = next((x for x in r.stderr.splitlines() if x.strip()), "nothing on stderr")
+        for h in hide:
+            line = line.replace(h, "***")
+        return f" [rc={r.returncode}: {line[:300]}]"
     for label, sql in (("CREATE TABLE", "CREATE TABLE default.x (a UInt8) ENGINE = Memory"),
                        ("ALTER ADD COLUMN", f"ALTER TABLE {TABLE} ADD COLUMN z UInt8"),
                        ("ALTER DELETE", f"ALTER TABLE {TABLE} DELETE WHERE 1"),
@@ -584,9 +591,20 @@ def run(work, ctr, ddl, grant_sql, sync_script):
                        ("SELECT of another table", "SELECT * FROM default.some_other_table"),
                        ("INSERT into another table", "INSERT INTO default.some_other_table VALUES (1)")):
         r = ch(sql, user="maintenance_sync", password=pw)
-        check(r.returncode != 0 and "ACCESS_DENIED" in r.stderr, f"{label} is refused")
+        good = r.returncode != 0 and "ACCESS_DENIED" in r.stderr
+        check(good, f"{label} is refused" + ("" if good else why(r, pw)))
     r = ch(f"SELECT count() FROM {TABLE}", user="maintenance_sync", password=pw)
-    check(r.returncode == 0, "SELECT on the table works")
+    check(r.returncode == 0, "SELECT on the table works" + ("" if r.returncode == 0 else why(r, pw)))
+    # a password that begins with "-": one argument (--password=...) logs in, two arguments do not
+    dash = "-abc" + secrets.token_hex(8)
+    r = ch(f"CREATE USER dash_login IDENTIFIED BY '{dash}'")
+    check(r.returncode == 0, "(setup) a user whose password begins with a dash" + ("" if r.returncode == 0 else why(r, dash)))
+    r = ch("SELECT currentUser()", user="dash_login", password=dash)
+    good = r.returncode == 0 and r.stdout.strip() == "dash_login"
+    check(good, "a password that begins with a dash logs in as one argument" + ("" if good else why(r, dash)))
+    r = subprocess.run(["docker", "exec", CH, "clickhouse-client", "--user", "dash_login", "--password", dash, "--query", "SELECT 1"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check(r.returncode != 0, "control: the same password as an argument of its own is read as an option" + why(r, dash, dash[1:]))
 
     # ---- 11. a clock behind the stored rows
     print("== a clock behind")

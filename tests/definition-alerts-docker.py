@@ -703,7 +703,7 @@ def main():
                          "'CannotObserveExternalResource') AND " + rw.split(" AND ", 1)[1])
 
             def event(ts, reason="CannotObserveExternalResource", name="comp-a", etype="ADDED", source="k8s-events", kind="Widget"):
-                body = {"type": etype, "object": {"reason": reason, "type": "Warning", "message": "observe failed",
+                body = {"type": etype, "object": {"reason": reason, "type": "Warning", "message": "403 Forbidden, widgets",
                                                   "involvedObject": {"kind": kind, "namespace": NS, "name": name}}}
                 r = log_row(ts, body, "", source)
                 r["ResourceAttributes"] = {"telemetry.source": source}
