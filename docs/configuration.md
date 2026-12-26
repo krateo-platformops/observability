@@ -331,6 +331,23 @@ one, the server starts anyway, and nothing runs them again before the next start
 - **Values.** `schemaApplier.enabled` (bool, `true`; `false` renders neither object), `schemaApplier.cronjob.enabled` (bool, `true`),
   `schemaApplier.cronjob.schedule` (string, `"*/15 * * * *"`).
 
+### How long the tables keep their rows: `global.otelRetention`
+
+Days, written into the TTL of a table when the schema Job creates it. The expiry of a table that already exists is never changed.
+
+| Key | Default | Tables |
+|---|---|---|
+| `days` | 7 | `otel_logs`, `otel_traces`, `otel_traces_trace_id_ts` and the five `otel_metrics_*` tables |
+| `auditDays` | 732 | `krateo_audit`; keep it equal to the retention of krateo-audit-worm |
+| `healthDays` (`0.1.132`) | 400 | `cmp.health_records`, counted from `checked_at` |
+
+Health records expire after `global.otelRetention.healthDays` (400 days by default) in new installations. A `cmp.health_records` that exists without
+that expiry, or with another one, stays as it is: the schema Job, and the CronJob once a day, write one line that begins with
+`schema: WARN table cmp.health_records:`, with the expiry found, the one expected and the statement that sets it, and ends without an error. The
+statement deletes the rows that are older, so it is for a person to run, as a user that may alter the table. The other keys have no such line.
+The CronJob writes it in the first run of a UTC day; the last line of its other runs ends with `not as expected 1 (named once a day)`. That holds for a
+`schemaApplier.cronjob.schedule` of the form `*/N * * * *`, like the default; with any other schedule every run writes the line.
+
 ### Maintenance windows (`0.1.109`)
 
 `maintenanceSync` renders a CronJob that copies the declared `MaintenanceWindow` objects into `krateo_maintenance_windows` (made by the schema applier)
