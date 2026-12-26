@@ -683,18 +683,48 @@ def a_full_file(st, sd):
     sd.full_file_statuses = {k: v for k, v in sd.statuses.items() if k != 200}
 
 
+def nodecrash_copy(sudo, loop, img, snap):
+    """Copies a SUSPENDED loop device. Returns (True, "") when the copy is what the device holds, (False, what differs) when it is not, (None, error) when a tool failed."""
+    r = sudo("dd", f"if={loop}", f"of={snap}", "bs=1M", "iflag=direct", "conv=sparse", "status=none")
+    if r.returncode:
+        return None, "dd: " + r.stderr.strip()[-300:]
+    sudo("truncate", "-s", str(pathlib.Path(img).stat().st_size), str(snap))  # conv=sparse leaves a hole at the end out of the file's length
+    r = sudo("cmp", str(snap), str(img))
+    return (True, "") if r.returncode == 0 else (False, r.stdout.strip()[-300:]) if r.returncode == 1 else (None, "cmp: " + r.stderr.strip()[-300:])
+
+
+def nodecrash_fsck(sudo, snap, work):
+    """The copy's file system after the kernel has replayed the journal: a second copy is mounted, unmounted and read by `e2fsck -fn`. Returns (clean, what was said)."""
+    second, mnt = pathlib.Path(f"{work}.chk"), pathlib.Path(f"{work}.chkmnt")
+    mnt.mkdir(parents=True, exist_ok=True)
+    try:
+        for cmd in (("cp", "--sparse=always", str(snap), str(second)), ("mount", "-o", "loop", str(second), str(mnt)), ("umount", str(mnt))):
+            r = sudo(*cmd)
+            if r.returncode:
+                return False, f"{cmd[0]}: {r.stderr.strip()[-300:]}"
+        r = sudo("e2fsck", "-fn", str(second))
+        return r.returncode == 0, " | ".join((r.stdout + r.stderr).strip().splitlines()[-6:])[-600:]
+    finally:
+        sudo("rm", "-f", str(second))
+
+
 def nodecrash():
     """NODECRASH: an accepted record survives a NODE crash (the machine keeps only what was written to its disk), with fsync on; with fsync off it does not.
     The queue directory is on an ext4 on a loop device under a device-mapper device. Under load, with ClickHouse away, at a random moment the device is
     suspended without flushing (`dmsetup suspend --noflush --nolockfs`: every write that has not reached the device stays out) and the device is copied;
     the container is killed, the copy is mounted (the journal is replayed, as after a power cut), a collector starts on it and ClickHouse comes back.
-    Every record the sender saw accepted BEFORE the suspension must be stored. Rounds: 10 with fsync on, 5 as the control with fsync off."""
+    Every record the sender saw accepted BEFORE the suspension must be stored. Rounds: 10 with fsync on, 5 as the control with fsync off.
+    THE COPY is read with O_DIRECT (nodecrash_copy): the file system writes through the device-mapper device, so the loop device's own page cache can hold
+    older blocks. While the device is still suspended the copy is compared with the file behind the loop device, which also shows that nothing was written
+    meanwhile. A copy that differs is no state of the disk: the round says "the copy isn't valid", is counted and is done again (at most 5 in all, then red).
+    A copy that is equal counts, whatever comes of it: a file system with errors after the journal's replay is red, and so is a collector that does not start.
+    Not simulated: the write cache inside a disk (what the file system handed to the device counts as written)."""
     if not chosen("NODECRASH"):
         return
     print("--- NODECRASH", flush=True)
-    tools = sh("sh", "-c", "command -v dmsetup losetup mkfs.ext4 >/dev/null && sudo -n true && sudo modprobe dm_mod; echo $?").stdout.strip().endswith("0")
+    tools = sh("sh", "-c", "command -v dmsetup && command -v losetup && command -v mkfs.ext4 && command -v e2fsck && command -v cmp >/dev/null && sudo -n true && sudo modprobe dm_mod; echo $?").stdout.strip().endswith("0")
     if not tools:
-        check(False, "NODECRASH: NOT MEASURED, dmsetup / losetup / mkfs.ext4 / sudo are not there")
+        check(False, "NODECRASH: NOT MEASURED, dmsetup / losetup / mkfs.ext4 / e2fsck / cmp / sudo are not there")
         return
     base = pathlib.Path(tempfile.mkdtemp(prefix="adq-nc-"))
 
@@ -715,9 +745,11 @@ def nodecrash():
         sudo("losetup", "-d", loop)
 
     for fsync, rounds in ((True, 10), (False, 5)):
-        diff_rounds, total_diff, total_acc, notstart = 0, 0, 0, 0
-        for rnd in range(rounds):
-            tag = f"{'on' if fsync else 'off'}{rnd}"
+        diff_rounds, total_diff, total_acc, notstart, invalid, attempt, done = 0, 0, 0, 0, 0, 0, 0
+        while done < rounds and invalid <= 5:
+            tag = f"{'on' if fsync else 'off'}{attempt}"
+            attempt += 1
+            done += 1  # taken back below when the copy isn't valid
             name = f"adqnc{os.getpid()}{tag}"
             img, snap = base / f"{tag}.img", base / f"{tag}.snap"
             sh("truncate", "-s", "1G", str(img))
@@ -741,13 +773,24 @@ def nodecrash():
                 sd.start()
                 time.sleep(random.uniform(8, 25))
                 acc = set(sd.accepted)
-                sudo("dmsetup", "suspend", "--noflush", "--nolockfs", name)
-                sudo("dd", f"if={loop}", f"of={snap}", "bs=1M", "status=none")
+                cut = sudo("dmsetup", "suspend", "--noflush", "--nolockfs", name)
+                same, why = nodecrash_copy(sudo, loop, img, snap) if cut.returncode == 0 else (None, "dmsetup suspend: " + cut.stderr.strip()[-300:])
                 sudo("dmsetup", "resume", name)  # the copy is the power cut; resume BEFORE the kill, or docker kill waits for a process stuck in disk I/O
                 stack.kill(0)
                 sd.abandon = True
                 sd.stop()
                 detach(loop, name, mnt)
+                if same is None:
+                    check(False, f"NODECRASH {tag}: the device could not be copied: {why}")
+                    continue
+                if not same:
+                    invalid += 1
+                    done -= 1
+                    print(f"     NODECRASH {tag}: the copy isn't valid ({why}); the round is done again (number {invalid})", flush=True)
+                    continue
+                clean, said = nodecrash_fsck(sudo, snap, base / tag)
+                print(f"     NODECRASH {tag}: the copy equals the device; e2fsck after the journal's replay: {'clean' if clean else 'ERRORS'}", flush=True)
+                check(clean, f"NODECRASH {tag}: the file system of an exact copy is clean after the journal's replay" + ("" if clean else f": {said}"))
                 sudo("chown", f"{os.getuid()}", str(snap))
                 name2 = name + "r"; mnt2 = base / f"r-{tag}"
                 loop2, ok2 = attach(snap, name2, mnt2)
@@ -771,7 +814,8 @@ def nodecrash():
                 if loop2:
                     detach(loop2, name2, mnt2)
                 sh("rm", "-f", str(img), str(snap))
-        print(f"     NODECRASH fsync {'on' if fsync else 'off'}: {rounds} rounds, {diff_rounds} with missing records, {total_diff} of {total_acc} accepted records missing, the collector did not start {notstart} times", flush=True)
+        print(f"     NODECRASH fsync {'on' if fsync else 'off'}: {done} rounds, {invalid} more done again because the copy wasn't valid, {diff_rounds} with missing records, {total_diff} of {total_acc} accepted records missing, the collector did not start {notstart} times", flush=True)
+        check(done == rounds and invalid <= 5, f"NODECRASH fsync {'on' if fsync else 'off'}: all {rounds} rounds had a valid copy ({done} done, {invalid} copies not valid)")
         if fsync:
             check(total_acc > 0 and total_diff == 0 and notstart == 0, f"NODECRASH fsync on: no accepted record missing after a node crash ({total_diff} of {total_acc}; {notstart} did not start)")
         else:
