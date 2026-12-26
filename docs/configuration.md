@@ -1373,10 +1373,10 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   runs its own ClickHouse poller + client hub). Behind an L4 LoadBalancer with
   `sessionAffinity: None`, a client pins to one backend, so a degraded replica
   deterministically 503s a fixed subset of users on `/notifications` — exactly what broke
-  the portal bell. A single hub eliminates the split; the poller resumes from `lastSeenUnix`
+  the portal bell. A single hub eliminates the split; the poller starts 30 seconds back
   on restart. (To scale >1: gate readiness on poller health + add session affinity, or move
   to a shared event store.)
-- `image`: `registry: ghcr.io` + `repository: krateo-platformops/sse-proxy` + `tag: "1.4.2"`
+- `image`: `registry: ghcr.io` + `repository: krateo-platformops/sse-proxy` + `tag: "1.11.2"`
   (registry split out so a mirror relocation only swaps the host);
   `global.imageRegistry` overrides the registry host for mirror/air-gapped installs.
 - `service.type: ClusterIP`, `service.port: 8080`; container port 8080, `/health`

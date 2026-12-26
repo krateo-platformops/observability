@@ -131,8 +131,11 @@ type: application
 # 0.1.40: service.nodePort is written to the Service only when service.type is NodePort (sse-proxy#54). Before, a nodePort set with another type made the apiserver refuse the whole Service; authn and frontend already gate it on the type. With type NodePort, or with no nodePort set, the render is unchanged; with another type the nodePort is now ignored.
 # 0.1.41: clickhouse.tls (false by default; the render is then what it was): CLICKHOUSE_URL is clickhouse.tls.url (https, the server's 8443) and the CA from a ConfigMap is mounted and named in SSL_CERT_FILE, which Go reads for every certificate check of the process.
 # 0.1.42: the chart's test takes its ports from one helper and has a time limit on every docker call; nothing rendered changes.
-version: 0.1.42
-appVersion: "1.11.1"
+# 0.1.43: bump the sse-proxy image to 1.11.2 (sse-proxy#65). An event that is stored after a newer one also reaches the live stream: each poll reads the
+# 30 seconds before the newest sent event again and sends what it has not sent yet, so an event can arrive up to 30 seconds older than the one before it.
+# What a new client gets is unchanged. No template, value or schema change; the pod restarts once and open streams reconnect.
+version: 0.1.43
+appVersion: "1.11.2"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
 keywords:
@@ -146,4 +149,4 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/krateo-platformops/sse-proxy:1.11.1
+    ghcr.io/krateo-platformops/sse-proxy:1.11.2
