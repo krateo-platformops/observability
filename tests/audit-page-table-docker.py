@@ -20,9 +20,10 @@ What it holds:
        - the three alert conditions, as rendered, are quiet when healthy and fire when the check stops, when the table holds more than the source and
          when the feed stops.
   3. With AUDIT_PAGE_CONCURRENT=K, instead of the rest of 2: overlapping runs. Two runs at the same moment, K times over an empty table and K times over a table that
-     has no rows for one day; a fill that is running while another run creates rv_page; a statement sent after rv_page was created; a run that finds the id held. None
+     has no rows for one day; records that count only after a run made its list of days; a fill that is running while another run creates rv_page; a statement sent after rv_page was created; a run that finds the id held. None
      leaves a double row. The same cases without the query id (without the condition, for the late statement) are the controls: they must double.
-AUDIT_PAGE_REPLICATED=1 makes `default` a Replicated database first, for 2 and 3.
+AUDIT_PAGE_SEQUENCE=K (by hand, not in the workflow) repeats one sequence of these cases K times on one server, to show a rare fault: see sequence().
+AUDIT_PAGE_REPLICATED=1 makes `default` a Replicated database first, for all of these.
 Needs docker, helm with the chart's subchart vendored under charts/, PyYAML.
 Run: python3 tests/audit-page-table-docker.py [repo-root]     (--render-only: step 1 only, no docker; --self-test: no docker, no helm)
 Exit 0 = every check passed, 1 = at least one did not."""
@@ -91,7 +92,7 @@ def steps(cm):
     d = cm["data"]
     return [{"key": k[:-len(".guard.sql")], "name": re.sub(r"^\d+-", "", k[:-len(".guard.sql")]), "guard": d[k], "query": d[k[:-len(".guard.sql")] + ".sql"],
              "login": d.get(k[:-len(".guard.sql")] + ".login"), "each": d.get(k[:-len(".guard.sql")] + ".each.sql"),
-             "lock": d.get(k[:-len(".guard.sql")] + ".lock"), "only": d.get(k[:-len(".guard.sql")] + ".only"), "report": d.get(k[:-len(".guard.sql")] + ".report")}
+             "pending": d.get(k[:-len(".guard.sql")] + ".pending"), "lock": d.get(k[:-len(".guard.sql")] + ".lock"), "only": d.get(k[:-len(".guard.sql")] + ".only"), "report": d.get(k[:-len(".guard.sql")] + ".report")}
             for k in sorted(d) if k.endswith(".guard.sql")]
 
 
@@ -139,6 +140,9 @@ def check_render(B, root, docs, docs_off, docs_src):
     src = by["view-krateo_audit_page-source"]
     check("FROM default.krateo_audit\n" in src["query"] + "\n" and "krateo_audit_page_data" not in src["query"].split("AS\n", 1)[1], "the view starts over krateo_audit")
     check("krateo_audit_page_data" not in src["guard"], "the source view needs nothing but krateo_audit")
+    check({s["name"] for s in sts if s["pending"]} == {"view-rv_page-create", "view-rv_check-create", "view-krateo_audit_page-table"}
+          and all(s["guard"].startswith(s["pending"] + " AND ") for s in sts if s["pending"]),
+          "the three steps that wait for a condition carry the same guard without it, so a run can say that they are still to be done")
     # the cm of the other renders
     sts_src = steps(B.schema_cm(docs_src))
     names_src = [s["name"] for s in page_steps(sts_src)]
@@ -386,13 +390,48 @@ def drop_page(srv):
             check(False, f"(setup) {s_}: {out}")
 
 
+def two_minutes_ago(srv):
+    """A fixed moment, taken BEFORE a run: what is older has to be in the table when the run ends. Compared with a moving `now() - 2 minutes` afterwards, a record that turns
+    two minutes old between the run's own list of days and the comparison would count as missing, although it is the refresh that brings it."""
+    return f"toDateTime64('{n(srv, 'SELECT toString(now64(9) - INTERVAL 2 MINUTE)')}', 9)"
+
+
+def show_run(srv, log, since):
+    """What a red run did: its log, the days that differ now, and every query with the lock's id since `since`."""
+    info("the run's log:")
+    for l in log.strip().splitlines()[-60:]:
+        info("  " + l[:300])
+    info("rows per day, newest first (day, audit log, table; all ages): " + n(srv, "SELECT arrayStringConcat(groupArray(concat(toString(d), ' ', toString(s), ' ', toString(t))), '; ') FROM (SELECT d, sumIf(n, src = 1) AS s, "
+         "sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src "
+         "FROM default.krateo_audit_page_data GROUP BY d) GROUP BY d ORDER BY d DESC)"))
+    srv.s("SYSTEM FLUSH LOGS")
+    info(f"system.query_log, id {LOCK_ID} (time, type, exception code, kind, written rows, first query):")
+    for l in n(srv, "SELECT concat(toString(event_time_microseconds), ' ', toString(type), ' ', toString(exception_code), ' ', query_kind, ' ', toString(written_rows), ' ', toString(is_initial_query)) FROM system.query_log "
+                    f"WHERE query_id = '{LOCK_ID}' AND event_time_microseconds >= toDateTime64('{since}', 6) ORDER BY event_time_microseconds LIMIT 80").splitlines():
+        info("  " + l)
+
+
 def fresh_start(srv, cm):
     """A complete table without doubles, made by one run."""
     drop_page(srv)
     srv.load_schema(cm)
-    rc, _ = srv.apply(extra_env={"SCHEMA_RUN": "job"})
-    ok, msg = equal_to_source(srv)
-    return check(rc == 0 and ok and extra_days(srv) == [], f"(setup) one run fills the table without doubles (else NOT JUDGED): rc {rc}, {msg}")
+    since, limit = mark(srv), two_minutes_ago(srv)
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    ok, msg = equal_to_source(srv, limit)
+    good = check(rc == 0 and ok and extra_days(srv) == [], f"(setup) one run fills the table without doubles (else NOT JUDGED): rc {rc}, records older than two minutes at its start: {msg}")
+    if not good:
+        show_run(srv, log, since)
+    return good
+
+
+def moments(srv, since, qid):
+    """From system.query_log: when the fill sent by hand ended and when the statement that creates rv_page started (the one that was let through), in microseconds."""
+    srv.s("SYSTEM FLUSH LOGS")
+    end = n(srv, f"SELECT toUnixTimestamp64Micro(max(event_time_microseconds)) FROM system.query_log WHERE query_id = '{qid}' AND type = 'QueryFinish' AND query_kind = 'Insert' "
+                 f"AND query LIKE '%sleepEachRow%' AND query NOT LIKE '%query_log%' AND event_time_microseconds >= toDateTime64('{since}', 6)")
+    begin = n(srv, "SELECT toUnixTimestamp64Micro(min(event_time_microseconds)) FROM system.query_log WHERE is_initial_query AND type = 'QueryStart' AND query_kind = 'Create' "
+                   f"AND query LIKE 'CREATE MATERIALIZED VIEW%default.rv_page %' AND event_time_microseconds >= toDateTime64('{since}', 6)")
+    return (int(end) if end.isdigit() else 0), (int(begin) if begin.isdigit() else 0)
 
 
 def judge(srv, label, control, rcs, logs):
@@ -453,16 +492,17 @@ def overlap_two_runs(srv, cm, reps, case, control):
         check(waits >= 1, f"{case}: the runs did overlap, one waited for the other at least once ({waits} of {judged})")
 
 
-def fill_against_refresh(srv, cm, control):
+def fill_against_refresh(srv, cm, control, tag=None):
     """A fill of today that is still running when another run creates rv_page: the refresh would copy the same new records. The fill is sent by hand, as page_ddl
     with the step's own text and id, slowed; the run beside it is the applier."""
     label = "control, no query id: rv_page created during a fill" if control else "rv_page created during a fill"
     if not fresh_start(srv, cm):
         return
     srv.s("DROP VIEW default.rv_page SYNC")
+    since = mark(srv)
     today = n(srv, "SELECT toString(toDate(now()))")
     key = next(k for k in sorted(cm["data"]) if k.endswith("-backfill-recent.sql"))
-    tag = "race" + ("0" if control else "1")
+    tag = tag or "race" + ("0" if control else "1")
     now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     plant(srv, [row_json(tsfmt(now - dt.timedelta(milliseconds=10 * i)), tag, f"user{i % 7}") for i in range(15)])
     sql = cm["data"][key].replace("@DAY@", today).rstrip() + " AND sleepEachRow(2.5) = 0"   # 15 rows: at least 37 s, longer than the run beside it and the first refresh need
@@ -480,7 +520,11 @@ def fill_against_refresh(srv, cm, control):
     box = []
     th2 = threading.Thread(target=lambda: box.append(srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})))
     th2.start()
-    seen_during = wait_until(lambda: running() and n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page'") == "1", 30, 0.3) is not None
+    # which kind of query holds the id at the moments when the view is already in system.tables (information: see below why this is not the judgement)
+    kinds, ask = set(), (f"SELECT DISTINCT query_kind FROM system.processes WHERE query_id = '{qid}' AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page') = 1")
+    while th2.is_alive():
+        kinds |= set(n(srv, ask).split())
+        time.sleep(0.02)
     th.join()
     th2.join()
     rc, log = box[0]
@@ -489,13 +533,91 @@ def fill_against_refresh(srv, cm, control):
     check(got is not None, f"{label}: the 15 new records are in the table ({got} s)")
     time.sleep(2 * EVERY + 2)   # two more refreshes
     rows = n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE c_action = '{tag}'")
-    info(f"RESULT fill against refresh, {'control' if control else 'chart'}: {rows} rows for 15 records; rv_page appeared while the fill ran: {seen_during}")
+    # Judged by the server's query log. The statement that creates rv_page has the fill's id, so "a query with this id is running" does not say which of the two it is, and on a
+    # Replicated database the view is in system.tables before that statement has returned.
+    end, begin = moments(srv, since, qid)
+    gap = f"rv_page's CREATE started {(begin - end) / 1000:.0f} ms after the fill ended" if end and begin else f"not found in the query log (end {end}, start {begin})"
+    info(f"RESULT fill against refresh, {'control' if control else 'chart'}: {rows} rows for 15 records; {gap}; the view was visible while the id was held by: {', '.join(sorted(kinds)) or 'nothing seen'}")
     if control:
-        check(seen_during and int(rows) > 15, f"{label}: the records are there twice ({rows} rows), so the check below can be red")
+        check(0 < begin < end and int(rows) > 15, f"{label}: created while the fill ran, and the records are there twice ({rows} rows), so the check below can be red")
     else:
-        check(not seen_during and "view-rv_page-create: another run is working on it" in log, f"{label}: the creation waited for the fill to end")
+        good = check(0 < end <= begin, f"{label}: the creation started after the fill had ended ({gap})")
+        good &= check(waited((log,)), f"{label}: the run beside the fill was held back and said so")
+        if not good:
+            show_run(srv, log, since)
         check(rc == 0 and rows == "15" and extra_days(srv) == [], f"{label}: 15 records, {rows} rows, no day with rows too many (rc {rc})")
         check(n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page'") == "1", f"{label}: rv_page exists after the run")
+
+
+def without_second_pass(cm):
+    """The control: an applier that goes once over its list of days and does not ask again."""
+    a = '      if [ "$days" = "$_prev" ] || [ "$_pass" -ge 5 ]; then _last=1; fi\n      _prev=$days\n      continue\n'
+    b = '      applied=$((applied + 1)); break\n'
+    check(cm["data"]["apply.sh"].count(a) == 1, "the test finds the applier's second pass")
+    return dict(cm, data=dict(cm["data"], **{"apply.sh": cm["data"]["apply.sh"].replace(a, b)}))
+
+
+def records_during_fill(srv, cm, control, by_age=False):
+    """Records that count only after the run made its list of days: the day they belong to differs again when the other days are done, so rv_page may not be created yet.
+    The chart's run asks again, fills that day and creates rv_page. The control goes over its list once: rv_page is left out, and the run says so.
+    by_age False: records three minutes old arrive while the fill is at work. True: they are there before the run, 108 seconds old, on a day (today) that holds nothing older."""
+    label = f"records {'that turn two minutes old' if by_age else 'that arrive'} during the fill{', control, one pass' if control else ''}"
+    drop_page(srv)
+    srv.load_schema(slowed(without_second_pass(cm) if control else cm, 0.05))   # 2.25 s per day
+    tag = ("aged" if by_age else "arrived") + ("0" if control else "1")
+    since = mark(srv)
+
+    def put(age):
+        t = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(seconds=age)
+        plant(srv, [row_json(tsfmt(t - dt.timedelta(milliseconds=10 * i)), tag, f"user{i % 7}") for i in range(15)])
+    if by_age:
+        srv.s(f"ALTER TABLE default.krateo_audit DROP PARTITION '{n(srv, 'SELECT toString(toDate(now()))')}'")   # an older record would put today on the list
+        put(108)
+    box = []
+    th = threading.Thread(target=lambda: box.append(srv.apply(extra_env={"SCHEMA_RUN": "job"})))
+    th.start()
+    if not by_age:
+        got = wait_until(lambda: int(n(srv, "SELECT uniqExact(toDate(Timestamp)) FROM default.krateo_audit_page_data") if n(srv, "EXISTS TABLE default.krateo_audit_page_data") == "1" else 0) >= 2, 60, 0.3)
+        check(got is not None, f"{label}: (setup) the two newest days are filled, the others are not yet")
+        put(180)
+    th.join()
+    rc, log = box[0]
+    there = n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE c_action = '{tag}'")
+    view = n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page'")
+    after = equal_to_source(srv)[1]
+    info(f"RESULT {label}: rc {rc}, {there} of 15 records in the table, rv_page exists: {view}; compared right after the run: {after}; {log.strip().splitlines()[-1]}")
+    if control:
+        good = check(rc == 0 and there == "0" and view == "0", f"{label}: the records are not in the table and rv_page is not there, so the check of the chart can be red")
+        good &= check("view-rv_page-create: not yet" in log and ", not yet " in log.strip().splitlines()[-1], f"{label}: the run says that rv_page is still to be made")
+        rc, log = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+        good &= check(rc == 0 and n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE c_action = '{tag}'") == "15"
+                      and n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page'") == "1", f"{label}: the next run fills the day and creates rv_page (rc {rc})")
+    else:
+        good = check(rc == 0 and there == "15" and view == "1" and "view-rv_page-create: not yet" not in log, f"{label}: the same run fills the day after all and creates rv_page")
+    good &= check(extra_days(srv) == [], f"{label}: no row twice")
+    if not good:
+        show_run(srv, log, since)
+
+
+def sequence(srv, cm, reps):
+    """AUDIT_PAGE_SEQUENCE=K: a fill beside the creation of rv_page, then a run over dropped tables, K times in a row, on a server whose today holds only the records planted here.
+    After each run over dropped tables the records younger than two minutes at its start must come with the refresh. Then the records that turn two minutes old during the fill."""
+    done = moved = 0
+    for rep in range(1, reps + 1):
+        info(f"--- sequence {rep} of {reps}")
+        before = len(failures)
+        fill_against_refresh(srv, cm, control=False, tag=f"seq{rep}")
+        if fresh_start(srv, cm):
+            ok, msg = equal_to_source(srv)
+            moved += not ok
+            info(f"compared with a moving limit right after the run: {'the same' if ok else 'would be red'} ({msg})")
+            got = wait_until(lambda: equal_to_source(srv, "now64(9) + INTERVAL 1 DAY")[0], 4 * EVERY, 1)
+            check(got is not None and extra_days(srv) == [], f"sequence {rep}: the refresh brings the younger records, none twice ({got} s)")
+        done += len(failures) == before
+    check(reps >= 1 and done == reps, f"sequence: every repetition ran and none has a finding ({done} of {reps})")
+    info(f"RESULT sequence: {done} of {reps} repetitions without a finding; a moving limit would have been red in {moved}")
+    records_during_fill(srv, cm, control=True, by_age=True)
+    records_during_fill(srv, cm, control=False, by_age=True)
 
 
 def late_statement(srv, cm):
@@ -536,18 +658,23 @@ def held_id(srv, cm):
     holder.join()
     r = srv.cli(cm["data"][key].replace("@DAY@", day).rstrip() + " LIMIT 7", "page_ddl")
     check(r[0] and in_day() == "7", f"(setup) the day is filled in part ({in_day()} rows, {r})")
+    limit = two_minutes_ago(srv)
     rc, log = srv.apply(extra_env={"SCHEMA_RUN": "job"})
-    ok, msg = equal_to_source(srv)
+    ok, msg = equal_to_source(srv, limit)
     check(rc == 0 and ok and not waited((log,)) and in_day() == "45" and extra_days(srv) == [], f"the holder has ended: the next run completes the day without waiting and without doubles (rc {rc}, {msg})")
 
 
 def concurrent_fill(srv, cm, reps):
     """AUDIT_PAGE_CONCURRENT=K: overlapping runs, K repetitions of each case, each with a control that must double."""
+    if not check(reps >= 1, f"at least one repetition ({reps})"):
+        return
     for case in ("empty", "one-day"):
         overlap_two_runs(srv, cm, reps, case, control=True)
         overlap_two_runs(srv, cm, reps, case, control=False)
     fill_against_refresh(srv, cm, control=True)
     fill_against_refresh(srv, cm, control=False)
+    records_during_fill(srv, cm, control=True)
+    records_during_fill(srv, cm, control=False)
     late_statement(srv, cm)
     held_id(srv, cm)
 
@@ -577,6 +704,11 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
                 rows.append(row_json(tsfmt(base + dt.timedelta(seconds=7 * i)), "login" if i % 3 else "get", f"user{i % 7}"))
             for _ in range(5):  # five identical keyless records: one nanosecond, every value the same
                 rows.append(row_json(tsfmt(base + dt.timedelta(seconds=500)), "dup", "userx", dup=1))
+        if os.environ.get("AUDIT_PAGE_SEQUENCE"):   # today holds nothing but what the sequence plants, at any time of the day
+            today = n(srv, "SELECT toString(toDate(now()))")
+            plant(srv, [r for r in rows if json.loads(r)["Timestamp"][:10] < today])
+            sequence(srv, cm, int(os.environ["AUDIT_PAGE_SEQUENCE"]))
+            return
         plant(srv, rows)
         if os.environ.get("AUDIT_PAGE_CONCURRENT"):
             concurrent_fill(srv, cm, int(os.environ["AUDIT_PAGE_CONCURRENT"]))

@@ -205,13 +205,25 @@ case "$STUB_MODE" in
   empty) exit 0 ;;
   silent) exit 1 ;;
   days) q=""; while [ $# -gt 0 ]; do [ "$1" = "--query" ] && q=$2; shift; done
-        case "$q" in G) echo 1 ;; E) printf '2026-12-01\n2026-12-02\n2026-12-03\n' ;; *) echo ok ;; esac ;;
+        # the guard: 1 until the last day was sent, then 0; with STUB_STAYS always 1 (days that no statement can complete)
+        case "$q" in G) if [ -z "${STUB_STAYS:-}" ] && [ -f /tmp/stubG.done ]; then echo 0; else echo 1; fi ;; "S 2026-12-01") touch /tmp/stubG.done; echo ok ;; P) echo 1 ;; E) printf '2026-12-01\n2026-12-02\n2026-12-03\n' ;; *) echo ok ;; esac ;;
 esac
 SH
   out=$(timeout 100 docker exec -e STUB_MODE=days -e PATH="/w/stubG:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-days -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
       chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
   if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'step 2-y: applied (3 days)'; then ok "schema applier: three days filled are counted as three"
   else fail "schema applier, day count: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+  docker exec chl-listen rm -f /tmp/stubG.done >/dev/null 2>&1 </dev/null
+  out=$(timeout 100 docker exec -e STUB_MODE=days -e STUB_STAYS=1 -e PATH="/w/stubG:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-days -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'failed 0, not finished 1' && [ "$(printf '%s\n' "$out" | grep -c 'day 2026-12-03 filled')" = 2 ]; then ok "schema applier: a list of days that does not change ends after two passes, and the run says that it is not finished"
+  else fail "schema applier, a list that stays: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+  # a step whose condition does not hold yet: the guard says 0, the .pending query says 1
+  mkdir -p "$W/schema-pending"; echo N > "$W/schema-pending/4-w.guard.sql"; echo S > "$W/schema-pending/4-w.sql"; echo P > "$W/schema-pending/4-w.pending"; chmod -R a+rX "$W"
+  out=$(timeout 100 docker exec -e STUB_MODE=days -e PATH="/w/stubG:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-pending -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'step 4-w: not yet' && printf '%s' "$out" | grep -q 'already in place 0, failed 0, not yet 1'; then ok "schema applier: a step whose condition does not hold yet is named, not counted as in place"
+  else fail "schema applier, not yet: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
   out=$(runG silent); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
   if [ "${rcv:-0}" != 0 ] && printf '%s' "$out" | grep -q 'last answer for step 1-x: the client ended with status 1 and printed nothing'; then ok "schema applier: a client that fails and prints nothing is told apart from an empty answer"
   else fail "schema applier, silent failure: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi

@@ -17,6 +17,11 @@
 #  - A step may have a file <n>-<name>.each.sql: a SELECT that returns days (YYYY-MM-DD, one per line, newest first). The step's statement runs once
 #    per day with @DAY@ replaced, each day timed in the log. A day whose statement times out is NOT repeated in this run (the server may still be
 #    running it; the statements are idempotent and the next run starts from the days that still differ).
+#    After a pass over the list the guard is asked again: a record can count from now on that did not when the list was made (it arrived meanwhile, or
+#    has become old enough). The passes end when no day is left, when a pass was given the same list as the one before it, or after five; days that
+#    are still left are named and counted as "not finished" in the last line. That is not a failure: the next run looks again.
+#  - A step may have a file <n>-<name>.pending: a SELECT that returns 1 when the step has still to run but its condition does not hold yet. Without it
+#    such a step could not be told from one that is in place. It is named, and counted as "not yet" in the last line.
 #  - A step may have a file <n>-<name>.lock: a fixed query id for its statement. ClickHouse refuses a second query with the id of one that is still
 #    running (Code 216), so statements that share an id never run at the same time, whichever run (Job, CronJob) sends them. There is nothing to
 #    release or to expire: the id is free when the query has ended, whatever became of the client that sent it. A refused run waits
@@ -113,7 +118,7 @@ wait_turn() {
   sleep "$BUSY_STEP"; _spent=$((_spent + BUSY_STEP))
   return 0
 }
-applied=0; skipped=0; failed=""
+applied=0; skipped=0; failed=""; notyet=0; unfinished=0
 for g in "$DIR"/*.guard.sql; do
   base=${g%.guard.sql}
   step=$(basename "$base")
@@ -131,8 +136,9 @@ for g in "$DIR"/*.guard.sql; do
     esac
   fi
   STEP_ID=""; [ -f "$base.lock" ] && STEP_ID=$(cat "$base.lock")
-  _filled=0
-  # One round, unless another run is executing a statement with this step's query id (BUSY): then wait and ask the guard again, because that run may have done the work.
+  _filled=0; _pass=0; _prev=""; _last=""; days=""
+  # One round, unless another run is executing a statement with this step's query id (BUSY): then wait and ask the guard again, because that run may have done the work,
+  # or unless days were filled: then the guard is asked again (see above).
   while :; do
     BUSY=""
     # not in a $(...): its failure text (LAST_ERR) must reach fail_step. An empty answer is "nothing to do" (the step is skipped), an error is a failure.
@@ -141,7 +147,16 @@ for g in "$DIR"/*.guard.sql; do
     fi
     need=$RETRY_OUT
     if [ "$need" != "1" ]; then
+      if [ -f "$base.pending" ]; then
+        if ! retry "$step" pending "$base.pending" >/dev/null; then fail_step "$step"; break; fi
+        if [ "$RETRY_OUT" = 1 ]; then notyet=$((notyet + 1)); echo "schema: step $step: not yet, its condition does not hold; the next run looks again" >&2; break; fi
+      fi
       if [ "$_filled" -gt 0 ]; then applied=$((applied + 1)); echo "schema: step $step: applied ($_filled days)" >&2; else skipped=$((skipped + 1)); fi
+      break
+    fi
+    if [ -n "$_last" ]; then
+      applied=$((applied + 1)); unfinished=$((unfinished + 1))
+      echo "schema: step $step: applied ($_filled days), not finished: days of the last list still differ ($(echo $days | cut -c1-120)); the next run looks again" >&2
       break
     fi
     if [ -f "$base.each.sql" ]; then
@@ -167,8 +182,11 @@ for g in "$DIR"/*.guard.sql; do
         [ -z "$_bad" ] || break
       done
       if [ -n "$BUSY" ]; then wait_turn "$step" && continue; break; fi
-      if [ -n "$_bad" ]; then fail_step "$step"; else applied=$((applied + 1)); echo "schema: step $step: applied ($_filled days)" >&2; fi
-      break
+      if [ -n "$_bad" ]; then fail_step "$step"; break; fi
+      _pass=$((_pass + 1))
+      if [ "$days" = "$_prev" ] || [ "$_pass" -ge 5 ]; then _last=1; fi
+      _prev=$days
+      continue
     fi
     if [ -f "$base.report" ]; then
       # a report step changes nothing: its statement lists what to look at (one line each), the step is counted as failed with those lines as its last answer, so the run ends
@@ -196,7 +214,7 @@ for g in "$DIR"/*.guard.sql; do
     break
   done
 done
-echo "schema: applied $applied, already in place $skipped, failed $(printf '%s' "$failed" | wc -w | tr -d ' ')$([ "$left" -eq 0 ] || echo ", left to another run $left")" >&2
+echo "schema: applied $applied, already in place $skipped, failed $(printf '%s' "$failed" | wc -w | tr -d ' ')$([ "$left" -eq 0 ] || echo ", left to another run $left")$([ "$unfinished" -eq 0 ] || echo ", not finished $unfinished")$([ "$notyet" -eq 0 ] || echo ", not yet $notyet")" >&2
 if [ -n "$failed" ]; then
   for s in $failed; do echo "schema: FAILED step $s (its statement is in the ConfigMap key $s.sql)" >&2; done
   printf '%s' "$ERRS" | while IFS= read -r _l; do [ -n "$_l" ] && echo "schema: last answer for step ${_l%%|*}: ${_l#*|}" >&2; done

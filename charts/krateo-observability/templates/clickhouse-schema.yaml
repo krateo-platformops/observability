@@ -53,10 +53,16 @@
 {{- $stale := printf "SELECT count() = 1 FROM system.tables WHERE database = '%s' AND name = '%s' AND engine = 'MaterializedView' AND comment != '%s'" (index $parts 0) (index $parts 1) $marker }}
 {{- $guard := printf "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" $s.source (index $tparts 0) (index $tparts 1) (index $parts 0) (index $parts 1) }}
 {{- if $s.needs }}
-{{- $guard = printf "SELECT %s AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0%s" $needs (index $parts 0) (index $parts 1) (ternary (printf " AND %s" $s.ready) "" (ne (default "" $s.ready) "")) }}
+{{- $guard = printf "SELECT %s AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" $needs (index $parts 0) (index $parts 1) }}
+{{- end }}
+{{- /* `ready` is one more SQL condition; the same guard without it is `pending`: still to run, whether or not it can run now. */}}
+{{- $pending := "" }}
+{{- if $s.ready }}
+{{- $pending = $guard }}
+{{- $guard = printf "%s AND %s" $guard $s.ready }}
 {{- end }}
 {{- $steps = append $steps (dict "name" (printf "%s-create" $s.name) "login" $login "lock" (default "" $s.lock)
-      "guard" $guard
+      "guard" $guard "pending" $pending
       "query" (printf "CREATE MATERIALIZED VIEW IF NOT EXISTS %s %sTO %s\nDEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view (ternary (printf "REFRESH %s " $refresh) "" (ne $refresh "")) $s.target $s.definer $body $marker)) }}
 {{- $steps = append $steps (dict "name" (printf "%s-modify-query" $s.name) "login" $login "guard" $stale "query" (printf "ALTER TABLE %s MODIFY QUERY\n%s" $s.view $body)) }}
 {{- if $refresh }}
@@ -76,6 +82,7 @@
 {{- $cond := index $mode $s.replace | required (printf "schema step %s: replace must be absent, absent-or-changed or changed" $s.name) }}
 {{- $steps = append $steps (dict "name" $s.name "login" $login
       "guard" (printf "SELECT %s AND %s%s" $needs $cond (ternary (printf " AND %s" $s.ready) "" (ne (default "" $s.ready) "")))
+      "pending" (ternary (printf "SELECT %s AND %s" $needs $cond) "" (ne (default "" $s.ready) ""))
       "query" (printf "CREATE OR REPLACE VIEW %s DEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view $s.definer $body $marker)) }}
 {{- else if $s.each }}
 {{- /* One statement per day that the `each` query returns; the guard is "it returns a day" (and the step's needs and also). */}}
@@ -94,6 +101,7 @@
 {{- $_ := set $data (printf "%s.sql" $key) $s.query }}
 {{- if $s.login }}{{ $_ := set $data (printf "%s.login" $key) $s.login }}{{ end }}
 {{- if $s.each }}{{ $_ := set $data (printf "%s.each.sql" $key) $s.each }}{{ end }}
+{{- if $s.pending }}{{ $_ := set $data (printf "%s.pending" $key) $s.pending }}{{ end }}
 {{- if $s.lock }}{{ $_ := set $data (printf "%s.lock" $key) $s.lock }}{{ end }}
 {{- if $s.only }}{{ $_ := set $data (printf "%s.only" $key) $s.only }}{{ end }}
 {{- if $s.report }}{{ $_ := set $data (printf "%s.report" $key) $s.report }}{{ end }}

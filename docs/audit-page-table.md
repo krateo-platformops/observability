@@ -46,7 +46,10 @@ audit insert is not slowed, refused or written twice because of it.
    days. The install/upgrade Job does not look at it (`SCHEMA_RUN` is `job` there, `cronjob` in the CronJob's pod).
 
 Every step has a guard (a SELECT that says whether it still has to run), so a run against a complete schema issues no DDL. The CronJob repeats the run, so a
-stopped fill resumes by itself and the switch happens by itself, at most one schedule interval after the table is complete. A fill that times out is not
+stopped fill resumes by itself and the switch happens by itself, at most one schedule interval after the table is complete. After the days of its list are filled, a run
+asks the guard again and fills what differs by then: records that arrived meanwhile, or that have turned two minutes old, would otherwise hold back the creation of
+`rv_page` until the next run. The last line of a run's log counts what it leaves open: `not finished` (days that still differ after two passes over the same list, or five
+passes in all), `not yet` (a view whose condition does not hold, normal for the switch in the first run) and `left to another run`. These are not failures. A fill that times out is not
 repeated within the same run (the server may still be running it); the statements are idempotent and the next run starts from the days that still differ.
 
 ### Two runs at the same time
@@ -62,6 +65,8 @@ time: it is free when the query has ended, also when the client or the pod that 
 server, as the table does (a plain `MergeTree`, also where the database `default` is Replicated).
 
 A server restarted onto an empty volume starts again at step 1 and the view returns to `krateo_audit`: the page never reads an empty table.
+
+Records younger than two minutes do not count as a difference and a fill does not wait for them: `rv_page` brings them with its first refresh.
 
 While the view reads `krateo_audit`, records that are identical in all their values and in the nanosecond, with no request id, have the same row identity and
 `c_rn = 0`: the page cannot tell them apart. The table numbers them.
