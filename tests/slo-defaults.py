@@ -44,7 +44,7 @@ COUNTS = {  # (Alerts, Metrics)
     "default": (67, 12),
     "extended": (74, 12),
     "authorities": (70, 12),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
-    "extended+authorities": (75, 12),
+    "extended+authorities": (77, 12),
     "disabled": (0, 0),
 }
 
