@@ -1,0 +1,75 @@
+{{- /*
+  The compare's Alerts (0.2.8), like the verifier's: the Alert CRD comes from alert-provider-crd, so this chart installs after it, or alerts.enabled=false.
+  They read the compare's own line: event.name krateo.audit.compare, service krateo-audit-comparer.
+    compare-mismatch   Critical  a line of the last compare.cycleDays + 1 days says compare_mismatch and is newer than the last line of the full run that said ok. A later clean
+                       night does not end it (the night run looks at one slice of the older days); a full run that finishes ok does, and a mismatch after it opens it again. Without
+                       a full run it holds until a whole cycle has gone by with no mismatch line.
+    compare-unhealthy  High      the job has said compare_timeout, compare_unreadable or compare_not_permitted within compare.unhealthyAfterSeconds (a day by default), no line has
+                       compared within it, AND the oldest line of the compare within compare.unhealthyLookbackSeconds (7 days) is at least that old: a login that is not there or
+                       is refused, or a query that does not finish, for a day, is something to read about; the first hours of a new installation are not. It falls silent only if the
+                       log keeps the compare's lines for less than unhealthyAfterSeconds (then no line is old enough). A run that stops entirely is compare-silent's.
+    compare-silent     High      no line of the fast run for compare.silentAfterSeconds.
+*/ -}}
+{{- if and .Values.alerts.enabled .Values.compare.enabled }}
+{{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.compare'" (include "krateo-audit-worm.name" .) }}
+{{- $status := "JSONExtractString(Body, 'attributes', 'krateo.audit.status')" }}
+{{- $mode := "JSONExtractString(Body, 'attributes', 'krateo.audit.compare.mode')" }}
+{{- if lt (int .Values.compare.unhealthyLookbackSeconds) (mul 2 (int .Values.compare.unhealthyAfterSeconds)) }}
+{{- fail (printf "compare.unhealthyLookbackSeconds is %d: it must be at least twice compare.unhealthyAfterSeconds (%d), or the alert falls silent when the log's oldest compare line is younger than unhealthyAfterSeconds" (int .Values.compare.unhealthyLookbackSeconds) (int .Values.compare.unhealthyAfterSeconds)) }}
+{{- end }}
+{{- $mismatchWindow := mul (add (int .Values.compare.cycleDays) 1) 86400 }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-compare-mismatch
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit source table differs from the sealed copy"
+  # a row the sealed copy holds is gone or changed in the source table the Audit page shows, or the source holds a row the copy does not.
+  severity: Critical
+  # A declared MaintenanceWindow must never hold back this one: planned downtime does not change or delete audit rows.
+  maintenancePolicy: Ignore
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND %s = 'compare_mismatch' AND Timestamp >= now() - INTERVAL %d SECOND AND Timestamp > (SELECT maxIf(Timestamp, %s = 'ok' AND %s = 'full') FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)) > 0" $line $status (int $mismatchWindow) $status $mode $line (int $mismatchWindow) | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "Rows the sealed copy holds and the source no longer has (or has changed) come first on the line; then rows only in the source and rows different. The line names the days and the first hour, never contents. Read krateo-audit-worm's README, the compare, before changing either table."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-compare-unhealthy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit compare could not compare"
+  # the compare has said it could not read a table, or ran past its time limit, and nothing has compared since.
+  severity: High
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND %s IN ('compare_not_permitted', 'compare_timeout', 'compare_unreadable') AND Timestamp >= now() - INTERVAL %d SECOND) > 0 AND (SELECT count() FROM otel_logs WHERE %s AND %s IN ('ok', 'compare_mismatch', 'compare_duplicates', 'compare_nothing_to_compare') AND Timestamp >= now() - INTERVAL %d SECOND) = 0 AND (SELECT min(Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) <= now() - INTERVAL %d SECOND" $line $status (int .Values.compare.unhealthyAfterSeconds) $line $status (int .Values.compare.unhealthyAfterSeconds) $line (int .Values.compare.unhealthyLookbackSeconds) (int .Values.compare.unhealthyAfterSeconds) | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  description: "The audit compare has not compared for compare.unhealthyAfterSeconds (a day by default), and it has been running at least that long: its ClickHouse login may not read a table or is not set up (compare_not_permitted), a query did not finish (compare_timeout), or a table could not be read (compare_unreadable). The source table is not being checked against the sealed copy."
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ include "krateo-audit-worm.fullname" . }}-compare-silent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" . | nindent 4 }}
+spec:
+  displayName: "Audit compare not run this hour"
+  # the compare has gone quiet, which is not the same as shown equal.
+  severity: High
+  # Fires when no line of the fast run has come for compare.silentAfterSeconds, and clears at the first line after that.
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.compare.mode') = 'fast' AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $line (int .Values.compare.silentAfterSeconds) | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: 15m
+  description: "The audit compare has not run in the last hour and a half: the source table is not being checked against the sealed copy."
+{{- end }}

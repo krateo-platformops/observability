@@ -1,0 +1,115 @@
+{{- /*
+  The compare pod: one container, one ClickHouse login (audit_comparer: SELECT on the source, the copy and the seal table, nothing else), no key service, no token.
+  Three CronJobs: the fast run (every hour: the newest closed hours), the night run (one slice of the older days) and the full run (every day, one at a time; suspended, started by hand). It writes nothing in either table;
+  /work holds only the files of one run.
+*/ -}}
+{{- if .Values.compare.enabled }}
+{{- $c := .Values.compare }}
+{{- $acks := list }}
+{{- range $c.acknowledgedGaps }}
+{{- $from := (toDate "2006-01-02T15:04:05Z07:00" .from).Unix }}
+{{- $to := (toDate "2006-01-02T15:04:05Z07:00" .to).Unix }}
+{{- if le $to $from }}{{ fail (printf "compare.acknowledgedGaps: `to` (%s) must be after `from` (%s)" .to .from) }}{{ end }}
+{{- $acks = append $acks (printf "%d:%d:%d:%d:%d" $from $to (int .maxMissingInSource) (int .maxOnlyInSource) (int .maxDifferent)) }}
+{{- end }}
+{{- $name := include "krateo-audit-worm.fullname" . }}
+{{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag }}
+{{- range $mode := list "fast" "night" "full" }}
+{{- $m := index $c $mode }}
+{{- $qt := int (default $c.queryTimeoutSeconds $m.queryTimeoutSeconds) }}
+{{- $suffix := ternary "" (printf "-%s" $mode) (eq $mode "fast") }}
+{{- $slack := add $qt (int $c.recheckSeconds) 60 }}
+{{- if le (int $m.activeDeadlineSeconds) (int $slack) }}
+{{- fail (printf "compare.%s.activeDeadlineSeconds is %d, but a run needs the longest query (compare.queryTimeoutSeconds %d), the recheck wait (%d) and 60 s to say what happened: use more than %d" $mode (int $m.activeDeadlineSeconds) $qt (int $c.recheckSeconds) (int $slack)) }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}-compare{{ $suffix }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "krateo-audit-worm.labels" $ | nindent 4 }}
+spec:
+  {{- if eq $mode "full" }}
+  # never by the clock: started by hand
+  schedule: "0 0 1 1 *"
+  suspend: true
+  {{- else }}
+  schedule: {{ $m.schedule | quote }}
+  suspend: false
+  {{- end }}
+  timeZone: {{ $.Values.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ $.Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $.Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      # The job FAILS (exit 1) on a difference or when it could not compare, so that also shows as a failed Job, not only as the line.
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ $m.activeDeadlineSeconds }}
+      template:
+        metadata:
+          annotations:
+            resource.opentelemetry.io/service.name: {{ include "krateo-audit-worm.name" $ | quote }}
+          labels:
+            app: {{ $name }}-compare{{ $suffix }}
+            {{- include "krateo-audit-worm.labels" $ | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ $name }}-compare
+          automountServiceAccountToken: false
+          {{- with $.Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: compare
+              image: {{ $image | quote }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command: [sh, /scripts/compare.sh]
+              env:
+                - name: COMPARE_MODE
+                  value: {{ $mode | quote }}
+                - name: COMPARE_FAST_DAYS
+                  value: {{ $c.fastDays | quote }}
+                - name: COMPARE_CYCLE_DAYS
+                  value: {{ $c.cycleDays | quote }}
+                - name: COMPARE_MARGIN_MINUTES
+                  value: {{ $c.marginMinutes | quote }}
+                - name: COMPARE_RECHECK_SECONDS
+                  value: {{ $c.recheckSeconds | quote }}
+                - name: COMPARE_SOURCE_RETENTION_DAYS
+                  value: {{ $c.sourceRetentionDays | quote }}
+                - name: COMPARE_ACKS
+                  value: {{ join " " $acks | quote }}
+                {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $c.credentialsSecret "qt" $qt "optional" true) | nindent 16 }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: work
+                  mountPath: /work
+                {{- with (include "krateo-clickhouse-client.mounts" $.Values.clickhouse) }}
+                {{- . | nindent 16 }}
+                {{- end }}
+              resources:
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $name }}-scripts
+                defaultMode: 0555
+            - name: work
+              emptyDir:
+                medium: Memory
+                sizeLimit: 16Mi
+            {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" $.Values.clickhouse "cmName" (printf "%s-clickhouse-client" $name))) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+{{- end }}
+{{- end }}

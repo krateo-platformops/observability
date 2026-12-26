@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render-level properties of the export that helm-unittest cannot say. Needs helm and PyYAML.
 
-  * nothing of the export renders unless export.enabled; the default render is the seal, the two verifiers (fast and full), scripts, the two ServiceAccounts (always rendered and always named) and eight Alerts
+  * nothing of the export renders unless export.enabled; the default render is the seal, the two verifiers (fast and full), the three compare Jobs (fast, night and full), scripts, the three ServiceAccounts (always rendered and always named) and eleven Alerts
   * the database container and the store container hold apart: the first has no store variable, the second no database one
   * no Secret value is inline anywhere in the render, and no command or argument carries one
   * the pre-image the export streams is the one the chart's row_hash hashes
@@ -35,8 +35,9 @@ ENABLED = ["-f", str(CHART / "ci" / "enabled-values.yaml")]
 
 docs, _ = render()
 names = sorted(f"{d['kind']}/{d['metadata']['name']}" for d in docs)
-check(names == ["Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-chain-shorter", "Alert/krateo-audit-worm-chain-unreadable", "Alert/krateo-audit-worm-sealer-error", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-out-of-time", "Alert/krateo-audit-worm-verifier-silent",
-                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full", "ServiceAccount/krateo-audit-worm-seal", "ServiceAccount/krateo-audit-worm-verify"], f"the default render is the seal, verify, scripts, their two ServiceAccounts and eight Alerts: {names}")
+check(names == sorted(["Alert/krateo-audit-worm-compare-mismatch", "Alert/krateo-audit-worm-compare-silent", "Alert/krateo-audit-worm-compare-unhealthy", "CronJob/krateo-audit-worm-compare", "CronJob/krateo-audit-worm-compare-night", "CronJob/krateo-audit-worm-compare-full", "ServiceAccount/krateo-audit-worm-compare",
+                "Alert/krateo-audit-worm-chain-not-ok", "Alert/krateo-audit-worm-chain-shorter", "Alert/krateo-audit-worm-chain-unreadable", "Alert/krateo-audit-worm-sealer-error", "Alert/krateo-audit-worm-store-unreachable", "Alert/krateo-audit-worm-verifier-full-pass-stale", "Alert/krateo-audit-worm-verifier-out-of-time", "Alert/krateo-audit-worm-verifier-silent",
+                "ConfigMap/krateo-audit-worm-scripts", "CronJob/krateo-audit-worm-seal", "CronJob/krateo-audit-worm-verify", "CronJob/krateo-audit-worm-verify-full", "ServiceAccount/krateo-audit-worm-seal", "ServiceAccount/krateo-audit-worm-verify"]), f"the default render is the seal, verify and compare Jobs, the scripts, their three ServiceAccounts and eleven Alerts: {names}")
 check(not any("export" in n for n in names), "nothing named export in the default render")
 
 docs, _ = render(*ENABLED)
@@ -232,7 +233,8 @@ for bad_args, why in ((["--set", "export.signing.keyName=audit-checkpoint"], "th
 for label, args in (("default", []), ("export and its verifier", ENABLED), ("signed", SIGNED)):
     dd, _ = render(*args)
     cjs = [d for d in (dd or []) if d["kind"] == "CronJob"]
-    check(bool(cjs) and all(d["spec"].get("suspend") is False for d in cjs), f"{label}: every CronJob renders suspend: false explicitly ({[d['metadata']['name'] for d in cjs if d['spec'].get('suspend') is not False]} do not)")
+    # the full compare is the one CronJob that is rendered suspended: it is started by hand
+    check(bool(cjs) and all(d["spec"].get("suspend") is (d["metadata"]["name"].endswith("-compare-full")) for d in cjs), f"{label}: every CronJob renders suspend: false explicitly, the full compare suspend: true ({[d['metadata']['name'] for d in cjs if d['spec'].get('suspend') is not d['metadata']['name'].endswith('-compare-full')]} do not)")
 
 # ---- the service name the Alerts select on, and how often they look (HyperDX reads one whole interval aligned to UTC, so a long interval reports late)
 import re
@@ -245,7 +247,7 @@ for label, args in (("default", []), ("signed export, verifier on", [*SIGNED, "-
     cjs = [d for d in dd if d["kind"] == "CronJob"]
     alerts = [d for d in dd if d["kind"] == "Alert"]
     svc = "audit-chain" if "nameOverride=audit-chain" in args else "krateo-audit-worm"
-    check(len(cjs) == (5 if label != "default" else 3), f"{label}: {len(cjs)} CronJobs")
+    check(len(cjs) == (8 if label != "default" else 6), f"{label}: {len(cjs)} CronJobs")
     got = {d["metadata"]["name"]: d["spec"]["jobTemplate"]["spec"]["template"]["metadata"].get("annotations", {}).get("resource.opentelemetry.io/service.name") for d in cjs}
     check(bool(cjs) and all(v == svc for v in got.values()), f"{label}: every pod template (seal, verify, export...) carries the service-name annotation '{svc}': {got}")
     names = {m for d in alerts for m in re.findall(r"ServiceName = '([^']*)'", d["spec"]["where"])}
@@ -330,9 +332,11 @@ check(_im.returncode == 0, "tests/images.py selftest passes (refusal words, pins
 
 # 0.2.3: a declared MaintenanceWindow holds back the incident of every Alert that does not say maintenancePolicy: Ignore. Exactly the Alerts that report damage say it;
 # the ones whose ordinary cause is a restart or a slow database do not.
-IGNORE = {"chain-not-ok", "chain-shorter", "chain-unreadable", "sealer-error"}
+# compare-mismatch is damage (a row the sealed copy holds is gone or changed in the source), so it says Ignore; compare-silent and compare-unhealthy (the compare did not run, or could not read) are the
+# kind a restart or a slow database explains, so they do not.
+IGNORE = {"chain-not-ok", "chain-shorter", "chain-unreadable", "sealer-error", "compare-mismatch"}
 IGNORE_CP = {"checkpoint-invalid", "checkpoint-key-unpinned"}
-SUPPRESS = {"verifier-silent", "store-unreachable", "verifier-full-pass-stale", "verifier-out-of-time"}
+SUPPRESS = {"verifier-silent", "store-unreachable", "verifier-full-pass-stale", "verifier-out-of-time", "compare-silent", "compare-unhealthy"}
 SUPPRESS_CP = {"signer-unavailable", "head-stale"}
 for label, args, want_ign, want_sup in (("default", [], IGNORE, SUPPRESS), ("signed head on", CP_ON, IGNORE | IGNORE_CP, SUPPRESS | SUPPRESS_CP)):
     md, _ = render(*args)
