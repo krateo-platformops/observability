@@ -76,6 +76,12 @@ def check(ok, msg):
     FAILS += not ok
 
 
+def names_a_service(where):
+    """Whether the where compares ServiceName (or r.1, the service of a recovery in the list) with a text that is not empty."""
+    col, op = r"\b(?:ServiceName|r\.1)", r"(?:=|!=|<>|(?:NOT\s+)?(?:IN|I?LIKE))"
+    return bool(re.search(rf"{col}\s*{op}\s*[(\[]?\s*'[^']|\w'\s*(?:=|!=|<>)\s*{col}|\w+\(\s*{col}\s*,\s*'[^']", where))
+
+
 def render(root):
     chart = root / CHART
     require_vendored(str(chart))
@@ -99,7 +105,9 @@ def render(root):
           f"{NAME}: a pod is gone when the cluster collector reported it in 2 hours, not in 15 minutes, and reported others of its namespace in 15 minutes")
     check("otel_metrics_sum" not in where and "container.cpu" not in where, f"{NAME}: the node agents' metrics are not read")
     check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
-    check(not re.search(r"ServiceName\s*(=|!=|IN|NOT IN|LIKE)\s*\(?'[^']", where), f"{NAME}: not tied to one service name")
+    check(not names_a_service(where), f"{NAME}: not tied to one service name (no service is compared with a text other than the empty one)")
+    for planted in ("ServiceName = 'authn'", "ServiceName IN ('authn')", "ServiceName LIKE 'auth%'", "r.1 = 'authn'", "'authn' = ServiceName"):
+        check(names_a_service(f"{where} AND {planted}"), f"{NAME}: control: the same where with AND {planted} is found")
     check("INTERVAL 7200 SECOND" in where, f"{NAME}: the window is 2 hours")
     rb = spec.get("runbook", "")
     check(bool(rb) and "{{" not in rb and not re.search(r"(^|\s)@[A-Za-z]", rb)
