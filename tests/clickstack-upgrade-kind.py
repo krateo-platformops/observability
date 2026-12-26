@@ -192,6 +192,12 @@ After the upgrade it checks:
                     ClickHouse: the variable CLICKHOUSE_USER_AUDIT_COMPARER_SHA256 (Secret clickhouse-audit-comparer-credentials) and the user audit_comparer
                     (`@from_env`, profile audit_readonly, ONE grants item that is exactly the fixture's statement) are added; nothing else changes. The new
                     variable rolls ClickHouse once;
+      security-log-table
+                    ClickHouse (0.1.134, from any release with hyperdx): the variables CLICKHOUSE_USER_SECURITY_WRITER_SHA256, _READER_ and _CHECK_ (Secrets
+                    clickhouse-security-writer-credentials, -reader-, -check-) and the users security_writer, security_reader and security_check
+                    (`@from_env`, each ONE grants item that is exactly the fixture's statement; security_check localhost only) are added, and the ONE grants
+                    item of hyperdx, and of backup, page_ddl and chart_ddl where the old release has them, gains its suffix; nothing else changes. The new
+                    variables roll ClickHouse once. Name it FIRST: its suffixes are the outermost;
       backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
                      user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
                      holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 8 queries) are added; nothing else changes. The new
@@ -2000,6 +2006,49 @@ def _strip_audit_page_table(old, new):
     return problems
 
 
+SECURITY_USERS = {"security_writer": ("CLICKHOUSE_USER_SECURITY_WRITER_SHA256", "clickhouse-security-writer-credentials", "default", False),
+                  "security_reader": ("CLICKHOUSE_USER_SECURITY_READER_SHA256", "clickhouse-security-reader-credentials", "audit_readonly", False),
+                  "security_check": ("CLICKHOUSE_USER_SECURITY_CHECK_SHA256", "clickhouse-security-check-credentials", "default", True)}
+SECURITY_SUFFIXES = {
+    "hyperdx": ", SELECT ON default.security_log_check",
+    "backup": ", BACKUP, SELECT ON krateo_security.krateo_security_logs",
+    "page_ddl": ", DROP VIEW ON default.rv_page, DROP VIEW ON default.rv_check",
+    "chart_ddl": (", CREATE DATABASE ON krateo_security.*, CREATE TABLE, SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs, "
+                  "CREATE TABLE, SELECT, INSERT ON default.security_log_check, SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs, "
+                  "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON krateo_security.rv_security_log_check, "
+                  "CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_security_rows, CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_otel_rows, "
+                  "SET DEFINER ON security_check")}
+
+
+def _strip_security_log_table(old, new):
+    """0.1.134 (from any release with hyperdx). ClickHouse gains the users security_writer, security_reader and security_check (a DEFINER: localhost
+    only) with their three password variables (Secrets clickhouse-security-*-credentials, key password_sha256_hex); the ONE grants item of hyperdx, and
+    of backup, page_ddl and chart_ddl where the old release has them, gains its suffix at the end; nothing else of any user changes. (Where the old
+    release does not have one of the three, the change that adds it compares the whole statement with the fixture.) The new variables roll ClickHouse
+    once. Name this change FIRST: its suffixes are the outermost."""
+    problems = []
+    for e in (new.get("containerTemplate") or {}).get("env") or []:
+        ref = ((e.get("valueFrom") or {}).get("secretKeyRef") or {})
+        for env_name, secret, _profile, _local in SECURITY_USERS.values():
+            if e.get("name") == env_name and (ref.get("name"), ref.get("key")) != (secret, "password_sha256_hex"):
+                problems.append(f"{env_name} reads {ref.get('name')}/{ref.get('key')}, want {secret}/password_sha256_hex")
+    _strip_env(old, new, [v[0] for v in SECURITY_USERS.values()], problems)
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    fixture = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]
+    for user, (env_name, _secret, profile, local) in SECURITY_USERS.items():
+        u = users(new).get(user)
+        if u is None:
+            continue   # _strip_users names it
+        want = {"password_sha256_hex": {"@from_env": env_name}, "profile": profile, "grants": fixture.get(user)}
+        if local:
+            want["networks"] = {"ip": ["::1", "127.0.0.1"]}
+        if u != want:
+            problems.append(f"users.{user} is {json.dumps(u)[:300]}, want {json.dumps(want)[:300]}")
+    _strip_users(old, new, list(SECURITY_USERS), problems)
+    problems += _strip_end_suffix_grants(old, new, {u: s for u, s in SECURITY_SUFFIXES.items() if u == "hyperdx" or u in users(old)})
+    return problems
+
+
 SLO_SNOWPLOW_SUFFIX = ", SELECT ON default.krateo_maintenance_windows"
 SLO_ROLLUP_OLD = ("GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON "
                   "default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv")
@@ -2200,6 +2249,7 @@ CHANGES = {
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "audit-page-table": ("clickhouse", _strip_audit_page_table),
+    "security-log-table": ("clickhouse", _strip_security_log_table),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
     "collector-tables": ("clickhouse", _strip_collector_tables),
@@ -2583,6 +2633,31 @@ def self_test():
             apt_users(n)["snowplow_reader"]["grants"][0]["query"] += PAGE_SNOWPLOW_SUFFIX
         fn(n)
         return n
+    SEC = ["security-log-table"]
+    sec_old = with_apt()   # a release that has the audit page's logins; with chart_ddl and hyperdx, and a backup login
+    apt_users(sec_old)["backup"] = {"password_sha256_hex": {"@from_env": "B"}, "profile": "backup", "grants": [{"query": "GRANT BACKUP, SELECT ON showback.*"}]}
+    apt_users(sec_old)["page_ddl"]["grants"][0]["query"] = apt_fixture["page_ddl"][0]["query"].removesuffix(SECURITY_SUFFIXES["page_ddl"])
+
+    def with_sec(fn=lambda n: None, base=None, env=True, users=True, grants=True):
+        n = copy.deepcopy(base or sec_old)
+        for user, (env_name, secret, profile, local) in SECURITY_USERS.items():
+            if env:
+                n["containerTemplate"]["env"].append({"name": env_name, "valueFrom": {"secretKeyRef": {"name": secret, "key": "password_sha256_hex"}}})
+            if users:
+                u = {"password_sha256_hex": {"@from_env": env_name}, "profile": profile, "grants": copy.deepcopy(apt_fixture[user])}
+                if local:
+                    u["networks"] = {"ip": ["::1", "127.0.0.1"]}
+                apt_users(n)[user] = u
+        for user, suffix in SECURITY_SUFFIXES.items():
+            if grants and user in apt_users(n):
+                apt_users(n)[user]["grants"][0]["query"] += suffix
+        fn(n)
+        return n
+
+    def sec_more(user, text):
+        def fn(n):
+            apt_users(n)[user]["grants"][0]["query"] += text
+        return fn
     PP = ["published-passwords"]
     pp_euc = lambda n: n["settings"]["extraUsersConfig"]
 
@@ -3217,6 +3292,24 @@ def self_test():
         ("audit-page-table: hyperdx changed beyond its grants", "clickhouse", apt_old, with_apt(fn=lambda n: apt_users(n)["hyperdx"].update({"profile": "analyst"})), APT, False),
         ("audit-page-table: another user as well", "clickhouse", apt_old, with_apt(fn=lambda n: apt_users(n).update({"evil": {}})), APT, False),
         ("audit-page-table: an unrelated field changed", "clickhouse", apt_old, with_apt(fn=lambda n: n.update({"replicas": 2})), APT, False),
+        ("security-log-table: exactly its changes", "clickhouse", sec_old, with_sec(), SEC, True),
+        ("security-log-table: from a release without page_ddl, beside audit-page-table", "clickhouse", apt_old,
+         with_sec(base=with_apt(), fn=lambda n: apt_users(n)["page_ddl"].update({"grants": copy.deepcopy(apt_fixture["page_ddl"])})), SEC + APT, True),
+        ("security-log-table: changed, not named", "clickhouse", sec_old, with_sec(), [], False),
+        ("security-log-table: named, no change", "clickhouse", sec_old, sec_old, SEC, False),
+        ("security-log-table: the old spec already has the users", "clickhouse", with_sec(), with_sec(), SEC, False),
+        ("security-log-table: no env variable", "clickhouse", sec_old, with_sec(env=False), SEC, False),
+        ("security-log-table: no users", "clickhouse", sec_old, with_sec(users=False), SEC, False),
+        ("security-log-table: grants not widened", "clickhouse", sec_old, with_sec(grants=False), SEC, False),
+        ("security-log-table: a variable reads another Secret", "clickhouse", sec_old,
+         with_sec(fn=lambda n: n["containerTemplate"]["env"][-1]["valueFrom"]["secretKeyRef"].update({"name": "clickhouse-chart-ddl-credentials"})), SEC, False),
+        ("security-log-table: the definer reachable from the network", "clickhouse", sec_old, with_sec(fn=lambda n: apt_users(n)["security_check"].pop("networks")), SEC, False),
+        ("security-log-table: the writer may also read", "clickhouse", sec_old, with_sec(fn=sec_more("security_writer", ", SELECT ON krateo_security.krateo_security_logs")), SEC, False),
+        ("security-log-table: the reader in a profile that may write", "clickhouse", sec_old, with_sec(fn=lambda n: apt_users(n)["security_reader"].update({"profile": "default"})), SEC, False),
+        ("security-log-table: chart_ddl gains the right to read a whole row", "clickhouse", sec_old, with_sec(fn=sec_more("chart_ddl", ", SELECT ON krateo_security.krateo_security_logs")), SEC, False),
+        ("security-log-table: page_ddl gains DROP TABLE", "clickhouse", sec_old, with_sec(fn=sec_more("page_ddl", ", DROP TABLE ON default.krateo_audit_page_data")), SEC, False),
+        ("security-log-table: another user as well", "clickhouse", sec_old, with_sec(fn=lambda n: apt_users(n).update({"evil": {}})), SEC, False),
+        ("security-log-table: an unrelated field changed", "clickhouse", sec_old, with_sec(fn=lambda n: n.update({"replicas": 2})), SEC, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),

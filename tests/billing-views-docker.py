@@ -544,7 +544,12 @@ def run_checks(srv, sv, scripts, cm):
             f"GRANT SELECT, INSERT, CREATE TABLE ON default.otel_traces_trace_id_ts {U}",
             f"GRANT CREATE VIEW ON default.otel_traces_trace_id_ts_mv {U}",
             f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_traces {U}",
-            f"GRANT ALTER ADD COLUMN, ALTER SETTINGS, CREATE TABLE ON default.otel_logs {U}",
+            f"GRANT ALTER ADD COLUMN, ALTER SETTINGS, CREATE TABLE, SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs {U}",
+            # (0.1.134) the table for security logs, tests/security-log-table-docker.py
+            f"GRANT CREATE DATABASE ON krateo_security.* {U}", f"GRANT CREATE TABLE, SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs {U}",
+            f"GRANT SELECT, INSERT, CREATE TABLE ON default.security_log_check {U}", f"GRANT SET DEFINER ON security_check {U}",
+            f"GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW ON krateo_security.rv_security_log_check {U}",
+            f"GRANT SELECT, CREATE VIEW, DROP VIEW ON krateo_security.v_security_rows {U}", f"GRANT SELECT, CREATE VIEW, DROP VIEW ON krateo_security.v_otel_rows {U}",
             f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_gauge {U}",
             f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_metrics_sum {U}"] + \
            [f"GRANT ALTER SETTINGS, CREATE TABLE ON default.{x} {U}" for x in
@@ -553,7 +558,7 @@ def run_checks(srv, sv, scripts, cm):
     check(sorted(got) == sorted(want), f"{CHART_DDL}: SHOW GRANTS is exactly the DDL's needs (no DROP, TRUNCATE, ALTER DELETE, GRANT OPTION or ALL)")
     for sql, what in (("DROP TABLE showback.usage_records", "DROP a table"), ("DROP VIEW showback.mv_otel_usage_gauge", "DROP a view"),
                       ("TRUNCATE TABLE showback.usage_records", "TRUNCATE"), ("ALTER TABLE showback.usage_records DELETE WHERE 1", "ALTER DELETE"),
-                      ("SELECT count() FROM default.krateo_audit", "SELECT krateo_audit"), ("SELECT count() FROM default.otel_logs", "SELECT otel_logs"),
+                      ("SELECT count() FROM default.krateo_audit", "SELECT krateo_audit"), ("SELECT x FROM default.otel_logs", "SELECT a column of otel_logs outside its four"),
                       ("CREATE TABLE default.krateo_audit_x (x UInt8) ENGINE = MergeTree ORDER BY x", "CREATE TABLE outside its list"),
                       ("CREATE USER evil", "CREATE USER"), ("GRANT SELECT ON default.otel_logs TO chart_ddl", "GRANT")):
         r = srv.cli(sql, CHART_DDL)

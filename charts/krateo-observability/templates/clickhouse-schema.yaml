@@ -44,12 +44,23 @@
 {{- $pageRefreshFrom := printf "toDate(now() + INTERVAL 1 HOUR) - %d" (sub $pageDays 1) }}
 {{- $pageOlderTo := printf "toDate(now()) - %d" $pageDays }}
 {{- $pageRefreshLimit := 1800 }}
+{{- $sec := .Values.securityLogs }}
+{{- $secOn := $sec.enabled }}
+{{- $secDays := int (dig "otelRetention" "securityLogDays" 732 .Values.global) }}
+{{- $secOrdinary := int (dig "otelRetention" "securityLogOrdinaryDays" 366 .Values.global) }}
+{{- if gt $secOrdinary $secDays }}
+{{- fail (printf "global.otelRetention.securityLogOrdinaryDays is %d and securityLogDays is %d: ordinary rows must not be kept longer than the others" $secOrdinary $secDays) }}
+{{- end }}
+{{- $secArgs := dict "expected" "" "match" "0" "lookBack" 1 }}
+{{- if $secOn }}{{ $secArgs = include "krateo-observability.securityLogSources" $sec.sources | fromYaml }}{{ end }}
 {{- $steps := list }}
-{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays "healthTtlDays" $healthTtlDays "pageDepth" $pageDepth "pageTtl" (add $pageDepth 2) "pageEvery" $pageEvery "pageRead" $pageRead "pageNewestFrom" $pageNewestFrom "pageRefreshFrom" $pageRefreshFrom "pageOlderTo" $pageOlderTo "pageRefreshLimit" $pageRefreshLimit) | fromYamlArray) }}
+{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays "healthTtlDays" $healthTtlDays "pageDepth" $pageDepth "pageTtl" (add $pageDepth 2) "pageEvery" $pageEvery "pageRead" $pageRead "pageNewestFrom" $pageNewestFrom "pageRefreshFrom" $pageRefreshFrom "pageOlderTo" $pageOlderTo "pageRefreshLimit" $pageRefreshLimit "secDays" $secDays "secOrdinary" $secOrdinary "secEvery" (int $sec.checkSeconds) "secExpected" $secArgs.expected "secMatch" $secArgs.match "secLookBack" (int $secArgs.lookBack)) | fromYamlArray) }}
 {{- $when := default "" $s.when }}
 {{- $on := true }}
 {{- if eq $when "dedup" }}{{ $on = gt $window 0 }}{{ end }}
 {{- if eq $when "auditPage" }}{{ $on = $pageOn }}{{ end }}
+{{- if eq $when "auditPageOff" }}{{ $on = not $pageOn }}{{ end }}
+{{- if eq $when "securityLogs" }}{{ $on = $secOn }}{{ end }}
 {{- if eq $when "auditPageTable" }}{{ $on = and $pageOn (ne $pageRead "source") }}{{ end }}
 {{- if eq $when "auditPageSource" }}{{ $on = and $pageOn (eq $pageRead "source") }}{{ end }}
 {{- if $on }}
@@ -158,7 +169,7 @@ spec:
         app.kubernetes.io/component: clickhouse-schema
         app.kubernetes.io/part-of: krateo-observability-stack
     spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn "run" "job") | nindent 6 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" true "run" "job") | nindent 6 }}
 {{- if .Values.schemaApplier.cronjob.enabled }}
 {{- /* A schedule of every N minutes has exactly one run in the first N minutes of a day: that one writes the warnings. Any other schedule writes them in every run. */}}
 {{- $every := regexFind "^\\*/[1-9][0-9]? \\* \\* \\* \\*$" .Values.schemaApplier.cronjob.schedule | trimPrefix "*/" | trimSuffix " * * * *" }}
@@ -187,6 +198,6 @@ spec:
             app.kubernetes.io/component: clickhouse-schema
             app.kubernetes.io/part-of: krateo-observability-stack
         spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn "run" "cronjob" "warnSeconds" $warnSeconds) | nindent 10 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" true "run" "cronjob" "warnSeconds" $warnSeconds) | nindent 10 }}
 {{- end }}
 {{- end }}

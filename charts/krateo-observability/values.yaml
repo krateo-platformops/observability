@@ -93,6 +93,8 @@ global:
     days: 7
     auditDays: 732
     healthDays: 400
+    securityLogDays: 732
+    securityLogOrdinaryDays: 366
 
 # ---------------------------------------------------------------------------
 # Krateo additions (rendered by this chart's own templates)
@@ -289,7 +291,8 @@ maintenanceSync:
 # columns the page's statements read, one row per audit record, about a tenth of the size of krateo_audit), the view krateo_audit_page that the page reads,
 # the check table page_check, and two refreshable materialized views that keep them current every `refreshSeconds` (rv_page copies, rv_check counts rows per
 # day in the source and in the table). A broken table can only make the page stale: the feed is a refresh, never part of an insert into krateo_audit.
-#   enabled        false renders none of it (the page reads krateo_audit as before). Needs schemaApplier.enabled.
+#   enabled        false: the applier makes none of it and removes the three views (0.1.134); the two tables stay as they are. Whatever reads the view
+#                  krateo_audit_page must read krateo_audit before. Needs schemaApplier.enabled.
 #   read           auto: the view reads krateo_audit until the table is complete and the newest three checks show no difference,
 #                  then it reads the table by itself (the CronJob does the switch, at most one schedule interval later). source: the view reads
 #                  krateo_audit again, which is the way back (krateo_audit is not changed by this; the table is a copy). table: switch as soon as the table is complete,
@@ -305,6 +308,30 @@ auditPage:
   # How long the alert about a check that never started waits, counted from the creation of page_check, before it calls an empty page_check a fault: the first fill
   # of a large audit log takes this long at most (the schema Job's own limit is one hour).
   firstFillMinutes: 60
+
+# securityLogs (0.1.134): a table of its own for security logs, OFF by default (docs/security-log-table.md). Switched on, the schema applier makes the
+# database krateo_security, the table krateo_security.krateo_security_logs (the columns of otel_logs, two computed ones and its own expiry,
+# global.otelRetention.securityLogDays and securityLogOrdinaryDays), the check table default.security_log_check and the refreshable view that writes one
+# row per expected source into it. Nothing in this chart writes into the log table: a collector does, as the login security_writer.
+#   enabled       false renders none of it. Needs schemaApplier.enabled. Switched off again, the table, its rows and the view stay as they are.
+#   checkSeconds  how often the check runs.
+#   sources       the EXPECTED sources, at least one when enabled. Each has a row in every check, also when it has never written.
+#     name        the value of the row attribute krateo.security.source: lowercase letters, digits and '-'.
+#     maxSilenceMinutes  how long the source may be silent before that is a fault; 0 = no limit, for a source that can be quiet for any time.
+#     otelLogs    how the same rows are recognised in default.otel_logs, for the comparison: scopeNames, or namespace and container (both), and
+#                 excludeText, texts whose lines the collector leaves out. Empty: the source is not compared.
+# Example:
+#   sources:
+#     - name: gateway
+#       maxSilenceMinutes: 1560
+#       otelLogs: {scopeNames: [request, agentgateway.access]}
+#     - name: sign-in
+#       maxSilenceMinutes: 4440
+#       otelLogs: {namespace: my-namespace, container: my-container, excludeText: ["a line that is left out"]}
+securityLogs:
+  enabled: false
+  checkSeconds: 300
+  sources: []
 
 # Default Alert rules so a FRESH install lands on a populated /alerts page instead of an
 # empty one (the chart ships the Alert CRD + alert-troubleshooter but seeded zero Alerts).
@@ -2491,6 +2518,23 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-page-ddl-credentials
                   key: password_sha256_hex
+            # The three logins of the table for security logs (0.1.134, securityLogs). New variables, so 0.1.134 ROLLS ClickHouse once, whether
+            # securityLogs is on or off: switching it on later restarts nothing.
+            - name: CLICKHOUSE_USER_SECURITY_WRITER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-security-writer-credentials
+                  key: password_sha256_hex
+            - name: CLICKHOUSE_USER_SECURITY_READER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-security-reader-credentials
+                  key: password_sha256_hex
+            - name: CLICKHOUSE_USER_SECURITY_CHECK_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-security-check-credentials
+                  key: password_sha256_hex
             # `default`'s two hashes (see global.clickhouseDefaultUser). Both are ALWAYS on the pod, so
             # flipping the switch changes only users.default in extraUsersConfig (a hot reload, no
             # restart). CLOSED: the generated password's hash. OPEN: the hash of the empty string,
@@ -2999,7 +3043,7 @@ clickstack:
               # backup (0.1.112): the one user that runs native BACKUP of the audit trail and of showback's database to an
               # object store. ONE grants item, one statement. BACKUP (with SELECT, which BACKUP of a table needs) on
               # showback.* and on the audit tables that krateo-audit-worm's schema makes (krateo_audit, krateo_audit_seal,
-              # krateo_audit_worm, krateo_audit_checkpoint; 0.1.113 adds krateo_audit_export and krateo_audit_export_verify; krateo_audit_signer_state exists too and is
+              # krateo_audit_worm, krateo_audit_checkpoint; 0.1.134 adds krateo_security.krateo_security_logs; 0.1.113 adds krateo_audit_export and krateo_audit_export_verify; krateo_audit_signer_state exists too and is
               # NOT backed up by this grant), READ and WRITE on S3 (the storage the BACKUP writes to: with these two the user
               # may use the s3() table functions on ANY URL; the grant cannot name a bucket), and SELECT on system.backups, to read the
               # state of its own backup. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE anything, reads no other table
@@ -3015,7 +3059,8 @@ clickstack:
                       BACKUP, SELECT ON default.krateo_audit_seal, BACKUP, SELECT ON default.krateo_audit_worm,
                       BACKUP, SELECT ON default.krateo_audit_checkpoint,
                       BACKUP, SELECT ON default.krateo_audit_export, BACKUP, SELECT ON default.krateo_audit_export_verify,
-                      READ, WRITE ON S3, SELECT ON system.backups
+                      READ, WRITE ON S3, SELECT ON system.backups,
+                      BACKUP, SELECT ON krateo_security.krateo_security_logs
               # otel_writer: the three collectors, in place of otelcollector. Per table:
               # - INSERT, the rows;
               # - CREATE TABLE, because CREATE TABLE IF NOT EXISTS on an existing table still checks it;
@@ -3056,7 +3101,7 @@ clickstack:
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit,
                       SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows,
-                      SELECT ON default.page_check
+                      SELECT ON default.page_check, SELECT ON default.security_log_check
               # slo_rollup: krateo-slo-rollup, off by default. Here so enabling it later neither
               # needs otelcollector nor restarts ClickHouse. (SHOW GRANTS names ALTER MODIFY TTL
               # `ALTER TTL` and ALTER MODIFY ORDER BY `ALTER ORDER BY`.) 0.1.110, for chart 0.1.9 of
@@ -3254,8 +3299,11 @@ clickstack:
               #   and SELECT on otel_traces plus SELECT and INSERT on otel_traces_trace_id_ts, which ClickHouse demands of whoever creates that view; CREATE VIEW, ALTER VIEW MODIFY
               #   QUERY and ALTER MODIFY COMMENT on the three billing views; SET DEFINER on billing-mv-definer (a view with
               #   DEFINER = that user is refused without it). ClickHouse also demands SELECT on the views' source tables and
-              #   SELECT and INSERT on their target tables of whoever creates a view (verified on 26.10.3.7). Not granted: DROP,
-              #   TRUNCATE, ALTER DELETE or UPDATE, any grant option, anything on logs-only tables, any other right on krateo_audit, or system.
+              #   SELECT and INSERT on their target tables of whoever creates a view (verified on 26.10.3.7).
+              #   (0.1.134, securityLogs) CREATE DATABASE on krateo_security, CREATE TABLE on its table and on default.security_log_check, the check view and the two
+              #   narrow views it reads, SET DEFINER on security_check, and what ClickHouse demands of whoever creates those two: two columns of the table, four of
+              #   otel_logs (Body is one of them, for otelLogs.excludeText). DROP VIEW on the two narrow views is for CREATE OR REPLACE VIEW. Not granted: any other DROP,
+              #   TRUNCATE, ALTER DELETE or UPDATE, any grant option, a text of a security log, any other right on krateo_audit, or system.
               #   Any privilege on a table also lets it see it in system.tables / system.columns, which the steps' guards read.
               chart_ddl:
                 password_sha256_hex:
@@ -3283,7 +3331,13 @@ clickstack:
                       CREATE TABLE ON default.otel_traces_trace_id_ts,
                       CREATE VIEW ON default.otel_traces_trace_id_ts_mv,
                       SELECT ON default.otel_traces,
-                      SELECT, INSERT ON default.otel_traces_trace_id_ts
+                      SELECT, INSERT ON default.otel_traces_trace_id_ts,
+                      CREATE DATABASE ON krateo_security.*, CREATE TABLE, SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs,
+                      CREATE TABLE, SELECT, INSERT ON default.security_log_check,
+                      SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs,
+                      CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON krateo_security.rv_security_log_check,
+                      CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_security_rows, CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_otel_rows,
+                      SET DEFINER ON security_check
               # maintenance_sync: the maintenance-window sync CronJob (0.1.109, templates/maintenance-sync.yaml). It reads the
               # declared windows from the Kubernetes API and writes their state into krateo_maintenance_windows, which chart_ddl
               # creates: SELECT (the job compares what it read with the latest stored state) and INSERT on that one table, no
@@ -3333,7 +3387,8 @@ clickstack:
               #   MODIFY REFRESH on the two refreshable views (a changed interval); DROP VIEW on the page's view krateo_audit_page ONLY: ClickHouse
               #   26.10 demands it for CREATE OR REPLACE VIEW (the server's answer: "it's necessary to have the grant CREATE VIEW, DROP VIEW ON
               #   default.krateo_audit_page"), which is the atomic switch between the two definitions of the view. SET DEFINER on page_feed and
-              #   page_view. Not granted: DROP on any other object (the table, page_check, the two refreshable views, krateo_audit and its copy),
+              #   page_view. DROP VIEW on the two refreshable views as well (0.1.134): auditPage.enabled: false removes the three views.
+              #   Not granted: DROP on any other object (the table, page_check, krateo_audit and its copy),
               #   TRUNCATE, ALTER DELETE or UPDATE, a grant option, anything on system.
               #   No person and no other pod uses it. Removed by a later chart version when auditPage.read is `source` and the objects are gone.
               page_ddl:
@@ -3348,7 +3403,40 @@ clickstack:
                       CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON default.krateo_audit_page,
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_page,
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_check,
-                      SET DEFINER ON page_feed, SET DEFINER ON page_view
+                      SET DEFINER ON page_feed, SET DEFINER ON page_view,
+                      DROP VIEW ON default.rv_page, DROP VIEW ON default.rv_check
+              # security_writer, security_reader, security_check (0.1.134): the logins of krateo_security.krateo_security_logs (securityLogs,
+              # docs/security-log-table.md). The table is in a database of its own so that no login with a right on default.* reaches it.
+              #   security_writer  INSERT on that one table: the collector that fills it. It cannot read a row.
+              #   security_reader  SELECT on that one table, read-only profile. No program of this chart uses it.
+              #   security_check   the DEFINER of the check view, localhost only, never logs in. It counts: of the log table it reads the columns
+              #                    Timestamp and Source and no other, and it writes the check table. Of otel_logs it reads the four columns of the comparison.
+              security_writer:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_SECURITY_WRITER_SHA256
+                profile: default
+                grants:
+                  - query: "GRANT INSERT ON krateo_security.krateo_security_logs"
+              security_reader:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_SECURITY_READER_SHA256
+                profile: audit_readonly
+                grants:
+                  - query: "GRANT SELECT ON krateo_security.krateo_security_logs"
+              security_check:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_SECURITY_CHECK_SHA256
+                networks:
+                  ip:
+                    - "::1"
+                    - "127.0.0.1"
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs,
+                      SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs,
+                      SELECT, INSERT ON default.security_log_check,
+                      SELECT ON krateo_security.v_security_rows, SELECT ON krateo_security.v_otel_rows
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec
