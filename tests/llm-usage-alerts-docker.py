@@ -86,8 +86,9 @@ def main():
     da.check("At least one usage record" in alerts[REFUSED]["description"] and "the number of lines is not the number of records" in alerts[REFUSED]["description"], f"{REFUSED}: the description does not count lines as records")
     da.check("it does not report a ClickHouse outage" in alerts[NOT_ACCEPTED]["description"], f"{NOT_ACCEPTED}: the description says what it cannot report")
     rb = alerts[NOT_ACCEPTED]["runbook"]
-    da.check(all(x in rb for x in ("account refused", "no answer or a server error", "no time left", "every record refused", "too many records refused", "request refused", "clickhouse:")), f"{NOT_ACCEPTED}: the runbook has a step for each reason")
+    da.check(all(x in rb for x in ("account refused", "no answer or a server error", "no time left", "every record refused", "too many records refused", "request refused", "sums not readable", "clickhouse:")), f"{NOT_ACCEPTED}: the runbook has a step for each reason")
     da.check("list of writers" in rb and "record.source" in rb, f"{NOT_ACCEPTED}: the runbook names both causes of a 403")
+    da.check("sre-job-failed can be open beside this alert because of the same record" in alerts[REFUSED]["runbook"], f"{REFUSED}: the runbook says that a failed Job can come from the same record")
     where, where_rec, thr = alerts[NOT_ACCEPTED]["where"], alerts[REFUSED]["where"], 1
 
     with da.DB(root) as db:
@@ -117,7 +118,7 @@ def main():
         fires("one block fails at its two turns, 85 minutes apart, among blocks that are accepted", one_block, True)
         first_turn = [r for r in one_block if not ("not accepted" in r["Body"] and r is not next(x for x in one_block if "not accepted" in x["Body"]))]
         fires("the same block after its first turn only", first_turn, False)
-        fixed = one_block + [good(0.2, "older", window_start=BLOCKS[3])]
+        fixed = one_block + [good(0.2, "older", window_start=BLOCKS[3], records=0, requests=0)]   # showback has all of it: nothing had to be sent
         fires("the same block, accepted at last", fixed, False)
         fires("the initContainer's line (no window) for 35 minutes", every(35.5, 0.5, lambda m: line(m, "usage not accepted", window_start="", http_status=0, reason="clickhouse")), True)
 
@@ -133,6 +134,7 @@ def main():
         fires("first the current part for 25 minutes, then the older part for 25", both_parts, False)
         fires("the accepted part does not end the other's failure", fail35 + every(35, 0, good, part="older"), True)
         fires("another component's line with the same words", every(35.5, 0.5, bad, component="another"), False)
+        fires("the lines of catching up that are no result", [line(m, x, "older") for m in range(35, -1, -5) for x in ("older windows compared", "catch-up is off: showback does not let this account read its sums")], False)
         fires("the words in another field", every(35.5, 0.5, bad, msg="pass ended", note="usage not accepted"), False)
         fires("the line under another telemetry.source", every(35.5, 0.5, bad, source="k8s-events"), False)
         fires("failures that ended 3 hours ago", every(230, 181, bad), False)

@@ -1497,7 +1497,7 @@ krateo-llm-usage-writer 0.4.0 writes three fixed lines ([llm-usage-writer.md](ll
 **Without that version they are silent.**
 
 **Not accepted.** A pass has two parts, the current windows and one older block of 2 hours, and writes `usage accepted` or `usage not accepted` for each. The alert fires when the failures after
-the last accepted line span at least 30 minutes. They are compared per namespace and per part: a pod lives for one pass, so its name is no key. Each pass sends another older block, and a good
+the last accepted line span at least 30 minutes. They are compared per namespace and per part: a pod lives for one pass, so its name is no key. Each pass looks at another older block, and a good
 one must not hide a bad one, so an older line counts for all older blocks together and for its own block (`window_start`). When every block fails the alert opens after 30 minutes, when one block
 keeps failing at its second turn, about 85 minutes after the first. A pass with nothing to send writes none of the lines and ends nothing. The alert ends with an accepted line, or when fewer than 30 minutes
 of failures are left in the last 3 hours, which is why OK is not proof.
@@ -1506,7 +1506,10 @@ of failures are left in the last 3 hours, which is why OK is not proof.
 then usually succeeds before HyperDX looks, so this alert is not a report of a ClickHouse outage. A writer that is never started writes nothing.
 
 **A refused record.** The line comes again on each turn of the record's window, for up to 32 hours, so the alert asks only whether there is one in 24 hours and says "at least one record". It names no owner.
-A pass in which nothing at all was accepted blames no record: that is the first alert.
+A pass in which nothing at all was accepted blames no record: that is the first alert. While the record's window is one of the newest (about 30 minutes) the pass ends with exit code 3 and its Job fails, so
+`sre-job-failed` can open beside this alert: both come from the same record.
+
+**Catching up is off.** When showback does not let the writer read its sums, the writer sends only the newest windows and says so in a warn line (`catch-up is off: ...`). No alert reads that line.
 
 `tests/llm-usage-alerts-docker.py` runs both over lines as the writer writes them, the clock of a disturbance, both runbook queries, and a counter-test for each term.
 
