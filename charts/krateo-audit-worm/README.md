@@ -490,8 +490,30 @@ The line break before `seal_hash=` belongs to the pattern: the message has a lin
 If the key has a `validUntil`, `signed_at_ns` must be before it. The first copy that passes is the one. None of the 20: raise the `LIMIT`.
 
 **3. Compare it.** `copy_is_the_seal` must be 1. Compare it also with the log line of that head (`event.name=krateo.audit.checkpoint`) in the telemetry pipeline,
-which a database writer did not write: `krateo.audit.seal_seq`, `krateo.audit.checkpoint.key_id`, `krateo.audit.checkpoint.key_fp` and `krateo.audit.checkpoint.signature` must be the
-same. Container log lines are kept for 7 days by default: for an older head there is no line to compare with.
+which a database writer did not write:
+
+    SELECT l.Timestamp AS line_at,
+           JSONExtractString(l.Body, 'attributes', 'krateo.audit.seal_seq') AS line_seq,
+           JSONExtractString(l.Body, 'attributes', 'krateo.audit.checkpoint.key_id') AS line_key_id,
+           JSONExtractString(l.Body, 'attributes', 'krateo.audit.checkpoint.key_fp') AS line_key_fp,
+           JSONExtractString(l.Body, 'attributes', 'krateo.audit.checkpoint.signature') AS line_signature,
+           line_key_id = c.key_id AND line_key_fp = c.key_fp AND line_signature = c.signature AS line_is_the_copy
+    FROM otel_logs AS l
+    INNER JOIN (
+        SELECT extract(message, '\nseq=([0-9]+)\n') AS seq,
+               extract(message, '\nkey_id=([^\n]*)\n') AS key_id,
+               extract(message, '\nkey_fp=([^\n]*)\n') AS key_fp,
+               signature
+        FROM krateo_audit_checkpoint
+        WHERE lower(hex(SHA256(concat(message, signature)))) = '<copy_id>'
+        LIMIT 1
+    ) AS c ON JSONExtractString(l.Body, 'attributes', 'krateo.audit.seal_seq') = c.seq
+    WHERE l.ServiceName = 'krateo-audit-worm'
+      AND JSONExtractString(l.Body, 'attributes', 'event.name') = 'krateo.audit.checkpoint'
+    ORDER BY line_at DESC
+
+`line_is_the_copy` must be 1 in every row. In the raw line a `/` is written as `\/`; compare the decoded value. No row: there is no line to compare with. Container log
+lines are kept for 7 days by default. A `line_signature` that contains `<REDACTED` was masked by the collector and cannot be compared.
 If anything differs, the database is not what was signed: do not restore the head; treat it as tampering and find the chain you trust first.
 
 **4. Write it back.** The version for `-cas` is `current_version` of `bao kv metadata get -mount=<head.mountPath> <head.path>` (0 if there is no record). Take it from the metadata, not from the

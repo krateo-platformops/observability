@@ -73,6 +73,12 @@ def readme_query():
     return m.group(0) if m else ""
 
 
+def readme_line_query(copy_id):
+    """The query that compares a copy with its log line, as it is printed in the README ('' if it is not found)."""
+    m = re.search(r"    SELECT l\.Timestamp AS line_at,\n.*?ORDER BY line_at DESC\n", (CHART / "README.md").read_text(), re.S)
+    return m.group(0).replace("<copy_id>", copy_id) if m and "<copy_id>" in m.group(0) else ""
+
+
 def b64u(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
@@ -1263,6 +1269,52 @@ with tempfile.TemporaryDirectory() as tmp:
         check(p["rc"] == 0 and head()["seq"] == top(), "the next run signs the newest seal", (p["rc"], txt(p)[-300:]))
         out, a = verify_pod()
         check(out["rc"] == 0 and st(a) == "ok", "verify: ok", (out["rc"], st(a)))
+        # --- the README's comparison of a copy with its log line, on a real line whose signature holds a "/" (written "\\/" in the line)
+        print("== the copy and its log line, compared as the README describes it ==", flush=True)
+        for _ in range(20):   # about three signatures in four hold one
+            p = sign_one("a head for the log line")
+            rec = head()["data"]
+            if "/" in rec["signature"]:
+                break
+        # BEGIN line comparison
+        lines = [x for x in p["copy"][1].splitlines() if '"krateo.audit.checkpoint.signature"' in x]
+        check("/" in rec["signature"] and len(lines) == 1, "(setup) one log line, its signature holds a slash", (rec["signature"], lines))
+        line = lines[0] if lines else "{}"
+        check(rec["signature"] not in line and rec["signature"].replace("/", "\\/") in line and json.loads(line)["attributes"]["krateo.audit.checkpoint.signature"] == rec["signature"],
+              "CONTROL the raw line does not hold the signature as it is, the decoded one does", line[-300:])
+        cid = q(f"SELECT lower(hex(SHA256(concat(message, signature)))) FROM krateo_audit_checkpoint WHERE seal_seq = {rec['seq']} AND signature = '{rec['signature']}'")
+        lq = readme_line_query(cid)
+        check(bool(lq) and len(cid) == 64, "the README holds the query for the log line", cid)
+        q("DROP TABLE IF EXISTS otel_logs")
+        q("CREATE TABLE otel_logs (Timestamp DateTime64(9), ServiceName LowCardinality(String), Body String) ENGINE = MergeTree ORDER BY Timestamp")
+
+        def compared(*bodies):
+            """The README's query over these lines: its rows, as (line_seq, line_signature, line_is_the_copy)."""
+            q("TRUNCATE TABLE otel_logs")
+            for b in bodies:
+                esc = b.replace("\\", "\\\\").replace("'", "\\'")
+                q(f"INSERT INTO otel_logs VALUES (now64(9), 'krateo-audit-worm', '{esc}')")
+            check(q("SELECT count() FROM otel_logs") == str(len(bodies)), f"(setup) {len(bodies)} lines are stored", q("SELECT Body FROM otel_logs"))
+            return [(r[1], r[4], r[5]) if len(r) == 6 else tuple(r) for r in (l.split("\t") for l in q(lq).splitlines())]
+
+        def changed(field):
+            """The line with one character of this value changed."""
+            old = json.loads(line)["attributes"][field].replace("/", "\\/")
+            i = max(n for n in range(1, len(old)) if old[n].isalnum() and old[n - 1] != "\\")
+            new = old[:i] + ("A" if old[i] != "A" else "B") + old[i + 1:]
+            check(line.count(old) == 1 and len(new) == len(old), f"(setup) one character of {field} is changed", (old, new))
+            return line.replace(old, new)
+
+        good = (str(rec["seq"]), rec["signature"], "1")
+        check(compared(line) == [good], "the real line: one row, the signature decoded, line_is_the_copy = 1", compared(line))
+        for field in ("krateo.audit.checkpoint.signature", "krateo.audit.checkpoint.key_fp", "krateo.audit.checkpoint.key_id"):
+            r_ = compared(changed(field))
+            check(len(r_) == 1 and r_[0][2] == "0", f"CONTROL one character of {field} changed: line_is_the_copy = 0", r_)
+        r_ = compared(line, changed("krateo.audit.checkpoint.signature"))
+        check(sorted(x[2] for x in r_) == ["0", "1"], "two different lines for one seal: both are shown, one 1 and one 0", r_)
+        check(compared() == [], "no line: no row", compared())
+        q("DROP TABLE otel_logs")
+        # END line comparison
         snap()   # the suite goes on with the new key
 
         # ===== 14. the chain, rewritten ABOVE the head: signed as it stands (the stated residual), and never below ==================
