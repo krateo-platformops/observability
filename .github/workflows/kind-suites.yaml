@@ -11,8 +11,8 @@
 #   volume-events      tests/volume-events-kind.py (creates its own kind cluster): a real FailedMount event through sre-volume-attach-failure
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
-#   definition-row     tests/definition-row-collector-kind.py (creates its own kind cluster; about 6 minutes): a CompositionDefinition row through the chart's collector image into
-#                      ClickHouse, then the where of sre-krateo-definition-waiting-for-controller over it
+#   definition-row     tests/definition-row-collector-kind.py (creates its own kind cluster; about 12 minutes): a CompositionDefinition row through the chart's collector image into
+#                      ClickHouse, then the where of sre-krateo-definition-waiting-for-controller over it; the cluster collector's pod readings and sre-audit-export-failing over them
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
 #                      pull requests that touch it)
 #
@@ -228,7 +228,7 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Install kind
         uses: ./.github/actions/install-kind
-      - name: A CompositionDefinition row through the chart's collector, then the where of sre-krateo-definition-waiting-for-controller over it
+      - name: A CompositionDefinition row and the pod readings through the chart's collector, then the wheres that read them
         run: python3 tests/definition-row-collector-kind.py .
   clickstack-upgrade:
     runs-on: ubuntu-latest

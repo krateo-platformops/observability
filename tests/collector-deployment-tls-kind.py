@@ -203,7 +203,7 @@ def main():
             print(kc("logs", "deploy/ch", "--tail=60", check=False))
             print(kc("exec", "deploy/ch", "--", "sh", "-c", "tail -n 20 /var/log/clickhouse-server/clickhouse-server.err.log; ls -ln /pki", check=False))
             raise
-        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], root, "otel_writer")
+        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "deploy/ch", "--"], root, "otel_writer")
         check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:]})")
         kc("apply", "-f", "-", input=DEPL_CRD)
 

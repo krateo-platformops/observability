@@ -128,6 +128,30 @@ def main():
         da.check("defaultAlerts.foreignWorkloads" in d and ENTRY["namespace"] in d and ENTRY["name"] in d and d.startswith(base[n]["description"]),
                  f"{n}: the description names the entries and says rows are left out")
         da.check(len(d) + 2 + len(with_list[n].get("runbook", "")) <= 4096, f"{n}: description and runbook still fit HyperDX's 4096 characters")
+    # the length of the list never stops the render: past 4096 characters (description, blank line, runbook) the description gives the number of entries; the where keeps them all
+    def total(spec):
+        return len(spec["description"]) + (2 + len(spec["runbook"]) if spec.get("runbook") else 0)
+
+    def one(extra):
+        return helm(root, {"foreignWorkloads": [{"namespace": "vcluster-.+", "name": "z" * extra}]})
+
+    probe = one(1)
+    for n in [*MARKED, VOLUME]:
+        if n == "sre-job-failed":   # its runbook grows with the list too: tests/job-failed-alert-docker.py
+            continue
+        room = 4096 - total(probe[n]) + 1
+        under, over = one(room)[n], one(room + 1)[n]
+        da.check(total(under) == 4096 and "z" * room in under["description"], f"{n}: a text of exactly 4096 characters names the entry")
+        da.check(total(over) <= 4096 and "zzz" not in over["description"] and "one of the 1 entries of defaultAlerts.foreignWorkloads" in over["description"] and "left out" in over["description"],
+                 f"{n}: one character more gives the number of entries ({total(over)} characters)")
+        da.check("z" * (room + 1) in over["where"] and over.get("runbook") == under.get("runbook"), f"{n}: the where keeps the entry, the runbook does not change")
+    many = [{"namespace": f"tenant-{i:03d}", "name": EXC["name"], "exceptName": EXC["exceptName"]} for i in range(200)]
+    long_list = helm(root, {"foreignWorkloads": many})
+    for n in [*MARKED, VOLUME]:
+        s = long_list[n]
+        da.check(total(s) <= 4096 and "one of the 200 entries" in s["description"] and "exceptName" in s["description"] and all(e["namespace"] in s["where"] for e in many),
+                 f"{n}: 200 entries render, the text fits ({total(s)}) and the where holds them all")
+    da.check("the ones " + base[VOLUME]["skipsForeignWorkloadsNote"] in long_list[VOLUME]["description"], f"{VOLUME}: with 200 entries the description still says which rows are left out")
     with_exc = helm(root, {"foreignWorkloads": [EXC]})
     for n in MARKED:
         d = with_exc[n]["description"]

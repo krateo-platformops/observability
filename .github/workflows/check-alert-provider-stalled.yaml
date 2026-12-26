@@ -78,7 +78,7 @@ jobs:
       - name: sre-alert-refused over alert-provider's own refusal line
         if: ${{ !cancelled() }}
         run: python3 tests/alert-refused-docker.py .
-      # sre-audit-export-failing compares, per service, the newest failure line with the newest recovery line; the where is run whole in ClickHouse.
+      # sre-audit-export-failing compares, per pod, the newest failure line with the newest recovery line; the where is run whole in ClickHouse.
       - name: sre-audit-export-failing over the two lines a program writes
         if: ${{ !cancelled() }}
         run: python3 tests/audit-export-failing-docker.py .

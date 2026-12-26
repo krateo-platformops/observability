@@ -201,7 +201,7 @@ def main():
         eik.kc("apply", "-f", "-", input=eik.infra(pw))
         eik.kc("rollout", "status", "deploy/ch", "--timeout=180s")
         # The collectors create no table (0.1.64): the chart's own schema Job makes them, as it does on a platform. otel_writer is this server's one user.
-        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", eik.KC, "--context", f"kind-{eik.CLUSTER}", "-n", NS, "exec", "-i", "deploy/ch", "--"], ROOT, "otel_writer")
+        rc_, log_ = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", eik.KC, "--context", f"kind-{eik.CLUSTER}", "-n", NS, "exec", "deploy/ch", "--"], ROOT, "otel_writer")
         check(rc_ == 0, f"the schema Job's script made the collector tables ({log_.strip()[-200:]})")
         eik.kc("rollout", "status", "deploy/export", "--timeout=180s")
         # the chart's own services: a ClickHouse Service by the short name the values use, the two Secrets
