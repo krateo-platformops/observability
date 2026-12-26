@@ -155,6 +155,84 @@ tests:
       - contains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
           content: {name: LOOKBACK_WINDOWS, value: "12"}
+  - it: passes the older part, the batch size and the time budget (5/8 of activeDeadlineSeconds) as plain numbers
+    set:
+      enabled: true
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CATCH_UP, value: "true"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: BATCH_MAX_RECORDS, value: "500"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: BATCH_MAX_BYTES, value: "1048576"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SPLIT_REQUESTS, value: "40"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: PASS_BUDGET, value: "150"}
+  - it: values turn the older part off and change the batch size and the budget
+    set:
+      enabled: true
+      catchUp.enabled: false
+      batch.maxRecords: 100
+      batch.maxBytes: 16777216
+      batch.splitRequests: 0
+      activeDeadlineSeconds: 200
+    template: cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: CATCH_UP, value: "false"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: BATCH_MAX_RECORDS, value: "100"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: BATCH_MAX_BYTES, value: "16777216"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SPLIT_REQUESTS, value: "0"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: PASS_BUDGET, value: "125"}
+  - it: refuses a request size above 16 MiB
+    set:
+      enabled: true
+      batch.maxBytes: 16777217
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxBytes"
+  - it: refuses a concurrencyPolicy that lets two passes run together
+    set:
+      enabled: true
+      concurrencyPolicy: Allow
+    template: cronjob.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "concurrencyPolicy"
+  - it: the scripts write the three fixed lines that alerts read
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'log info "usage accepted" "\$\(S part "\$PART"\)"'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'log error "usage not accepted" "\$\(S part "\$PART"\)"'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'log error "usage record refused" "\$\(S part "\$PART"\)"'
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'log error "usage not accepted" "\$\(S part current\)" "\$\(S reason clickhouse\)"'
   - it: is hardened and has resources
     set:
       enabled: true
@@ -858,7 +936,7 @@ tests:
           pattern: '/v1/heartbeat'
       - matchRegex:
           path: data["run.sh"]
-          pattern: 'observed_pass ok\n\s+exit "\$OBS_RC"'
+          pattern: '0\) observed_pass ok; EXIT=\$OBS_RC ;;'
       - notMatchRegex:
           path: data["run.sh"]
           pattern: 'log [a-z]+ .*\$_kt'

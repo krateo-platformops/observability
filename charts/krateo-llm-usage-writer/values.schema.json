@@ -324,10 +324,43 @@
     "concurrencyPolicy": {
       "type": "string",
       "enum": [
-        "Forbid",
-        "Allow",
-        "Replace"
-      ]
+        "Forbid"
+      ],
+      "description": "Forbid only: showback gets one request at a time, so two passes never run together."
+    },
+    "catchUp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "true: every pass also sends one 2-hour block out of the last 17, a different one each time, so a window is sent again until it is 32 hours old. false: only the current windows."
+        }
+      }
+    },
+    "batch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxRecords": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "description": "The most records in one request."
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 16777216,
+          "description": "The most bytes in one request. showback takes at most 32 MiB."
+        },
+        "splitRequests": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200,
+          "description": "The most extra requests one part of a pass may use to find the records showback refuses (about 18 for one record in 500). 0 = a refused request is not halved."
+        }
+      }
     },
     "activeDeadlineSeconds": {
       "type": "integer",

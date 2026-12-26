@@ -11,7 +11,7 @@ ClickHouse access and what is and is not in the ledger are in
 |---|---|
 | `krateo-llm-usage-writer` ServiceAccount | the identity showback authorizes; its default token is not mounted |
 | `…-scripts` ConfigMap | `ddl.sh` (the initContainer) and `run.sh` (the job) |
-| `krateo-llm-usage-writer` CronJob | every 5 minutes (`concurrencyPolicy: Forbid`): one pass, one POST |
+| `krateo-llm-usage-writer` CronJob | every 5 minutes (`concurrencyPolicy: Forbid`): one pass: the last 6 windows, then one older block of 2 hours |
 
 The pod mounts a projected token (audience `showback`, 3600 s) at `/var/run/secrets/showback/token`; the
 script reads it again for every request. It runs on the ClickHouse client image, like
@@ -30,7 +30,11 @@ script reads it again for every request. It runs on the ClickHouse client image,
 | `record.*` | `gateway`, blueprint `_gateway`, `llm_cost_usd`, `USD` | blueprint, metric and unit are fixed (the schema refuses any other value: showback's price list matches them exactly and never rates a different one); `source` may differ; target showback >= 0.4.0 |
 | `schedule` | `*/5 * * * *` | |
 | `lookbackWindows` | `6` | complete 5-minute windows re-sent on every pass |
-| `retry.*`, `requestTimeoutSeconds` | 5 tries, 2 s doubling to 30 s, 20 s | retryable failures only |
+| `catchUp.enabled` | `true` | every pass also sends one 2-hour block out of the last 17, a different one each time, so a window is sent again until it is 32 hours old. See [Older windows](../../docs/llm-usage-writer.md#older-windows) |
+| `batch.maxRecords`, `batch.maxBytes`, `batch.splitRequests` | `500`, `1048576`, `40` | the size of one request, and the most extra requests per part of a pass to find a record showback refuses. See [Requests and refused records](../../docs/llm-usage-writer.md#requests-and-refused-records) |
+| `retry.*`, `requestTimeoutSeconds` | 5 tries, 2 s doubling to 30 s, 20 s | retryable failures of the current windows only; the older block gets one try per request |
+| `concurrencyPolicy` | `Forbid` | the only value the schema accepts |
+| `activeDeadlineSeconds` | `240` | the script itself uses at most 5/8 of it |
 | `observed.enabled` | `false` | per-window gateway totals (`POST /v1/observed`) and a heartbeat per tenant (`POST /v1/heartbeat`) on every pass; renders a ClusterRole and binding (`get`, `list` on `namespaces`) and a second projected token. With it off the render is unchanged. See [Observed totals and heartbeats](#observed-totals-and-heartbeats) |
 | `tenants.namespaceSelector`, `tenants.userLabel` | `krateo.io/tenant=true`, `krateo.io/tenant-user` | used only with `observed.enabled`: the namespaces that are tenants and the label whose value names the tenant |
 | `image`, `resources` | the ClickHouse client of `krateo-portal-rollup` | |

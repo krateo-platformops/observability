@@ -39,7 +39,7 @@ read range (the earliest), so an at-least-once OTLP export retry cannot bill a c
 `SpanId` is never merged with another. Dropped rows are logged per window as `duplicate lines` (reason "same TraceId and
 SpanId") and totalled as `duplicate_lines` in `posted`. The initContainer runs `CREATE OR REPLACE VIEW` (the DDL user holds `DROP VIEW` on `llm_usage.*` and nowhere else), so a view made by chart 0.1.0 is replaced by the next pass with no manual step.
 
-One record per (owner, tenant, 5-minute window), all of a pass in one JSON array. A public-route record carries the line's tenant as `resourceId`; an agent-gateway record has no tenant and leaves the field out:
+One record per (owner, tenant, 5-minute window), in JSON arrays (see [Requests and refused records](#requests-and-refused-records)). A public-route record carries the line's tenant as `resourceId`; an agent-gateway record has no tenant and leaves the field out:
 
 ```json
 [{"org":"default","tenant":"alice","blueprint":"_gateway","metric":"llm_cost_usd","quantity":0.35,"unit":"USD","windowStart":"2026-12-05T10:00:00Z","windowEnd":"2026-12-05T10:05:00Z","source":"gateway"},
@@ -56,7 +56,50 @@ One record per (owner, tenant, 5-minute window), all of a pass in one JSON array
 - The field names are showback's (`internal/store/types.go`, which rejects a field it does not know).
 
 Schedule: every 5 minutes, `concurrencyPolicy: Forbid`. Every pass sends the last `lookbackWindows` (6) COMPLETE
-windows, the newest ending at now floored to 5 minutes, so a line that arrives late corrects its window.
+windows, the newest ending at now floored to 5 minutes, so a line that arrives late corrects its window. Then it sends one
+older block. The script uses at most 5/8 of `activeDeadlineSeconds` (150 of 240 seconds) and starts no request that no longer
+fits; the current windows go first.
+
+## Older windows
+
+After the current windows every pass sends ONE block of 2 hours (fixed UTC blocks) out of the last 17, a different one each time:
+the block whose number leaves the same remainder by 17 as the number of the pass. On the default schedule every block has its turn
+about every 85 minutes, so a window is sent again until it is 32 hours old. The writer keeps no state for this and asks showback
+nothing: a record that is sent again replaces itself. It follows that
+
+- windows that did not reach showback during a disturbance arrive within about 85 minutes after its end, if it was not longer than a day;
+- a line that arrives late corrects its window for 32 hours;
+- turning the writer on (or updating it from a version before 0.4.0) also sends the windows of the last 32 hours that `otel_logs` holds;
+- after a change of `showback.org` or `record.source`, which are part of the record's id, the windows of up to 34 hours are sent under the new
+  id and stay under the old one. Set `catchUp.enabled: false` for the change, and leave it so for 34 hours.
+
+`catchUp.enabled: false` leaves only the current windows. A Job started by hand can run at the same time as a scheduled one;
+that costs requests and changes no figure.
+
+## Requests and refused records
+
+The records go in requests of at most `batch.maxRecords` (500) records and `batch.maxBytes` (1 MiB), one after the other.
+showback takes at most 32 MiB and checks every record of a request before it stores any, so one record it does not accept refuses the whole
+request (400). The writer then halves the request until that record is alone: all the others go through, and the record is
+logged as `usage record refused`. `batch.splitRequests` (40) bounds the extra requests, separately for the current windows and for the older
+block; one refused record in 500 takes about 18. When nothing at all is accepted, no single record is at fault: the pass logs `usage not accepted`
+and no `usage record refused`. A refused record is sent again on every turn of its window, so it has one line each time.
+
+All records carry the same `source` (`record.source`), so a 403 is about the account or that source, never about one record: it is not halved.
+
+Three log lines are fixed, for alerts. None names an owner or a tenant:
+
+| `msg` | meaning | fields |
+|---|---|---|
+| `usage accepted` | everything of this part is in showback, except the `refused` records | `part`, `window_start`, `window_end`, `records`, `requests`, `refused` |
+| `usage not accepted` | at least one record of this part was not taken; its windows are sent again on their next turn | `part`, `window_start`, `window_end`, `http_status`, `reason`, `records`, `accepted` |
+| `usage record refused` | one record, alone in its request, was refused | `part`, `window_start`, `metric`, `http_status`, `reason` |
+
+`part` is `current` or `older`. The reasons of `usage not accepted`: `account refused` (401, 403), `no answer or a server error`, `no time left`,
+`every record refused`, `too many records refused` (more than `batch.splitRequests` could tell apart), `request refused` (another 4xx) and
+`clickhouse`. Those of `usage record refused`: `record not valid` (400) and `record too large` (413); showback's own log has the rest.
+A part with nothing to send writes none of the three. While ClickHouse cannot be reached the line with `clickhouse` waits in the
+pod's log and reaches `otel_logs` when ClickHouse is back.
 
 ## Owner-less lines
 
@@ -76,12 +119,14 @@ rewrites it before it expires). showback must list the ServiceAccount as a write
 | answer | what the run does | exit |
 |---|---|---|
 | 2xx | done | 0 |
-| 401, 403 | permanent: logged, not retried | 2 |
-| any other 4xx except 408 and 429 | permanent: logged, not retried | 3 |
-| 5xx, 408, 429, no answer, unreadable token | retried with a doubling delay (2 s, capped at 30 s), 5 tries | 1 when they run out |
+| 401, 403 | logged, not retried, not halved | 2 |
+| 400, 413 | the request is halved until the refused record is alone | 3 when a record stays refused |
+| any other 4xx except 408 and 429 | logged, not retried | 3 |
+| 5xx, 408, 429, no answer, unreadable token | retried with a doubling delay (2 s, capped at 30 s), 5 tries | 1 when they or the time run out |
 | ClickHouse error, or the view is missing | logged | 4 |
 
-A failed Job is the signal: nothing here swallows an error. No credential is ever logged.
+The exit code tells about the current windows (and the observed side). The older block gets one try per request, is left out when
+the current windows were stopped by the account, a missing answer or the time, and tells by its log lines only. No credential is ever logged.
 
 ## ClickHouse access
 
@@ -186,6 +231,7 @@ windows and the same `lookbackWindows` re-send, so a window's `window_end` is id
    - `llm_unpriced_requests` (`request`): the count of lines with model tokens and no usable price (the lines the pass logs
      as `unpriced`: tokens > 0 and a cost of 0 or none, or a `cost_status` of `unpriced` or `missing`), deduped the same way.
    - An owner-less line is tenant `_unknown`. The rows are sent even when `/v1/usage` had nothing to send.
+   - The older block's totals are sent too, with one try; a failure there is only logged. The heartbeats tell about the current windows.
 2. **A heartbeat per tenant**: `POST <showback.url>/v1/heartbeat` once per tenant, after the two POSTs,
    `{"feed":"llm","tenant":T,"observed_at":…,"status":S}` (plus `"detail"` when the status is not `ok`). The tenants are the
    namespaces matching the label selector `tenants.namespaceSelector` (default `krateo.io/tenant=true`), each named by the
@@ -215,11 +261,11 @@ token, 3 refused rows, 4 ClickHouse).
 
 ## What is not in the ledger
 
-- **Spend before the writer** is not there: the writer sends the last 30 minutes on every pass and never
-  backfills. `otel_logs` keeps 7 days, so a one-off backfill of that period is possible with `lookbackWindows`
-  raised for one run (up to 288, a day), but nothing older than the table's retention exists to read.
+- **Spend more than 32 hours before the writer was turned on** is not there: see [Older windows](#older-windows).
+  `otel_logs` keeps 7 days, and nothing older than the table's retention exists to read.
 - Lines without `owner` (above), and lines the gateway did not price (0 or no `cost_usd` with model tokens): logged as `unpriced`, never posted.
-- A line that arrives later than `lookbackWindows` windows after its window is not corrected.
+- A line that arrives more than 32 hours after its window is not counted (with `catchUp.enabled: false`, more than
+  `lookbackWindows` windows after it).
 - Anything the collectors dropped before it reached `otel_logs`.
 
 ## Tests
@@ -227,5 +273,7 @@ token, 3 refused rows, 4 ClickHouse).
 `helm unittest charts/krateo-llm-usage-writer` (render and schema: disabled by default, the ServiceAccount, the
 projected token volume and the CronJob when enabled, `showback.url` required when enabled) and
 `python3 tests/llm-usage-writer-docker.py .` (Docker: ClickHouse 26.10.3.7 with the rendered users, the chart's
-own script and client image, and a fake showback that refuses what showback 0.3.0 refuses). Both run in
+own script and client image, and a fake showback that refuses what showback 0.3.0 refuses) and
+`python3 tests/llm-usage-writer-catchup-docker.py .` (Docker: disturbances of 2 and 23 hours, refused records, passes that are stopped halfway,
+the time limit; each with a control that must come out differently). All run in
 `.github/workflows/check-llm-usage-writer.yaml`.

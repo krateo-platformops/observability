@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stand-in for showback's POST /v1/usage, for tests/llm-usage-writer-docker.py. Standard library only: it
+"""A stand-in for showback's POST /v1/usage, for tests/llm-usage-writer-docker.py and tests/llm-usage-writer-catchup-docker.py. Standard library only: it
 runs in a bare python image.
 
 What it copies from krateo-platformops/showback (0.3.0, 778a4385, internal/handlers/handlers.go and
@@ -25,12 +25,20 @@ What it adds for the test:
   - /state/scenario.json {"statuses": [...], "validate": bool, "rotate": bool}: the next requests answer these
     statuses in order (202 once the list is empty); with "rotate" the token file is replaced after every request
     that was authorized, the way the kubelet rewrites a projected token;
+  - more scenario keys, for /v1/usage only (tests/llm-usage-writer-catchup-docker.py):
+      "always": N              every request answers N (a disturbance with no end; the token rule comes first);
+      "max_bytes": N           a longer body is a 400 "http: request body too large", as showback answers above its own limit;
+      "refuse_tenants": [..]   a request that holds a record of one of these tenants is a 400 as a whole, and nothing of it is stored;
+      "before": T, "before_status": N   a request that holds a record whose windowStart is before T answers N;
+      "delay": S               every request is answered after S seconds;
+      "hang_at": N             the N-th request of the scenario gets no answer for "hang_seconds" and stores nothing;
   - /state/requests.jsonl: one line per request, with the raw body.
 """
 import hashlib
 import json
 import os
 import sys
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -138,6 +146,17 @@ class H(BaseHTTPRequestHandler):
                  "content_type": self.headers.get("Content-Type", ""), "token_at_request": want, "body": raw}
         code, out = 202, {}
         statuses = sc.get("statuses") or []
+        if self.path == "/v1/usage" and (sc.get("delay") or sc.get("hang_at")):
+            try:
+                with open(f"{STATE}/requests.jsonl") as f:
+                    before = sum(1 for _ in f)
+            except OSError:
+                before = 0
+            if sc.get("hang_at") == before + 1:
+                time.sleep(sc.get("hang_seconds", 60))
+                self.close_connection = True
+                return None
+            time.sleep(sc.get("delay", 0))
         if self.path not in ("/v1/usage", "/v1/observed", "/v1/heartbeat"):
             code, out = 404, {"error": "not found"}
         elif auth != f"Bearer {want}" or not want:
@@ -146,6 +165,9 @@ class H(BaseHTTPRequestHandler):
             code = statuses.pop(0)
             sc["statuses"] = statuses
             save(sc)
+            out = {"error": f"scripted {code}"}
+        elif self.path == "/v1/usage" and sc.get("always"):
+            code = sc["always"]
             out = {"error": f"scripted {code}"}
         else:
             code, out = {"/v1/usage": self.ingest, "/v1/observed": self.ingest_observed,
@@ -190,6 +212,9 @@ class H(BaseHTTPRequestHandler):
         return 202, {}
 
     def ingest(self, raw, validate):
+        sc = scenario()
+        if sc.get("max_bytes") and len(raw.encode()) > sc["max_bytes"]:
+            return 400, {"error": "http: request body too large"}
         try:
             body = json.loads(raw)
         except ValueError as e:
@@ -211,6 +236,10 @@ class H(BaseHTTPRequestHandler):
                     return 400, {"error": f"record {i}: windowEnd must be after windowStart"}
                 if not isinstance(r.get("quantity"), (int, float)) or r["quantity"] < 0:
                     return 400, {"error": f"record {i}: quantity must be >= 0"}
+            if r.get("tenant") in sc.get("refuse_tenants", ()):
+                return 400, {"error": f"record {i}: tenant {r['tenant']} is not accepted"}
+        if sc.get("before") and any(r.get("windowStart", "") < sc["before"] for r in recs):
+            return sc.get("before_status", 503), {"error": "scripted for older windows"}
         for r in recs:
             LEDGER[r.get("recordId") or record_id(r)] = r
         return 202, {"ingested": len(recs)}
