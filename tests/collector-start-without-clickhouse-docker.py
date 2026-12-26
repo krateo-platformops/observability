@@ -2,7 +2,7 @@
 """The collectors start without ClickHouse, wait for it, and deliver everything exactly once (otel-collector-daemonset 0.1.64 and siblings).
 
 The ClickHouse exporters of the collector charts run with create_schema false: the tables come from krateo-observability's schema Job. This test runs
-the REAL contrib 0.158.0 collector with the chart's own exporters (which batch by themselves: no batch processor stands in front), memory limiter and receiver limits (unchanged but for the endpoint, the login and
+the REAL contrib 0.167.0 collector with the chart's own exporters (which batch by themselves: no batch processor stands in front), memory limiter and receiver limits (unchanged but for the endpoint, the login and
 the file paths), the chart's own file log receiver and the chart's own processor transform/event-name, against a real ClickHouse 26.10.3.7.
 
   0. CONTROL. The same collector with create_schema true exits when ClickHouse is not there (the failure this change removes).
@@ -806,7 +806,10 @@ def phase_poison():
 
 def main():
     which = [a for a in sys.argv[1:] if a.startswith("--only=")]
-    only = which[0].split("=", 1)[1].split(",") if which else ["control", "outage", "install", "validate", "poison", "twostep"]
+    phases = ["control", "outage", "install", "validate", "poison", "twostep"]
+    only = which[0].split("=", 1)[1].split(",") if which else phases
+    if not set(only) <= set(phases):
+        raise SystemExit(f"--only names a phase that does not exist: {only} (there are {phases})")
     try:
         _phases(only)
     finally:

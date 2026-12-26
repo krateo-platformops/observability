@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return r.returncode == 0, r.stderr[:300]
 
     def ch(q, user="admin", pw="admin", stdin=None, args=()):
-        r = sh("docker", "exec", "-i", srv, "clickhouse-client", "--user", user, "--password", pw, *args, "-q", q, check=False, input=stdin)
+        r = sh("docker", "exec", *(["-i"] if stdin is not None else []), srv, "clickhouse-client", "--user", user, "--password", pw, *args, "-q", q, check=False, input=stdin)
         m = re.search(r"Code: (\d+)", r.stderr)
         return r.stdout.strip() if r.returncode == 0 else "ERR " + (m.group(1) if m else r.stderr[:120])
 
@@ -596,6 +596,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "duplicates-are-differences": ("a row present a different number of times is a difference", [("rm += MI[j]; ro += ON[j]; rd += DI[j]", "rm += MI[j] + DU[j]; ro += ON[j]; rd += DI[j]")], ["duplicates"], "counted as a duplicate"),
     }
 
+    if not set(ONLY) <= set(S):
+        raise SystemExit(f"COMPARE_ONLY names a scenario that does not exist: {ONLY} (there are {', '.join(S)})")
     # ---------------------------------------------------------------------------------------------------------------------------------------------
     try:
         images.pull_images([SERVER, CLIENT])

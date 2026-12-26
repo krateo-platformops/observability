@@ -505,12 +505,15 @@ def main():
     if sh("docker", "version").returncode:
         raise SystemExit("docker is needed")
     names = [v for v in os.environ.get("VARIANT", "disk-final,disk").split(",") if v]
+    ran = 0
     for name in names:
         for s in SECTIONS:
             if name == "disk" and s not in ("1",):
                 continue  # the mutant is only the control of section 1
+            ran += 1
             print(f"--- section {s} {name}", flush=True)
             {"1": sec1, "2": sec2, "3": sec3, "4": sec4, "5": sec5, "6": sec6, "7": sec7}[s](name)
+    adq.check(ran > 0, f"SECTION and VARIANT choose at least one section ({ran} ran)")
     print(f"{'FAIL' if adq.failures else 'PASS'}: {len(adq.failures)} failures", flush=True)
     sys.exit(1 if adq.failures else 0)
 

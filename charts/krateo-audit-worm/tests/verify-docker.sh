@@ -19,6 +19,13 @@ trap 'docker rm -f "$NAME" >/dev/null 2>&1; rm -rf "$W"' EXIT
 FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+# A command's whole output is read into a variable first and judged then: a reader at the end of a pipe that stops at its first match (grep -q) can end the
+# command before it, and with pipefail the pipe's result is then the command's, not the reader's.
+# seek TEXT ERE: 0 = it is there, 1 = it is not, 2 = there is nothing to judge (an empty output) or grep refused the expression.
+seek() { [ -n "$1" ] || return 2; grep -qE -e "$2" <<<"$1"; }
+# absent TEXT ERE GOOD BAD: passes only for an output that was read and does not hold the text. planted TEXT ERE WHAT: its control, the same search finds the text where it is.
+absent() { seek "$1" "$2"; case $? in 1) pass "$3" ;; 0) fail "$4" ;; *) fail "$3: NOT JUDGED, the output is empty or the expression is wrong" ;; esac; }
+planted() { if seek "$1" "$2"; then pass "CONTROL the same search finds $3"; else fail "CONTROL the same search does not find $3"; fi; }
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got '$1', want '$2')"; fi; }
 # the images: the refusal words and the pins are what they should be, and a wrong digest is refused by the second source (tests/images.py; SKIP when the mirror cannot be reached)
 while IFS= read -r _l; do case "$_l" in PASS*) pass "${_l#PASS  }" ;; FAIL*) fail "${_l#FAIL  }" ;; *) echo "$_l" ;; esac; done < <(python3 "$HERE/images.py" selftest; python3 "$HERE/images.py" control)
@@ -198,21 +205,23 @@ original_back "a query that fails"
 echo "== an unreachable or failing ClickHouse is an error, never 'does not exist yet' =="
 # A query inside a test ([ "$(has T)" != "1" ]) hides its failure from set -e: it reads as an empty
 # answer. The scripts must assign every answer first.
-grep -nE '\[ +"?\$\((has|CHQ)' "$W/scripts/"*.sh | grep -vE '^[^:]+:[0-9]+: *#' && fail "a query runs inside a test, so its failure reads as an answer" || pass "no query runs inside a test"
+CODE=$(grep -hv '^ *#' "$W/scripts/"*.sh) || CODE=""   # the scripts without their comment lines
+absent "$CODE" '\[ +"?\$\((has|CHQ)' "no query runs inside a test" "a query runs inside a test, so its failure reads as an answer"
+planted "$CODE"$'\n''if [ "$(has T)" != "1" ]; then' '\[ +"?\$\((has|CHQ)' "a query inside a test"
 noport() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9999 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
 OUT=$(noport seal); RC=$?
 [ "$RC" != "0" ] && pass "seal, ClickHouse unreachable: the Job fails" || fail "seal, ClickHouse unreachable: the Job passed"
-echo "$OUT" | grep -q 'NETWORK_ERROR\|Connection refused' && pass "seal, ClickHouse unreachable: the log names the connection error" || fail "seal, ClickHouse unreachable: no connection error in the log ($OUT)"
-echo "$OUT" | grep -q 'does not exist yet' && fail "seal, ClickHouse unreachable: reported as a missing table" || pass "seal, ClickHouse unreachable: not reported as a missing table"
-echo "$OUT" | grep -q '"krateo.audit.status":"store_unreachable"' && echo "$OUT" | grep -q '"service.name":"krateo-audit-sealer"' && pass "seal, ClickHouse unreachable: its own status, store_unreachable, on the sealer's line" || fail "seal, ClickHouse unreachable: no store_unreachable line ($OUT)"
+seek "$OUT" 'NETWORK_ERROR|Connection refused' && pass "seal, ClickHouse unreachable: the log names the connection error" || fail "seal, ClickHouse unreachable: no connection error in the log ($OUT)"
+absent "$OUT" 'does not exist yet' "seal, ClickHouse unreachable: not reported as a missing table" "seal, ClickHouse unreachable: reported as a missing table"   # its control is the absent source table below
+seek "$OUT" '"krateo.audit.status":"store_unreachable"' && seek "$OUT" '"service.name":"krateo-audit-sealer"' && pass "seal, ClickHouse unreachable: its own status, store_unreachable, on the sealer's line" || fail "seal, ClickHouse unreachable: no store_unreachable line ($OUT)"
 OUT=$(noport verify); RC=$?
 [ "$RC" != "0" ] && pass "verify, ClickHouse unreachable: the Job fails" || fail "verify, ClickHouse unreachable: the Job passed"
 LINE=$(echo "$OUT" | grep '"krateo.audit.status"' | tail -1)
-echo "$LINE" | grep -q '"krateo.audit.status":"store_unreachable"' && pass "verify, ClickHouse unreachable: its own status, store_unreachable (written without the database), never ok and never a tamper-class status" || fail "verify, ClickHouse unreachable: no store_unreachable line ($OUT)"
-echo "$LINE" | grep -q '"service.name":"krateo-audit-verifier"' && pass "verify, ClickHouse unreachable: the line is the verifier's" || fail "verify, ClickHouse unreachable: not the verifier's line"
+seek "$LINE" '"krateo.audit.status":"store_unreachable"' && pass "verify, ClickHouse unreachable: its own status, store_unreachable (written without the database), never ok and never a tamper-class status" || fail "verify, ClickHouse unreachable: no store_unreachable line ($OUT)"
+seek "$LINE" '"service.name":"krateo-audit-verifier"' && pass "verify, ClickHouse unreachable: the line is the verifier's" || fail "verify, ClickHouse unreachable: not the verifier's line"
 CH -q "CREATE DATABASE IF NOT EXISTS empty_db"
 OUT=$(dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=empty_db -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$NAME" sh /scripts/seal.sh 2>&1); RC=$?
-[ "$RC" != "0" ] && echo "$OUT" | grep -q 'does not exist yet' && pass "seal, source table really absent: 'does not exist yet' (control)" || fail "seal, source table really absent: rc=$RC ($OUT)"
+[ "$RC" != "0" ] && seek "$OUT" 'does not exist yet' && pass "seal, source table really absent: 'does not exist yet' (control)" || fail "seal, source table really absent: rc=$RC ($OUT)"
 CH -q "DROP DATABASE empty_db"
 
 echo "== a long chain inside the deadline =="
@@ -227,7 +236,9 @@ expect "$(attr checked_seals)" "$LONG_CHAIN" "all $LONG_CHAIN seals checked"
 [ "$E" -le "$LIMIT" ] && pass "$LONG_CHAIN seals in ${E}s (limit ${LIMIT}s)" || fail "$LONG_CHAIN seals took ${E}s (limit ${LIMIT}s)"
 
 echo "== a database password that starts with a dash, and never an argument of the client =="
-if grep -n -e '--password' -e '--user' "$W"/scripts/*.sh "$W"/scripts/*.sql 2>/dev/null | grep -v '^[^:]*:[0-9]*: *#' | grep -q .; then fail "a script puts the login on the client's command line"; else pass "no script gives clickhouse-client --user or --password (it reads CLICKHOUSE_USER and CLICKHOUSE_PASSWORD)"; fi
+CODE=$(grep -hv '^ *#' "$W"/scripts/*.sh "$W"/scripts/*.sql) || CODE=""   # a file that cannot be read leaves nothing to judge
+absent "$CODE" '--password|--user' "no script gives clickhouse-client --user or --password (it reads CLICKHOUSE_USER and CLICKHOUSE_PASSWORD)" "a script puts the login on the client's command line"
+planted "$CODE"$'\n''clickhouse-client --user u --password p' '--password|--user' "a login on the client's command line"
 DASH_PW="-dash$(od -An -tx1 -N 6 /dev/urandom | tr -d ' \n')"
 CH -q "CREATE USER IF NOT EXISTS dashu IDENTIFIED WITH sha256_password BY '$DASH_PW'" && CH -q "GRANT CURRENT GRANTS ON *.* TO dashu" && pass "a user whose password starts with a dash" || fail "could not create the dash user"
 dash_script() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=dashu -e "CLICKHOUSE_PASSWORD=$DASH_PW" -e LAG_SECONDS=0 "$NAME" sh "/scripts/$1.sh" 2>&1; }
@@ -545,7 +556,7 @@ echo "== time limits, and a pass that runs past its budget (0.2.3) =="
 # vout ENV...: the verifier's whole output; the exit code is the caller's $?
 vout() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1; }
 vsay() { # TEXT NAME VALUE: the line says "krateo.audit...":"value"
-  printf '%s\n' "$1" | grep '"krateo.audit.status"' | tail -1 | grep -q "\"$2\":\"$3\""
+  seek "$(printf '%s\n' "$1" | grep '"krateo.audit.status"' | tail -1)" "\"$2\":\"$3\""
 }
 mini
 expect "$(vrun -e CH_QUERY_TIMEOUT=5 | cut -d' ' -f1-2)" "0 ok" "CONTROL a query limit of 5 s on a healthy chain: ok (the limits do no harm by themselves)"
@@ -590,17 +601,20 @@ done
 PAUSER=$!
 TA=$(date +%s); OUT=$(dx -e CH_HOST="$PIP" -e CH_PORT=9000 -e CH_DB=default -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e "$NAME" sh -c '. /scripts/lib.sh; CHQ -q "SELECT sleepEachRow(1) FROM numbers(40) SETTINGS max_block_size=1 FORMAT Null"; echo "client_rc=$?"' 2>&1); TB=$(date +%s)
 wait "$PAUSER" 2>/dev/null
-printf '%s\n' "$OUT" | grep -q 'client_rc=0' && fail "a paused server: the client returned success" || pass "a paused server: the client did not return success"
+seek "$OUT" 'client_rc=[1-9]' && pass "a paused server: the client did not return success" || fail "a paused server: the client returned success, or no exit code: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-200)"
 [ $((TB - TA)) -lt 40 ] && pass "...in $((TB - TA)) s (the server was paused after 3 s; without the cap it waited for the unpause)" || fail "...it took $((TB - TA)) s: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-200)"
 # the same through a whole job: the verifier ends with store_unreachable and timeout true
 TA=$(date +%s); OUT=$(dx -e CH_HOST="$PIP" -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 -e CH_QUERY_TIMEOUT=1 -e CH_CONNECT_TIMEOUT=3 "$NAME" sh /scripts/verify.sh 2>&1); RC=$?; TB=$(date +%s)
 expect "$RC" "1" "a paused server: the verifier ends with exit 1"
 vsay "$OUT" krateo.audit.status store_unreachable && vsay "$OUT" krateo.audit.timeout true && pass "...status store_unreachable and timeout true" || fail "...no store_unreachable with timeout true: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-300)"
 [ $((TB - TA)) -lt 40 ] && pass "...in $((TB - TA)) s" || fail "...it took $((TB - TA)) s"
+TIMED_OUT=$(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1)   # a line that does carry the timeout attribute, for the control below
 docker unpause "$PN" >/dev/null 2>&1; docker rm -f "$PN" >/dev/null 2>&1
 # CONTROL: a port nobody listens on is refused at once and is not called a timeout
 OUT=$(noport verify); RC=$?
-printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | grep -q '"krateo.audit.timeout"' && fail "CONTROL a refused connection is called a timeout" || pass "CONTROL a refused connection is store_unreachable without the timeout attribute"
+LINE=$(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1)
+absent "$LINE" '"krateo.audit.timeout"' "CONTROL a refused connection is store_unreachable without the timeout attribute" "CONTROL a refused connection is called a timeout"
+planted "$TIMED_OUT" '"krateo.audit.timeout"' "the timeout attribute on the paused server's line"
 # 3. a pass that runs past its budget has checked only the first seals, and says so: unknown, never ok, and nothing it did not read is called unsealed
 mini
 OUT=$(vout -e VERIFY_BATCH_SEALS=1 -e VERIFY_BATCH_SLEEP_SECONDS=2 -e VERIFY_BUDGET_SECONDS=1); RC=$?
@@ -648,9 +662,12 @@ fi
 # 4. set_status never changes an exit code: a status that cannot be written is lost, and the script goes on
 OUT=$(dx "$NAME" sh -c 'set -eu; . /scripts/lib.sh; set_status ../nonexistent/x fail why "some text"; echo "went on"' 2>&1); RC=$?
 expect "$RC:$(printf '%s' "$OUT" | tail -1)" "0:went on" "set_status with nowhere to write: the script goes on, exit 0"
-if mutated plainstatus lib.sh 's/^      ( printf /      printf /; s/ ) 2>\/dev\/null || true$//'; then
+planted "$OUT" 'went on' "the words of a script that goes on"
+if mutated plainstatus lib.sh 's/^\( *\)( printf /\1printf /; s/ ) 2>\/dev\/null || true$//'; then
   OUT=$(dx "$NAME" sh -c 'set -eu; . /scripts/lib.sh; set_status ../nonexistent/x fail why "some text"; echo "went on"' 2>&1); RC=$?
-  [ "$RC" != "0" ] && ! printf '%s' "$OUT" | grep -q "went on" && pass "MUTATION set_status writes with a plain redirect: the script stops (so the test above covers it)" || fail "MUTATION set_status plain: rc=$RC out=$OUT"
+  [ "$RC" != "0" ] || fail "MUTATION set_status plain: the script ended with 0"
+  seek "$OUT" 'nonexistent/x' || fail "MUTATION set_status plain: the script did not stop at the file it cannot write (output: $OUT)"
+  absent "$OUT" 'went on' "MUTATION set_status writes with a plain redirect: the script stops (so the test above covers it)" "MUTATION set_status plain: rc=$RC out=$OUT"
   restore_script lib.sh
 fi
 cp "$W/verify.sh.keep" "$W/scripts/verify.sh"

@@ -403,6 +403,8 @@ def main_():
         "audit-export": {**aw, "pod": "-export", "containers": ["produce"], "override": probe("export"), "env": {}, "effect_out": True, "effect": probe_effect("export")},
         "audit-export-verify": {**aw, "pod": "export-verify", "containers": ["verify"], "override": probe("export-verify"), "env": {}, "effect_out": True, "effect": probe_effect("export-verify")},
     })
+    if not set(ONLY) <= set(clients):
+        raise SystemExit(f"--client names a client that does not exist: {ONLY} (there are {sorted(clients)})")
     hosts = set()
     for n, spec in clients.items():
         if ONLY and n not in ONLY:

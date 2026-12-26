@@ -45,6 +45,7 @@ spec:
           # The kubelet sends TERM when the Job's time limit is reached and kills after this many seconds: the scripts write their last line in that time.
           terminationGracePeriodSeconds: 60
           serviceAccountName: {{ $fn }}-export
+          serviceAccount: {{ $fn }}-export
           automountServiceAccountToken: false
           {{- with .Values.podSecurityContext }}
           securityContext:

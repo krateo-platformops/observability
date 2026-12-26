@@ -257,7 +257,7 @@ class Server:
         self.name, self.port, self.pws = name, port, pws
 
     def cli(self, sql, user="default", pw="", stdin=None, settings=()):
-        cmd = client_argv(self.name, user, pw, settings, sql)
+        cmd = client_argv(self.name, user, pw, settings, sql, stdin)
         p = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
         m = re.search(r"Code: (\d+)", p.stderr)
         return (True, p.stdout.strip()) if p.returncode == 0 else (False, m.group(1) if m else p.stderr[:200])
@@ -321,11 +321,11 @@ def verdict_case(srv, validator, name, run, rows, declared, deadline, want, reas
     return got
 
 
-def client_argv(container, user, pw, settings, sql):
+def client_argv(container, user, pw, settings, sql, stdin=None):
     """The clickhouse-client command. The password goes as --password=<pw>, one argument: the passwords are
     secrets.token_urlsafe(24), which starts with '-' one time in 64, and `--password -abc` makes the client read
     -abc as an option (error 552, UNRECOGNIZED_ARGUMENTS), which failed one user's check at random."""
-    return ["docker", "exec", "-i", container, "clickhouse-client", "--user", user, f"--password={pw}", *settings, "-q", sql]
+    return ["docker", "exec", *(["-i"] if stdin is not None else []), container, "clickhouse-client", "--user", user, f"--password={pw}", *settings, "-q", sql]
 
 
 def start(root, chc):

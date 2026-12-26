@@ -24,6 +24,13 @@ trap 'docker rm -f "$NAME" "$NAME-a" "$NAME-b" "$NAME-one" >/dev/null 2>&1; dock
 FAILS=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS+1)); }
+# A command's whole output is read into a variable first and judged then: a reader at the end of a pipe that stops at its first match (grep -q) can end the
+# command before it, and with pipefail the pipe's result is then the command's, not the reader's.
+# seek TEXT ERE: 0 = it is there, 1 = it is not, 2 = there is nothing to judge (an empty output) or grep refused the expression.
+seek() { [ -n "$1" ] || return 2; grep -qE -e "$2" <<<"$1"; }
+# absent TEXT ERE GOOD BAD: passes only for an output that was read and does not hold the text. planted TEXT ERE WHAT: its control, the same search finds the text where it is.
+absent() { seek "$1" "$2"; case $? in 1) pass "$3" ;; 0) fail "$4" ;; *) fail "$3: NOT JUDGED, the output is empty or the expression is wrong" ;; esac; }
+planted() { if seek "$1" "$2"; then pass "CONTROL the same search finds $3"; else fail "CONTROL the same search does not find $3"; fi; }
 
 python3 "$HERE/seal-race-rules.py" --self-test && pass "the rule itself: allowed and forbidden cases" || fail "the rule itself is wrong"
 mkdir -p "$W/scripts" "$W/scripts-mut" "$W/go"
@@ -37,7 +44,7 @@ PY
 python3 "$HERE/images.py" pull "$IMAGE" || { echo "FAIL  the image $IMAGE could not be pulled"; exit 1; }   # one place for the second source (tests/images.py)
 docker network create "$NET" >/dev/null || { echo "FAIL  no docker network"; exit 1; }
 docker run -d --name "$NAME" --network "$NET" -e TZ="${SERVER_TZ:-UTC}" -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 "$IMAGE" >/dev/null
-CH() { docker exec -i "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
+CH() { docker exec "$NAME" clickhouse-client --user e2e --password e2e "$@"; }
 for _ in $(seq 1 60); do CH -q "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
 GOT_VERSION="$(CH -q 'SELECT version()' 2>/dev/null | tr -d '\r')"
 WANT_VERSION="${IMAGE##*:}"; WANT_VERSION="${WANT_VERSION%-alpine}"
@@ -187,7 +194,8 @@ OUT=$(lscript seal); RC=$?
 [ "$(CH -q 'SELECT count() FROM krateo_audit_seal')" = "1" ] && pass "...and seal 1 is there" || fail "no seal 1 without a deduplication window"
 [ "$(window)" = "0" ] && pass "...and the table still has no window" || fail "the window appeared without the right to set it: $(window)"
 [ "$(echo "$OUT" | grep -c '"krateo.audit.status":"seal_unguarded"')" = "1" ] && pass "...and said seal_unguarded, once, in a line of its own (WARN)" || { fail "not exactly one seal_unguarded line"; echo "$OUT" | tail -5; }
-echo "$OUT" | grep '"krateo.audit.status":"seal_unguarded"' | grep -q '"severity_text":"WARN"' && pass "...at WARN" || fail "seal_unguarded is not WARN"
+UNGUARDED="$OUT"   # an output that does hold a seal_unguarded line, for the controls below
+seek "$(printf '%s\n' "$OUT" | grep '"krateo.audit.status":"seal_unguarded"')" '"severity_text":"WARN"' && pass "...at WARN" || fail "seal_unguarded is not WARN"
 
 echo "== without the guard, a doubled number is reported by the run that sees it, at once =="
 G="${GAP_ROUNDS:-30}"; g_dup=0; g_unseen=0
@@ -200,7 +208,7 @@ for r in $(seq 1 "$G"); do
   [ "$N" != "1" ] && [ "$g_dup" -lt 3 ] && dump_round "unguarded round $r"
   if [ "$N" -gt 1 ]; then
     g_dup=$((g_dup+1))
-    { [ "$RA$RB" != "00" ] && cat "$W/a.out" "$W/b.out" | grep -q '"krateo.audit.status":"seal_not_unique"'; } || g_unseen=$((g_unseen+1))
+    { [ "$RA$RB" != "00" ] && seek "$(cat "$W/a.out" "$W/b.out")" '"krateo.audit.status":"seal_not_unique"'; } || g_unseen=$((g_unseen+1))
   fi
 done
 echo "unguarded rounds with a doubled number: $g_dup of $G (informational: without the guard it depends on timing)"
@@ -213,12 +221,13 @@ CH -q "GRANT ALTER MODIFY SETTING ON default.krateo_audit_seal TO sealer"
 OUT=$(lscript seal); RC=$?
 [ "$RC" -eq 0 ] && pass "with the right to alter the seal table's settings: the sealer sets the window and seals" || { fail "the sealer failed after the grant"; echo "$OUT" | tail -5; }
 [ "$(window)" != "0" ] && [ -n "$(window)" ] && pass "the window is on the table now" || fail "no window on the table after the run"
-[ "$(echo "$OUT" | grep -c seal_unguarded)" = "0" ] && pass "...and no seal_unguarded line" || fail "seal_unguarded after the window was set"
+absent "$OUT" 'seal_unguarded' "...and no seal_unguarded line" "seal_unguarded after the window was set"
+planted "$UNGUARDED" 'seal_unguarded' "the seal_unguarded line of the run without a window"
 CH -q "REVOKE ALTER MODIFY SETTING ON default.krateo_audit_seal FROM sealer"
 insert 3; sleep 1.1
 OUT=$(lscript seal); RC=$?
 [ "$RC" -eq 0 ] && [ "$(CH -q 'SELECT count() FROM krateo_audit_seal')" = "2" ] && pass "with the window set, the sealer needs no right to alter anything" || fail "the next run failed without the alter right (exit $RC)"
-[ "$(echo "$OUT" | grep -c seal_unguarded)" = "0" ] && pass "...and no seal_unguarded line" || fail "seal_unguarded with the window set"
+absent "$OUT" 'seal_unguarded' "...and no seal_unguarded line" "seal_unguarded with the window set"
 [ "$(status)" = "ok" ] && pass "verify: ok" || fail "verify: $(status)"
 
 echo "== a restore brings numbers back that the fresh tables already used =="

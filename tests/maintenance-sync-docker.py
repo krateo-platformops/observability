@@ -201,7 +201,7 @@ def run(work, ctr, ddl, grant_sql, sync_script):
         return 1
 
     def ch(sql, user=None, password=None, fmt=None, check_rc=True):
-        args = ["docker", "exec", "-i", CH, "clickhouse-client"]
+        args = ["docker", "exec", CH, "clickhouse-client"]
         if user:
             args += ["--user", user, "--password", password]
         if fmt:

@@ -59,6 +59,7 @@ spec:
         spec:
           restartPolicy: Never
           serviceAccountName: {{ $name }}-verify
+          serviceAccount: {{ $name }}-verify
           automountServiceAccountToken: false
           {{- with $.Values.podSecurityContext }}
           securityContext:

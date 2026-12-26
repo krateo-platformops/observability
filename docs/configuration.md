@@ -359,8 +359,8 @@ ClickHouse 26.2 and later) with the setting added to its SETTINGS clause, and ru
 setting differs from the window. A fresh install gets the tables with the window (or, if a collector's exporter was first, its own table, which
 the Job then alters: the exporter's `create_schema` is the same `CREATE ... IF NOT EXISTS`); an existing install keeps its table and gets the
 setting from the Job that its upgrade renders. They come before the billing views, whose guards need the metric tables. `tests/otel-dedup-window-docker.py` compares `SHOW CREATE TABLE` of the real exporter's tables with the Job's and fails on any
-difference other than the setting, so a collector bump that changes the exporter's DDL is caught: regenerate `files/clickhouse-schema.yaml` from the new
-exporter's `internal/sqltemplates`.
+difference other than the setting and the ones it names (`ACCEPTED`: where the DDL of the 0.167.0 exporter differs from the tables the Job makes, which stay as
+they are), so a collector bump that changes the exporter's DDL is caught: name the difference there, or change `files/clickhouse-schema.yaml`.
 
 | Key | Default | Effect |
 |---|---|---|
@@ -730,6 +730,8 @@ Wraps the same upstream chart in `daemonset` mode, stock
 - `config.receivers`: `filelog` with a container parser + multiline recombine;
   `hostmetrics`/`kubeletstats` at 60s (kubeletstats adds pod/container cpu+memory
   limit/request utilization and uptime metrics).
+  From 0.1.70 `container.cpu.usage`, `k8s.pod.cpu.usage` and `k8s.node.cpu.usage`, and the utilization metrics derived from
+  them, are the average over the time between two scrapes (60 s), and have no value on the first scrape after a start.
 - **Volume metrics** (0.1.19, installer#393): `kubeletstats` adds the `volume` group, keeping
   `k8s.volume.available` and `k8s.volume.capacity` and turning the inode metrics off.
   `filter/pvc-volumes` keeps only PersistentVolumeClaims, because most pod volumes are
@@ -939,9 +941,9 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `SeverityNumber >= 17` for errors, because `SeverityText` is the level as emitted: `PANIC` and
   `ERROR+1` are errors too. Unknown levels keep their text with `SeverityNumber` 0. camelCase
   `traceId` is plumbing's shortid and is deliberately not mapped.
-- `config.processors.transform`: strips ANSI escapes from log bodies and copies the pod
-  label `krateo.io/composition-id` into the log attributes (label-based attribution —
-  the daemonset does not run `compositionresolver`).
+- `config.processors.transform`: strips ANSI escapes from log bodies. The pod label
+  `krateo.io/composition-id` is on the row as a resource attribute, under that name (`k8sattributes` writes every pod
+  label under its own key; the daemonset does not run `compositionresolver`).
 - `config.exporters.clickhouse`: same endpoint/creds as the deployment chart;
   `create_schema: true` here is what creates `otel_traces` (the gateway has no traces
   pipeline); **`ttl: 168h`** — do not remove.
@@ -967,8 +969,8 @@ Wraps the same upstream chart in `daemonset` mode, stock
     `collector.instance.id` excluded (`service.name`, `span.name`, `status.code` kept); explicit
     ms buckets 25 … 10000; `aggregation_cardinality_limit: 2000`.
   - Metric names, attribute keys and how to query them: [SLO → span metrics](./SLO.md#span-metrics-the-inputs-for-performance-alerts).
-  - `span_metrics`, `filter` and `transform` are compiled into `otelcol-contrib` 0.158.0 (checked with
-    `otelcol-contrib components` on that image). If the image changes, check again: `helm
+  - `span_metrics`, `filter` and `transform` are compiled into `otelcol-contrib` 0.167.0 (`hack/check-collector-components.py`
+    compares the rendered config with the image's `components`, in CI). The check is needed: `helm
     template` renders an unknown component without complaint and the collector only rejects
     it at startup.
 - **Traces go to the tail sampler, not to ClickHouse** (0.1.20, observability#118 step 2). The
@@ -1104,7 +1106,7 @@ opentelemetry-collector:
   absent. Against 0.1.52 the node agent's render differs only by the pushed-identity change above (`tests/export-senders-render.py`
   compares the default, child, gateway-forwarding, forward-only, extra-sources, audit-collector and tenant-shipper renders with the
   branch point's, with that change undone; child mode, forward-only and the tenant shipper are byte for byte the branch point's).
-- The exporter's TYPE name follows the image: the daemonset and the tail sampler run the contrib 0.158.0 image, which lists the gRPC OTLP
+- The exporter's TYPE name follows the image: the daemonset and the tail sampler run the contrib 0.167.0 image, which lists the gRPC OTLP
   exporter as `otlp_grpc` (`otlp` is a deprecated alias there that the components gate does not match), so their exporters are
   `otlp_grpc/export` and `otlp_grpc/export-audit`; the deployment chart's Krateo collector calls it `otlp`, so it keeps `otlp/export`.
   Nothing that existed before (`otlp/gateway`, the loadbalancing exporter's own protocol, the receivers) is renamed.

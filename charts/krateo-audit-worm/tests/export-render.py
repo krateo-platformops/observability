@@ -66,7 +66,9 @@ def always_named(ds, what):
     sas = {d["metadata"]["name"] for d in ds if d["kind"] == "ServiceAccount"}
     for d in ds:
         if d["kind"] == "CronJob":
-            n = d["spec"]["jobTemplate"]["spec"]["template"]["spec"].get("serviceAccountName")
+            ps = d["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+            n = ps.get("serviceAccountName")
+            check(ps.get("serviceAccount") == n, f"{what}: the CronJob {d['metadata']['name']} names it in both fields")
             check(n in sas, f"{what}: the CronJob {d['metadata']['name']} names a ServiceAccount that is rendered ({n})")
 
 

@@ -430,7 +430,7 @@ def part1_restart(env, relay_a):
 # --- part 2 --------------------------------------------------------------------------------------
 
 def ch_exec(name, sql, stdin=None, user=None, password=None):
-    cmd = ["docker", "exec", "-i", name, "clickhouse-client"]
+    cmd = ["docker", "exec", *(["-i"] if stdin is not None else []), name, "clickhouse-client"]
     if user:
         cmd += ["--user", user, f"--password={password}"]  # one argument: a urlsafe password may start with "-"
     cmd += ["-q", sql]
@@ -559,7 +559,7 @@ def main():
     relay_b, _, _ = render(root, "tenant-b", "cb")
     ctr = pod["containers"][0]
     image, sc = ctr["image"], ctr["securityContext"]
-    check(image == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0", f"image {image}")
+    check(image == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0", f"image {image}")
     check(sc.get("runAsUser") == 0 and sc.get("capabilities") == {"drop": ["ALL"]} and sc.get("readOnlyRootFilesystem") is True
           and sc.get("allowPrivilegeEscalation") is False, "rendered: root with no capabilities, read-only root, no escalation")
     # 10: validate the unmodified rendered config.

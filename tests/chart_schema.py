@@ -59,5 +59,5 @@ def make_tables_kube(kubectl, root=".", user="default", env_password="CLICKHOUSE
     if r.returncode != 0:
         return r.returncode, "copy failed: " + r.stderr.decode()[-300:]
     script = f'CH_HOST=127.0.0.1 CH_USER={user} CLICKHOUSE_PASSWORD="${env_password}" SCHEMA_BACKOFF=1 SCHEMA_ATTEMPTS=3 sh /schema/apply.sh'
-    p = subprocess.run([*kubectl, "sh", "-c", script], capture_output=True, text=True)
+    p = subprocess.run([*(a for a in kubectl if a != "-i"), "sh", "-c", script], capture_output=True, text=True)   # no input: without -i
     return p.returncode, p.stderr

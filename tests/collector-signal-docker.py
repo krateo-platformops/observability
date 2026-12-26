@@ -28,7 +28,7 @@ sys.argv = [sys.argv[0], str(ROOT)]  # the helper module reads its own arguments
 spec = importlib.util.spec_from_file_location("selftel", HERE / "collector-self-telemetry-docker.py")
 st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
-TELEMETRYGEN = "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.158.0"
+TELEMETRYGEN = "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.167.0"
 fails = 0
 
 

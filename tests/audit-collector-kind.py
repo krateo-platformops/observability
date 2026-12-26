@@ -204,7 +204,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
     require_vendored(str(root / CHART))
-    img = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0"
+    img = "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0"
     render(root)
     out = sh("helm", "template", REL, str(root / CHART), "-n", NS, "--set", "auditCollector.enabled=true")
     check(f'image: "{img}"' in out, f"the audit collector runs the agents' image ({img})")

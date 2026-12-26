@@ -45,10 +45,11 @@ import json
 import pathlib
 import re
 import sys
-import time
-import urllib.request
 
 import yaml
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tests"))
+from fetch_url import fetch  # noqa: E402  (a few tries for a busy server, then red)
 
 ALERT = "sre-krateo-definition-not-ready"
 RECONCILE = "sre-krateo-composition-reconcile-error"
@@ -62,18 +63,6 @@ URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/
 MIN_READY_ROWS = 12
 CONTRACT_URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/docs/internals/engine-log-lines.md"
 KNOWN = {"healthy", "converging", "unevaluated", "failed"}
-
-
-def fetch(url):
-    last = None
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(url, timeout=30) as r:
-                return r.read().decode()
-        except Exception as e:  # any failure is a failure of the gate, not a pass
-            last = e
-            time.sleep(2 * attempt)
-    raise SystemExit(f"FAIL cannot fetch {url}: {last}")
 
 
 def witness_ready_pairs(root):
@@ -213,7 +202,7 @@ def main():
     if not m:
         raise SystemExit(f"FAIL no `tag:` in {PIN}")
     tag = m.group(1)
-    text = pathlib.Path(a.table).read_text() if a.table else fetch(a.url or URL.format(tag=tag))
+    text = pathlib.Path(a.table).read_text() if a.table else fetch(a.url or URL.format(tag=tag)).decode()
     # The pause witness silences a healthy non-True pair only when the where holds the token.
     silenced = witness_ready_pairs(root) if TOKEN in alert_where(root, a.values) else frozenset()
     good, bad, n, paused = table_reasons(text, silenced)
@@ -227,7 +216,7 @@ def main():
         print(f"FAIL converging or unevaluated in the table, missing from the alert's list (it would fire on them): {missing}")
     if extra:
         print(f"FAIL on the alert's list, not a converging or unevaluated Ready pair in the table (it would stay silent on them): {extra}")
-    ctext = pathlib.Path(a.contract).read_text() if a.contract else fetch(CONTRACT_URL.format(tag=tag))
+    ctext = pathlib.Path(a.contract).read_text() if a.contract else fetch(CONTRACT_URL.format(tag=tag)).decode()
     c_msg, c_keys, c_verdict = contract(ctext)
     a_msg, a_keys, a_verdict = reconcile_refusal(root, a.values)
     print(f"{RECONCILE} reads msg {a_msg!r}, keys {sorted(a_keys)}, verdict {a_verdict!r}; the contract at {tag} has msg {c_msg!r}, {len(c_keys)} keys")

@@ -70,6 +70,9 @@ import tempfile
 import time
 import uuid
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+from fetch_url import fetch  # noqa: E402  (a few tries for a busy server, then red)
+
 # --- PINS: every tool and image, and where the version comes from -----------------------------------------------
 PINS = {
     # kind binary: v0.31.0 from .github/actions/install-kind in the workflow (printed at start); only the node image is pinned here.
@@ -81,14 +84,15 @@ PINS = {
     "vcluster": "0.36.0",
     # ClickHouse: the image krateo-observability pins (SELECT version() on a production cluster, 2026-11-11).
     "clickhouse": "clickhouse/clickhouse-server:26.10.3.7",
-    # The collector image the three collector charts pin (appVersion 0.158.0).
-    "collector": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0",
+    # The collector image the three collector charts pin (appVersion 0.167.0).
+    "collector": "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0",
     # telemetrygen is released with the collector-contrib: the same version tag, GHCR package of
     # open-telemetry/opentelemetry-collector-contrib (unverified from this workstation; preflight-refs resolves it in CI).
-    "telemetrygen": "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.158.0",
+    "telemetrygen": "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.167.0",
     # network probes, the image the other kind suites use.
     "busybox": "busybox:1.36",
 }
+CALICO_SHA256 = "ef325a26cb4e0a2d386d0e512c0cf4fd0fa935ac25777b41b0d3737153025a1c"  # of the Calico manifest above, read 2026-12-26
 CLUSTER = "gwe2e-" + uuid.uuid4().hex[:6]
 SYS = "krateo-system"
 GATEWAY_SVC = "krateo-otel-gateway"
@@ -292,7 +296,9 @@ def make_cluster():
                    "  podSubnet: 192.168.0.0/16\nnodes:\n  - role: control-plane\n")
     run("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--config", str(cfg), "--image", PINS["node"],
         "--wait", "60s", check_=False)  # not Ready until a CNI is: --wait only bounds the control plane
-    kh("apply", "-f", PINS["calico"])
+    manifest = WORK / "calico.yaml"
+    manifest.write_bytes(fetch(PINS["calico"], sha256=CALICO_SHA256))
+    kh("apply", "-f", str(manifest))
     kh("-n", "kube-system", "rollout", "status", "ds/calico-node", "--timeout=300s")
     kh("-n", "kube-system", "rollout", "status", "deploy/calico-kube-controllers", "--timeout=300s")
     kh("wait", "--for=condition=Ready", "node", "--all", "--timeout=300s")

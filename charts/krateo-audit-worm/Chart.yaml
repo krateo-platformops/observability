@@ -102,6 +102,7 @@ type: application
 # own read-only login, audit_comparer, on three tables) and says per day: equal, rows missing in the source, rows only in the source, rows different, with counts and the first
 # hour. Its own statuses, event (krateo.audit.compare) and Alerts. Values: compare.*. The full run (compare.full, a suspended CronJob started by hand) compares every day, one at a time; a full run that ends ok ends the mismatch Alert. The login audit_comparer is created by krateo-observability 0.1.129.
 # The compare's own Secret reference is optional: until the audit_comparer login exists every run says compare_not_permitted ("not set up yet"), compares nothing and exits 0; a login the server refuses says so (code 516).
+# The CronJobs name their ServiceAccount in both fields (serviceAccountName and its alias serviceAccount), so that a change to a version without one leaves no reference.
 version: 0.2.8
 keywords:
   - audit
