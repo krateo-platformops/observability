@@ -76,6 +76,13 @@ jobs:
           python3 hack/check-chart-versions.py --self-test
           python3 hack/check-chart-versions.py
 
+      # A pod template that names its ServiceAccount only sometimes (under a condition, or since the last release) names it in both fields.
+      - name: ServiceAccount named in both fields where a version or a value has none
+        if: ${{ !cancelled() }}
+        run: |
+          python3 hack/check-service-account-fields.py --self-test
+          python3 hack/check-service-account-fields.py
+
       # The collectors' own statistics have ONE definition (hack/templates/_self-telemetry.tpl); every collector chart carries a copy.
       - name: Collector self-telemetry copies are in step with their source
         if: ${{ !cancelled() }}
