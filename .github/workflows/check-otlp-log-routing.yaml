@@ -39,6 +39,7 @@ on:
       - ".github/workflows/check-otlp-log-routing.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/ch_ready.py"
   push:
     branches: [main]
     paths:
@@ -66,6 +67,7 @@ on:
       - "tests/fixtures/collector-otlp-sources-values.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/ch_ready.py"
   workflow_dispatch:
   workflow_call:
     inputs:

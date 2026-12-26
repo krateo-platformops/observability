@@ -18,8 +18,8 @@
 # are read from the dispatched ref (a `uses: ./...` call), the charts, tests and scripts from the candidate.
 # Dispatch from main; `resolve` prints a notice when the two commits differ.
 #
-# WHAT IS CALLED. Every other workflow in .github/workflows, including lint, the vendored-subcharts check, the
-# helm-unittest and render checks, the docker and kind suites and, called straight from the shared
+# WHAT IS CALLED. Every other workflow in .github/workflows, including lint, check-static (the ~40 short static checks, the
+# vendored-subcharts check among them, in one job), the docker and kind suites and, called straight from the shared
 # organisation workflow (not through the local preflight-refs.yaml, see the job below), preflight-refs.
 # hack/check-release-candidate-coverage.py (run by lint.yaml on every pull request) fails if a workflow is
 # neither called here nor listed in its EXCLUDED table, so a new check cannot be left out unnoticed.
@@ -33,11 +33,11 @@
 #                              org's credentials, and has no path filter, so it appears on every push.
 #   check-vendored-upstream.yaml  weekly provenance job that pulls every subchart from its upstream registry:
 #                              a check of external systems, not of this commit's bytes (the offline
-#                              check-vendored-subcharts, which IS called, holds the bytes).
+#                              vendored-subcharts entry of check-static, which IS called, holds the bytes).
 #
 # SKIPS. No job here is skipped by design: a skipped or cancelled job fails the gate. Steps inside a called
-# workflow that only make sense on a pull request (check-public-text's PR title, body and commit messages;
-# check-clickstack-render's comparison against one old release) stay skipped when called, and lint.yaml skips
+# workflow that only make sense on a pull request (check-static's public-text PR title, body and commit messages) stay skipped
+# when called, and lint.yaml skips
 # its shared docs lint (it takes no ref); the called workflow's job still has to pass.
 #
 # Nothing here holds a credential, publishes, or writes: read-only contents permission.
@@ -147,27 +147,9 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
-  check-chart-tags:
-    needs: resolve
-    uses: ./.github/workflows/check-chart-tags.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
-  check-clickhouse-image-pin:
-    needs: resolve
-    uses: ./.github/workflows/check-clickhouse-image-pin.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
   check-clickhouse-users:
     needs: resolve
     uses: ./.github/workflows/check-clickhouse-users.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
-  check-clickstack-render:
-    needs: resolve
-    uses: ./.github/workflows/check-clickstack-render.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -180,12 +162,6 @@ jobs:
   check-collector-components:
     needs: resolve
     uses: ./.github/workflows/check-collector-components.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
-  check-container-logs-gate:
-    needs: resolve
-    uses: ./.github/workflows/check-container-logs-gate.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -279,18 +255,6 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
-  check-public-text:
-    needs: resolve
-    uses: ./.github/workflows/check-public-text.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
-  check-retracted-versions:
-    needs: resolve
-    uses: ./.github/workflows/check-retracted-versions.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
   check-run-to-completion-readiness:
     needs: resolve
     uses: ./.github/workflows/check-run-to-completion-readiness.yaml
@@ -315,21 +279,15 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
-  check-slo-defaults:
-    needs: resolve
-    uses: ./.github/workflows/check-slo-defaults.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
   check-slo-rollup:
     needs: resolve
     uses: ./.github/workflows/check-slo-rollup.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
-  check-sse-proxy-render:
+  check-static:
     needs: resolve
-    uses: ./.github/workflows/check-sse-proxy-render.yaml
+    uses: ./.github/workflows/check-static.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -354,12 +312,6 @@ jobs:
   check-vendor-5xx-alert:
     needs: resolve
     uses: ./.github/workflows/check-vendor-5xx-alert.yaml
-    with:
-      ref: ${{ needs.resolve.outputs.sha }}
-
-  check-vendored-subcharts:
-    needs: resolve
-    uses: ./.github/workflows/check-vendored-subcharts.yaml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
@@ -401,13 +353,9 @@ jobs:
       - check-browser-resource
       - check-budget-ddl
       - check-certificate-expiry-alert
-      - check-chart-tags
-      - check-clickhouse-image-pin
       - check-clickhouse-users
-      - check-clickstack-render
       - check-collector-child-mode
       - check-collector-components
-      - check-container-logs-gate
       - check-credential-keys
       - check-definition-alerts
       - check-disk-headroom-alert
@@ -423,20 +371,16 @@ jobs:
       - check-export
       - check-otlp-log-routing
       - check-portal-rollups
-      - check-public-text
-      - check-retracted-versions
       - check-run-to-completion-readiness
       - check-sandbox-verdict
       - check-sli-span-metrics
       - check-slo-dashboard
-      - check-slo-defaults
       - check-slo-rollup
-      - check-sse-proxy-render
+      - check-static
       - check-tailsampling
       - check-tenant-shipper-kind
       - check-tenant-shipper
       - check-vendor-5xx-alert
-      - check-vendored-subcharts
       - kind-suites
       - lint
       - preflight-refs

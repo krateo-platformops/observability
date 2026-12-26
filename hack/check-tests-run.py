@@ -2,7 +2,8 @@
 """Every test is run by a workflow, or is listed with the reason it is not.
 
 A test that nothing runs protects nothing, and nobody notices when it rots. This check takes every tests/*-docker.py, tests/*-kind.py and
-tests/*-render.py and looks for `tests/<name>` in the files of .github/workflows. A test that is named nowhere must be listed in
+tests/*-render.py and looks for `tests/<name>` in the files of .github/workflows and in hack/static-checks.yaml (the static checks that
+run in the one job of check-static.yaml are entries there, not workflow steps). A test that is named nowhere must be listed in
 hack/tests-not-in-ci.txt (`<file name>: <reason>`, one line each, the reason not empty). It also fails for
   - an entry whose file is gone (the list would keep a name nobody checks),
   - an entry that a workflow now runs (take it out of the list).
@@ -14,6 +15,7 @@ import sys
 
 PATTERNS = ("*-docker.py", "*-kind.py", "*-render.py")
 LIST = "hack/tests-not-in-ci.txt"
+MANIFEST = "hack/static-checks.yaml"
 
 
 def parse_list(text):
@@ -50,6 +52,10 @@ def self_test():
     tests = {"a-docker.py", "b-kind.py", "c-render.py"}
     wf = "run: python3 tests/a-docker.py .\n- tests/b-kind.py"
     bad = 0
+    manifest = "- id: c\n  cmd: [python3, tests/c-render.py, .]\n"
+    if check(tests, wf + "\n" + manifest, {}):
+        print("self-test FAIL: a test named only in the static-checks manifest counts as run")
+        bad += 1
     for label, ents, want in (
         ("c is run by nothing and not listed", {}, 1),
         ("c listed with a reason", {"c-render.py": "a measurement script that is kept for reference"}, 0),
@@ -66,7 +72,7 @@ def self_test():
         bad += 1
     if bad:
         return 1
-    print("check-tests-run: self-test ok (a test run by nothing, a stale entry and a bad line are each caught)")
+    print("check-tests-run: self-test ok (a test run by nothing, a stale entry and a bad line are each caught; a test named only in the manifest counts)")
     return 0
 
 
@@ -76,6 +82,8 @@ def main(args):
     root = pathlib.Path(args[0] if args else ".").resolve()
     tests = {p.name for pat in PATTERNS for p in (root / "tests").glob(pat)}
     wf = "\n".join(p.read_text() for p in sorted((root / ".github/workflows").glob("*.y*ml")))
+    if (root / MANIFEST).is_file():
+        wf += "\n" + (root / MANIFEST).read_text()
     lst = root / LIST
     entries, problems = parse_list(lst.read_text()) if lst.is_file() else ({}, [f"{LIST} is missing"])
     problems += check(tests, wf, entries)

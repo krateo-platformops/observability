@@ -25,16 +25,22 @@ and against variants of it, offline:
   fewer Ready rows than the floor, and none           -> exit 1 (a comparison over nothing)
   a verdict the gate does not know                    -> exit 1
   a table that is not JSON                            -> exit 1
-  a URL that cannot be fetched                        -> exit 1 (fail closed)
 
-It also runs the gate over the real table at the pinned tag when --online is given (CI does).
+and the copies of core-provider's files at the pinned tag (hack/core_provider_pin.py), on a small tree of its own:
 
-Run: python3 tests/check-cd-ready-reasons.py [--online]
+  as they are                                         -> exit 0, with no way to the network
+  the pin on another tag                              -> exit 1 (no copies), also when the folder is renamed with it
+  a changed byte, a missing copy, a pin without a sha -> exit 1, naming it
+  moving the pin to a stand-in release                -> pin and copies change together, the old copies are gone
+  the check against the release, when it differs      -> exit 1
+
+Run: python3 tests/check-cd-ready-reasons.py
 """
 import copy
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -59,7 +65,7 @@ def with_values(mutate, table=None):
 
 
 def run(*args):
-    extra = [] if "--contract" in args or "--url" in args else ["--contract", str(CONTRACT)]
+    extra = [] if "--contract" in args else ["--contract", str(CONTRACT)]
     r = subprocess.run([sys.executable, str(GATE), "--root", str(ROOT), *extra, *args], capture_output=True, text=True)
     return r.returncode, r.stdout + r.stderr
 
@@ -227,12 +233,96 @@ rc, out = with_table(variant(add("mystery", "Odd", status="False")))
 check("a verdict the gate does not know is refused", rc == 1 and "mystery" in out, out)
 rc, out = with_table("<html>not json</html>")
 check("a table that is not JSON is refused", rc == 1, out)
-os.environ["FETCH_PAUSES"] = "0 0"  # nobody listens there: no need to wait between the tries
-rc, out = run("--url", "http://127.0.0.1:9/cd-ready-reasons.json")
-del os.environ["FETCH_PAUSES"]
-check("a URL that cannot be fetched is refused", rc == 1 and "cannot fetch" in out, out)
-if "--online" in sys.argv:
-    rc, out = run()
-    check("the real table at the pinned tag passes", rc == 0, out)
+
+# The copies of core-provider's files, and the pin.
+sys.path.insert(0, str(ROOT / "hack"))
+import core_provider_pin as cpp  # noqa: E402
+
+TAG = cpp.read_pin(ROOT)["tag"]
+OTHER = "9.9.9"
+
+
+def on_tree(change=lambda root: None):
+    """The gate as CI runs it (no --table, no --contract) on a small tree with the pin, the copies and the chart's two files, after change(root)."""
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        for f in ("hack/core-provider-pin.yaml", "charts/krateo-observability/values.yaml", "charts/krateo-observability/templates/default-alerts.yaml"):
+            (root / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / f, root / f)
+        shutil.copytree(cpp.folder(ROOT, TAG), cpp.folder(root, TAG))
+        change(root)
+        # A proxy nobody listens on: a check that asked the network would end red here.
+        env = {**os.environ, "https_proxy": "http://127.0.0.1:9", "FETCH_PAUSES": "0"}
+        r = subprocess.run([sys.executable, str(GATE), "--root", str(root)], capture_output=True, text=True, env=env)
+        return r.returncode, r.stdout + r.stderr
+
+
+def edit(name, fn):
+    def change(root):
+        f = root / name
+        f.write_text(fn(f.read_text()))
+    return change
+
+
+def other_tag(root):
+    edit("hack/core-provider-pin.yaml", lambda t: t.replace(f"tag: {TAG}", f"tag: {OTHER}"))(root)
+
+
+def other_tag_and_folder(root):
+    other_tag(root)
+    cpp.folder(root, TAG).rename(cpp.folder(root, OTHER))
+
+
+COPY = f"tests/fixtures/core-provider-{TAG}/"
+rc, out = on_tree()
+check("the copies at the pinned tag pass, without the network", rc == 0 and f"core-provider {TAG}" in out, out)
+rc, out = on_tree(other_tag)
+check("a pin moved to another tag without its copies is refused", rc == 1 and OTHER in out and "no copy" in out, out)
+rc, out = on_tree(other_tag_and_folder)
+check("the old copies under the new tag's name are refused", rc == 1 and f"is from tag {TAG}" in out, out)
+rc, out = on_tree(edit(COPY + cpp.TABLE, lambda t: t.replace('"converging"', '"healthy"', 1)))
+check("a changed table is refused, naming the file", rc == 1 and cpp.TABLE in out and "tableSha256" in out, out)
+rc, out = on_tree(edit(COPY + cpp.CONTRACT, lambda t: t + "\n"))
+check("a changed contract is refused, naming the file", rc == 1 and cpp.CONTRACT in out and "contractSha256" in out, out)
+rc, out = on_tree(lambda root: (root / COPY / cpp.CONTRACT).unlink())
+check("a missing copy is refused, naming the file", rc == 1 and cpp.CONTRACT in out and "no copy" in out, out)
+rc, out = on_tree(edit("hack/core-provider-pin.yaml", lambda t: t.replace("tableSha256:", "tableSha:")))
+check("a pin without a sha256 is refused, naming it", rc == 1 and "tableSha256" in out, out)
+
+# Moving the pin, against a stand-in release (no network): one row more than the copies.
+rows = json.loads((ROOT / COPY / cpp.TABLE).read_text())["reasons"]
+RELEASE = {cpp.SOURCES[cpp.TABLE]: json.dumps({"reasons": rows + [{"condition": "Ready", "status": "False", "reason": "SomethingNew", "verdict": "converging",
+                                                                   "clearance": {"kind": "timer"}, "action": "text that the copy leaves out"}]}).encode(),
+           cpp.SOURCES[cpp.CONTRACT]: (ROOT / COPY / cpp.CONTRACT).read_bytes()}
+
+
+def stand_in(url):
+    return RELEASE[url.split("/core-provider/", 1)[1].split("/", 1)[1]]
+
+
+def refused(fn, *args):
+    try:
+        fn(*args)
+    except SystemExit as e:
+        return bool(e.code)
+    return False
+
+
+moved = {}
+
+
+def move(root):
+    cpp.move(root, OTHER, stand_in)
+    moved["old"], moved["new"] = cpp.folder(root, TAG).exists(), cpp.read_pin(root)["tag"]
+    moved["text"] = (cpp.folder(root, OTHER) / cpp.TABLE).read_text()
+    cpp.check(root, stand_in)
+    RELEASE[cpp.SOURCES[cpp.CONTRACT]] += b"later\n"
+    moved["differs"] = refused(cpp.check, root, stand_in)
+
+
+rc, out = on_tree(move)
+check("moving the pin writes the tag and the copies and removes the old ones", moved["new"] == OTHER and not moved["old"] and "leaves out" not in moved["text"], moved)
+check("after the move the gate reads the new table: its new reason is named", rc == 1 and "SomethingNew" in out and f"core-provider {OTHER}" in out, out)
+check("the check against the release refuses copies that differ from it", moved["differs"], moved)
 print(f"\n{FAILS} failure(s)")
 sys.exit(1 if FAILS else 0)

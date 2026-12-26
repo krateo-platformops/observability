@@ -1,7 +1,8 @@
 # Provenance of the vendored Helm subcharts and of the old-release test fixtures. Each entry ("subcharts" and "fixtures") of hack/vendored-subcharts.json is pulled from its
 # upstream repository at the pinned version and its sha256 must equal the manifest's, so the committed bytes
-# are upstream's. This is the ONLY place CI fetches a subchart: one job, weekly and by hand, never on a pull
-# request or a push (check-vendored-subcharts.yaml is the offline check that runs there).
+# are upstream's. The copies of core-provider's reason table and log-line contract (hack/core-provider-pin.yaml) are compared with
+# their release the same way. This is the ONLY place CI fetches a subchart: one job, weekly and by hand, never on a pull
+# request or a push (the vendored-subcharts entries of hack/static-checks.yaml are the offline check that runs there).
 
 name: check-vendored-upstream
 
@@ -65,3 +66,6 @@ jobs:
           done < "${work}/entries.tsv"
           echo "checked ${n} distinct archive(s)"
           exit ${fail}
+      - name: The copies of core-provider's reason table and log-line contract are the release's
+        if: ${{ !cancelled() }}
+        run: python3 hack/core_provider_pin.py --check

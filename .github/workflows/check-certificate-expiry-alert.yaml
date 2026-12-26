@@ -4,6 +4,9 @@
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
+#
+# The job `probe-unit and postgres-backup-check-unit` of this file (no docker, only the repository and helm) is now entries of hack/static-checks.yaml, run with the
+# other static checks in the one job of check-static.yaml.
 
 name: check-certificate-expiry-alert
 
@@ -22,6 +25,7 @@ on:
       - ".github/workflows/check-certificate-expiry-alert.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/ch_ready.py"
   push:
     branches: [main]
     paths:
@@ -36,6 +40,7 @@ on:
       - "tests/fixtures/otel_logs.sql"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/ch_ready.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -80,23 +85,6 @@ jobs:
         run: python3 tests/certificate-authority-alerts-docker.py .
 
   # The probe that feeds the alert with what the public addresses really serve (charts/krateo-certificate-probe).
-  probe-unit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - name: Install Helm
-        uses: azure/setup-helm@v5
-        with:
-          version: v3.19.0
-      - name: Install helm-unittest
-        uses: ./.github/actions/install-helm-unittest
-      - name: helm unittest
-        run: helm unittest charts/krateo-certificate-probe
-      - name: No open object in the schema
-        run: python3 charts/krateo-certificate-probe/tests/schema-typed.py
-
   probe-flow:
     runs-on: ubuntu-latest
     steps:
@@ -110,23 +98,6 @@ jobs:
 
   # The check that reads every CloudNativePG database's backup (charts/krateo-postgres-backup-check). It lives in this workflow
   # because the release run is at GitHub's limit of referenced workflows; its alerts are tested with the other alerts.
-  postgres-backup-check-unit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - name: Install Helm
-        uses: azure/setup-helm@v5
-        with:
-          version: v3.19.0
-      - name: Install helm-unittest
-        uses: ./.github/actions/install-helm-unittest
-      - name: helm unittest
-        run: helm unittest charts/krateo-postgres-backup-check
-      - name: No open object in the schema
-        run: python3 charts/krateo-postgres-backup-check/tests/schema-typed.py
-
   postgres-backup-check-flow:
     runs-on: ubuntu-latest
     steps:

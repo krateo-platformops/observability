@@ -1,0 +1,282 @@
+# The static checks: no docker, no kind, only the repository and helm. hack/run-static-checks.py runs every entry, one after the other,
+# in the one job of .github/workflows/check-static.yaml, and shows every red one. hack/check-static-controls.py breaks one input per entry
+# and expects exactly that entry red. The format of an entry is in the first lines of hack/run-static-checks.py.
+#
+# TO ADD A CHECK: one entry below (cmd or sh, a title, `was` = where it comes from, `inputs` = a file it reads that the control may corrupt).
+# Keep a check short (under a minute) and free of docker: a check that needs docker or kind stays a job of its own workflow.
+# A branch that brings a static check adds its entry here, not a step to lint.yaml or a workflow of its own (release-candidate.yaml may reference
+# at most 50 workflows, nested ones included).
+#
+# TESTS NAMED HERE count as run by a workflow for hack/check-tests-run.py: it reads this file as well as .github/workflows.
+checks:
+- id: chart-tags-test
+  title: 'Chart tags: the tagging script against a throwaway repository'
+  was: check-chart-tags.yaml/chart-tags
+  cmd: ["python3", "tests/chart-tags.py"]
+  inputs: ["hack/chart-tags.py"]
+- id: chart-tags-this-commit
+  title: 'Chart tags: what a release of this commit would tag'
+  was: check-chart-tags.yaml/chart-tags
+  cmd: ["python3", "hack/chart-tags.py", "--sha", "HEAD"]
+- id: clickhouse-image-pin
+  title: Both ClickHouse CRs resolve to the pinned image the way the operator does
+  was: check-clickhouse-image-pin.yaml/pin
+  cmd: ["python3", "tests/clickhouse-image-pin.py", "."]
+- id: chart-images-annotation
+  title: Every chart's krateo.io/images annotation matches its render
+  was: check-clickhouse-image-pin.yaml/pin
+  cmd: ["python3", "tests/chart-images.py", "."]
+- id: clickstack-render
+  title: The krateo-observability chart's renders
+  was: check-clickstack-render.yaml/render
+  cmd: ["python3", "tests/clickstack-render.py", "charts/krateo-observability"]
+  inputs: ["charts/krateo-observability/values.yaml"]
+- id: no-published-passwords
+  title: No chart renders a published default credential
+  was: check-clickstack-render.yaml/render
+  cmd: ["python3", "tests/no-published-passwords.py", "."]
+- id: container-logs-gate
+  title: The container-log rules and the gate
+  was: check-container-logs-gate.yaml/gate
+  cmd: ["python3", "tests/container-logs-gate.py", "."]
+- id: default-alerts-customise
+  title: extraAlerts, disabled and their refusals
+  was: check-container-logs-gate.yaml/gate
+  cmd: ["python3", "tests/default-alerts-customise.py", "."]
+- id: volume-alerts-render
+  title: The volume alerts the default install renders
+  was: check-container-logs-gate.yaml/gate
+  cmd: ["python3", "tests/volume-alerts-render.py", "."]
+- id: public-text-selftest
+  title: 'Public text: the planted control is found'
+  was: check-public-text.yaml/public-text
+  cmd: ["python3", "tests/public-text-check.py"]
+- id: public-text-tree
+  title: 'Public text: tracked files, paths and (on a pull request) its title, body and commit messages'
+  was: check-public-text.yaml/public-text
+  sh: |
+    set -euo pipefail
+    # The pull request's title, body and commit messages are written to $RUNNER_TEMP/public-text/ by a step of the workflow, on pull requests only.
+    # Title and body go through --pr-text: the script only warns on them when the author is dependabot[bot].
+    # Commit messages and every tracked file are always checked.
+    dir="${RUNNER_TEMP:-/tmp}/public-text"
+    args=(--pr-author "${PR_AUTHOR:-}")
+    for f in "$dir"/*.txt; do
+      [ -f "$f" ] || continue
+      case "$f" in
+        */pr-title.txt|*/pr-body.txt) args+=(--pr-text "$f") ;;
+        *) args+=(--text "$f") ;;
+      esac
+    done
+    python3 hack/public-text-check.py . "${args[@]}"
+- id: retracted-versions-refusal
+  title: 'Retracted versions: the check refuses a bad list'
+  was: check-retracted-versions.yaml/retracted
+  cmd: ["python3", "tests/retracted-versions-refusal.py"]
+- id: retracted-versions
+  title: retracted-versions.yaml and published-charts.yaml agree with the charts
+  was: check-retracted-versions.yaml/retracted
+  cmd: ["python3", "tests/retracted-versions.py"]
+  inputs: ["retracted-versions.yaml"]
+- id: slo-defaults
+  title: The rendered SLO defaults equal the generator's output
+  was: check-slo-defaults.yaml/compare
+  cmd: ["python3", "tests/slo-defaults.py", "."]
+- id: unittest-krateo-observability
+  title: 'helm unittest: krateo-observability'
+  was: check-slo-defaults.yaml/compare
+  unittest: {"chart": "charts/krateo-observability", "min_cases": 1}
+  inputs: ["charts/krateo-observability/Chart.yaml"]
+- id: unittest-clickhouse-operator
+  title: 'helm unittest: clickhouse-operator'
+  was: check-slo-defaults.yaml/compare
+  unittest: {"chart": "charts/clickhouse-operator", "min_cases": 1}
+  inputs: ["charts/clickhouse-operator/Chart.yaml"]
+- id: sse-proxy-render
+  title: 'krateo-sse-proxy: every knob renders as specified'
+  was: check-sse-proxy-render.yaml/render
+  cmd: ["python3", "hack/check-sse-proxy-render.py", "."]
+  inputs: ["charts/krateo-sse-proxy/values.yaml"]
+- id: vendored-subcharts
+  title: Vendored archives match the manifest, Chart.yaml and Chart.lock
+  was: check-vendored-subcharts.yaml/vendored
+  cmd: ["python3", "hack/check-vendored-subcharts.py", "."]
+  inputs: ["hack/vendored-subcharts.json"]
+- id: vendored-subcharts-selftest
+  title: 'Vendored archives: negative controls (a tampered byte, a missing file, an extra file, a version mismatch)'
+  was: check-vendored-subcharts.yaml/vendored
+  cmd: ["python3", "hack/check-vendored-subcharts.py", "--self-test"]
+- id: vendored-archives-tracked
+  title: Every vendored archive is tracked by git (an ignored one would pass here and be missing in CI)
+  was: check-vendored-subcharts.yaml/vendored
+  sh: |
+    tracked="$(git ls-files 'charts/*/charts/*.tgz' 'tests/fixtures/old-subcharts/*.tgz' | wc -l)"
+    present="$(( $(find charts -path 'charts/*/charts/*.tgz' | wc -l) + $(find tests/fixtures/old-subcharts -name '*.tgz' | wc -l) ))"
+    echo "tracked=${tracked} present=${present}"
+    [ "${tracked}" -gt 0 ] && [ "${tracked}" -eq "${present}" ]
+  control_script: false
+- id: unittest-krateo-store-backup
+  title: 'helm unittest: krateo-store-backup'
+  was: check-audit-verify.yaml/store-backup-unit
+  unittest: {"chart": "charts/krateo-store-backup", "min_cases": 1}
+  inputs: ["charts/krateo-store-backup/Chart.yaml"]
+- id: store-backup-schema-typed
+  title: 'krateo-store-backup: no open object in the schema (the installer''s CRD prunes what is not declared)'
+  was: check-audit-verify.yaml/store-backup-unit
+  cmd: ["python3", "charts/krateo-store-backup/tests/schema-typed.py"]
+  inputs: ["charts/krateo-store-backup/values.schema.json"]
+- id: store-backup-pathstyle-render
+  title: 'krateo-store-backup: ClickHouse and the AWS CLI address the same object (pathStyle false)'
+  was: check-audit-verify.yaml/store-backup-unit
+  cmd: ["python3", "charts/krateo-store-backup/tests/pathstyle-render.py"]
+- id: page-monitor-render
+  title: 'krateo-page-monitor: the chart renders, and refuses what it must'
+  was: check-browser-resource.yaml/page-monitor-render
+  cmd: ["python3", "hack/check-page-monitor-render.py", "."]
+  inputs: ["charts/krateo-page-monitor/values.yaml"]
+- id: unittest-certificate-probe
+  title: 'helm unittest: krateo-certificate-probe'
+  was: check-certificate-expiry-alert.yaml/probe-unit
+  unittest: {"chart": "charts/krateo-certificate-probe", "min_cases": 1}
+  inputs: ["charts/krateo-certificate-probe/Chart.yaml"]
+- id: certificate-probe-schema-typed
+  title: 'krateo-certificate-probe: no open object in the schema'
+  was: check-certificate-expiry-alert.yaml/probe-unit
+  cmd: ["python3", "charts/krateo-certificate-probe/tests/schema-typed.py"]
+  inputs: ["charts/krateo-certificate-probe/values.schema.json"]
+- id: unittest-postgres-backup-check
+  title: 'helm unittest: krateo-postgres-backup-check'
+  was: check-certificate-expiry-alert.yaml/postgres-backup-check-unit
+  unittest: {"chart": "charts/krateo-postgres-backup-check", "min_cases": 1}
+  inputs: ["charts/krateo-postgres-backup-check/Chart.yaml"]
+- id: postgres-backup-check-schema-typed
+  title: 'krateo-postgres-backup-check: no open object in the schema'
+  was: check-certificate-expiry-alert.yaml/postgres-backup-check-unit
+  cmd: ["python3", "charts/krateo-postgres-backup-check/tests/schema-typed.py"]
+  inputs: ["charts/krateo-postgres-backup-check/values.schema.json"]
+- id: cd-ready-reasons-gate
+  title: 'Definition alerts: the gate refuses what it must'
+  was: check-definition-alerts.yaml/reasons
+  cmd: ["python3", "tests/check-cd-ready-reasons.py"]
+- id: cd-ready-reasons-pin
+  title: 'Definition alerts: the reason list equals core-provider''s table at the pinned tag (copies, no network)'
+  was: check-definition-alerts.yaml/reasons
+  cmd: ["python3", "hack/check-cd-ready-reasons.py"]
+  inputs: ["hack/core-provider-pin.yaml"]
+- id: helm4-render
+  title: Charts render the same under helm 3 and helm 4
+  was: check-helm4-render.yaml/render
+  cmd: ["python3", "tests/helm4-render.py", ".", "${HELM3}", "${HELM4}"]
+- id: reports-to-makers-render
+  title: Nothing goes to the makers unless asked (usage figures, crash reports)
+  was: check-helm4-render.yaml/render
+  cmd: ["python3", "tests/reports-to-makers-render.py", ".", "${HELM3}"]
+- id: collector-helm4-render
+  title: The collector charts render the same under helm 3 and helm 4
+  was: check-helm4-render.yaml/render
+  cmd: ["python3", "tests/collector-helm4-render.py", ".", "${HELM3}", "${HELM4}"]
+- id: collector-clickhouse-tls-render
+  title: ClickHouse over TLS in the collector chart (every exporter moves, a lone ca_pem is refused)
+  was: check-helm4-render.yaml/render
+  cmd: ["python3", "tests/collector-clickhouse-tls-render.py", ".", "${HELM3}"]
+- id: clickhouse-client-tls-render
+  title: clickhouse.tls of every chart that runs clickhouse-client (off = nothing, on = every container, no CA name = refused)
+  was: check-helm4-render.yaml/render
+  cmd: ["python3", "tests/clickhouse-client-tls-render.py", ".", "${HELM3}"]
+- id: hyperdx-tls-render
+  title: HyperDX over the encrypted ClickHouse port (the CA is in the pod with the switch off, the Secret says http or https, refusals)
+  was: check-helm4-render.yaml/render
+  cmd: ["python3", "tests/hyperdx-tls-render.py", ".", "${HELM3}"]
+- id: tenant-shipper-helm4
+  title: The tenant shipper renders the same under helm 3 and helm 4
+  was: check-helm4-render.yaml/render
+  cmd: ["python3", "tests/tenant-shipper-render.py", ".", "--helm4", "${HELM4}"]
+  env: {"HELM": "${HELM3}", "BASE_REF": "HEAD"}
+- id: llm-usage-writer-schema
+  title: 'krateo-llm-usage-writer: the schema on sparse input, and the render guard'
+  was: check-llm-usage-writer.yaml/unittest
+  cmd: ["python3", "tests/llm-usage-writer-schema.py", "."]
+- id: unittest-llm-usage-writer
+  title: 'helm unittest: krateo-llm-usage-writer (floor counted 2026-12-26: 73 cases; raise it when cases are added)'
+  was: check-llm-usage-writer.yaml/unittest
+  unittest: {"chart": "charts/krateo-llm-usage-writer", "min_cases": 73}
+  inputs: ["charts/krateo-llm-usage-writer/Chart.yaml"]
+- id: unittest-portal-rollup
+  title: 'helm unittest: krateo-portal-rollup (floor measured 2026-12-02: 10 cases)'
+  was: check-portal-rollups.yaml/unittest
+  unittest: {"chart": "charts/krateo-portal-rollup", "min_cases": 10}
+  inputs: ["charts/krateo-portal-rollup/Chart.yaml"]
+- id: unittest-slo-rollup
+  title: 'helm unittest: krateo-slo-rollup (floor measured 2026-12-10: 8 cases)'
+  was: check-slo-rollup.yaml/unittest
+  unittest: {"chart": "charts/krateo-slo-rollup", "min_cases": 8}
+  inputs: ["charts/krateo-slo-rollup/Chart.yaml"]
+- id: tenant-shipper-render
+  title: The tenant shipper, the namespaces, the schema, the refusals, and the existing renders unchanged
+  was: check-tenant-shipper.yaml/render
+  cmd: ["python3", "tests/tenant-shipper-render.py", "."]
+  env: {"BASE_REF": "origin/main"}
+- id: test-ports-selftest
+  title: 'Tests take their ports from one helper: the check finds what it must'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-test-ports.py", "--self-test"]
+- id: test-ports
+  title: 'Tests take their ports from one helper: no test takes one from the kernel'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-test-ports.py"]
+- id: free-ports-helper-test
+  title: 'Tests take their ports from one helper: the helper hands out free ports'
+  was: lint.yaml/lint
+  cmd: ["python3", "tests/free-ports-test.py"]
+- id: early-readers-selftest
+  title: 'Shell scripts judge a whole output: the check finds what it must'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-early-readers.py", "--self-test"]
+- id: early-readers
+  title: 'Shell scripts judge a whole output: no pipe into a grep that stops early, under pipefail'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-early-readers.py"]
+- id: fetch-url-test
+  title: 'Tests read files from outside through one helper, which asks a busy server again'
+  was: lint.yaml/lint
+  cmd: ["python3", "tests/fetch-url-test.py"]
+  inputs: ["tests/fetch_url.py"]
+- id: service-account-fields-selftest
+  title: 'ServiceAccount named in both fields where a version or a value has none: the check finds what it must'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-service-account-fields.py", "--self-test"]
+- id: service-account-fields
+  title: 'ServiceAccount named in both fields where a version or a value has none'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-service-account-fields.py"]
+- id: ottl-set
+  title: 'No set statement of a collector writes a missing value'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-ottl-set.py", "."]
+  inputs: ["hack/collector_shapes.py"]
+- id: docker-limit-selftest
+  title: 'Tests docker calls have a time limit: the check finds what it must'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-test-docker-limit.py", "--self-test"]
+- id: docker-limit
+  title: 'Tests docker calls have a time limit: every test that calls docker imports the guard'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-test-docker-limit.py"]
+- id: docker-guard-test
+  title: 'Tests docker calls have a time limit: the guard itself, against a fake docker'
+  was: lint.yaml/lint
+  cmd: ["python3", "tests/docker-guard-test.py"]
+- id: image-pull-judge-selftest
+  title: 'Image pull test: the judge accepts the predicted reds and refuses a wrong output (text only)'
+  was: added with the image pull registry test
+  cmd: ["bash", "tests/image-pull-registry-kind-tools/judge-selftest.sh"]
+  expect: JUDGE SELF-TEST GREEN
+  inputs: ["tests/image-pull-registry-kind-tools/judge.sh"]
+- id: tests-run-selftest
+  title: 'Every test is run by a workflow or listed with a reason: the check finds what it must'
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-tests-run.py", "--self-test"]
+- id: tests-run
+  title: Every test is run by a workflow, by this manifest, or listed with a reason
+  was: lint.yaml/lint
+  cmd: ["python3", "hack/check-tests-run.py"]

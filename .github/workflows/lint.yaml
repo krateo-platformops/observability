@@ -76,13 +76,6 @@ jobs:
           python3 hack/check-chart-versions.py --self-test
           python3 hack/check-chart-versions.py
 
-      # A pod template that names its ServiceAccount only sometimes (under a condition, or since the last release) names it in both fields.
-      - name: ServiceAccount named in both fields where a version or a value has none
-        if: ${{ !cancelled() }}
-        run: |
-          python3 hack/check-service-account-fields.py --self-test
-          python3 hack/check-service-account-fields.py
-
       # The collectors' own statistics have ONE definition (hack/templates/_self-telemetry.tpl); every collector chart carries a copy.
       - name: Collector self-telemetry copies are in step with their source
         if: ${{ !cancelled() }}
@@ -113,34 +106,6 @@ jobs:
           python3 hack/check-schema-defaults.py --self-test
           python3 hack/check-schema-defaults.py
 
-      # A test that hands a port to docker takes it from tests/free_ports.py (a fixed range below the kernel's ephemeral one), never from bind(0).
-      - name: Tests take their ports from one helper
-        if: ${{ !cancelled() }}
-        run: |
-          python3 hack/check-test-ports.py --self-test
-          python3 hack/check-test-ports.py
-          python3 tests/free-ports-test.py
-
-      # A shell test reads a command's whole output before it judges it: under pipefail a pipe into a reader that stops early (grep -q) can report the command's end, not the answer.
-      - name: Shell scripts judge a whole output
-        if: ${{ !cancelled() }}
-        run: |
-          python3 hack/check-early-readers.py --self-test
-          python3 hack/check-early-readers.py
-
-      # Every docker call of a Python test has a time limit and says where it stopped (tests/docker_guard.py), instead of standing still until the workflow's own limit.
-      - name: Tests' docker calls have a time limit
-        if: ${{ !cancelled() }}
-        run: |
-          python3 hack/check-test-docker-limit.py --self-test
-          python3 hack/check-test-docker-limit.py
-          python3 tests/docker-guard-test.py
-
-      # A file from outside is read through tests/fetch_url.py: a busy server (429, 5xx, a cut connection) is asked again, a 404 is red at once.
-      - name: Tests read files from outside through one helper
-        if: ${{ !cancelled() }}
-        run: python3 tests/fetch-url-test.py
-
       # HyperDX's `above` is value >= threshold and `below` is value < threshold: `above 0` is red for ever, `below 0` never fires.
       - name: No Alert with a threshold that is always or never red
         if: ${{ !cancelled() }}
@@ -156,13 +121,6 @@ jobs:
           python3 hack/check-ok-means-recovered.py
           python3 hack/check-maintenance-policy.py --self-test
           python3 hack/check-maintenance-policy.py
-
-      # A test that no workflow runs protects nothing: every tests/*-docker.py, *-kind.py and *-render.py is named in a workflow or listed with a reason.
-      - name: Every test is run by a workflow or listed with a reason
-        if: ${{ !cancelled() }}
-        run: |
-          python3 hack/check-tests-run.py --self-test
-          python3 hack/check-tests-run.py
 
       - name: Install Helm
         id: helm
@@ -180,11 +138,6 @@ jobs:
       - name: The collectors' ClickHouse exporters create no table, wait 6 h and block last
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
         run: python3 hack/check-queue-budget.py .
-
-      # A `set` whose source is missing empties the target: every such source has a condition.
-      - name: No set statement of a collector writes a missing value
-        if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
-        run: python3 hack/check-ottl-set.py .
 
       - name: Lint, validate schema, render
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
@@ -207,7 +160,7 @@ jobs:
                 && echo "values.schema.json: valid JSON" || { echo "values.schema.json: INVALID"; fail=1; }
             fi
             # Subcharts are vendored (hack/vendored-subcharts.json); nothing is downloaded. The exact
-            # check is check-vendored-subcharts.yaml; this one says why a lint below would fail.
+            # check is the vendored-subcharts entries of hack/static-checks.yaml; this one says why a lint below would fail.
             if grep -q '^dependencies:' "${dir}/Chart.yaml" && ! ls "${dir}"/charts/*.tgz >/dev/null 2>&1; then
               echo "::error::${dir}: declares dependencies but charts/ has no vendored archive"; fail=1
             fi

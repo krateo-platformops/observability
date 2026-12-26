@@ -573,7 +573,7 @@ The CMP API objectives, as two Metrics and three core Alerts, each evaluated ove
 a production cluster on 2026-11-10 (applied there by hand). The chart is now their only source, at the CMP
 team's request. The output is committed as
 [`tests/fixtures/slo-objects-render.yaml`](../tests/fixtures/slo-objects-render.yaml), with the
-generator commit in its header, and `tests/slo-defaults.py` (workflow `check-slo-defaults`) fails when
+generator commit in its header, and `tests/slo-defaults.py` (entry `slo-defaults` of `hack/static-checks.yaml`) fails when
 the chart's rendered specs differ from it in any field, value or JSON type. A change to a target or a
 description is made in the generator and in `values.yaml` together, and the fixture is refreshed from
 the generator. displayName and description are the generator's text.
@@ -1138,13 +1138,14 @@ pairs belong to `-converging-too-long`, below.
   `writtenBy` is absent, read the file at HEAD and say so; the owner is `status.chart.maintainers`
   (name and url), and when it is absent the owner is unknown and is not guessed.
 - **CI.** `hack/core-provider-pin.yaml` pins the tag (the one place core-provider's version is named
-  here). `hack/check-cd-ready-reasons.py` fetches the table at it and fails unless the alert's list is
+  here). `hack/check-cd-ready-reasons.py` reads copies of the table and of the log-line contract at that tag
+  (`tests/fixtures/core-provider-<tag>/`, held to the pin by sha256, so no pull request waits for a server) and fails unless the alert's list is
   exactly the table's converging and unevaluated Ready (status, reason) pairs, that every healthy row is
   `True` and no failed row is, and that the `where` keeps its `status != 'True'` clause; fail-closed on a
-  fetch error, fewer than 12 Ready rows (2026-11-28), an unknown verdict, or a pair both failed and not.
+  tag without copies, a copy that is not the pinned one, fewer than 12 Ready rows (2026-11-28), an unknown verdict, or a pair both failed and not.
   `tests/check-cd-ready-reasons.py` shows it refusing an extra converging or unevaluated pair, a
   converging pair the table dropped, a healthy pair that is not `True`, a failed pair that is `True`,
-  a reason under another status, an empty table and an unreachable URL, and passing an extra healthy
+  a reason under another status, an empty table and a pin moved without its copies, and passing an extra healthy
   `True` pair and an extra failed one. Both run on a change to any of them or to the chart's values.
 
 **`sre-krateo-definition-stuck-converging`** (above 0, 15m). `metadata.generation` is the spec

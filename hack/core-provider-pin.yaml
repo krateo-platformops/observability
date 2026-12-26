@@ -2,14 +2,18 @@
 # (docs/internals/engine-log-lines.md) the alerts read, both at this tag. hack/check-cd-ready-reasons.py holds the reason list of sre-krateo-definition-not-ready in
 # charts/krateo-observability/values.yaml to that table, and nothing else in this repository names a
 # core-provider version, so this is the one place to move it.
+# The check reads copies of both files in tests/fixtures/core-provider-<tag>/ (no network); the sha256 below are theirs.
 #
 # Set 2026-11-28 to 2.13.136, the release live on a production cluster that day: 12 Ready rows, 6 failed, 2
-# converging, 3 healthy, 1 unevaluated. To move it: change the tag, run the check, and if it names a
-# reason, add that reason to the alert's list in the same pull request (or, for a failed one, leave it
-# out of the list: the check says which).
+# converging, 3 healthy, 1 unevaluated. To move it: python3 hack/core_provider_pin.py --tag <tag>
+# (writes the tag, the sha256 and the copies), run the check, and if it names a reason, add that reason to the
+# alert's list in the same pull request (or, for a failed one, leave it out of the list: the check says which).
 # Moved 2026-11-29 to 2.13.146: the release that logs `definition refused` (docs/internals/engine-log-lines.md),
 # which sre-krateo-composition-reconcile-error reads. The reason table is unchanged from 2.13.136 (12 Ready rows).
 tag: 2.13.164
+tableSourceSha256: a88dccd65d3edbac311e4d551f53a92cead4a3f006f012d8013c4ea1afddb195
+tableSha256: 0a126fe89dab4ef79a6e00722b4411c7ee62eafd105fd193318b72f024473236
+contractSha256: 9159df5900b909fe419fc2586e8da99ed65b50aac2b68b7bfa29d7004002dabc
 # Moved 2026-12-01 to 2.13.153: the release whose `definition refused` line also covers the observe-only
 # `CreateWithheldByPolicy` error (same message and keys). The reason table is unchanged (12 Ready rows).
 # Moved 2026-12-06 to 2.13.162 (annotated tag, commit bbe2cfc): CD Ready/Unknown/NotObserved is now converging, not
