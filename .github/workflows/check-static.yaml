@@ -1,0 +1,103 @@
+# The static checks in ONE job. About forty short checks used to be steps of nineteen jobs, each job on a runner of its own that
+# installed Python, Helm and helm-unittest again (together about 460 s of work and, per pull request, a median of 33 workflow runs).
+# None of them needs docker or a kind cluster: they read the repository and render charts with helm. They are the entries of
+# hack/static-checks.yaml, run one after the other by hack/run-static-checks.py, which runs every one whatever the one before did,
+# shows every red one, and does not take a check that ran nothing for green.
+#
+# hack/check-static-controls.py is the control: it breaks one input per entry and expects exactly that entry red, and it holds that
+# every script the replaced jobs ran is an entry. It runs as the last step, on every run, so a runner that cannot fail is red.
+#
+# TO ADD A CHECK: an entry in hack/static-checks.yaml (how: its first lines), never a workflow file of its own: release-candidate.yaml
+# may reference 50 workflows and a static check is not worth one. A check that needs docker or kind stays a job of a check-* workflow.
+#
+# Runs on every pull request and every push to main (no path filter: the checks together take minutes, and which of them a change
+# can break is not a list to keep). release-candidate.yaml calls it on the exact commit to be tagged.
+#
+# Two Helm versions are used, as before: azure/setup-helm puts v3.19.0 on PATH (helm unittest), and get.helm.sh gives helm 3.20 and
+# 4.3 side by side for the render comparisons, each checked against the sha256 written here (the same as in the release notes).
+# What only makes sense on a pull request (the title, body and commit messages for the public-text scan) is left out elsewhere.
+
+name: check-static
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to test. release-candidate.yaml passes the SHA it resolved; empty everywhere else (the triggering commit)."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One run per pull request: a new push cancels the one in flight. Only for pull requests; a push to main, a dispatch and a call from
+# release-candidate.yaml (where github.workflow is the CALLER's name) each get their own group.
+# The group starts with this file's literal name, never github.workflow: hack/check-workflow-concurrency.py holds that.
+concurrency:
+  group: check-static.yaml-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HELM3_VERSION: v3.20.2
+      HELM3_SHA256: 258e830a9e613c8a7a302d6059b4bb3b9758f2f3e1bb8ea0d707ce10a9a72fea
+      HELM4_VERSION: v4.3.2
+      HELM4_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          # History is read by clickstack-render, the tag script reads tags, and the tenant shipper's identity
+          # check renders the base revision (origin/main) beside this one.
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install helm-unittest
+        uses: ./.github/actions/install-helm-unittest
+      - name: Install the Python packages the checks use
+        run: pip install --quiet pyyaml jsonschema
+      - name: Download Helm 3 and Helm 4, verifying each sha256
+        run: |
+          set -euo pipefail
+          for pair in "3 $HELM3_VERSION $HELM3_SHA256" "4 $HELM4_VERSION $HELM4_SHA256"; do
+            set -- $pair
+            dir="$RUNNER_TEMP/helm$1"
+            mkdir -p "$dir"
+            tgz="$dir/helm-$2-linux-amd64.tar.gz"
+            curl -fsSL --retry 3 -o "$tgz" "https://get.helm.sh/helm-$2-linux-amd64.tar.gz"
+            echo "$3  $tgz" | sha256sum -c -
+            tar -xzf "$tgz" -C "$dir"
+            "$dir/linux-amd64/helm" version --short
+          done
+      - name: Collect the pull request's title, body and commit messages
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/public-text"
+          printf '%s\n' "$PR_TITLE" > "$RUNNER_TEMP/public-text/pr-title.txt"
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/public-text/pr-body.txt"
+          git log --format='%H%n%B' "$BASE_SHA..$HEAD_SHA" > "$RUNNER_TEMP/public-text/commits.txt"
+      - name: Run every static check (hack/static-checks.yaml)
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: python3 hack/run-static-checks.py
+      - name: The control, one planted fault per check
+        if: ${{ !cancelled() }}
+        run: python3 hack/check-static-controls.py

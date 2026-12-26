@@ -20,6 +20,9 @@
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
+#
+# The job `render` of this file (no docker, only the repository and helm) is now entries of hack/static-checks.yaml, run with the
+# other static checks in the one job of check-static.yaml.
 
 name: check-helm4-render
 
@@ -33,21 +36,14 @@ on:
       - "charts/krateo-llm-usage-writer/**"
       - "charts/krateo-store-backup/**"
       - "charts/krateo-sse-proxy/**"
-      - "tests/clickhouse-client-tls-render.py"
       - "tests/clickhouse-client-tls-docker.py"
-      - "tests/hyperdx-tls-render.py"
       - "tests/hyperdx-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
       - "charts/otel-collector-export/**"
       - "charts/otel-collector-daemonset/**"
-      - "tests/helm4-render.py"
-      - "tests/reports-to-makers-render.py"
-      - "tests/collector-helm4-render.py"
-      - "tests/collector-clickhouse-tls-render.py"
       - "tests/collector-clickhouse-tls-docker.py"
-      - "tests/tenant-shipper-render.py"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
       - "tests/fixtures/collector-child-values.yaml"
@@ -64,21 +60,14 @@ on:
       - "charts/krateo-llm-usage-writer/**"
       - "charts/krateo-store-backup/**"
       - "charts/krateo-sse-proxy/**"
-      - "tests/clickhouse-client-tls-render.py"
       - "tests/clickhouse-client-tls-docker.py"
-      - "tests/hyperdx-tls-render.py"
       - "tests/hyperdx-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
       - "charts/otel-collector-export/**"
       - "charts/otel-collector-daemonset/**"
-      - "tests/helm4-render.py"
-      - "tests/reports-to-makers-render.py"
-      - "tests/collector-helm4-render.py"
-      - "tests/collector-clickhouse-tls-render.py"
       - "tests/collector-clickhouse-tls-docker.py"
-      - "tests/tenant-shipper-render.py"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
       - "tests/fixtures/collector-child-values.yaml"
@@ -103,65 +92,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  render:
-    runs-on: ubuntu-latest
-    env:
-      HELM3_VERSION: v3.20.2
-      HELM3_SHA256: 258e830a9e613c8a7a302d6059b4bb3b9758f2f3e1bb8ea0d707ce10a9a72fea
-      HELM4_VERSION: v4.3.2
-      HELM4_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Download Helm 3 and Helm 4, verifying each sha256
-        run: |
-          set -euo pipefail
-          for pair in "3 $HELM3_VERSION $HELM3_SHA256" "4 $HELM4_VERSION $HELM4_SHA256"; do
-            set -- $pair
-            dir="$RUNNER_TEMP/helm$1"
-            mkdir -p "$dir"
-            tgz="$dir/helm-$2-linux-amd64.tar.gz"
-            curl -fsSL --retry 3 -o "$tgz" "https://get.helm.sh/helm-$2-linux-amd64.tar.gz"
-            echo "$3  $tgz" | sha256sum -c -
-            tar -xzf "$tgz" -C "$dir"
-            "$dir/linux-amd64/helm" version --short
-          done
-      - name: Install PyYAML
-        run: pip install --quiet pyyaml
-      - name: Render under both and compare
-        run: >-
-          python3 tests/helm4-render.py .
-          "$RUNNER_TEMP/helm3/linux-amd64/helm"
-          "$RUNNER_TEMP/helm4/linux-amd64/helm"
-      - name: Nothing goes to the makers unless asked (usage figures, crash reports)
-        if: ${{ !cancelled() }}
-        run: python3 tests/reports-to-makers-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
-      - name: Render the collector charts under both and compare
-        if: ${{ !cancelled() }}
-        run: >-
-          python3 tests/collector-helm4-render.py .
-          "$RUNNER_TEMP/helm3/linux-amd64/helm"
-          "$RUNNER_TEMP/helm4/linux-amd64/helm"
-      - name: ClickHouse over TLS in the collector chart (every exporter moves, a lone ca_pem is refused)
-        if: ${{ !cancelled() }}
-        run: python3 tests/collector-clickhouse-tls-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
-      - name: clickhouse.tls of every chart that runs clickhouse-client (off = nothing, on = every container, no CA name = refused)
-        if: ${{ !cancelled() }}
-        run: python3 tests/clickhouse-client-tls-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
-      - name: HyperDX over the encrypted ClickHouse port (the CA is in the pod with the switch off, the Secret says http or https, refusals)
-        if: ${{ !cancelled() }}
-        run: python3 tests/hyperdx-tls-render.py . "$RUNNER_TEMP/helm3/linux-amd64/helm"
-      - name: Render the tenant shipper under both and compare
-        if: ${{ !cancelled() }}
-        run: >-
-          HELM="$RUNNER_TEMP/helm3/linux-amd64/helm" BASE_REF=HEAD
-          python3 tests/tenant-shipper-render.py .
-          --helm4 "$RUNNER_TEMP/helm4/linux-amd64/helm"
-
   # A rendered chart proves nothing about arrival (a lone tls.ca_pem rendered and nothing arrived): the collector charts' own images,
   # their own rendered config, a ClickHouse that listens only on the encrypted port; 50 records of each kind counted per exporter, a wrong CA must give 0.
   counted-record:

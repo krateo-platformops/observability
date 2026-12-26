@@ -31,13 +31,14 @@ has a bound with the table's status, and a bound names no other reason. A new co
 reason with no bound fails here.
 
 The table is open, a release can add a row, so this gate holds all of it to the table at the tag
-pinned in hack/core-provider-pin.yaml. It fails closed: a table that cannot be fetched or parsed,
+pinned in hack/core-provider-pin.yaml. It reads copies in tests/fixtures/core-provider-<tag>/ and uses no
+network (hack/core_provider_pin.py holds the copies to the pin, and moves both). It fails closed: a tag
+with no copies, a copy that is not the pinned one, a table that cannot be parsed,
 fewer Ready rows than MIN_READY_ROWS, a verdict it does not know, a (status, reason) pair that is both
 failed and not, or a list it cannot find, all exit 1.
 
-Run: python3 hack/check-cd-ready-reasons.py [--root DIR] [--table FILE | --url URL] [--values FILE]
+Run: python3 hack/check-cd-ready-reasons.py [--root DIR] [--table FILE] [--contract FILE] [--values FILE]
   --table FILE  read the table from a file (the self-test, tests/check-cd-ready-reasons.py)
-  --url URL     fetch from URL instead of the pinned tag's
   --contract FILE  read the log-line contract from a file (the self-test)
 """
 import argparse
@@ -48,20 +49,17 @@ import sys
 
 import yaml
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tests"))
-from fetch_url import fetch  # noqa: E402  (a few tries for a busy server, then red)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import core_provider_pin  # noqa: E402  (the pin and the copies of core-provider's two files)
 
 ALERT = "sre-krateo-definition-not-ready"
 RECONCILE = "sre-krateo-composition-reconcile-error"
-PIN = "hack/core-provider-pin.yaml"
 VALUES = "charts/krateo-observability/values.yaml"
 TEMPLATE = "charts/krateo-observability/templates/default-alerts.yaml"
 TOKEN = "%NOT_PAUSED%"
-URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/docs/cd-ready-reasons.json"
 # 2026-11-28: core-provider 2.13.136 has 12 Ready rows. A table with fewer has lost rows, or this
 # read the wrong thing, and a comparison over nothing passes.
 MIN_READY_ROWS = 12
-CONTRACT_URL = "https://raw.githubusercontent.com/krateo-platformops/core-provider/{tag}/docs/internals/engine-log-lines.md"
 KNOWN = {"healthy", "converging", "unevaluated", "failed"}
 
 
@@ -193,16 +191,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
     ap.add_argument("--table")
-    ap.add_argument("--url")
     ap.add_argument("--contract")
     ap.add_argument("--values", help="read the alerts and bounds from this values file (the self-test)")
     a = ap.parse_args()
     root = pathlib.Path(a.root)
-    m = re.search(r"^tag:\s*(\S+)\s*$", (root / PIN).read_text(), re.M)
-    if not m:
-        raise SystemExit(f"FAIL no `tag:` in {PIN}")
-    tag = m.group(1)
-    text = pathlib.Path(a.table).read_text() if a.table else fetch(a.url or URL.format(tag=tag)).decode()
+    tag, table_copy, contract_copy = core_provider_pin.load(root)
+    text = pathlib.Path(a.table).read_text() if a.table else table_copy
     # The pause witness silences a healthy non-True pair only when the where holds the token.
     silenced = witness_ready_pairs(root) if TOKEN in alert_where(root, a.values) else frozenset()
     good, bad, n, paused = table_reasons(text, silenced)
@@ -216,7 +210,7 @@ def main():
         print(f"FAIL converging or unevaluated in the table, missing from the alert's list (it would fire on them): {missing}")
     if extra:
         print(f"FAIL on the alert's list, not a converging or unevaluated Ready pair in the table (it would stay silent on them): {extra}")
-    ctext = pathlib.Path(a.contract).read_text() if a.contract else fetch(CONTRACT_URL.format(tag=tag)).decode()
+    ctext = pathlib.Path(a.contract).read_text() if a.contract else contract_copy
     c_msg, c_keys, c_verdict = contract(ctext)
     a_msg, a_keys, a_verdict = reconcile_refusal(root, a.values)
     print(f"{RECONCILE} reads msg {a_msg!r}, keys {sorted(a_keys)}, verdict {a_verdict!r}; the contract at {tag} has msg {c_msg!r}, {len(c_keys)} keys")

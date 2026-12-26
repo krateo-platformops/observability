@@ -12,8 +12,9 @@ while nothing is left out, so this fails when:
   5. a called workflow has an actions/checkout step that does not set `ref: ${{ inputs.ref || github.sha }}`
      (the gate would test the default branch, not the candidate);
   6. a called job is missing from the `gate` job's `needs`, or does not pass `ref` to the workflow it calls.
-  7. release-candidate.yaml calls more workflows than GitHub lets one workflow reference (MAX_CALLED): the gate could
-     not be dispatched at all.
+  7. the gate references more workflows than GitHub lets one workflow reference (MAX_CALLED): it could not be dispatched
+     at all. Counted as GitHub counts: every job-level `uses:` of the gate (local or from another repository), plus
+     every one in a local workflow the gate calls (nested).
 
 Run:  python3 hack/check-release-candidate-coverage.py [repo-root] [--self-test]
 Needs PyYAML. Exit 0 = covered. --self-test plants each defect in a temporary tree; every one must be reported.
@@ -41,7 +42,7 @@ EXCLUDED = {
     "security.yml": "org-wide shared scan: takes no ref (scans the triggering commit), needs the org's credentials, "
                     "and has no path filter, so it is present on every push",
     "check-vendored-upstream.yaml": "weekly provenance job that pulls every subchart from its upstream registry: "
-                                    "a check of external systems, not of this commit (check-vendored-subcharts is called)",
+                                    "a check of external systems, not of this commit (check-static, which IS called, holds the bytes)",
 }
 
 
@@ -64,6 +65,26 @@ def called_workflows(gate):
     return out
 
 
+def count_references(wfdir, gate):
+    """How many workflows GitHub counts for the gate: its own job-level `uses:` (local or remote) plus those inside the
+    local workflows it calls. Returns (total, local, remote, nested)."""
+    local = remote = nested = 0
+    for job in (gate.get("jobs") or {}).values():
+        uses = job.get("uses") if isinstance(job, dict) else None
+        if not isinstance(uses, str):
+            continue
+        if uses.startswith("./.github/workflows/"):
+            local += 1
+            path = wfdir / uses.rsplit("/", 1)[1]
+            if path.is_file():
+                for inner in (load(path).get("jobs") or {}).values():
+                    if isinstance(inner, dict) and isinstance(inner.get("uses"), str):
+                        nested += 1
+        else:
+            remote += 1
+    return local + remote + nested, local, remote, nested
+
+
 def check(root):
     """Return the list of problems; empty means covered."""
     root = pathlib.Path(root)
@@ -78,10 +99,13 @@ def check(root):
     # GitHub refuses to start a workflow that references more than MAX_CALLED others ("too many workflows are
     # referenced, total: 51, limit: 50", seen 2026-12-17 when the gate reached 51: no run, no check, only a failed
     # dispatch at release time). Counted here so a pull request fails first. The remedy is to put a new test in a
-    # job of an existing check workflow that covers the same chart, not in a workflow of its own.
-    if len(called) > MAX_CALLED:
-        problems.append(f"{GATE} calls {len(called)} workflows and GitHub allows {MAX_CALLED}: the gate cannot be dispatched. "
-                        f"Add the new test as a job of an existing check workflow instead of a new workflow file")
+    # job of an existing check workflow that covers the same chart, or, for a static check, an entry of
+    # hack/static-checks.yaml, not in a workflow of its own.
+    total, n_local, n_remote, n_nested = count_references(wfdir, gate)
+    if total > MAX_CALLED:
+        problems.append(f"{GATE} references {total} workflows ({n_local} local, {n_remote} from other repositories, {n_nested} nested) "
+                        f"and GitHub allows {MAX_CALLED}: the gate cannot be dispatched. Add the new test as a job of an existing check "
+                        f"workflow, or a static check as an entry of hack/static-checks.yaml, instead of a new workflow file")
 
     for name in sorted(called - set(files)):
         problems.append(f"{GATE} calls {name}, which does not exist")
@@ -129,23 +153,29 @@ def check(root):
 
 # --- self-test: a tree in which everything passes, then one planted defect at a time ---
 
-def wf_text(call=True, ref=True, extra_on=""):
+def wf_text(call=True, ref=True, nested=0):
     on = "on:\n  push:\n  workflow_dispatch:\n"
     if call:
         on += "  workflow_call:\n    inputs:\n      ref:\n        type: string\n        default: ''\n"
     co = "      - uses: actions/checkout@v7\n"
     if ref:
         co += "        with:\n          ref: ${{ inputs.ref || github.sha }}\n"
-    return f"name: x\n{on}jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n{co}      - run: true\n"
+    out = f"name: x\n{on}jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n{co}      - run: true\n"
+    for i in range(nested):
+        out += f"  n{i}:\n    uses: org/other/.github/workflows/n{i}.yaml@abc\n"
+    return out
 
 
-def gate_text(jobs, needs=None, with_ref=True):
+def gate_text(jobs, needs=None, with_ref=True, shared=0):
     needs = jobs if needs is None else needs
     out = "name: release-candidate\non:\n  workflow_dispatch:\njobs:\n"
     for j in jobs:
         out += f"  {j}:\n    uses: ./.github/workflows/{j}.yaml\n"
         if with_ref:
             out += "    with:\n      ref: abc\n"
+    for i in range(shared):
+        out += f"  shared{i}:\n    uses: org/other/.github/workflows/s{i}.yaml@abc\n"
+        needs = list(needs) + [f"shared{i}"]
     out += "  gate:\n    needs:\n" + "".join(f"      - {n}\n" for n in needs)
     out += "    runs-on: ubuntu-latest\n    steps:\n      - run: true\n"
     return out
@@ -199,6 +229,15 @@ def self_test():
         many = [f"w{i:02d}" for i in range(MAX_CALLED + 1)]
         run("one workflow more than GitHub allows fails", {f"{n}.yaml": wf_text() for n in many}, gate_text(many), {}, "the gate cannot be dispatched")
         run("control: exactly the allowed number passes", {f"{n}.yaml": wf_text() for n in many[:-1]}, gate_text(many[:-1]), {}, None)
+        # the references of other repositories count too: the shared preflight-refs job and a nested shared lint (today 48 + 1 + 1)
+        m49 = many[:49]
+        run("49 local and 2 shared references (51) fail", {f"{n}.yaml": wf_text() for n in m49}, gate_text(m49, shared=2), {}, "references 51 workflows")
+        m48 = many[:48]
+        run("48 local and 2 shared references (50) pass", {f"{n}.yaml": wf_text() for n in m48}, gate_text(m48, shared=2), {}, None)
+        run("48 local, 1 shared and 1 nested in a called workflow (50) pass",
+            {**{f"{n}.yaml": wf_text() for n in m48[:-1]}, f"{m48[-1]}.yaml": wf_text(nested=1)}, gate_text(m48, shared=1), {}, None)
+        run("48 local, 1 shared and 2 nested (51) fail",
+            {**{f"{n}.yaml": wf_text() for n in m48[:-1]}, f"{m48[-1]}.yaml": wf_text(nested=2)}, gate_text(m48, shared=1), {}, "references 51 workflows")
         tmp = tempfile.mkdtemp()
         (pathlib.Path(tmp) / WORKFLOWS).mkdir(parents=True)
         (pathlib.Path(tmp) / WORKFLOWS / "a.yaml").write_text(wf_text())
@@ -232,8 +271,10 @@ def main(argv):
         print(f"{len(problems)} problem(s) in {len(files)} workflow file(s)")
         return 1
     gate = load(pathlib.Path(root) / WORKFLOWS / GATE)
+    total, n_local, n_remote, n_nested = count_references(pathlib.Path(root) / WORKFLOWS, gate)
     print(f"ok: {len(files)} workflow file(s): {len(called_workflows(gate))} called by {GATE}, "
-          f"{len(EXCLUDED)} excluded with a reason, {GATE} itself")
+          f"{len(EXCLUDED)} excluded with a reason, {GATE} itself; {total} of {MAX_CALLED} references "
+          f"({n_local} local, {n_remote} other repositories, {n_nested} nested)")
     return 0
 
 

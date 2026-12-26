@@ -1,8 +1,8 @@
 # The CompositionDefinition alerts (sre-krateo-definition-not-ready, -stuck-converging):
 #
 #  1. the reason list of the first is held to core-provider's reason table, docs/cd-ready-reasons.json
-#     at the tag pinned in hack/core-provider-pin.yaml (hack/check-cd-ready-reasons.py). The table is
-#     fetched, so this job needs the network, and fails closed when it cannot get it;
+#     at the tag pinned in hack/core-provider-pin.yaml (hack/check-cd-ready-reasons.py). The check
+#     reads copies in tests/fixtures, held to the pin by sha256 (hack/core_provider_pin.py);
 #  2. that gate is shown refusing a table with an extra healthy reason, and the other cases
 #     (tests/check-cd-ready-reasons.py, offline);
 #  3. both rendered `where` clauses are run in ClickHouse over synthetic definition rows, and every
@@ -19,6 +19,9 @@
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
+#
+# The job `reasons` of this file (no docker, only the repository and helm) is now entries of hack/static-checks.yaml, run with the
+# other static checks in the one job of check-static.yaml.
 
 name: check-definition-alerts
 
@@ -27,10 +30,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "charts/otel-collector-deployment/values.yaml"
-      - "hack/check-cd-ready-reasons.py"
       - "hack/core-provider-pin.yaml"
-      - "tests/check-cd-ready-reasons.py"
-      - "tests/fetch_url.py"
       - "tests/definition-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
@@ -56,10 +56,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "charts/otel-collector-deployment/values.yaml"
-      - "hack/check-cd-ready-reasons.py"
       - "hack/core-provider-pin.yaml"
-      - "tests/check-cd-ready-reasons.py"
-      - "tests/fetch_url.py"
       - "tests/definition-alerts-docker.py"
       - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
@@ -98,22 +95,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  reasons:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Install PyYAML
-        run: pip install --quiet pyyaml
-      - name: The gate refuses what it must
-        run: python3 tests/check-cd-ready-reasons.py
-      - name: The alert's reason list equals core-provider's table at the pinned tag
-        run: python3 hack/check-cd-ready-reasons.py
-
   where:
     runs-on: ubuntu-latest
     steps:

@@ -13,7 +13,6 @@
 # jobs here and not another workflow because release-candidate.yaml may call at most 50 workflows (GitHub's limit) and a
 # new workflow file would take it to the edge: check-release-candidate-coverage.py counts them. Each job runs one
 # test of that chart, against ClickHouse and MinIO in docker, in about a minute or two:
-#   store-backup-unit      helm unittest: the render, the refusals, the schema
 #   store-backup-flow      full, incremental, a table written during a backup, restore into a scratch and an empty database
 #   store-backup-failures  every failure, nothing a failed run leaves is ever a base, the grants element by element
 #   store-backup-prune     whole-chain pruning, a refused delete
@@ -27,6 +26,9 @@
 #   store-backup-refusal   a store that refuses for 12 s: the CLI rides it out; AccessDenied and a lasting refusal end red; the mutant; what ClickHouse's own upload does
 #   store-backup-profile   the platform's backup-user profile (6 h limit, 2 GiB, 4 threads), two sets at once, and a profile timeout
 #   store-backup-alerts    both Alerts' where, run in ClickHouse, including a set that never succeeded
+#
+# The job `store-backup-unit` of this file (no docker, only the repository and helm) is now entries of hack/static-checks.yaml, run with the
+# other static checks in the one job of check-static.yaml.
 
 name: check-audit-verify
 
@@ -312,25 +314,6 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Run the export scenario
         run: python3 -u charts/krateo-audit-worm/tests/export-flow.py ${{ matrix.args }}
-
-  store-backup-unit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-      - name: Install Helm
-        uses: azure/setup-helm@v5
-        with:
-          version: v3.19.0
-      - name: Install helm-unittest
-        uses: ./.github/actions/install-helm-unittest
-      - name: helm unittest
-        run: helm unittest charts/krateo-store-backup
-      - name: No open object in the schema (the installer's CRD prunes what is not declared)
-        run: python3 charts/krateo-store-backup/tests/schema-typed.py
-      - name: ClickHouse and the AWS CLI address the same object (pathStyle false)
-        run: python3 charts/krateo-store-backup/tests/pathstyle-render.py
 
   store-backup-flow:
     runs-on: ubuntu-latest

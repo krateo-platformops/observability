@@ -82,7 +82,7 @@ consumer can check its own mirror of this repo's charts against a file instead o
 retraction gate reads it to know which charts `retracted-versions.yaml` can speak for. `tests/retracted-versions.py`
 fails when the list differs from the charts directory (a missing name, an extra name, a duplicate or an unsorted
 list), and `tests/retracted-versions-refusal.py` shows it refusing each of those. Both run in
-`check-retracted-versions.yaml`, which triggers on `published-charts.yaml` and `charts/*/Chart.yaml`. Adding,
+the `retracted-versions` entries of `hack/static-checks.yaml`, run by `check-static.yaml` on every pull request and push. Adding,
 renaming or removing a chart means updating the file in the same PR.
 
 ## Bumping a subchart
@@ -105,7 +105,8 @@ To move a subchart, one PR carries all of:
 4. `hack/vendored-subcharts.json`: `path`, `version` and the new `sha256` (`shasum -a 256 <file>`);
 5. the chart's own `version` bump, as for any behavioural change.
 
-[`check-vendored-subcharts.yaml`](../.github/workflows/check-vendored-subcharts.yaml) runs
+The `vendored-subcharts` entries of [`hack/static-checks.yaml`](../hack/static-checks.yaml) (run by
+[`check-static.yaml`](../.github/workflows/check-static.yaml)) run
 `hack/check-vendored-subcharts.py` on every PR and push, with no network: a missing or altered archive, a
 dependency with no archive, an archive nothing depends on, or a `Chart.lock` that disagrees with `Chart.yaml`
 fails it. [`check-vendored-upstream.yaml`](../.github/workflows/check-vendored-upstream.yaml) is the only place
@@ -127,3 +128,18 @@ it there with its manifest entry; when an entry is retired, remove its fixture a
 The release itself runs the org-wide reusable workflow, which still tries `helm dependency build` once and,
 when that fails, packages "with what is vendored" (it warns and carries on), so a GitHub error there no longer
 changes or blocks a release.
+
+## The static checks (one job)
+
+About forty short checks need no docker and no kind cluster: they read the repository and render charts with helm. They are the entries
+of [`hack/static-checks.yaml`](../hack/static-checks.yaml), run one after the other by `hack/run-static-checks.py` in the one job of
+[`check-static.yaml`](../.github/workflows/check-static.yaml) (every pull request, every push to `main`, and the release-candidate gate).
+Every entry runs whatever the one before it did, every red one is shown, and a check that ran nothing (exit 0 with no output, a
+`helm unittest` with no cases or fewer than its floor, a script that is missing) is red, not green.
+`hack/check-static-controls.py` runs last: it checks that every script the replaced jobs ran is an entry, that the runner itself can go red,
+and, per entry, that replacing its script (or corrupting its first declared input) turns exactly that entry red.
+
+To add a check, add an entry (the format is in the first lines of `hack/run-static-checks.py`): a title, where it comes from (`was`), the
+command, and an `inputs` file the control may corrupt. Do not add a workflow file for it: `release-candidate.yaml` may reference at most 50
+workflows, nested ones included, and `hack/check-release-candidate-coverage.py` counts them all (its own and the shared ones). A check that needs
+docker or kind stays a job of a `check-*` workflow.
