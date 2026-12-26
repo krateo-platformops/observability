@@ -138,6 +138,8 @@ spec:
   {{- $desc := .description | default "" }}
   {{- if and $refusedApart (contains "%REFUSED_COMPOSITIONS_APART%" (.where | default "")) }}{{ $desc = printf "%s A composition whose chart is refused is sre-krateo-composition-refused's, not counted here." $desc }}{{ end }}
   {{- $fwList := $.Values.defaultAlerts.foreignWorkloads | default list }}
+  {{- $fwClause := "" }}
+  {{- $descLong := "" }}
   {{- if and $fwList .skipsForeignWorkloads }}
   {{- $fwTerms := list }}
   {{- $fwText := list }}
@@ -152,12 +154,30 @@ spec:
   {{- /* skipsForeignWorkloadsWhere (optional, an SQL condition on the row) and skipsForeignWorkloadsNote (the words for the description, "that ...") narrow what is left out: only a row of a matching object that ALSO satisfies the condition. Without them the clause is the one above, byte for byte. */}}
   {{- $fwCond := "" }}
   {{- if .skipsForeignWorkloadsWhere }}{{ $fwCond = printf " AND (%s)" .skipsForeignWorkloadsWhere }}{{ end }}
-  {{- $where = printf "%s AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND (%s)%s)" $where (join " OR " $fwTerms) $fwCond }}
+  {{- $fwClause = printf " AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND (%s)%s)" (join " OR " $fwTerms) $fwCond }}
+  {{- $where = print $where $fwClause }}
   {{- if .skipsForeignWorkloadsWhere }}
-  {{- $desc = printf "%s Of the events about an object whose namespace and name both match one of these full-match patterns%s, the ones %s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") (join "; " $fwText) }}
+  {{- $descLong = printf "%s Of the events about an object whose namespace and name both match one of these full-match patterns%s, the ones %s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") (join "; " $fwText) }}
+  {{- $desc = printf "%s Of the events about an object whose namespace and name both match one of the %d entries of defaultAlerts.foreignWorkloads%s, the ones %s are left out. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (len $fwList) (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") }}
   {{- else }}
-  {{- $desc = printf "%s Events about an object whose namespace and name both match one of these full-match patterns%s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (join "; " $fwText) }}
+  {{- $descLong = printf "%s Events about an object whose namespace and name both match one of these full-match patterns%s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (join "; " $fwText) }}
+  {{- $desc = printf "%s Events about an object whose namespace and name both match one of the %d entries of defaultAlerts.foreignWorkloads%s are left out. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (len $fwList) (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) }}
   {{- end }}
+  {{- end }}
+  {{- /* THE LENGTH OF THE TEXTS (0.1.130). HyperDX takes a description, a blank line and a runbook of at most 4096 characters, and the Alert CRD a runbook of at most
+         3072. Entries of foreignWorkloads must not make the chart refuse to render, so what they add gives way in two steps: the description says how many
+         entries there are instead of listing them, then the runbook's query goes without the exclusion and a sentence says so. The where always keeps every entry.
+         In a runbook: %FOREIGN_LEFT_OUT% stands in a query that names the columns namespace and name, and becomes the clause of the where on those two names;
+         %FOREIGN_NOTE% stands behind the query, and becomes the sentence. Both become nothing when the list is empty. */}}
+  {{- $runbook := .runbook | default "" }}
+  {{- $rbExtra := ternary 2 0 (ne $runbook "") }}
+  {{- $fwQuery := $fwClause | replace "JSONExtractString(Body, 'object', 'involvedObject', 'namespace')" "namespace" | replace "JSONExtractString(Body, 'object', 'involvedObject', 'name')" "name" }}
+  {{- $rbQuery := $runbook | replace "%FOREIGN_LEFT_OUT%" $fwQuery | replace "%FOREIGN_NOTE%" "" }}
+  {{- if and $descLong (le (add (len $descLong) $rbExtra (len $rbQuery)) 4096) }}{{ $desc = $descLong }}{{ end }}
+  {{- if and $fwClause (contains "%FOREIGN_LEFT_OUT%" $runbook) (or (gt (len $rbQuery) 3072) (gt (add (len $desc) $rbExtra (len $rbQuery)) 4096) (regexMatch "(^|\\s)@[A-Za-z]" $fwQuery)) }}
+  {{- $runbook = $runbook | replace "%FOREIGN_LEFT_OUT%" "" | replace "%FOREIGN_NOTE%" " The list can also show Jobs that this alert leaves out." }}
+  {{- else }}
+  {{- $runbook = $rbQuery }}
   {{- end }}
   {{- if .withConvergenceBounds }}
   {{- $terms := list }}
@@ -240,7 +260,7 @@ spec:
   {{- with $desc }}
   description: {{ . | quote }}
   {{- end }}
-  {{- with .runbook }}
+  {{- with $runbook }}
   {{- /* alert-provider >= 0.2.69. HyperDX compiles the notification (description, a blank line,
          then the runbook) as a Handlebars template and caps it at 4096 characters, so the chart
          refuses what would break it there rather than letting HyperDX reject or mangle it. */}}

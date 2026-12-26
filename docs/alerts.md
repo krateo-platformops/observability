@@ -112,7 +112,7 @@ about whether your cluster has that problem.
 | `sre-pod-sandbox-failure` | core | events | above 0 | 5m | 0 |
 | `sre-probe-failing` | core | events, liveness or startup probe event repeated 3+ times | above 5 | 15m | 1 (0 firing windows) |
 | `sre-container-not-ready` | core | metric `k8s.container.ready`, max per container | below 1 for 5 consecutive 1m windows | 1m | 1 firing run (the CMP team's test) |
-| `sre-job-failed` | core | events | above 0 | 15m | 0 |
+| `sre-job-failed` | core | events; `DeadlineExceeded` only on a Job (0.1.130) | above 0 | 15m | 0 |
 | `sre-volume-attach-failure` | core | events | above 3 | 15m | 218 |
 | `sre-pvc-provisioning-failure` | core | events | above 0 | 15m | 0 |
 | `sre-node-not-ready` | core | events | above 0 | 5m | 0 |
@@ -795,6 +795,9 @@ defaultAlerts:
       name: ".+-x-.+-x-.+"           # <name>-x-<namespace>-x-<vcluster>
       exceptName: ".+-x-(krateo-system|kyverno|cert-manager)-x-.+"   # our own programs inside the customer's platform
 ```
+
+**A long list.** The rule (`where`) of each alert always holds every entry. The description names the entries as long as it fits, with the runbook, in the 4,096 characters
+HyperDX takes; past that it gives their number (0.1.130). The length of the list never makes the chart refuse to render.
 
 **`exceptName`.** The customer's own workloads are left out completely. The programs WE run inside the customer's platform (the platform's namespace, kyverno, certificate and secret operators) are not: nobody would notice if the alerting there is what fails. RE2 has no negative lookahead, so the exception is a field of its own: an event whose name matches `exceptName` is kept even when namespace and name match. An empty `exceptName` is refused (it is not read as "matches nothing"), and it needs `name`, which is required anyway. No names of ours are in the chart's defaults.
 
@@ -1482,3 +1485,17 @@ second refreshable view fills (`hyperdx` may read it), and on container-log rows
 newest ten checks (the refresh is stopped or failing; the page is stale while it reads the table). `-doubled`: a day holds more rows in the table than in the source in the
 last five minutes (rows copied twice; nothing heals this by itself). `-check-stopped`: the newest check is older than five minutes, or there is none and the table is older than `auditPage.firstFillMinutes` (60 by default; an empty `page_check` is quiet until then, because the schema applier starts the check after the first fill). The audit log itself is
 never touched; the runbooks give the queries and the way back (`auditPage.read: source`).
+
+## `sre-job-failed` (0.1.130)
+
+It counts Kubernetes events with the reason `BackoffLimitExceeded`, `JobFailed` or `FailedCreate`, and `DeadlineExceeded` when the event's object
+(`involvedObject.kind`) is a `Job`. The Job controller writes `DeadlineExceeded` on a Job that ran past `activeDeadlineSeconds`. The kubelet writes the
+same reason on a Pod with a deadline of its own, and that one does not count. `FailedCreate` counts on every controller that cannot create its pods,
+for instance because the ServiceAccount is missing.
+
+All events are counted together, with no group: one or more in 15 minutes fires the one alert. Several events of one Job open one incident, and
+another Job that fails while the alert fires joins the same incident. An alert on log rows cannot be grouped (a rule of the Alert CRD), so the incident
+does not name the Job: the first step of the runbook is a query that lists kind, namespace, name, reason, first and last time and number of events.
+It returns no message text, since a message can quote values, and it leaves out what `defaultAlerts.foreignWorkloads` leaves out of the alert
+(when that does not fit in the runbook's 3,072 characters, the query goes without it and the runbook says so). A Job whose deadline is its normal end would fire at every run: give such a program
+its own time limit, below the Job's deadline. `tests/job-failed-alert-docker.py` holds the rows that count and those that do not.

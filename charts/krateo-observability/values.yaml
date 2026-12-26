@@ -498,7 +498,7 @@ defaultAlerts:
   # still shows both is judged by the namespace inside it.
   # Which alerts: sre-pod-crashloop, sre-pod-oomkilled, sre-image-pull-failure, sre-pod-evicted, sre-probe-failing, sre-job-failed, sre-kubernetes-warning-burst, and (only the rows that say a Secret or ConfigMap volume
   # does not exist) sre-volume-attach-failure
-  # (docs/alerts.md). The alert's description names the entries when the list is not empty, so silence is not read as health. An extraAlerts entry may carry the marker
+  # (docs/alerts.md). The alert's description names the entries when the list is not empty (only their number when the text would pass HyperDX's 4096 characters), so silence is not read as health. An extraAlerts entry may carry the marker
   # too; its where must read the event's involvedObject. A metric alert cannot (alert-provider's labels match a value, not a pattern): sre-container-not-ready is not filtered.
   foreignWorkloads: []
 
@@ -733,15 +733,17 @@ defaultAlerts:
       description: A container has failed its readiness check for 5 minutes, so it is not receiving traffic.
     - name: sre-job-failed
       # the work of one Job did not run; retried or fixed within a day.
+      # DeadlineExceeded counts only on a Job: the kubelet writes the same reason on a Pod with a deadline of its own.
       severity: Medium
       tier: core
       skipsForeignWorkloads: true
       displayName: Job or CronJob failed
-      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND JSONExtractString(Body, 'object', 'reason') IN ('BackoffLimitExceeded', 'JobFailed', 'FailedCreate')
+      where: ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND (JSONExtractString(Body, 'object', 'reason') IN ('BackoffLimitExceeded', 'JobFailed', 'FailedCreate') OR (JSONExtractString(Body, 'object', 'reason') = 'DeadlineExceeded' AND JSONExtractString(Body, 'object', 'involvedObject', 'kind') = 'Job'))
       threshold: 1
       thresholdType: above
       interval: 15m
-      description: A Job or CronJob failed, so the work it runs did not happen.
+      description: A Job or CronJob failed, so the work it runs did not happen. It also reports a Job that ran past its deadline (activeDeadlineSeconds) and was stopped before it finished. A controller that cannot create its pods (FailedCreate) counts too. The alert counts the events of all Jobs together and has one state, so several events of one Job open one incident, and another Job that fails while it fires joins the same incident. The query in the runbook names them.
+      runbook: "1. Name what failed, without the message text: SELECT JSONExtractString(Body, 'object', 'involvedObject', 'kind') AS kind, JSONExtractString(Body, 'object', 'involvedObject', 'namespace') AS namespace, JSONExtractString(Body, 'object', 'involvedObject', 'name') AS name, JSONExtractString(Body, 'object', 'reason') AS reason, toDateTime(min(Timestamp)) AS first_seen, toDateTime(max(Timestamp)) AS last_seen, count() AS events FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtractString(Body, 'type') != 'DELETED' AND Timestamp > now() - INTERVAL 2 HOUR AND (reason IN ('BackoffLimitExceeded', 'JobFailed', 'FailedCreate') OR (reason = 'DeadlineExceeded' AND kind = 'Job'))%FOREIGN_LEFT_OUT% GROUP BY kind, namespace, name, reason ORDER BY last_seen DESC, namespace, name, reason LIMIT 100.%FOREIGN_NOTE% For an older incident widen the 2 hours. A CronJob's Job is named after the CronJob, with a number at the end. 2. Read it: kubectl describe job NAME -n NAMESPACE (for another kind, that kind). 3. By reason. FailedCreate: no pod was made; the ServiceAccount may be missing, a quota full, or an admission policy refused the pod. BackoffLimitExceeded or JobFailed: the program failed; read kubectl logs job/NAME -n NAMESPACE. DeadlineExceeded: the Job ran longer than activeDeadlineSeconds; the time its pod waited to start counts too, so look for an image that is slow to pull or a missing Secret. 4. If the Job is already gone, its output may still be in otel_logs under the pod's name, which begins with the Job's name."
     # A VOLUME THAT FILLS UP (0.1.115). Per claim: the percent not available to the workload (metric volume-used-percent;
     # otel-collector-daemonset >= 0.1.60 makes it on the node), one series per namespace and claim (groupBy), so the
     # alert names the claim. Every claim the kubelet reports is covered, not only ClickHouse's (sre-clickhouse-disk-headroom
