@@ -281,6 +281,27 @@ maintenanceSync:
       cpu: 200m
       memory: 256Mi
 
+# auditPage (0.1.129): the prepared table behind the portal's Audit page (docs/audit-page-table.md). The schema applier makes krateo_audit_page_data (the 44
+# columns the page's statements read, one row per audit record, about a tenth of the size of krateo_audit), the view krateo_audit_page that the page reads,
+# the check table page_check, and two refreshable materialized views that keep them current every `refreshSeconds` (rv_page copies, rv_check counts rows per
+# day in the source and in the table). A broken table can only make the page stale: the feed is a refresh, never part of an insert into krateo_audit.
+#   enabled        false renders none of it (the page reads krateo_audit as before). Needs schemaApplier.enabled.
+#   read           auto: the view reads krateo_audit until the table is complete and the newest three checks show no difference,
+#                  then it reads the table by itself (the CronJob does the switch, at most one schedule interval later). source: the view reads
+#                  krateo_audit again, which is the way back (krateo_audit is not changed by this; the table is a copy). table: switch as soon as the table is complete,
+#                  without waiting for the checks (tests).
+#   depthDays      how many days back the table is filled (the page's longest range plus five days). The table's TTL is two days longer, so the oldest
+#                  filled day is never partly expired.
+#   refreshSeconds how often the two views run.
+auditPage:
+  enabled: true
+  read: auto
+  depthDays: 35
+  refreshSeconds: 30
+  # How long the alert about a check that never started waits, counted from the creation of page_check, before it calls an empty page_check a fault: the first fill
+  # of a large audit log takes this long at most (the schema Job's own limit is one hour).
+  firstFillMinutes: 60
+
 # Default Alert rules so a FRESH install lands on a populated /alerts page instead of an
 # empty one (the chart ships the Alert CRD + alert-troubleshooter but seeded zero Alerts).
 # enabled:true by default; extend/override `alerts` freely, or set enabled:false to seed
@@ -1780,6 +1801,45 @@ defaultAlerts:
       interval: 1h
       description: "The query in this alert's where only checks that a planned maintenance window is still open, or has an end still ahead, more than defaultAlerts.maintenanceWindows.openMaxHours hours (24 by default) after it started, so the rows shown with it are not the cause; the evidence is the query in the runbook. While a window is open, every alert that does not set maintenancePolicy Ignore has its incidents held back, so a window nobody closed hides a real fault of the platform until it is closed. A window planned for several days fires it too: raise the value for that. The windows are read from the table the sync fills every 5 minutes, so a window closed a moment ago may still read open for that long."
       runbook: "1. The query shows the windows that started more than 24 hours ago (the limit is the value defaultAlerts.maintenanceWindows.openMaxHours) and are open or end later: SELECT argMax(name, synced_at) AS name, argMax(`start`, synced_at) AS started, argMax(isNull(`end`), synced_at) AS open, argMax(`end`, synced_at) AS ends, argMax(reason, synced_at) AS reason FROM krateo_maintenance_windows GROUP BY uid HAVING NOT argMax(deleted, synced_at) AND argMax(`start`, synced_at) <= now() - INTERVAL 24 HOUR AND (open OR argMax(ifNull(`end`, `start`), synced_at) > now()). 2. Read the window: kubectl get maintenancewindow NAME -o yaml (spec.start, spec.end, spec.reason). 3. If the work is over, set the end to now: kubectl patch maintenancewindow NAME --type merge -p '{\"spec\":{\"end\":\"TIME-NOW-RFC3339\"}}'. Once set the end can only move earlier, never later and never be removed; a window declared by mistake is deleted (kubectl delete maintenancewindow NAME). 4. A window that is long on purpose is a reason to raise the value, not to switch this alert off: it is the one that tells you the window is still holding things back. 5. Until it is closed, every alert that does not set maintenancePolicy Ignore is held back (docs/maintenance-windows.md, Alerts and windows)."
+    - name: sre-audit-page-table-behind
+      severity: High
+      maintenancePolicy: Ignore
+      tier: core
+      gate: auditPage
+      signal: containerLogs
+      displayName: The Audit page's table has differed from the audit log for ten checks
+      where: '(SELECT count() FROM (SELECT d FROM default.page_check WHERE checked_at IN (SELECT DISTINCT checked_at FROM default.page_check ORDER BY checked_at DESC LIMIT %PAGE_CHECK_RUNS%) GROUP BY d HAVING countIf(diff != 0) = %PAGE_CHECK_RUNS%)) > 0 AND ResourceAttributes[''telemetry.source''] = '''''
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The query in this alert's where only checks that, for at least one day, the row counts of krateo_audit and of the Audit page's table (krateo_audit_page_data) differed in each of the newest ten checks of page_check (one check every auditPage.refreshSeconds, rows younger than two minutes left out), so the rows shown with it are not the cause. A short difference is normal (new records on their way, late records healed by the refresh itself); ten in a row means the refresh is stopped or failing. While the page reads the table it is stale; while it reads krateo_audit it is not affected. The audit log itself is not touched."
+      runbook: "1. See the checks: SELECT checked_at, d, source_rows, page_rows, diff FROM page_check ORDER BY checked_at DESC, d DESC LIMIT 40. 2. See the refresh: SELECT view, status, last_success_time, next_refresh_time, exception FROM system.view_refreshes WHERE view IN ('rv_page', 'rv_check') (needs a login that may read system). A status Disabled means someone stopped it (SYSTEM STOP VIEW); an exception is the reason a run failed. 3. Read from the audit log meanwhile: set auditPage.read to source in the installer values; the page keeps working; krateo_audit is not changed by this, the table is a copy. 4. After the cause is fixed the refresh catches up one day per run by itself; a day that stays different is compared in full and healed after three differing checks. Never delete rows from krateo_audit."
+    - name: sre-audit-page-table-doubled
+      severity: High
+      maintenancePolicy: Ignore
+      tier: core
+      gate: auditPage
+      signal: containerLogs
+      displayName: The Audit page's table holds more rows than the audit log
+      where: '(SELECT countIf(diff < 0) FROM default.page_check WHERE checked_at > now() - INTERVAL %PAGE_CHECK_AGE_SECONDS% SECOND) > 0 AND ResourceAttributes[''telemetry.source''] = '''''
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The query in this alert's where only checks that a check of the last ten refresh intervals (five minutes at the default) found a day where the Audit page's table has MORE rows than krateo_audit, so the rows shown with it are not the cause. Nothing heals this by itself: rows were copied twice. The page shows some audit records twice while it reads the table; the audit log is correct."
+      runbook: "1. Find the day: SELECT d, source_rows, page_rows, diff FROM page_check WHERE diff < 0 ORDER BY checked_at DESC LIMIT 20. 2. Read from the audit log meanwhile: set auditPage.read to source in the installer values. 3. Rebuild only the TABLE of that day, as an operator with the rights to do it: SYSTEM STOP VIEW rv_page, ALTER TABLE krateo_audit_page_data DROP PARTITION '<day>', SYSTEM START VIEW rv_page; the refresh compares whole days that differ and copies the day back. Never repair this by deleting rows from krateo_audit: it is the record, the table is only a copy."
+    - name: sre-audit-page-check-stopped
+      severity: High
+      maintenancePolicy: Ignore
+      tier: core
+      gate: auditPage
+      signal: containerLogs
+      displayName: The Audit page's check has not run for ten intervals
+      where: '(SELECT if(count() = 0, toUInt32((SELECT count() FROM system.tables WHERE database = ''default'' AND name = ''page_check'' AND metadata_modification_time >= now() - INTERVAL %PAGE_FIRST_FILL_SECONDS% SECOND) = 0), toUInt32(dateDiff(''second'', max(checked_at), now()) > %PAGE_CHECK_AGE_SECONDS%)) FROM default.page_check) > 0 AND ResourceAttributes[''telemetry.source''] = '''''
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The query in this alert's where only checks that page_check has no row for longer than auditPage.firstFillMinutes since the table was created (the first fill is not complete), or that its newest check is older than ten refresh intervals (five minutes at the default), so the rows shown with it are not the cause. The check (the refreshable view rv_check) writes one row per day every auditPage.refreshSeconds; with it stopped nothing says whether the Audit page's table is current. While the table is younger than that (the schema applier starts the check after the first fill) an empty page_check is quiet and the page reads the audit log; a table that the alert's login cannot see in system.tables counts as old, so the alert is never blind."
+      runbook: "0. No check yet, and the table is older than auditPage.firstFillMinutes: the first fill is not complete (the page still reads the audit log). Read the log of the Job krateo-observability-clickhouse-schema (and of the CronJob of the same name): it lists each day it filled and each step that failed. A day that stays different: SELECT d, sum(a), sum(b) FROM (SELECT toDate(Timestamp) AS d, count() AS a, 0 AS b FROM krateo_audit GROUP BY d UNION ALL SELECT toDate(Timestamp), 0, count() FROM krateo_audit_page_data GROUP BY d) GROUP BY d HAVING sum(a) != sum(b); a day with more rows in the table is the case of the runbook of sre-audit-page-table-doubled. 1. See the last check: SELECT max(checked_at), count() FROM page_check. 2. See the two views: SELECT view, status, last_success_time, exception FROM system.view_refreshes WHERE view IN ('rv_page', 'rv_check'). Disabled means SYSTEM STOP VIEW was run; START VIEW restarts it. A view that is missing is created again by the schema CronJob within its schedule (the job krateo-observability-clickhouse-schema). 3. If ClickHouse was down or restarting, the check resumes by itself. 4. Read from the audit log meanwhile: set auditPage.read to source in the installer values."
     # THE SESSION RELAY ALERTS (0.1.105): four metric alerts over what the session relay pushes about its billing records and
     # its credit state. Each reads one metric of the relay, picked by the resource attribute service.name
     # (defaultAlerts.sessionRelay.serviceName, token %SESSION_RELAY_SERVICE%). The relay exports every 60 s,
@@ -2211,6 +2271,11 @@ clickstack:
                 secretKeyRef:
                   name: clickhouse-audit-export-reader-credentials
                   key: password_sha256_hex
+            - name: CLICKHOUSE_USER_AUDIT_COMPARER_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-audit-comparer-credentials
+                  key: password_sha256_hex
             # app and otelcollector (0.1.112) are upstream's users; their `password` key is the one thing a values file cannot
             # remove, so it reads the Secret's PLAIN password from the environment (the other users read a hash). The
             # ClickHouseCluster object holds neither.
@@ -2320,6 +2385,24 @@ clickstack:
               valueFrom:
                 secretKeyRef:
                   name: clickhouse-maintenance-sync-credentials
+                  key: password_sha256_hex
+            # page_feed and page_view, the two DEFINERs of the audit page's views (0.1.129). New variables.
+            - name: CLICKHOUSE_USER_PAGE_FEED_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-page-feed-credentials
+                  key: password_sha256_hex
+            - name: CLICKHOUSE_USER_PAGE_VIEW_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-page-view-credentials
+                  key: password_sha256_hex
+            # page_ddl, the schema Job's and CronJob's second login (0.1.129, the audit page's table and views). A new variable, so
+            # 0.1.129 ROLLS ClickHouse once (with the users page_feed, page_view and the grants below).
+            - name: CLICKHOUSE_USER_PAGE_DDL_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: clickhouse-page-ddl-credentials
                   key: password_sha256_hex
             # `default`'s two hashes (see global.clickhouseDefaultUser). Both are ALWAYS on the pod, so
             # flipping the switch changes only users.default in extraUsersConfig (a hot reload, no
@@ -2685,7 +2768,9 @@ clickstack:
               # (MAINTENANCE 4-6 of files/sli-span-metrics.sql) read for the declared windows, and
               # (0.1.78) the five krateo_portal_* rollups of krateo-portal-rollup that replace the scans
               # of the four heaviest stages (docs/portal-rollups.md). Not krateo_portal_rollup_state. The
-              # portal logs in with Secret clickhouse-portal-endpoint.
+              # portal logs in with Secret clickhouse-portal-endpoint. (0.1.129) SELECT on the audit page's view krateo_audit_page (the view
+              # reads krateo_audit and its table as its own definer, so this login needs nothing on the table behind it) and on page_check
+              # (the page's "as of" line: counts per day, no audit content). SELECT on krateo_audit stays: it is the portal's way back.
               snowplow_reader:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_SNOWPLOW_READER_SHA256
@@ -2698,7 +2783,8 @@ clickstack:
                       SELECT ON default.krateo_slo_daily,
                       SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m,
                       SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream,
-                      SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows
+                      SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows,
+                      SELECT ON default.krateo_audit_page, SELECT ON default.page_check
               # analyst: every telemetry table, krateo_audit, two CMP contract tables, and the two SLO tables, for ops
               # reading per-tenant health and usage: cmp.health_records (cmp-usage-collector's health
               # rows) and showback.usage_records (showback's usage); since 0.1.112 also krateo_slo_daily
@@ -2804,6 +2890,17 @@ clickstack:
                   - query: >-
                       GRANT SELECT ON default.krateo_audit_export,
                       SELECT, INSERT, CREATE TABLE ON default.krateo_audit_export_verify
+              # audit_comparer: krateo-audit-worm's compare job, which checks krateo_audit against the sealed copy for closed periods. It reads the source, the
+              # copy and the seal table and nothing else, in the read-only profile the verifier uses. ONE grants item, one statement. It writes nothing, in
+              # either table or anywhere else, and keeps no table of its own.
+              audit_comparer:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_AUDIT_COMPARER_SHA256
+                profile: audit_readonly
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_worm,
+                      SELECT ON default.krateo_audit_seal
               # audit_export_reader (0.1.113): for a check OUTSIDE this chart that compares the object-store bucket with the recorded hashes.
               # Read-only profile like the audit verifier's, ONE grant: SELECT on krateo_audit_export. It reads no audit table, no verify table.
               audit_export_reader:
@@ -2871,7 +2968,8 @@ clickstack:
                       GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces,
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit,
-                      SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows
+                      SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows,
+                      SELECT ON default.page_check
               # slo_rollup: krateo-slo-rollup, off by default. Here so enabling it later neither
               # needs otelcollector nor restarts ClickHouse. (SHOW GRANTS names ALTER MODIFY TTL
               # `ALTER TTL` and ALTER MODIFY ORDER BY `ALTER ORDER BY`.) 0.1.110, for chart 0.1.9 of
@@ -3109,6 +3207,61 @@ clickstack:
                 profile: default
                 grants:
                   - query: "GRANT SELECT, INSERT ON default.krateo_maintenance_windows"
+              # page_feed and page_view (0.1.129, the audit page's table, docs/audit-page-table.md): the two DEFINERs of the page's objects, built as
+              # billing-mv-definer is. They never log in: ClickHouse uses them only as SQL SECURITY DEFINER, so `networks` allows localhost only
+              # (two ip items: an IPv4 client is matched as ::ffff:127.0.0.1, which `::1` does not cover). A network login as either is refused; the
+              # views still run.
+              #   page_feed  the two refreshable views rv_page and rv_check: SELECT on krateo_audit, SELECT and INSERT on the table (the refresh
+              #              reads it to avoid copying a row twice), SELECT and INSERT on page_check. Nothing else: so a broken page table can only
+              #              make the page stale, it never touches an insert into krateo_audit.
+              #   page_view  the view krateo_audit_page: SELECT on krateo_audit and on the table, nothing else.
+              # ONE grants item each, ONE statement (users.d applies only the first). Profile default: INSERT needs readonly=0.
+              page_feed:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_PAGE_FEED_SHA256
+                networks:
+                  ip:
+                    - "::1"
+                    - "127.0.0.1"
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.krateo_audit, SELECT, INSERT ON default.krateo_audit_page_data,
+                      SELECT, INSERT ON default.page_check
+              page_view:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_PAGE_VIEW_SHA256
+                networks:
+                  ip:
+                    - "::1"
+                    - "127.0.0.1"
+                profile: default
+                grants:
+                  - query: "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_page_data"
+              # page_ddl (0.1.129): the schema Job's and CronJob's SECOND login, used only by the steps of the audit page (the applier picks the
+              # login per step; chart_ddl does all the rest and stays WITHOUT any right on krateo_audit). By name, no wildcard, ONE statement:
+              #   SELECT on krateo_audit; SELECT and INSERT on the table (ClickHouse demands SELECT on a view's sources and SELECT and INSERT on
+              #   its target of whoever creates it, and the back-fill inserts); CREATE TABLE on the table and page_check; SELECT and INSERT on
+              #   page_check; CREATE VIEW, ALTER VIEW MODIFY QUERY and ALTER MODIFY COMMENT on the view and the two refreshable views, and ALTER VIEW
+              #   MODIFY REFRESH on the two refreshable views (a changed interval); DROP VIEW on the page's view krateo_audit_page ONLY: ClickHouse
+              #   26.10 demands it for CREATE OR REPLACE VIEW (the server's answer: "it's necessary to have the grant CREATE VIEW, DROP VIEW ON
+              #   default.krateo_audit_page"), which is the atomic switch between the two definitions of the view. SET DEFINER on page_feed and
+              #   page_view. Not granted: DROP on any other object (the table, page_check, the two refreshable views, krateo_audit and its copy),
+              #   TRUNCATE, ALTER DELETE or UPDATE, a grant option, anything on system.
+              #   No person and no other pod uses it. Removed by a later chart version when auditPage.read is `source` and the objects are gone.
+              page_ddl:
+                password_sha256_hex:
+                  "@from_env": CLICKHOUSE_USER_PAGE_DDL_SHA256
+                profile: default
+                grants:
+                  - query: >-
+                      GRANT SELECT ON default.krateo_audit,
+                      CREATE TABLE, SELECT, INSERT ON default.krateo_audit_page_data,
+                      CREATE TABLE, SELECT, INSERT ON default.page_check,
+                      CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON default.krateo_audit_page,
+                      CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_page,
+                      CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_check,
+                      SET DEFINER ON page_feed, SET DEFINER ON page_view
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec

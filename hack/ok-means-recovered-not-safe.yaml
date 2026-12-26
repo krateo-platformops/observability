@@ -73,3 +73,6 @@ sre-upstream-timeouts: not measured yet, treated as a one-off event (a burst)
 sre-volume-resize-issue: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
 sre-krateo-external-resource-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
 sre-kubernetes-warning-burst: not measured yet, treated as a one-off event (a burst by design)
+sre-audit-page-table-behind: "its evidence is the page's check table, not a stream of rows: the alert is quiet whenever one check agrees, which a refresh that has only just resumed can also give; a person closes it"
+sre-audit-page-table-doubled: "rows copied twice are not repaired by anything, so quiet after ten intervals means only that the checks stopped seeing them; a person closes it"
+sre-audit-page-check-stopped: "its evidence is the page's check table, not a stream of rows; a person closes it"
