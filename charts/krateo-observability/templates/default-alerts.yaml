@@ -141,15 +141,31 @@ spec:
   {{- $fwClause := "" }}
   {{- $descLong := "" }}
   {{- if and $fwList .skipsForeignWorkloads }}
-  {{- $fwTerms := list }}
+  {{- /* Entries with the same name and the same exceptName share ONE term, whose namespace pattern is their patterns joined with "|" (0.1.133): (n1 or n2) and name
+         and not except is the same condition as the entries one by one, in far fewer characters. A namespace pattern with an inline flag or a named group ("(?")
+         or a quoted part ("\Q") would reach into its neighbours, so such an entry keeps a term of its own. A group stands where its first entry stands. */}}
   {{- $fwText := list }}
   {{- $fwAnyExcept := false }}
-  {{- range $fwList }}
+  {{- $fwKeys := list }}
+  {{- $fwGroups := dict }}
+  {{- range $i, $e := $fwList }}
   {{- if .exceptName }}{{ $fwAnyExcept = true }}{{ end }}
-  {{- $fwExcept := "" }}
-  {{- if .exceptName }}{{ $fwExcept = printf " AND NOT match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')" (.exceptName | replace "\\" "\\\\" | replace "'" "\\'") }}{{ end }}
-  {{- $fwTerms = append $fwTerms (printf "(match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:%s)$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')%s)" (.namespace | replace "\\" "\\\\" | replace "'" "\\'") (.name | replace "\\" "\\\\" | replace "'" "\\'") $fwExcept) }}
+  {{- $gk := printf "%s\x00%s" .name (.exceptName | default "") }}
+  {{- if or (contains "(?" .namespace) (contains "\\Q" .namespace) }}{{ $gk = printf "%s\x00%d" $gk $i }}{{ end }}
+  {{- if hasKey $fwGroups $gk }}
+  {{- $_ := set (index $fwGroups $gk) "namespaces" (append (index $fwGroups $gk).namespaces .namespace) }}
+  {{- else }}
+  {{- $fwKeys = append $fwKeys $gk }}
+  {{- $_ := set $fwGroups $gk (dict "namespaces" (list .namespace) "name" .name "exceptName" (.exceptName | default "")) }}
+  {{- end }}
   {{- $fwText = append $fwText (printf "namespace %q with name %q%s" .namespace .name (ternary (printf ", except name %q" (.exceptName | default "")) "" (ne (.exceptName | default "") ""))) }}
+  {{- end }}
+  {{- $fwTerms := list }}
+  {{- range $gk := $fwKeys }}
+  {{- $g := index $fwGroups $gk }}
+  {{- $fwExcept := "" }}
+  {{- if $g.exceptName }}{{ $fwExcept = printf " AND NOT match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')" ($g.exceptName | replace "\\" "\\\\" | replace "'" "\\'") }}{{ end }}
+  {{- $fwTerms = append $fwTerms (printf "(match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:%s)$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')%s)" (join "|" $g.namespaces | replace "\\" "\\\\" | replace "'" "\\'") ($g.name | replace "\\" "\\\\" | replace "'" "\\'") $fwExcept) }}
   {{- end }}
   {{- /* skipsForeignWorkloadsWhere (optional, an SQL condition on the row) and skipsForeignWorkloadsNote (the words for the description, "that ...") narrow what is left out: only a row of a matching object that ALSO satisfies the condition. Without them the clause is the one above, byte for byte. */}}
   {{- $fwCond := "" }}
@@ -165,7 +181,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- /* THE LENGTH OF THE TEXTS (0.1.130). HyperDX takes a description, a blank line and a runbook of at most 4096 characters, and the Alert CRD a runbook of at most
-         3072. Entries of foreignWorkloads must not make the chart refuse to render, so what they add gives way in two steps: the description says how many
+         3072. The texts never make the chart refuse to render (only the length of the where does, below), so what the entries add gives way in two steps: the description says how many
          entries there are instead of listing them, then the runbook's query goes without the exclusion and a sentence says so. The where always keeps every entry.
          In a runbook: %FOREIGN_LEFT_OUT% stands in a query that names the columns namespace and name, and becomes the clause of the where on those two names;
          %FOREIGN_NOTE% stands behind the query, and becomes the sentence. Both become nothing when the list is empty. */}}
@@ -188,6 +204,13 @@ spec:
   {{- end }}
   {{- if not $terms }}{{ fail (printf "defaultAlerts %s: withConvergenceBounds with no definitionConvergenceBounds" $a.name) }}{{ end }}
   {{- $where = printf "%s AND arrayExists(c -> JSONExtractString(c, 'type') = 'Ready' AND (%s), JSONExtractArrayRaw(Body, 'status', 'conditions'))" $where (join " OR " $terms) }}
+  {{- end }}
+  {{- /* HyperDX refuses a condition of more than 10000 characters (measured on 2.46.0: HTTP 400), and an alert it refuses does not exist there. So the chart refuses it first:
+         above 9000 where the length of a list decides, above 10000 for any other condition. len counts bytes, never fewer than HyperDX counts. */}}
+  {{- if and $fwClause (gt (len $where) 9000) }}
+  {{- fail (printf "defaultAlerts.foreignWorkloads is too long: with its %d entries the condition of %s has %d characters. The chart stops at 9000, because HyperDX refuses a condition of more than 10000 and the alert would then not exist. Entries with the same name and the same exceptName share one term, so give them the same patterns, or let one namespace pattern stand for several, like \"tenant-.+\"." (len $fwList) .name (len $where)) }}
+  {{- else if gt (len $where) 10000 }}
+  {{- fail (printf "defaultAlerts: the condition of %s has %d characters. HyperDX refuses one of more than 10000, and the alert would then not exist." .name (len $where)) }}
   {{- end }}
   {{- with $where }}
   where: {{ . | quote }}
