@@ -137,7 +137,7 @@ address, the key, the seal role, the verify role and a dedicated audience; a ren
 |---|---|---|---|
 | `keyinfo` | `images.keyService` | the pod's service-account token | logs in, checks the key and the token's capabilities (the preflight), reads the key's latest version and public key, and the signed head |
 | `seal` | ClickHouse client | sealer credentials | the seal as before, then decides from the head whether the newest seal is to be signed and builds that one message |
-| `sign` | `images.keyService` | the token | signs it |
+| `sign` | `images.keyService` | the token | asks the key service for the signature; it counts only once `put` has written the head |
 | `check` | `images.openssl` | nothing | checks the signature against the **pinned** public key, and the stored copies above the head, if there are any |
 | `put` | `images.keyService` | the token | writes the head, in one check-and-set against the version `keyinfo` read; writes nothing while a verified copy is above the head |
 | `copy` | ClickHouse client | sealer credentials | keeps a copy of the head in the database |
@@ -166,8 +166,10 @@ The verifier **always reads the key service itself**: the head, and the public k
    first anchor is the one signature that follows a full check of the whole chain.
    **A copy above the head.** A head is written to the key service before its copy goes into the database. A stored copy whose number is above the head's and that
    verifies against a pinned key therefore means that the record is older than one it held, or that another pod wrote a newer head a moment ago. The head is read
-   once more to tell the two apart: `head_race` (a warning) or `head_regression`: nothing is signed, the Job fails, on every run until the record is restored
-   ("Recovery of a lost head") or the head is named in `checkpoint.acknowledgedForks`. Sealing goes on. A row that does not verify blocks nothing. At most 200
+   once more to tell the two apart: `head_race` (a warning) or `head_regression`: the Job writes no head and no copy and fails, on every run until the record is restored
+   ("Recovery of a lost head") or the head is named in `checkpoint.acknowledgedForks`. The `sign` step runs before this check: the Job may ask the key service for a
+   signature, which is then discarded, so the key service's log can show a sign call and the step's log a line `sign: signed seal <n>`. Neither means that a head was written;
+   that is the line `put: the signed head is now seal <n>`. Sealing goes on. A row that does not verify blocks nothing. At most 200
    copies are checked in a run, the highest numbers first; more is `head_copies_over_limit`, a warning with the counts, and the run signs if none of the checked
    ones verifies.
 4. No record: if the database holds copies of heads, `head_missing` (a record deleted for good); with none, the **first anchor** over the newest seal, only if
@@ -198,7 +200,7 @@ The verifier **always reads the key service itself**: the head, and the public k
 `kind=anchor` is the first head ever (written when no record has ever existed and no copy exists). The signed heads form their own chain through
 `prev_head_*`. The table `krateo_audit_checkpoint` holds a **copy** of every head written: its message and the signature as the key service returned it
 (`vault:v<N>:<base64 of a DER ECDSA signature>`), so an auditor needs nothing else. It is for offline verification and the later export to a locked store; no
-decision of the signer reads it except to refuse once (copies but no record: `head_missing`), and the verifier ignores every row that does not verify,
+decision of the signer reads it except to refuse (copies but no record: `head_missing`; a verified copy above the head: `head_regression`), and the verifier ignores every row that does not verify,
 counting it in `copies_ignored`. Each head written is also a log line (`event.name=krateo.audit.checkpoint`), and each seal a line at seal time
 (`krateo.audit.seal`), in the telemetry pipeline.
 
@@ -325,7 +327,7 @@ verifier's own read of the key service failed), `store-unreachable` (High, the d
 | `checkpoint_mismatch` | verify | 1 | `checkpoint-invalid` | a copy of a head that verifies, over a seal that is not what the chain says: the chain was rewritten |
 | `checkpoint_invalid` | verify | 1 | `checkpoint-invalid` | the key service's head does not verify against a pinned key, or the signatures could not be checked at all |
 | `checkpoint_key_changed` | verify | 1 | `checkpoint-invalid` | a pinned public key is not the key service's copy of that version |
-| `head_regression` | verify, seal (event) | 1 | `checkpoint-invalid` | the head's seal is gone from the chain (a shorter chain), or a signed head was left aside (the record was rolled back; the head walk names the head). From the seal Job: the head's seal is gone, or a stored copy above the head verifies; nothing is signed |
+| `head_regression` | verify, seal (event) | 1 | `checkpoint-invalid` | the head's seal is gone from the chain (a shorter chain), or a signed head was left aside (the record was rolled back; the head walk names the head). From the seal Job: the head's seal is gone, or a stored copy above the head verifies; no head and no copy is written (a signature that was asked for is discarded) |
 | `head_detached` | verify, seal (event) | 1 | `checkpoint-invalid` | the chain no longer has the head's hash at the head's number, or the record is not a well-formed message |
 | `head_missing` | verify, seal (event) | 1 | `checkpoint-invalid` | the record's data is gone (deleted, destroyed), or copies exist and the key service has no record |
 | `sign_refused` | seal (event) | 1 (seal) | `checkpoint-invalid` | the chain does not verify, so the newest seal is not signed and the history is not endorsed |
@@ -458,8 +460,9 @@ The walk works on the copies that are in the table. The daily export keeps its o
 
 ### Recovery of a lost head
 
-A head that was deleted for good, destroyed or rolled back by the key service's operator is `head_missing` or `head_regression`: nothing is signed until you
-restore it (for a rolled-back head: as long as a stored copy above it verifies against a pinned key). Sealing goes on. The database holds copies of every head
+A head that was deleted for good, destroyed or rolled back by the key service's operator is `head_missing` or `head_regression`: no new head is written until you
+restore it (for a rolled-back head: as long as a stored copy above it verifies against a pinned key). For a rolled-back head the Job may still ask the key service
+for a signature, which is then discarded: its log can show a sign call. Sealing goes on. The database holds copies of every head
 written. **The one to put back is the newest copy whose signature verifies with a pinned key**, not simply the one with the highest number.
 
 **1. List the newest copies.**
