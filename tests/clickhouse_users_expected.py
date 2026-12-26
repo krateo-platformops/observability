@@ -90,9 +90,10 @@ def lines_to_privileges(lines):
     return out
 
 
-def apply_schema(container, data, user, password, attempts=3, path=None):
+def apply_schema(container, data, user, password, attempts=3, path=None, page_ddl_password=None):
     """Run the chart's schema applier (the schema ConfigMap's `data`: apply.sh and the step files) inside a ClickHouse container, as the
-    schema Job does: clickhouse-client with CLICKHOUSE_PASSWORD from the environment. Returns (exit code, the script's log)."""
+    schema Job does: clickhouse-client with CLICKHOUSE_PASSWORD from the environment. Returns (exit code, the script's log).
+    page_ddl_password: the second login's password (the pod has it as PAGE_DDL_PASSWORD, 0.1.129); the steps of the audit page name it."""
     d = tempfile.mkdtemp(prefix="ch-schema-")
     try:
         for k, v in data.items():
@@ -106,6 +107,8 @@ def apply_schema(container, data, user, password, attempts=3, path=None):
         os.rmdir(d)
     env = ["-e", "CH_HOST=127.0.0.1", "-e", f"CH_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={password}",
            "-e", "SCHEMA_BACKOFF=1", "-e", f"SCHEMA_ATTEMPTS={attempts}"]
+    if page_ddl_password:
+        env += ["-e", "PAGE_DDL_USER=page_ddl", "-e", f"PAGE_DDL_PASSWORD={page_ddl_password}"]
     if path:
         env += ["-e", f"PATH={path}"]
     p = subprocess.run(["docker", "exec", *env, container, "sh", "/schema/apply.sh"], capture_output=True, text=True)

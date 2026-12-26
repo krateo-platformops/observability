@@ -29,21 +29,79 @@
 {{- $window := int (dig "otelDedup" "window" 30000 .Values.global) }}
 {{- $ttlDays := int (dig "otelRetention" "days" 7 .Values.global) }}
 {{- $auditTtlDays := int (dig "otelRetention" "auditDays" 732 .Values.global) }}
+{{- $pageOn := .Values.auditPage.enabled }}
+{{- $pageRead := .Values.auditPage.read }}
+{{- $pageDepth := int .Values.auditPage.depthDays }}
+{{- $pageEvery := int .Values.auditPage.refreshSeconds }}
+{{- /* Which side writes which day of krateo_audit_page_data: decided here and nowhere else (docs/audit-page-table.md, "Who writes which day").
+       pageNewestFrom   the oldest of the newest nine days: the first fill, before rv_page exists.
+       pageRefreshFrom  the oldest day of rv_page and rv_check: the same nine days, but the oldest is let go one hour before midnight.
+       pageOlderTo      the newest day of the fill of the older days: the day after midnight that the refresh let go of an hour before.
+       pageRefreshLimit the server stops a refresh of rv_page after this many seconds: well inside that hour, so none is at work when the fill takes the day. */}}
+{{- $pageDays := 9 }}
+{{- $pageNewestFrom := printf "toDate(now()) - %d" (sub $pageDays 1) }}
+{{- $pageRefreshFrom := printf "toDate(now() + INTERVAL 1 HOUR) - %d" (sub $pageDays 1) }}
+{{- $pageOlderTo := printf "toDate(now()) - %d" $pageDays }}
+{{- $pageRefreshLimit := 1800 }}
 {{- $steps := list }}
-{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays) | fromYamlArray) }}
+{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays "pageDepth" $pageDepth "pageTtl" (add $pageDepth 2) "pageEvery" $pageEvery "pageRead" $pageRead "pageNewestFrom" $pageNewestFrom "pageRefreshFrom" $pageRefreshFrom "pageOlderTo" $pageOlderTo "pageRefreshLimit" $pageRefreshLimit) | fromYamlArray) }}
+{{- $when := default "" $s.when }}
+{{- $on := true }}
+{{- if eq $when "dedup" }}{{ $on = gt $window 0 }}{{ end }}
+{{- if eq $when "auditPage" }}{{ $on = $pageOn }}{{ end }}
+{{- if eq $when "auditPageTable" }}{{ $on = and $pageOn (ne $pageRead "source") }}{{ end }}
+{{- if eq $when "auditPageSource" }}{{ $on = and $pageOn (eq $pageRead "source") }}{{ end }}
+{{- if $on }}
+{{- $login := default "" $s.login }}
+{{- $needs := include "krateo-observability.schemaNeeds" ($s.needs | default list) }}
 {{- if eq (default "" $s.kind) "view" }}
 {{- $parts := splitList "." $s.view }}
 {{- $tparts := splitList "." $s.target }}
 {{- $body := trim $s.body }}
-{{- $marker := printf "chart-ddl:%s" (printf "%s|%s|%s" $s.target $s.definer $body | sha256sum | trunc 16) }}
+{{- $refresh := default "" $s.refresh }}
+{{- $marker := printf "chart-ddl:%s" (ternary (printf "%s|%s|%s|%s" $s.target $s.definer $body $refresh) (printf "%s|%s|%s" $s.target $s.definer $body) (ne $refresh "") | sha256sum | trunc 16) }}
 {{- $stale := printf "SELECT count() = 1 FROM system.tables WHERE database = '%s' AND name = '%s' AND engine = 'MaterializedView' AND comment != '%s'" (index $parts 0) (index $parts 1) $marker }}
-{{- $steps = append $steps (dict "name" (printf "%s-create" $s.name)
-      "guard" (printf "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" $s.source (index $tparts 0) (index $tparts 1) (index $parts 0) (index $parts 1))
-      "query" (printf "CREATE MATERIALIZED VIEW IF NOT EXISTS %s TO %s\nDEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view $s.target $s.definer $body $marker)) }}
-{{- $steps = append $steps (dict "name" (printf "%s-modify-query" $s.name) "guard" $stale "query" (printf "ALTER TABLE %s MODIFY QUERY\n%s" $s.view $body)) }}
-{{- $steps = append $steps (dict "name" (printf "%s-comment" $s.name) "guard" $stale "query" (printf "ALTER TABLE %s MODIFY COMMENT '%s'" $s.view $marker)) }}
-{{- else if or (ne (default "" $s.when) "dedup") (gt $window 0) }}
-{{- $steps = append $steps (dict "name" $s.name "guard" $s.guard "query" (trim $s.query)) }}
+{{- $guard := printf "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 1 AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" $s.source (index $tparts 0) (index $tparts 1) (index $parts 0) (index $parts 1) }}
+{{- if $s.needs }}
+{{- $guard = printf "SELECT %s AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" $needs (index $parts 0) (index $parts 1) }}
+{{- end }}
+{{- /* `ready` is one more SQL condition; the same guard without it is `pending`: still to run, whether or not it can run now. */}}
+{{- $pending := "" }}
+{{- if $s.ready }}
+{{- $pending = $guard }}
+{{- $guard = printf "%s AND %s" $guard $s.ready }}
+{{- end }}
+{{- $steps = append $steps (dict "name" (printf "%s-create" $s.name) "login" $login "lock" (default "" $s.lock)
+      "guard" $guard "pending" $pending
+      "query" (printf "CREATE MATERIALIZED VIEW IF NOT EXISTS %s %sTO %s\nDEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view (ternary (printf "REFRESH %s " $refresh) "" (ne $refresh "")) $s.target $s.definer $body $marker)) }}
+{{- $steps = append $steps (dict "name" (printf "%s-modify-query" $s.name) "login" $login "guard" $stale "query" (printf "ALTER TABLE %s MODIFY QUERY\n%s" $s.view $body)) }}
+{{- if $refresh }}
+{{- $steps = append $steps (dict "name" (printf "%s-modify-refresh" $s.name) "login" $login "guard" $stale "query" (printf "ALTER TABLE %s MODIFY REFRESH %s" $s.view $refresh)) }}
+{{- end }}
+{{- $steps = append $steps (dict "name" (printf "%s-comment" $s.name) "login" $login "guard" $stale "query" (printf "ALTER TABLE %s MODIFY COMMENT '%s'" $s.view $marker)) }}
+{{- else if eq (default "" $s.kind) "replace-view" }}
+{{- /* A plain view that is replaced whole and atomically (CREATE OR REPLACE VIEW). Its COMMENT holds a hash of its definition. `replace`:
+       absent = only when the view does not exist; absent-or-changed = also when its comment differs; changed = only an existing view whose
+       comment differs. `ready` is one more SQL condition. */}}
+{{- $parts := splitList "." $s.view }}
+{{- $body := trim $s.body }}
+{{- $marker := printf "chart-ddl:%s" (printf "%s|%s|%s" "view" $s.definer $body | sha256sum | trunc 16) }}
+{{- $absent := printf "(SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" (index $parts 0) (index $parts 1) }}
+{{- $changed := printf "(SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s' AND comment != '%s') = 1" (index $parts 0) (index $parts 1) $marker }}
+{{- $mode := dict "absent" $absent "absent-or-changed" (printf "(%s OR %s)" $absent $changed) "changed" $changed }}
+{{- $cond := index $mode $s.replace | required (printf "schema step %s: replace must be absent, absent-or-changed or changed" $s.name) }}
+{{- $steps = append $steps (dict "name" $s.name "login" $login
+      "guard" (printf "SELECT %s AND %s%s" $needs $cond (ternary (printf " AND %s" $s.ready) "" (ne (default "" $s.ready) "")))
+      "pending" (ternary (printf "SELECT %s AND %s" $needs $cond) "" (ne (default "" $s.ready) ""))
+      "query" (printf "CREATE OR REPLACE VIEW %s DEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view $s.definer $body $marker)) }}
+{{- else if $s.each }}
+{{- /* One statement per day that the `each` query returns; the guard is "it returns a day" (and the step's needs and also). */}}
+{{- $steps = append $steps (dict "name" $s.name "login" $login "lock" (default "" $s.lock) "each" $s.each
+      "guard" (printf "SELECT %s%s AND (SELECT count() FROM (%s)) > 0" $needs (ternary (printf " AND %s" $s.also) "" (ne (default "" $s.also) "")) $s.each)
+      "query" (trim $s.query)) }}
+{{- else }}
+{{- $steps = append $steps (dict "name" $s.name "login" $login "guard" $s.guard "query" (trim $s.query) "only" (default "" $s.only) "report" (default "" $s.report)) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- $data := dict "apply.sh" (.Files.Get "files/clickhouse-schema-apply.sh") }}
@@ -51,6 +109,12 @@
 {{- $key := printf "%03d-%s" (add1 $i) $s.name }}
 {{- $_ := set $data (printf "%s.guard.sql" $key) $s.guard }}
 {{- $_ := set $data (printf "%s.sql" $key) $s.query }}
+{{- if $s.login }}{{ $_ := set $data (printf "%s.login" $key) $s.login }}{{ end }}
+{{- if $s.each }}{{ $_ := set $data (printf "%s.each.sql" $key) $s.each }}{{ end }}
+{{- if $s.pending }}{{ $_ := set $data (printf "%s.pending" $key) $s.pending }}{{ end }}
+{{- if $s.lock }}{{ $_ := set $data (printf "%s.lock" $key) $s.lock }}{{ end }}
+{{- if $s.only }}{{ $_ := set $data (printf "%s.only" $key) $s.only }}{{ end }}
+{{- if $s.report }}{{ $_ := set $data (printf "%s.report" $key) $s.report }}{{ end }}
 {{- end }}
 {{- $spec := .Values.clickstack.clickhouse.cluster.spec }}
 {{- $img := default (dict) (dig "containerTemplate" "image" (dict) $spec) }}
@@ -92,7 +156,7 @@ spec:
         app.kubernetes.io/component: clickhouse-schema
         app.kubernetes.io/part-of: krateo-observability-stack
     spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds) | nindent 6 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn "run" "job") | nindent 6 }}
 {{- if .Values.schemaApplier.cronjob.enabled }}
 ---
 apiVersion: batch/v1
@@ -118,6 +182,6 @@ spec:
             app.kubernetes.io/component: clickhouse-schema
             app.kubernetes.io/part-of: krateo-observability-stack
         spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds) | nindent 10 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn "run" "cronjob") | nindent 10 }}
 {{- end }}
 {{- end }}

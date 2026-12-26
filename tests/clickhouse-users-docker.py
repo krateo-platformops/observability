@@ -108,7 +108,8 @@ USERS = {
     "sse_proxy": ("CLICKHOUSE_USER_SSE_PROXY_SHA256", "clickhouse-sse-proxy-credentials",
                   "portal_reader", d("otel_logs", "krateo_audit")),
     "snowplow_reader": ("CLICKHOUSE_USER_SNOWPLOW_READER_SHA256", "clickhouse-snowplow-reader-credentials",
-                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", "krateo_maintenance_windows", *PORTAL_ROLLUPS)),
+                        "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", "krateo_maintenance_windows", *PORTAL_ROLLUPS,
+                          "krateo_audit_page", "page_check")),   # 0.1.129: the Audit page's view and its check table
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
@@ -138,6 +139,9 @@ USERS = {
                               {"default.krateo_audit_export": "SELECT", "default.krateo_audit_export_verify": "SELECT, INSERT, CREATE TABLE"}),
     "audit_export_reader": ("CLICKHOUSE_USER_AUDIT_EXPORT_READER_SHA256", "clickhouse-audit-export-reader-credentials", "audit_readonly",
                             d("krateo_audit_export")),
+    # the compare job of krateo-audit-worm: reads the source, the copy and the seal table, writes nothing.
+    "audit_comparer": ("CLICKHOUSE_USER_AUDIT_COMPARER_SHA256", "clickhouse-audit-comparer-credentials", "audit_readonly",
+                       d("krateo_audit", "krateo_audit_worm", "krateo_audit_seal")),
     # backup (0.1.112): BACKUP and SELECT on showback.* and four audit tables, READ and WRITE on S3, SELECT on system.backups.
     "backup": ("CLICKHOUSE_USER_BACKUP_SHA256", "clickhouse-backup-credentials", "backup",
                {**{f"default.{t}": "BACKUP, SELECT" for t in ("krateo_audit", "krateo_audit_seal", "krateo_audit_worm", "krateo_audit_checkpoint",
@@ -147,7 +151,7 @@ USERS = {
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
-                {**d(*TELEMETRY6, "krateo_maintenance_windows"), "system.data_skipping_indices": "SELECT"}),
+                {**d(*TELEMETRY6, "krateo_maintenance_windows", "page_check"), "system.data_skipping_indices": "SELECT"}),   # page_check: the page alerts
     "slo_rollup": ("CLICKHOUSE_USER_SLO_ROLLUP_SHA256", "clickhouse-slo-rollup-credentials", "default",
                    {**d("otel_metrics_sum", "otel_metrics_histogram", "krateo_maintenance_windows"),
                     "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY",
@@ -211,6 +215,19 @@ USERS = {
                       ("showback.mv_otel_usage_gauge", "showback.mv_otel_usage_sum", "cmp.mv_otel_health")},
                    "default.krateo_maintenance_windows": "CREATE TABLE",
                    "`billing-mv-definer`": "SET DEFINER"}),
+    # The audit page's table (0.1.129, docs/audit-page-table.md, tests/audit-page-table-docker.py proves it): the two DEFINERs (page_feed: the refreshable
+    # views, reads the audit table, writes the page's table and its check table; page_view: the page's view reads both) and the schema applier's second
+    # login, which creates and fills them. chart_ddl stays without any right on krateo_audit.
+    "page_feed": ("CLICKHOUSE_USER_PAGE_FEED_SHA256", "clickhouse-page-feed-credentials", "default",
+                  {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT, INSERT", "default.page_check": "SELECT, INSERT"}),
+    "page_view": ("CLICKHOUSE_USER_PAGE_VIEW_SHA256", "clickhouse-page-view-credentials", "default",
+                  {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT"}),
+    "page_ddl": ("CLICKHOUSE_USER_PAGE_DDL_SHA256", "clickhouse-page-ddl-credentials", "default",
+                 {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT, INSERT, CREATE TABLE",
+                  "default.page_check": "SELECT, INSERT, CREATE TABLE",
+                  "default.krateo_audit_page": "CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT",
+                  **{f"default.{v}": "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT" for v in ("rv_page", "rv_check")},
+                  "page_feed": "SET DEFINER", "page_view": "SET DEFINER"}),
     # The maintenance-window sync CronJob's user (0.1.109): SELECT and INSERT on the one table chart_ddl creates for it.
     "maintenance_sync": ("CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256", "clickhouse-maintenance-sync-credentials", "default",
                          {"default.krateo_maintenance_windows": "SELECT, INSERT"}),
@@ -393,8 +410,12 @@ def check_render(root, docs):
         check("GRANT OPTION" not in stmt.upper(), f"{user}: no WITH GRANT OPTION")
         audit_bad = [(o, p) for o, ps in got.items() if o.startswith("default.krateo_audit")
                      for p in ps if re.match(r"(ALTER|DROP|TRUNCATE|ALL)", p)
-                     and not (user == "audit_sealer" and o == "default.krateo_audit_seal" and p == "ALTER MODIFY SETTING")]
-        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING on the seal table)")
+                     and not (user == "audit_sealer" and o == "default.krateo_audit_seal" and p == "ALTER MODIFY SETTING")
+                     # the one exception besides: page_ddl keeps the page's VIEW (krateo_audit_page, named exactly) in step with the chart: no table of the audit
+                     # log (krateo_audit, krateo_audit_worm, krateo_audit_seal, ...) and not krateo_audit_page_data
+                     and not (user == "page_ddl" and o == "default.krateo_audit_page"
+                              and p in ("DROP VIEW", "ALTER VIEW MODIFY QUERY", "ALTER MODIFY COMMENT"))]
+        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING on the seal table and page_ddl's DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT on the view krateo_audit_page)")
         if user != "audit_sealer":
             check("INSERT" not in got.get("default.krateo_audit_seal", set())
                   and "INSERT" not in got.get("default.krateo_audit_worm", set()),
@@ -431,13 +452,16 @@ def check_render(root, docs):
     check("startup_scripts" not in spec["settings"].get("extraConfig", {}),
           "extraConfig has no startup_scripts (ClickHouse runs them in one try/catch: one failure skipped the rest); the schema Job applies the DDL")
     cm = next(x for x in docs if x["kind"] == "ConfigMap" and x["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))
-    cmk = sorted(k for k in cm["data"] if k.endswith(".sql") and not k.endswith(".guard.sql"))
+    cmk = sorted(k for k in cm["data"] if k.endswith(".sql") and not k.endswith(".guard.sql") and not k.endswith(".each.sql"))
+    reports = [k for k in cmk if k[:-len(".sql")] + ".report" in cm["data"]]   # a report step lists what to look at and changes nothing
+    check(all(cm["data"][k].startswith("SELECT ") for k in reports), f"a report step of the schema is a SELECT ({reports})")
+    cmk = [k for k in cmk if k not in reports]
     qs = [cm["data"][k] for k in cmk]
     check(qs[0].strip() == CMP_STEP and qs[-1].strip() == LLM_USAGE_STEP,
           "the schema ConfigMap: CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
-    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT)", x)
+    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ", x)
               for x in qs),
-          "every schema statement is a CREATE ... IF NOT EXISTS, the dedup window ALTER, ADD COLUMN IF NOT EXISTS TimestampTime, or a view's MODIFY QUERY / MODIFY COMMENT (nothing drops)")
+          "every schema statement is a CREATE ... IF NOT EXISTS, the dedup window ALTER, ADD COLUMN IF NOT EXISTS TimestampTime, a view's MODIFY QUERY / COMMENT / REFRESH, or (0.1.129) the audit page's day INSERT and its one view's CREATE OR REPLACE (nothing drops)")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for n_, u in users.items() if u.get("grants") and n_ not in ("showback_app", "chart_ddl")),
           "no user but showback_app and chart_ddl is granted CREATE DATABASE")
@@ -451,8 +475,11 @@ def check_render(root, docs):
     # billing-mv-definer is only ever a SQL SECURITY DEFINER, never a login: localhost only, two ip items.
     check(users.get("billing-mv-definer", {}).get("networks") == {"ip": ["::1", "127.0.0.1"]},
           "billing-mv-definer: networks are ::1 and 127.0.0.1 (two ip items), nothing else")
-    check(sorted(u for u, v in users.items() if "networks" in v) == ["billing-mv-definer", "default", "exec_reader"],
-          "only default, exec_reader and billing-mv-definer carry a `networks` limit")
+    for definer in ("page_feed", "page_view"):
+        check(users.get(definer, {}).get("networks") == {"ip": ["::1", "127.0.0.1"]},
+              f"{definer}: networks are ::1 and 127.0.0.1 (two ip items), nothing else (it is only ever a DEFINER)")
+    check(sorted(u for u, v in users.items() if "networks" in v) == ["billing-mv-definer", "default", "exec_reader", "page_feed", "page_view"],
+          "only default, exec_reader, billing-mv-definer, page_feed and page_view carry a `networks` limit")
     check(sorted(u for u, v in users.items() if v.get("profile") == "ingest") == ["gateway-writer"],
           "only gateway-writer runs under the ingest profile; otel_writer stays on default (audit and trace views stay strict)")
     check("default" in users and "no_password" not in users["default"], "users.default is the chart's switch, never no_password")
@@ -619,7 +646,7 @@ def dash_pw():
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
-LOCAL_ONLY = {"billing-mv-definer"}  # users whose `networks` is localhost: a login from the host through the port is refused
+LOCAL_ONLY = {"billing-mv-definer", "page_feed", "page_view"}  # users whose `networks` is localhost: a login from the host through the port is refused
 CONTAINER = [None]
 
 
@@ -660,7 +687,7 @@ SCHEMA = {}  # set by check_clickhouse: the rendered schema ConfigMap's data, th
 
 
 def apply_again():
-    return apply_schema(SCHEMA["name"], SCHEMA["data"], "chart_ddl", SCHEMA["pw"])
+    return apply_schema(SCHEMA["name"], SCHEMA["data"], "chart_ddl", SCHEMA["pw"], page_ddl_password=SCHEMA.get("pw_page"))
 
 
 def check_usage_collector(port, name, k):
@@ -1576,7 +1603,7 @@ def check_clickhouse(euc, schema_data):
     try:
         if not wait_ready(port):
             return check(False, "ClickHouse answered")
-        SCHEMA.update(data=schema_data, name=name, pw=pws["chart_ddl"])
+        SCHEMA.update(data=schema_data, name=name, pw=pws["chart_ddl"], pw_page=pws.get("page_ddl"))
         SCHEMA["rc"] = apply_again()[0]  # the schema Job, as the first thing that runs against a new server
         reset_collector_tables(port)
         check_usage_collector(port, name, pws["usage_collector"])
@@ -1634,6 +1661,15 @@ def check_clickhouse(euc, schema_data):
                            ("ALTER DELETE ON default.krateo_slo_daily", False)):
             check(ch(port, f"CHECK GRANT {g}", "chops", k) == (True, "1" if allowed else "0"),
                   f"[ch] chops: CHECK GRANT {g} = {int(allowed)} (docs/clickhouse-disk-full.md)")
+        # audit_comparer: reads the source, the copy and the seal table, in the read-only profile, and writes nothing anywhere.
+        k = pws["audit_comparer"]
+        for g, allowed in (("SELECT ON default.krateo_audit", True), ("SELECT ON default.krateo_audit_worm", True), ("SELECT ON default.krateo_audit_seal", True),
+                           ("SELECT ON default.krateo_audit_checkpoint", False), ("SELECT ON default.krateo_audit_export", False),
+                           ("INSERT ON default.krateo_audit", False), ("INSERT ON default.krateo_audit_worm", False), ("INSERT ON default.krateo_audit_seal", False),
+                           ("ALTER UPDATE ON default.krateo_audit", False), ("ALTER DELETE ON default.krateo_audit", False), ("ALTER DELETE ON default.krateo_audit_worm", False),
+                           ("CREATE TABLE ON default.krateo_audit_compare", False), ("DROP TABLE ON default.krateo_audit", False), ("TRUNCATE ON default.krateo_audit_worm", False)):
+            check(ch(port, f"CHECK GRANT {g}", "audit_comparer", k) == (True, "1" if allowed else "0"),
+                  f"[ch] audit_comparer: CHECK GRANT {g} = {int(allowed)}")
         # slo_rollup (krateo-slo-rollup 0.1.9): the one in-place migration it runs (ADD COLUMN + MODIFY ORDER BY), the replacement of its view, and the
         # read of the window table; nothing that loses a row or touches another table.
         k = pws["slo_rollup"]
