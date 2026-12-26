@@ -276,6 +276,7 @@ for state in off on off on; do
   upg $state; n=$((n+1)); insert 1; sleep 8
   expect "$(run seal "e-t$n" | cut -d' ' -f1)" "Complete" "signature $state (step $n): a real seal Job runs to the end"
   expect "$(k get cronjob $REL-seal -o jsonpath='{.spec.jobTemplate.spec.template.spec.serviceAccountName}')" "$REL-seal" "signature $state (step $n): the seal CronJob names its ServiceAccount"
+  expect "$(k get cronjob $REL-seal -o jsonpath='{.spec.jobTemplate.spec.template.spec.serviceAccount}')" "$REL-seal" "signature $state (step $n): in both fields"
   expect "$(k get sa $REL-seal -o name 2>/dev/null | wc -l | tr -d ' ')" "1" "signature $state (step $n): and that ServiceAccount exists"
 done
 
