@@ -680,6 +680,19 @@ def held_id(srv, cm):
     check(rc == 0 and ok and not waited((log,)) and in_day() == "45" and extra_days(srv) == [], f"the holder has ended: the next run completes the day without waiting and without doubles (rc {rc}, {msg})")
 
 
+def show_overlap(srv, label, since):
+    """Start and end of the fill, of the creation of rv_page and of its refreshes, from the server's own records, so that an overlap can be read from the log."""
+    srv.s("SYSTEM FLUSH LOGS")
+    out = n(srv, f"SELECT concat(multiIf(query_id = '{LOCK_ID}', 'fill', query_kind = 'Create', 'creation of rv_page', 'refresh'), ': ', toString(query_start_time_microseconds), ' to ', "
+                 "toString(event_time_microseconds), ', ', toString(type), ', rows written ', toString(written_rows)) FROM system.query_log WHERE type != 'QueryStart' "
+                 f"AND query_start_time_microseconds >= toDateTime64('{since}', 6) AND ((query_kind = 'Insert' AND query LIKE '%krateo_audit_page_data%') "
+                 "OR (query_kind = 'Create' AND query LIKE '%default.rv_page %')) ORDER BY query_start_time_microseconds LIMIT 12")
+    for l in out.splitlines():
+        info(f"TIMES {label}: {l}")
+    info(f"TIMES {label}: last refresh by system.view_refreshes (start or end, milliseconds, rows written): "
+         + n(srv, "SELECT concat(toString(last_success_time), ', ', toString(last_success_duration_ms), ', ', toString(written_rows)) FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'"))
+
+
 def refresh_against_old_day(srv, cm, control, midnight):
     """The refresh beside the fill of a day that is the fill's. The fill is the step's own statement, sent by hand and slowed; rv_page is created while it runs.
     midnight False: the table is empty and the audit log holds nothing newer than ten days, so a refresh without a limit starts with the oldest day.
@@ -727,6 +740,7 @@ def refresh_against_old_day(srv, cm, control, midnight):
     ran = n(srv, "SELECT concat(toString(status), ' ', toString(last_success_time), ' ', exception) FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'")
     fresh = n(srv, f"SELECT ifNull(max(last_success_time), toDateTime(0)) >= toDateTime(toDateTime64('{since}', 6)) FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'")
     info(f"RESULT {label}: {in_day()} rows for {want} records; rv_page: {ran}")
+    show_overlap(srv, label, since)
     check(up is not None and made[0] and res and res[0][0] and fresh == "1", f"{label}: the fill ended without an error and the refresh ran ({res}, {made}, {ran})")
     if control:
         check(in_day() == "90", f"{label}: the day is there twice, so the check of the chart can be red ({in_day()} rows)")
