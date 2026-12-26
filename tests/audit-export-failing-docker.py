@@ -99,7 +99,7 @@ def render(root):
           f"{NAME}: a pod is gone when the cluster collector reported it in 2 hours, not in 15 minutes, and reported others of its namespace in 15 minutes")
     check("otel_metrics_sum" not in where and "container.cpu" not in where, f"{NAME}: the node agents' metrics are not read")
     check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
-    check("ServiceName =" not in where, f"{NAME}: not tied to one service name")
+    check(not re.search(r"ServiceName\s*(=|!=|IN|NOT IN|LIKE)\s*\(?'[^']", where), f"{NAME}: not tied to one service name")
     check("INTERVAL 7200 SECOND" in where, f"{NAME}: the window is 2 hours")
     rb = spec.get("runbook", "")
     check(bool(rb) and "{{" not in rb and not re.search(r"(^|\s)@[A-Za-z]", rb)
