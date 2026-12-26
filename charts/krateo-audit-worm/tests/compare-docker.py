@@ -128,7 +128,11 @@ with tempfile.TemporaryDirectory() as tmp:
         return res["attrs"].get(P + k)
 
     # ---- building blocks
-    def fresh():
+    # The moment the rows of a scenario are placed by. fresh() reads the server's clock once, so that a new hour or day during the scenario moves nothing.
+    base_at = {"sql": "now64(9)"}
+
+    def fresh(at=None):
+        base_at["sql"] = f"toDateTime64({at or int(ch('SELECT toUnixTimestamp(now())'))}, 9)"
         for t in ("krateo_audit_worm_mv", "krateo_audit_worm", "krateo_audit_seal", "krateo_audit"):
             ch(f"DROP TABLE IF EXISTS {t} SYNC")
         ch(DDL)
@@ -156,9 +160,9 @@ with tempfile.TemporaryDirectory() as tmp:
         check(ok_, f"(setup) NOT JUDGED unless {what}: the source holds {src} rows and the copy {cpy} before the step", got)
         return ok_
 
-    H = lambda k: f"toStartOfHour(now64(9)) - toIntervalHour({k})"          # k hours before this hour began
-    # 05:00 UTC, k days before the day of `at`. The day is a UTC day, as in compare.sh: on the server's clock (Rome) it is already the next one from 23:00 (in summer 22:00) to 24:00 UTC.
-    DAY = lambda k, at="now64(9)": f"toStartOfDay({at}, 'UTC') - toIntervalDay({k}) + toIntervalHour(5)"
+    H = lambda k: f"toStartOfHour({base_at['sql']}) - toIntervalHour({k})"          # k hours before the scenario's hour began
+    # 05:00 UTC, k days before the scenario's day. The day is a UTC day, as in compare.sh: on the server's clock (Rome) it is already the next one from 23:00 (in summer 22:00) to 24:00 UTC.
+    DAY = lambda k: f"toStartOfDay({base_at['sql']}, 'UTC') - toIntervalDay({k}) + toIntervalHour(5)"
     count = lambda t: ch(f"SELECT count() FROM {t}")
     mutate = lambda tag, new: ch(f"ALTER TABLE krateo_audit UPDATE Body = '{new}' WHERE Body = '{tag}' SETTINGS mutations_sync = 2")
     remove = lambda cond: ch(f"ALTER TABLE krateo_audit DELETE WHERE {cond} SETTINGS mutations_sync = 2")
@@ -566,16 +570,16 @@ with tempfile.TemporaryDirectory() as tmp:
         now = int(ch("SELECT toUnixTimestamp(now())"))
         last = lambda h, m, sec: now - (now - (h * 3600 + m * 60 + sec)) % 86400      # the newest moment with this time of day, in UTC
         try:
-            for name, t in (("now", now), ("23:00:52 UTC", last(23, 0, 52)), ("23:59:59 UTC", last(23, 59, 59)), ("00:00:01 UTC", last(0, 0, 1))):
+            for name, t in (("now", now), ("23:00:52 UTC", last(23, 0, 52)), ("23:30:00 UTC", last(23, 30, 0)), ("23:59:59 UTC", last(23, 59, 59)), ("00:00:01 UTC", last(0, 0, 1))):
                 path.write_text(script.replace(clock, str(t)))
                 slices_at(name, t)
         finally:
             path.write_text(script)
 
     def slices_at(name, t):
-        fresh()
+        fresh(t)
         for k in (3, 4, 5):
-            put(f"d{k}", DAY(k, f"toDateTime64({t}, 9)"), n=2)
+            put(f"d{k}", DAY(k), n=2)
         seal()
         today = t // 86400
         days = ch("SELECT arrayStringConcat(arraySort(groupUniqArray(toString(intDiv(toUnixTimestamp(Timestamp), 86400)))), ' ') FROM krateo_audit")
