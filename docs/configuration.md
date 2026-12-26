@@ -316,7 +316,8 @@ one, the server starts anyway, and nothing runs them again before the next start
 - **Applier.** Each step is applied on its own. A guard or statement that fails is retried with a doubling backoff (5 s, at most 60 s, 12
   attempts), which covers a ClickHouse that is still starting or rolling and a transient error such as `NOT_A_LEADER`; `ACCESS_DENIED` and
   `SYNTAX_ERROR` are not retried. A step that still fails does not stop the others; the run ends with `schema: FAILED step <n>-<name>` for
-  each, and exits 1, so the Job and `kubectl logs` show which statement failed.
+  each, followed by `schema: last answer for step <n>-<name>: <the server's text>` (400 characters, anything after "password" masked), and exits 1, so the Job and
+  `kubectl logs` show which statement failed and why.
 - **CronJob.** The same pod every `schemaApplier.cronjob.schedule` (default every 15 minutes, `concurrencyPolicy: Forbid`): it recreates what a
   ClickHouse on a fresh data volume lacks, finishes a step the Job could not, and creates a view whose source table appeared later (with window
   0 the collectors' tables come from their exporters).

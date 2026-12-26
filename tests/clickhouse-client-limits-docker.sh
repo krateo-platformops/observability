@@ -174,6 +174,87 @@ PY
   else fail "mutant not counted: the unmutated late-grant case was not green"; fi
 else fail "schema applier's script not rendered: the late-grant cases did not run"; fi
 
+# --- 3e. the schema applier's three kinds of guard answer: an empty answer is "nothing to do" (exit 0, the step is skipped: an apply before a switch is
+# due must not fail), an error keeps the server's own text in the summary, and a client that fails and prints nothing says exactly that.
+mkdir -p "$W/stubG"
+cat > "$W/stubG/clickhouse-client" <<'SH'
+#!/bin/sh
+case "$STUB_MODE" in
+  err) echo "Code: 47. DB::Exception: Unknown expression identifier Timestamp in scope (UNKNOWN_IDENTIFIER)" >&2; exit 1 ;;
+  empty) exit 0 ;;
+  silent) exit 1 ;;
+esac
+SH
+chmod 755 "$W/stubG/clickhouse-client"; chmod -R a+rX "$W"
+if [ -f "$W/run-schema/apply.sh" ]; then
+  runG() { # STUB_MODE
+    timeout 100 docker exec -e STUB_MODE="$1" -e PATH="/w/stubG:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-dir -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null; }
+  out=$(runG empty); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'already in place 1, failed 0'; then ok "schema applier: an empty guard answer skips the step and the run exits 0"
+  else fail "schema applier, empty guard answer: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+  out=$(runG err); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-0}" != 0 ] && printf '%s' "$out" | grep -q 'last answer for step 1-x: Code: 47' && ! printf '%s' "$out" | grep -q 'no answer from the server'; then ok "schema applier: a failing guard keeps the server's own text in the summary"
+  else fail "schema applier, failing guard: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+  # three days in the list: the summary counts the days filled (once it said 2 for any number: the loop shared retry's attempt counter)
+  mkdir -p "$W/schema-days"; echo G > "$W/schema-days/2-y.guard.sql"; echo E > "$W/schema-days/2-y.each.sql"; echo "S @DAY@" > "$W/schema-days/2-y.sql"; chmod -R a+rX "$W"
+  cat > "$W/stubG/clickhouse-client" <<'SH'
+#!/bin/sh
+case "$STUB_MODE" in
+  err) echo "Code: 47. DB::Exception: Unknown expression identifier Timestamp in scope (UNKNOWN_IDENTIFIER)" >&2; exit 1 ;;
+  empty) exit 0 ;;
+  silent) exit 1 ;;
+  days) q=""; while [ $# -gt 0 ]; do [ "$1" = "--query" ] && q=$2; shift; done
+        # the guard: 1 until the last day was sent, then 0; with STUB_STAYS always 1 (days that no statement can complete)
+        case "$q" in G) if [ -z "${STUB_STAYS:-}" ] && [ -f /tmp/stubG.done ]; then echo 0; else echo 1; fi ;; "S 2026-12-01") touch /tmp/stubG.done; echo ok ;; P) echo 1 ;; E) printf '2026-12-01\n2026-12-02\n2026-12-03\n' ;; *) echo ok ;; esac ;;
+esac
+SH
+  out=$(timeout 100 docker exec -e STUB_MODE=days -e PATH="/w/stubG:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-days -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'step 2-y: applied (3 days)'; then ok "schema applier: three days filled are counted as three"
+  else fail "schema applier, day count: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+  docker exec chl-listen rm -f /tmp/stubG.done >/dev/null 2>&1 </dev/null
+  out=$(timeout 100 docker exec -e STUB_MODE=days -e STUB_STAYS=1 -e PATH="/w/stubG:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-days -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'failed 0, not finished 1' && [ "$(printf '%s\n' "$out" | grep -c 'day 2026-12-03 filled')" = 2 ]; then ok "schema applier: a list of days that does not change ends after two passes, and the run says that it is not finished"
+  else fail "schema applier, a list that stays: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+  # a step whose condition does not hold yet: the guard says 0, the .pending query says 1
+  mkdir -p "$W/schema-pending"; echo N > "$W/schema-pending/4-w.guard.sql"; echo S > "$W/schema-pending/4-w.sql"; echo P > "$W/schema-pending/4-w.pending"; chmod -R a+rX "$W"
+  out=$(timeout 100 docker exec -e STUB_MODE=days -e PATH="/w/stubG:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-pending -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'step 4-w: not yet' && printf '%s' "$out" | grep -q 'already in place 0, failed 0, not yet 1'; then ok "schema applier: a step whose condition does not hold yet is named, not counted as in place"
+  else fail "schema applier, not yet: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+  out=$(runG silent); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-0}" != 0 ] && printf '%s' "$out" | grep -q 'last answer for step 1-x: the client ended with status 1 and printed nothing'; then ok "schema applier: a client that fails and prints nothing is told apart from an empty answer"
+  else fail "schema applier, silent failure: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
+fi
+
+# --- 3f. the schema applier and a step whose query id is in use (Code 216): the run waits and asks the guard again, without counting an attempt; after SCHEMA_BUSY_WAIT
+# seconds it leaves the step to the other run and stays green. Only the statement carries the id, never the guard.
+mkdir -p "$W/stub216" "$W/schema-lock"; echo G > "$W/schema-lock/3-z.guard.sql"; echo S > "$W/schema-lock/3-z.sql"; echo one-at-a-time > "$W/schema-lock/3-z.lock"
+cat > "$W/stub216/clickhouse-client" <<'SH'
+#!/bin/sh
+q=""; id=""; while [ $# -gt 0 ]; do case "$1" in --query) q=$2 ;; --query_id) id=$2 ;; esac; shift; done
+if [ "$q" = G ]; then [ -z "$id" ] || { echo "the guard carries an id" >&2; exit 1; }; echo 1; exit 0; fi
+[ "$id" = one-at-a-time ] || { echo "the statement carries no id" >&2; exit 1; }
+n=$(cat /tmp/stub216.n 2>/dev/null || echo 0); echo $((n + 1)) > /tmp/stub216.n
+if [ "$n" -lt "$BUSY_TIMES" ]; then echo "Code: 216. DB::Exception: Received from 127.0.0.1:9000. DB::Exception: Query with id = one-at-a-time is already running. (QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING)" >&2; exit 216; fi
+echo done
+SH
+chmod 755 "$W/stub216/clickhouse-client"; chmod -R a+rX "$W"
+if [ -f "$W/run-schema/apply.sh" ]; then
+  run216() { # how often the id is in use, SCHEMA_BUSY_WAIT
+    docker exec chl-listen rm -f /tmp/stub216.n >/dev/null 2>&1 </dev/null
+    timeout 100 docker exec -e BUSY_TIMES="$1" -e PATH="/w/stub216:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-lock -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      -e SCHEMA_BUSY_WAIT="$2" -e SCHEMA_BUSY_STEP=1 chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null; }
+  out=$(run216 3 60); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'applied 1, already in place 0, failed 0$' && [ "$(printf '%s\n' "$out" | grep -c 'another run is working on it; waiting')" = 1 ] && ! printf '%s' "$out" | grep -q 'attempt'; then ok "schema applier: a query id in use three times is waited for, one line, no attempt counted, then the step is applied"
+  else fail "schema applier, id in use: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
+  out=$(run216 100000 3); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'failed 0, left to another run 1'; then ok "schema applier: a query id that stays in use: the step is left to the other run, the run exits 0"
+  else fail "schema applier, id stays in use: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
+else fail "schema applier's script not rendered: the query id cases did not run"; fi
+
 # --- 4. a real server: the server's own limit, then a paused server
 docker rm -f chl-server >/dev/null 2>&1 </dev/null
 # The client runs in a container of its own, over a network: pausing the server must not freeze the client and its timeout with it.
