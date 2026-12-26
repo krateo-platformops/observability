@@ -255,7 +255,7 @@ def main():
         print(f"rows of loss counters in the last 30 s: {rows} (one export every {INTERVAL} s)")
 
         # ---- the control: nothing lost while ClickHouse is up --------------------------------------------
-        check(lost(ch, pw) == 0, "control: no audit record lost while ClickHouse is up (the counter is 0, not absent)")
+        check(lost(ch, pw) == 0, "control: no audit record counted as not stored while ClickHouse is up (the counter is 0, not absent)")
 
         # ---- 2. a loss is counted -----------------------------------------------------------------------
         print("--- 2/3. ClickHouse stopped for", OUTAGE, "s")
@@ -299,7 +299,7 @@ def main():
         time.sleep(INTERVAL * 4 + 10)
         got = lost(ch, pw, reason="send_failed")
         print(f"krateo_collector_audit_records_lost{{reason=send_failed}} in ClickHouse after recovery: {got:.0f}")
-        check(got >= N, f"after ClickHouse is back the loss reaches it: {got:.0f} >= {N} audit records lost")
+        check(got >= N, f"after ClickHouse is back the count reaches it: {got:.0f} >= {N} audit records not stored")
         # the same loss, as an increase over a window that holds the pre-outage point and the post-outage point, and over one that does not
         post(port, audit_batch("after", 20))
         time.sleep(240)
@@ -327,10 +327,10 @@ def main():
         time.sleep(INTERVAL * 4 + 15)
         pod_now = lost(ch, pw, reason="send_failed")
         print(f"cumulative send_failed summed over the series: {before:.0f} before, {pod_now:.0f} after the restart")
-        # after a restart the counter starts again at 0 for the same series: the records lost in the 2nd outage are in no row
+        # after a restart the counter starts again at 0 for the same series: the records not stored in the 2nd outage are in no row
         newest = ch_query(ch, pw, "SELECT max(Value) FROM otel_metrics_sum WHERE MetricName='krateo_collector_audit_records_lost' AND Attributes['reason']='send_failed' AND TimeUnix > now() - INTERVAL 30 SECOND").strip()
         print("the newest value after the restart:", newest)
-        check(pod_now <= before + 0.5, f"the LIMIT holds: the {N} records lost in the second outage are in no counter ({before:.0f} before, {pod_now:.0f} after)")
+        check(pod_now <= before + 0.5, f"the LIMIT holds: the {N} records not stored in the second outage are in no counter ({before:.0f} before, {pod_now:.0f} after)")
         check(float(newest or 0) < N * 2, "the LIMIT holds: records dropped just before a restart are in no counter afterwards (the series started again from 0)")
     finally:
         for n in names[::-1]:

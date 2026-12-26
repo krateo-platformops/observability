@@ -37,9 +37,10 @@ type: application
 # 0.1.9: the collector's own loss counters (krateo_collector_records_lost, krateo_collector_audit_records_lost) carry the attribute `signal` (logs, metrics, traces), written from the counter's name BEFORE the rename that gives the three one name. config.selfTelemetry only (hack/templates/_self-telemetry.tpl, copied to the four collector charts); no other value or default changes. Handover: a restart of the collector pods on the roll (their config changes), the counters start again at 0 (a new series, as after any restart); records are buffered by the senders and the queues as in every roll; the way back is the previous chart version.
 # 0.1.10: config.clickhouseTls (off by default, the collector config is byte for byte unchanged; the pod gains one optional volume, see the next line): one switch moves EVERY ClickHouse exporter of the config together to the encrypted port with secure=true and tls.ca_file, the CA is the key of a ConfigMap that the pod mounts through opentelemetry-collector.extraVolumes/extraVolumeMounts (the render refuses without them and says which lines to add), and a tls.ca_pem on a ClickHouse exporter with none of cert_file, key_file, ca_file, server_name_override, insecure, insecure_skip_verify is refused whatever the switch says (the exporter loads its TLS settings only when one of those is set, so the CA alone would have no effect). Its endpoint comes from the environment variable CH_ENDPOINT: with the switch on and the entry in the chart's plain form the chart writes the encrypted address itself (host from that entry, the login in the exporter's username and password fields, never in the address), so only the switch is set; an entry already ending in :<port>?secure=true is kept and any other form is refused. Same definition in every collector chart (hack/templates/_clickhouse-tls.tpl).
 # 0.1.10 (default lists): the pod's default extraVolumes and extraVolumeMounts carry the CA from ConfigMap krateo-internal-ca (caConfigMap.name's default), OPTIONAL: while the ConfigMap does not exist the pod starts as before, with an empty folder; so with this chart only the switch is set. The pod template changes, so the pods roll once at this version. A list you set REPLACES the chart's list (Helm does not merge lists): the render refuses, with the switch on or off, an opentelemetry-collector.extraEnvs that lacks an entry the ClickHouse exporter reads (the database login), and prints the chart's own list. Another ConfigMap name needs both volume lists set to it (the render prints them).
-version: 0.1.10
+# 0.1.11: update dependencies: the OpenTelemetry collector image is 0.167.0 (was 0.158.0). The pods restart on the roll; an image tag set in your values stays in force. The ClickHouse exporter's sending_queue.batch is set explicitly (enabled: false): the batch processor in front forms the inserts, as before.
+version: 0.1.11
 # The collector this chart renders: keep equal to the other collector charts' appVersion.
-appVersion: "0.158.0"
+appVersion: "0.167.0"
 dependencies:
   - name: opentelemetry-collector
     version: 0.170.0
@@ -57,5 +58,5 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0
+    ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0
   krateo.io/display-name: OTel Gateway

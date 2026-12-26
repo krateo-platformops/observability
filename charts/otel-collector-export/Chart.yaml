@@ -22,9 +22,10 @@ type: application
 # 0.1.7: `separateUnverifiedFilter` (default false: the render is byte-identical to 0.1.6 apart from this version in the labels and the checksum/config annotation they feed). true adds the processor filter/unverified first in every pipeline, so the marked records refused are counted exactly per kind; the rule stays first inside filter/scope too. See docs/export.md.
 # 0.1.7 (also): a `scope.include` entry may name the kinds it applies to, `signals: [logs, metrics, traces]` (audit records follow logs). Without `signals` an entry applies to all kinds, as before. Added value path: scope.include[].signals. No value renamed or removed.
 # 0.1.8: a signal (logs, metrics or traces) that no destination lists is accepted and discarded: it gets a pipeline of its own that ends in the `nop` exporter (no filter, no pattern, no destination exporter), instead of having no pipeline and being answered with gRPC Unimplemented. The node agents forward logs and metrics whatever the destinations list, so each of those batches counted as a failed send. The render changes only where a signal is unlisted (it gains `exporters.nop` and one pipeline per unlisted signal; with all three listed it is byte-identical to 0.1.7 apart from this version in the labels and the checksum/config annotation); with only `audit` listed the `otlp` receiver on 4317 now exists too. The audit port is unchanged.
-version: 0.1.8
+# 0.1.9: update dependencies: the OpenTelemetry collector image is 0.167.0 (was 0.158.0). The pods restart on the roll; an image tag set in your values stays in force.
+version: 0.1.9
 # The collector this chart runs: keep equal to the other collector charts' appVersion.
-appVersion: "0.158.0"
+appVersion: "0.167.0"
 home: https://krateo.io
 icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
 keywords:
@@ -38,5 +39,5 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0
+    ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0
   krateo.io/display-name: OTel Export

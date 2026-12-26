@@ -596,6 +596,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "duplicates-are-differences": ("a row present a different number of times is a difference", [("rm += MI[j]; ro += ON[j]; rd += DI[j]", "rm += MI[j] + DU[j]; ro += ON[j]; rd += DI[j]")], ["duplicates"], "counted as a duplicate"),
     }
 
+    if not set(ONLY) <= set(S):
+        raise SystemExit(f"COMPARE_ONLY names a scenario that does not exist: {ONLY} (there are {', '.join(S)})")
     # ---------------------------------------------------------------------------------------------------------------------------------------------
     try:
         images.pull_images([SERVER, CLIENT])

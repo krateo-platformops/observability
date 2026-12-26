@@ -179,6 +179,7 @@ upstream rendered the ConfigMap.
 {{- if and (eq $ctx.Values.mode "daemonset") (not $gw.forwardOnly) }}
 {{- $base = include "otel-collector-daemonset.withPushedIdentity" (dict "config" $base) }}
 {{- end }}
+{{- $base = include "otel-collector-daemonset.withImageTag" (dict "config" $base) }}
 {{- /* Visitors' addresses, shortened (0.1.59). Node agent only, like the pushed identity. */}}
 {{- if and (or (eq $ctx.Values.mode "daemonset") (eq $ctx.Values.mode "deployment")) (not $gw.forwardOnly) (or $am.enabled (($am.audit | default dict).enabled) (($am.traces | default dict).enabled)) }}
 {{- $base = include "otel-collector-daemonset.withAddressMinimisation" (dict "config" $base "am" $am) }}
@@ -342,6 +343,68 @@ browser span to service.name (marker included: a browser span has no identity to
   {{- $_ := set $p "processors" $new }}
   {{- end }}
 {{- end }}
+{{- toYaml $cfg }}
+{{- end }}
+
+{{/*
+THE IMAGE TAG KEEPS ITS STORED NAME (0.1.70), in every mode. Rows carry the tag of a container's image as the text container.image.tag. The
+collector's k8sattributes now gives it as container.image.tags, a list with one entry. So, for each k8sattributes that extracts
+container.image.tag:
+  - container.image.tags is added to its extract.metadata (container.image.tag stays, for an image tag of your own that still writes it);
+  - transform/image-tag, right after it, writes container.image.tag from the first entry when it is absent or empty (a value the sender set
+    stands, as before) and removes the list;
+  - in a pipeline fed by the otlp receiver a list the SENDER set is moved aside first (transform/image-tag-claim) and put back afterwards: it
+    is the sender's, and k8sattributes would not write its own over it.
+Written as a rule of this chart and not as a feature gate, because a gate is removed after some releases. tests/collector-image-compare-docker.py
+and tests/export-identity-kind.py hold it.
+*/}}
+{{- define "otel-collector-daemonset.withImageTag" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail "image tag: opentelemetry-collector.config is not valid YAML" }}{{ end }}
+{{- $processors := $cfg.processors | default dict }}
+{{- $with := list }}
+{{- range $id, $proc := $processors }}
+  {{- if and (has (first (splitList "/" $id)) (list "k8sattributes" "k8s_attributes")) (kindIs "map" $proc) }}
+  {{- $extract := $proc.extract | default dict }}
+  {{- $md := $extract.metadata | default list }}
+  {{- if has "container.image.tag" $md }}
+    {{- $with = append $with $id }}
+    {{- if not (has "container.image.tags" $md) }}{{ $_ := set $extract "metadata" (append $md "container.image.tags") }}{{ end }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- $claimed := false }}
+{{- $used := false }}
+{{- range $name, $p := (($cfg.service | default dict).pipelines | default dict) }}
+  {{- $new := list }}
+  {{- range $x := ($p.processors | default list) }}
+    {{- if has $x $with }}
+      {{- $used = true }}
+      {{- if has "otlp" ($p.receivers | default list) }}{{ $claimed = true }}{{ $new = append $new "transform/image-tag-claim" }}{{ end }}
+      {{- $new = concat $new (list $x "transform/image-tag") }}
+    {{- else }}
+      {{- $new = append $new $x }}
+    {{- end }}
+  {{- end }}
+  {{- if $new }}{{ $_ := set $p "processors" $new }}{{ end }}
+{{- end }}
+{{- $tags := "attributes[\"container.image.tags\"]" }}
+{{- $aside := "attributes[\"krateo.tmp.claim.container.image.tags\"]" }}
+{{- $claim := list "delete_key(attributes, \"krateo.tmp.claim.container.image.tags\")" (printf "set(%s, %s) where %s != nil" $aside $tags $tags) "delete_key(attributes, \"container.image.tags\")" }}
+{{- $keep := list
+      (printf "set(attributes[\"container.image.tag\"], %s[0]) where (attributes[\"container.image.tag\"] == nil or attributes[\"container.image.tag\"] == \"\") and IsList(%s) and Len(%s) > 0" $tags $tags $tags)
+      "delete_key(attributes, \"container.image.tags\")"
+      (printf "set(%s, %s) where %s != nil" $tags $aside $aside)
+      "delete_key(attributes, \"krateo.tmp.claim.container.image.tags\")" }}
+{{- range $name, $stmts := dict "transform/image-tag-claim" (ternary $claim list $claimed) "transform/image-tag" (ternary $keep list $used) }}
+{{- if $stmts }}
+{{- $_ := set $processors $name (dict "error_mode" "ignore"
+      "log_statements" (list (dict "context" "resource" "statements" $stmts))
+      "metric_statements" (list (dict "context" "resource" "statements" $stmts))
+      "trace_statements" (list (dict "context" "resource" "statements" $stmts))) }}
+{{- end }}
+{{- end }}
+{{- if $processors }}{{ $_ := set $cfg "processors" $processors }}{{ end }}
 {{- toYaml $cfg }}
 {{- end }}
 

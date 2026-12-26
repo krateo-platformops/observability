@@ -24,6 +24,9 @@ on:
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
       - "tests/error-full-docker.py"
+      - "tests/collector-image-compare-docker.py"
+      - "tests/export_senders_lib.py"
+      - "tests/chart_schema.py"
       - "tests/definition-row-trim-render.py"
       - "tests/fixtures/error-full-lines.json"
       - "charts/otel-collector-*/**"
@@ -49,6 +52,9 @@ on:
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
       - "tests/error-full-docker.py"
+      - "tests/collector-image-compare-docker.py"
+      - "tests/export_senders_lib.py"
+      - "tests/chart_schema.py"
       - "tests/definition-row-trim-render.py"
       - "tests/fixtures/error-full-lines.json"
       - "charts/otel-collector-*/**"
@@ -127,3 +133,23 @@ jobs:
       - name: The definitions row keeps status.scaleToZero.waitingSince and nothing else under scaleToZero (rendered config)
         if: ${{ !cancelled() }}
         run: python3 tests/definition-row-trim-render.py .
+
+  # The same input through the image the charts ship and through the one before it: the stored rows are the same, less what the test declares.
+  image-compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Two collector images store the same rows
+        run: python3 tests/collector-image-compare-docker.py .

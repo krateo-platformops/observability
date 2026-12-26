@@ -297,7 +297,7 @@ def main():
     dep = kind(docs, "Deployment")[0]
     pod = dep["spec"]["template"]["spec"]
     c = pod["containers"][0]
-    check(c["image"] == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.158.0" and c["args"] == ["--config=/conf/relay.yaml"], "the image is the other collector charts' (contrib 0.158.0)")
+    check(c["image"] == "ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0" and c["args"] == ["--config=/conf/relay.yaml"], "the image is the other collector charts' (contrib 0.167.0)")
     check([e["name"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")] == ["OTLP_EXPORT_PRIMARY_H0", "OTLP_EXPORT_SECOND_H0"]
           and all("secretKeyRef" in e["valueFrom"] for e in c["env"] if e["name"].startswith("OTLP_EXPORT_")),
           "one environment variable per header, each from a Secret")
@@ -447,6 +447,11 @@ def main():
     other = es(lambda v: v["destinations"][0]["headers"][0]["secretKeyRef"].update(name="someone-elses", key="whatever"))
     check(render(root, other).returncode == 0, "CONTROL: a reference to a Secret this chart does not render is not checked (the operator's own Secret)")
 
+    def without_app_version(text):
+        """The collector's version masked in the two places the chart writes it: the image tag and the label app.kubernetes.io/version."""
+        text = re.sub(r"(/opentelemetry-collector-contrib:)\d+\.\d+\.\d+", r"\1VERSION", text)
+        return re.sub(r"(app\.kubernetes\.io/version: \"?)\d+\.\d+\.\d+", r"\1VERSION", text)
+
     print("   byte-identity with the empty list")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
@@ -471,7 +476,7 @@ def main():
 
             def norm(text, old):
                 # the version appears in the helm.sh/chart label, and the label feeds checksum/config
-                text = re.sub(r"otel-collector-export-\d+\.\d+\.\d+", "otel-collector-export-VERSION", text)  # whatever the versions are
+                text = re.sub(r"otel-collector-export-\d+\.\d+\.\d+", "otel-collector-export-VERSION", without_app_version(text))  # whatever the versions are
                 return "\n".join(l for l in without_error_full(text).splitlines() if "checksum/config" not in l)
 
             def cm_text(text):
@@ -611,7 +616,7 @@ def main():
             check(False, f"the baseline chart at {BASELINE_FIELDS} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
         else:
             def norm6(text, old):
-                text = re.sub(r"otel-collector-export-\d+\.\d+\.\d+", "otel-collector-export-VERSION", text)
+                text = re.sub(r"otel-collector-export-\d+\.\d+\.\d+", "otel-collector-export-VERSION", without_app_version(text))
                 return "\n".join(l for l in without_error_full(text).splitlines() if "checksum/config" not in l)
             for label, vals in (("destinations only", {"destinations": [dest(), grpc(signals=["audit"])]}), ("the CI fixture", fixture),
                                 ("scope and egress", {**base, "scope": {"namespaces": ["a-.*"], "exclude": [{"attribute": "x"}], "unscoped": False},

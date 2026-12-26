@@ -112,6 +112,8 @@ def main():
     check(pipes["metrics"]["receivers"] == ["otlp"] and pipes["metrics"]["exporters"] == ["clickhouse"], "metrics: otlp in, clickhouse out")
     ex = cfg["exporters"]["clickhouse"]
     check(ex["create_schema"] is False and ex["database"] == "default", "clickhouse exporter: create_schema false, database default")
+    check(ex["sending_queue"].get("batch") == {"enabled": False} and "batch" in pipes["metrics"]["processors"],
+          "clickhouse exporter: it forms no batches of its own, and says so; the batch processor in front does")
     dep = next(d for d in docs if d["kind"] == "Deployment")
     env = {e["name"]: e for e in dep["spec"]["template"]["spec"]["containers"][0]["env"]}
     check(all(env[n]["valueFrom"]["secretKeyRef"]["name"] == "gateway-writer" for n in ("CH_USERNAME", "CH_PASSWORD")),
