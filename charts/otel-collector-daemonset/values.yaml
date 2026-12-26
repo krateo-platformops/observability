@@ -751,6 +751,14 @@ opentelemetry-collector:
         # the fix (reported privately). Drop the Authorization header attr outright; redact any JWT
         # (eyJ base64url incl. its dots) from every sink it can land in.
         log_statements:
+          # 0.1.70: A LINE READ FROM A FILE HAS NO INSTRUMENTATION SCOPE. The file receiver now names itself and its version in ScopeName and
+          # ScopeVersion; the rows keep both empty, so ScopeName != '' goes on meaning "sent over OTLP" (ops/dz-audit-coverage/query.sql).
+          - context: scope
+            conditions:
+              - 'name == "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filelogreceiver"'
+            statements:
+              - 'set(version, "")'
+              - 'set(name, "")'
           # 0.1.63: the agent-content families (see the span statements below) on the OTLP logs of FOREIGN producers: a GenAI library that
           # sends its "operation details" event as a log record (child mode's logs/otlp-pods, extraOtlpLogSources). The agent gateway's access
           # log (a record with the `gateway` attribute) and the audit records (event.name audit) are left as they are.
@@ -836,7 +844,6 @@ opentelemetry-collector:
               # an opaque bearer token or a session cookie passes it. Partial, case-insensitive match,
               # so proxy-authorization and set-cookie go too.
               - 'delete_matching_keys(attributes, "(?i)(authorization|cookie)")'
-              - 'set(attributes["krateo.io/composition-id"], resource.attributes["k8s.pod.labels.krateo.io/composition-id"]) where resource.attributes["k8s.pod.labels.krateo.io/composition-id"] != nil'
           # 0.1.68: THE FORWARDED CHAIN IN THE GATEWAY'S CONSOLE LINE. The gateway's console line carries the X-Forwarded-For header as
           # source_xff (text: source_xff="203.0.113.7, 198.51.100.9", JSON: "source_xff":"..."): one address, a list, an
           # IPv6 address or an address with a port. The value is masked whole. The exported record keeps the chain, shortened (attribute source_xff,
@@ -1266,7 +1273,7 @@ opentelemetry-collector:
       # path, and snowplow's rum allowlist forwards only http.response.status_code. Nothing in scope
       # emits the old http.status_code. Every source sends it as an INT (otelhttp, snowplow's panic
       # handler, the rum rebuild); Int() also accepts a numeric string, and Int() of anything
-      # unparseable is nil, whose comparison is false, so such a span reads "false" if it has a code.
+      # unparseable is an error, which skips the statement, so such a span reads "false" if it has a code.
       transform/slo-error:
         error_mode: ignore
         trace_statements:
@@ -1982,7 +1989,7 @@ opentelemetry-collector:
         # redaction. Dropping it here would bypass that control on the one stream most likely to
         # carry identity, on a platform that has already had to purge 384 leaked bearer tokens
         # from otel_traces. Its other statements are inert for these records: there is no ANSI in
-        # an audit body, and the composition-id copy is guarded `where ... != nil`.
+        # an audit body.
         logs/audit:
           receivers: [otlp]
           processors: [memory_limiter, k8sattributes, transform, filter/audit-only]

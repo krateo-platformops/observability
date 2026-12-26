@@ -25,6 +25,8 @@ Needs helm. Run from the repository root."""
 import copy, pathlib, re, subprocess, sys
 import yaml
 
+from collector_shapes import SHAPES, collector_docs, relays
+
 HEAP_FACTOR = 3
 BASE_MIB = 100
 HOURS6 = "6h"
@@ -50,22 +52,6 @@ def render(root, chart):
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     wl = next(d for d in docs if d["kind"] in ("Deployment", "DaemonSet"))
     return yaml.safe_load(cm["data"]["relay"]), wl["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
-
-
-SHIPPER = ["hostAgent.enabled=false", "global.compositionId=c0ffee", "tenantShipper.enabled=true", "tenantShipper.name=child-a", "tenantShipper.tenantNamespace=tenant-a",
-           "tenantShipper.childName=a", "tenantShipper.endpoint=ch.tenant-a.svc:9000", "tenantShipper.secretName=tenant-a-credentials"]
-# (chart, shape, helm arguments, how many collector configs with a ClickHouse exporter the render must have)
-SHAPES = [
-    ("otel-collector-daemonset", "default", [], 1),
-    ("otel-collector-daemonset", "audit collector", ["--set", "auditCollector.enabled=true"], 2),
-    ("otel-collector-daemonset", "audit collector, queue on disk", ["--set", "auditCollector.enabled=true", "--set", "auditCollector.queue.disk.enabled=true"], 2),
-    ("otel-collector-daemonset", "child mode", ["-f", "tests/fixtures/collector-child-values.yaml"], 1),
-    ("otel-collector-daemonset", "tenant shipper", [x for v in SHIPPER for x in ("--set", v)], 1),
-    ("otel-collector-deployment", "default", [], 1),
-    ("otel-collector-tailsampling", "default", [], 1),
-    ("otel-collector-gateway", "default", [], 1),
-    ("otel-collector-export", "ci values", ["-f", "charts/otel-collector-export/ci/default-values.yaml"], 0),
-]
 
 
 def is_ch(name):
@@ -99,11 +85,8 @@ def batch_named(root):
     on_disk = {p.parent.name for p in (root / "charts").glob("otel-collector-*/Chart.yaml")}
     check(on_disk == {s[0] for s in SHAPES}, f"batch setting: every collector chart is looked at ({', '.join(sorted(on_disk))})")
     for chart, shape, args, want in SHAPES:
-        args = [str(root / a) if args[i - 1:i] == ["-f"] else a for i, a in enumerate(args)]
-        out = subprocess.run(["helm", "template", "t", str(root / "charts" / chart), "-n", "krateo-system", *args], capture_output=True, text=True, check=True).stdout
-        docs = [d for d in yaml.safe_load_all(out) if d]
-        cfgs = [yaml.safe_load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in (d.get("data") or {})]
-        cfgs = [c for c in cfgs if any(is_ch(n) for n in c.get("exporters") or {})]
+        docs = collector_docs(root, chart, args)
+        cfgs = [c for c in relays(docs).values() if any(is_ch(n) for n in c.get("exporters") or {})]
         images = {c["image"] for d in docs if d["kind"] in ("Deployment", "DaemonSet", "StatefulSet") for c in d["spec"]["template"]["spec"]["containers"]}
         krateo = any("krateo-platformops/otel-collector:" in i for i in images)
         faults = [f for c in cfgs for f in batch_faults(c, krateo)]

@@ -162,6 +162,11 @@ jobs:
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
         run: python3 hack/check-queue-budget.py .
 
+      # A `set` whose source is missing empties the target: every such source has a condition.
+      - name: No set statement of a collector writes a missing value
+        if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
+        run: python3 hack/check-ottl-set.py .
+
       - name: Lint, validate schema, render
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
         run: |

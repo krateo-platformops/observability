@@ -768,3 +768,42 @@ def undo_gateway_bounds(relay):
         if isinstance(p.get("processors"), list):
             p["processors"] = [x for x in p["processors"] if x != "transform/gateway-excluded-labels"]
     return cfg
+
+
+IMAGE_TAG_PROCESSORS = ("transform/image-tag-claim", "transform/image-tag")
+FILE_SCOPE = "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filelogreceiver"
+
+
+LABEL_COPY = ('set(attributes["krateo.io/composition-id"], resource.attributes["k8s.pod.labels.krateo.io/composition-id"]) '
+              'where resource.attributes["k8s.pod.labels.krateo.io/composition-id"] != nil')
+
+
+def undo_stored_names(relay):
+    """0.1.70 (otel-collector-daemonset): the rules that keep the stored names, undone on a render. The two image-tag processors with their places in
+    the pipelines, container.image.tags in a k8sattributes that also extracts container.image.tag, the block of the shared `transform` that empties
+    the file receiver's own scope, the conditions of the tenant shipper's three name statements, and the copy of a label name nothing writes
+    (k8s.pod.labels.krateo.io/composition-id), which 0.1.70 removes. Applied to BOTH sides, so a base that has the change loses the same parts. Anything else stays a difference."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for name in IMAGE_TAG_PROCESSORS:
+        procs.pop(name, None)
+    for p in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        if isinstance(p.get("processors"), list):
+            p["processors"] = [x for x in p["processors"] if x not in IMAGE_TAG_PROCESSORS]
+    for name, conf in procs.items():
+        md = ((conf or {}).get("extract") or {}).get("metadata") if isinstance(conf, dict) else None
+        if name.split("/")[0] == "k8sattributes" and md and "container.image.tag" in md:
+            conf["extract"]["metadata"] = [x for x in md if x != "container.image.tags"]
+    block = {"context": "scope", "conditions": [f'name == "{FILE_SCOPE}"'], "statements": ['set(version, "")', 'set(name, "")']}
+    tr = procs.get("transform")
+    if isinstance(tr, dict) and isinstance(tr.get("log_statements"), list):
+        tr["log_statements"] = [b for b in tr["log_statements"] if b != block]
+    guarded = {f'set({t}, {s}) where {s} != nil': f"set({t}, {s})" for t, s in (
+        ('attributes["host.pod.name"]', 'attributes["k8s.pod.name"]'), ('attributes["k8s.pod.name"]', 'attributes["vcluster.pod.name"]'),
+        ('attributes["k8s.namespace.name"]', 'attributes["vcluster.namespace"]'))}
+    for name, conf in procs.items():
+        if name.split("/")[0] == "transform" and isinstance(conf, dict):
+            for b in conf.get("log_statements") or []:
+                if isinstance(b, dict) and b.get("statements"):
+                    b["statements"] = [guarded.get(x, x) for x in b["statements"] if x != LABEL_COPY]
+    return cfg

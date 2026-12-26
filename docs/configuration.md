@@ -940,9 +940,9 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `SeverityNumber >= 17` for errors, because `SeverityText` is the level as emitted: `PANIC` and
   `ERROR+1` are errors too. Unknown levels keep their text with `SeverityNumber` 0. camelCase
   `traceId` is plumbing's shortid and is deliberately not mapped.
-- `config.processors.transform`: strips ANSI escapes from log bodies and copies the pod
-  label `krateo.io/composition-id` into the log attributes (label-based attribution —
-  the daemonset does not run `compositionresolver`).
+- `config.processors.transform`: strips ANSI escapes from log bodies. The pod label
+  `krateo.io/composition-id` is on the row as a resource attribute, under that name (`k8sattributes` writes every pod
+  label under its own key; the daemonset does not run `compositionresolver`).
 - `config.exporters.clickhouse`: same endpoint/creds as the deployment chart;
   `create_schema: true` here is what creates `otel_traces` (the gateway has no traces
   pipeline); **`ttl: 168h`** — do not remove.

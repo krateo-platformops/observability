@@ -218,9 +218,9 @@ processors:
           - 'delete_key(attributes, "log.file.path")'
       - context: resource
         statements:
-          - 'set(attributes["host.pod.name"], attributes["k8s.pod.name"])'
-          - 'set(attributes["k8s.pod.name"], attributes["vcluster.pod.name"])'
-          - 'set(attributes["k8s.namespace.name"], attributes["vcluster.namespace"])'
+          - 'set(attributes["host.pod.name"], attributes["k8s.pod.name"]) where attributes["k8s.pod.name"] != nil'
+          - 'set(attributes["k8s.pod.name"], attributes["vcluster.pod.name"]) where attributes["vcluster.pod.name"] != nil'
+          - 'set(attributes["k8s.namespace.name"], attributes["vcluster.namespace"]) where attributes["vcluster.namespace"] != nil'
           - 'keep_matching_keys(attributes, "^(k8s\\.pod\\.name|k8s\\.namespace\\.name|k8s\\.container\\.name|k8s\\.container\\.restart_count|host\\.pod\\.name)$")'
   batch:
     {{- toYaml $batch | nindent 4 }}

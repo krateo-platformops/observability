@@ -219,7 +219,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             relay = yaml.safe_load(d["data"]["relay"])
-            relay = L.undo_pushed_identity(relay) if undo else relay
+            relay = L.undo_stored_names(L.undo_pushed_identity(relay) if undo else relay)
             d["data"]["relay"] = L.undo_url_masking(relay, statements=unmask, controller_job=job) if (unmask or job) else relay
             if addr:
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
@@ -326,7 +326,18 @@ def identity():
     print("--- 0. pushed identity: where the transforms sit")
     r = helm(ROOT / "charts" / DS, [])
     cfg = relay(r)
-    pp = cfg["service"]["pipelines"]
+    raw = cfg["service"]["pipelines"]
+    # The image tag's own two processors (0.1.70) stand closest to k8sattributes: asserted first, then set aside for the identity checks.
+    tag_claim, tag = L.IMAGE_TAG_PROCESSORS
+    for name, p in raw.items():
+        pr = p.get("processors", [])
+        want = ([tag_claim] if "otlp" in p["receivers"] else []) + ["k8sattributes", tag] if "k8sattributes" in pr else []
+        i = pr.index("k8sattributes") if want else 0
+        got = [x for x in pr if x in (tag_claim, "k8sattributes", tag)]
+        check(got == want and (not want or pr[i + 1] == tag and (tag_claim not in want or pr[i - 1] == tag_claim)), f"{name}: the image tag keeps its stored name right after k8sattributes ({got})")
+    md = cfg["processors"]["k8sattributes"]["extract"]["metadata"]
+    check("container.image.tag" in md and "container.image.tags" in md, "k8sattributes extracts the image tag under both names")
+    pp = {n: {**p, "processors": [x for x in p.get("processors", []) if x not in L.IMAGE_TAG_PROCESSORS]} for n, p in raw.items()}
     claim, verify, strip = "transform/identity-claim", "transform/identity-verify", "transform/identity-strip"
 
     def around(name):
@@ -357,7 +368,7 @@ def identity():
           "the verify step sets the marker first and unconditionally (fail closed), error_mode ignore")
     r2 = helm(ROOT / "charts" / DS, [{"auditCollector": {"enabled": True}}])
     ac = relay(r2, "-audit")
-    check(all(x in ac["processors"] for x in (claim, verify, strip)) and ac["service"]["pipelines"]["logs/audit"]["processors"] == pp["logs/audit"]["processors"],
+    check(all(x in ac["processors"] for x in (claim, verify, strip)) and ac["service"]["pipelines"]["logs/audit"]["processors"] == raw["logs/audit"]["processors"],
           "the replicated audit collector carries the same transforms in the same places")
     for label, vals in (("child", [FIX / "collector-child-values.yaml"]), ("forward-only", [FIX / "collector-sandbox-values.yaml"])):
         c = relay(helm(ROOT / "charts" / DS, vals))
@@ -543,6 +554,23 @@ def gateway_bounds_undo_controls():
     check(L.undo_gateway_bounds(mixed) != old, "(control) a block with a statement of another kind among them is still a difference")
 
 
+def stored_names_undo_controls():
+    print("--- the declared stored-names rules (0.1.70), the undo itself")
+    block = {"context": "scope", "conditions": [f'name == "{L.FILE_SCOPE}"'], "statements": ['set(version, "")', 'set(name, "")']}
+    new = {"processors": {"k8sattributes": {"extract": {"metadata": ["container.image.tag", "container.image.tags"]}}, "transform": {"log_statements": [block, {"context": "log", "statements": ["x"]}]},
+                          "transform/image-tag": {"a": 1}, "transform/image-tag-claim": {"b": 1}},
+           "service": {"pipelines": {"logs": {"processors": ["transform/image-tag-claim", "k8sattributes", "transform/image-tag", "transform"]}}}}
+    old = {"processors": {"k8sattributes": {"extract": {"metadata": ["container.image.tag"]}}, "transform": {"log_statements": [{"context": "log", "statements": ["x"]}]}},
+           "service": {"pipelines": {"logs": {"processors": ["k8sattributes", "transform"]}}}}
+    check(L.undo_stored_names(new) == old, "the processors, their places, the extraction and the scope block are undone")
+    check(L.undo_stored_names(old) == old, "a base without them is unchanged")
+    other = copy.deepcopy(new)
+    other["processors"]["transform"]["log_statements"][0]["statements"].append('set(name, "x")')
+    check(L.undo_stored_names(other) != old, "(control) another statement in the scope block is still a difference")
+    lone = {"processors": {"k8sattributes": {"extract": {"metadata": ["container.image.tags"]}}}}
+    check(L.undo_stored_names(lone) == lone, "(control) the list extracted without the tag is still a difference")
+
+
 def wait_for_pods_undo_controls():
     """The declared 0.1.66 difference (the audit copies wait for the list of pods) is undone on the processor without a node filter only."""
     print("--- the wait-for-pods undo: the audit copies' k8sattributes only")
@@ -607,6 +635,7 @@ def main():
         release_3_1_203_undo_controls()
         signal_undo_controls()
         wait_for_pods_undo_controls()
+        stored_names_undo_controls()
         forwarded_chain_undo_controls()
         gateway_bounds_undo_controls()
         identity()

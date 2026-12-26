@@ -173,7 +173,7 @@ no-operation by design), cannot delete a span event (only empty it), and has no 
 allowed or the record carrying them does not leave (fail closed, a loss that is visible in the filter's `..._filtered` counters), events are emptied, and the schema URL is kept:
 
 **What no allow list reaches: `schema_url`.** The collector's processors have no path for the schema URL of a resource or a scope (checked in the OTTL
-documentation of 0.158.0), so it leaves as sent. The platform's own senders set none; a sender that puts text there is not contained by this chart. Test
+documentation of 0.158.0), so it leaves as sent. The kubelet's metrics (collector 0.167.0) carry the address of the OpenTelemetry conventions they follow, the platform's other senders set none; a sender that puts text there is not contained by this chart. Test
 `tests/export-fields-docker.py` asserts it, by name, so a later collector version that can reach it turns the test red and the row can change.
 
 **An allowed field leaves with its FULL content.** The list says WHICH fields leave, never that their values are harmless: a value of an allowed field (a span name,
