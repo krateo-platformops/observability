@@ -38,6 +38,8 @@ import tempfile
 import time
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster
 ADMIN, ADMIN_PW = "admin", "admin-pw"
@@ -115,10 +117,7 @@ def statements(root):
     return out
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 class CH:

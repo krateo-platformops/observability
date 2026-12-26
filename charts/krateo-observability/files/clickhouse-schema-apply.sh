@@ -17,6 +17,11 @@
 #  - A step may have a file <n>-<name>.each.sql: a SELECT that returns days (YYYY-MM-DD, one per line, newest first). The step's statement runs once
 #    per day with @DAY@ replaced, each day timed in the log. A day whose statement times out is NOT repeated in this run (the server may still be
 #    running it; the statements are idempotent and the next run starts from the days that still differ).
+#  - A step may have a file <n>-<name>.lock: a fixed query id for its statement. ClickHouse refuses a second query with the id of one that is still
+#    running (Code 216), so statements that share an id never run at the same time, whichever run (Job, CronJob) sends them. There is nothing to
+#    release or to expire: the id is free when the query has ended, whatever became of the client that sent it. A refused run waits
+#    (SCHEMA_BUSY_STEP seconds, 5, at a time) and asks the step's guard again; after SCHEMA_BUSY_WAIT seconds of waiting in all (600) it leaves the
+#    step to the other run, which is not a failure (the next run of the CronJob looks again).
 #  - A step that still fails does not stop the others. The run ends with one line per failed step and exits 1.
 # Environment: CH_HOST, CH_PORT (9000), CH_USER, CLICKHOUSE_PASSWORD (read by clickhouse-client), SCHEMA_DIR (/schema).
 set -u
@@ -25,6 +30,8 @@ ATTEMPTS=${SCHEMA_ATTEMPTS:-12}
 BACKOFF=${SCHEMA_BACKOFF:-5}
 ACCESS_WAIT=${SCHEMA_ACCESS_WAIT:-120}
 ACCESS_STEP=${SCHEMA_ACCESS_STEP:-5}
+BUSY_WAIT=${SCHEMA_BUSY_WAIT:-600}
+BUSY_STEP=${SCHEMA_BUSY_STEP:-5}
 T_START=$(date +%s)
 
 # TIME LIMITS: no call waits without a limit. The server stops a query after CH_QUERY_TIMEOUT seconds (max_execution_time: error 159), the client
@@ -39,6 +46,7 @@ ch() {
   _cw=""
   if command -v timeout >/dev/null 2>&1; then _cw="timeout -k 5 $_hard"; fi
   _cq=0
+  [ -z "${STEP_LOCK:-}" ] || set -- --query_id "$STEP_LOCK" "$@"
   CLICKHOUSE_PASSWORD="${STEP_PASSWORD-$CLICKHOUSE_PASSWORD}" $_cw clickhouse-client --host "$CH_HOST" --port "${CH_PORT:-9000}" --user "${STEP_USER:-$CH_USER}" --connect_timeout="$CH_CONNECT_TIMEOUT" --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((CH_QUERY_TIMEOUT + 10)) --receive_timeout=$((CH_QUERY_TIMEOUT + 10)) --max_execution_time="$CH_QUERY_TIMEOUT" "$@" || _cq=$?
   case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT)" >&2 ;; esac
   return "$_cq"
@@ -57,6 +65,8 @@ retry() {
     else
       _rc=$?
     fi
+    # another run is executing a statement with this query id: no error and no attempt; the caller waits and asks the guard again
+    if [ -n "${STEP_LOCK:-}" ]; then case $_out in *"Code: 216."*) BUSY=1; return 1 ;; esac; fi
     LAST_ERR=$(printf '%s' "$_out" | tr '\n' ' ' | cut -c1-400 | sed -E "s/([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][A-Za-z_]*)[ =:'\"]+[^ ,)']*/\1=<masked>/g")
     [ -n "$LAST_ERR" ] || LAST_ERR="the client ended with status $_rc and printed nothing"
     # a refusal for rights is repeated every few seconds: its text is printed at the first refusal and at the end only
@@ -91,11 +101,25 @@ fail_step() {
 "
   LAST_ERR=""
 }
+# wait_turn <step>: another run holds the step's query id. Sleeps once and returns 0 (ask the guard again), or 1 when this run has waited long enough in all.
+_spent=0; _said=""; left=0; BUSY=""; STEP_LOCK=""
+wait_turn() {
+  if [ "$_spent" -ge "$BUSY_WAIT" ]; then
+    left=$((left + 1)); echo "schema: step $1: another run is still working on it after $_spent s of waiting; left to that run" >&2
+    return 1
+  fi
+  [ "$_said" = "$1" ] || echo "schema: step $1: another run is working on it; waiting" >&2
+  _said=$1
+  sleep "$BUSY_STEP"; _spent=$((_spent + BUSY_STEP))
+  return 0
+}
 applied=0; skipped=0; failed=""
 for g in "$DIR"/*.guard.sql; do
   base=${g%.guard.sql}
   step=$(basename "$base")
   STEP_USER=""; STEP_PASSWORD=""; unset STEP_PASSWORD
+  # a step with a `.only` file runs in that kind of run only (SCHEMA_RUN: job = the install/upgrade Job, cronjob = the self-healing CronJob); elsewhere it is not looked at
+  if [ -f "$base.only" ] && [ "${SCHEMA_RUN:-}" != "$(cat "$base.only")" ]; then skipped=$((skipped + 1)); continue; fi
   if [ -f "$base.login" ]; then
     case $(cat "$base.login") in
       page_ddl)
@@ -106,46 +130,73 @@ for g in "$DIR"/*.guard.sql; do
       *) echo "schema: step $step: names a login this script does not know ($(cat "$base.login" | cut -c1-40))" >&2; LAST_ERR="the step names a login this script does not know"; fail_step "$step"; continue ;;
     esac
   fi
-  # not in a $(...): its failure text (LAST_ERR) must reach fail_step. An empty answer is "nothing to do" (the step is skipped), an error is a failure.
-  if ! retry "$step" guard "$g" >/dev/null; then
-    fail_step "$step"; continue
-  fi
-  need=$RETRY_OUT
-  if [ "$need" != "1" ]; then
-    skipped=$((skipped + 1)); continue
-  fi
-  if [ -f "$base.each.sql" ]; then
-    # the guard said some day still has to be filled; ask which ones (the guard's own query, again), then one statement per day
-    if ! retry "$step" days "$base.each.sql" >/dev/null; then
-      fail_step "$step"; continue
+  STEP_ID=""; [ -f "$base.lock" ] && STEP_ID=$(cat "$base.lock")
+  _filled=0
+  # One round, unless another run is executing a statement with this step's query id (BUSY): then wait and ask the guard again, because that run may have done the work.
+  while :; do
+    BUSY=""
+    # not in a $(...): its failure text (LAST_ERR) must reach fail_step. An empty answer is "nothing to do" (the step is skipped), an error is a failure.
+    if ! retry "$step" guard "$g" >/dev/null; then
+      fail_step "$step"; break
     fi
-    days=$RETRY_OUT
-    _bad=""; _filled=0
-    for day in $days; do
-      case $day in
-        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
-        *) echo "schema: step $step: the day list holds something that is not a date; stopping this step" >&2; LAST_ERR="the day list holds something that is not a date"; _bad=1; break ;;
-      esac
-      QUERY_TEXT=$(sed "s/@DAY@/$day/g" "$base.sql"); _t0=$(date +%s)
-      NO_RETRY_TIMEOUT=1
-      if retry "$step ($day)" statement "$base.sql" >/dev/null; then
-        _filled=$((_filled + 1)); echo "schema: step $step: day $day filled in $(( $(date +%s) - _t0 )) s" >&2
-      else
-        _bad=1; QUERY_TEXT=""; unset QUERY_TEXT; NO_RETRY_TIMEOUT=""; break
+    need=$RETRY_OUT
+    if [ "$need" != "1" ]; then
+      if [ "$_filled" -gt 0 ]; then applied=$((applied + 1)); echo "schema: step $step: applied ($_filled days)" >&2; else skipped=$((skipped + 1)); fi
+      break
+    fi
+    if [ -f "$base.each.sql" ]; then
+      # the guard said some day still has to be filled; ask which ones (the guard's own query, again), then one statement per day
+      if ! retry "$step" days "$base.each.sql" >/dev/null; then
+        fail_step "$step"; break
       fi
-      QUERY_TEXT=""; unset QUERY_TEXT; NO_RETRY_TIMEOUT=""
-    done
-    if [ -n "$_bad" ]; then fail_step "$step"; else applied=$((applied + 1)); echo "schema: step $step: applied ($_filled days)" >&2; fi
-    continue
-  fi
-  echo "schema: step $step: applying" >&2
-  if retry "$step" statement "$base.sql" >/dev/null; then
-    applied=$((applied + 1)); echo "schema: step $step: applied" >&2
-  else
-    fail_step "$step"
-  fi
+      days=$RETRY_OUT
+      _bad=""
+      for day in $days; do
+        case $day in
+          [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+          *) echo "schema: step $step: the day list holds something that is not a date; stopping this step" >&2; LAST_ERR="the day list holds something that is not a date"; _bad=1; break ;;
+        esac
+        QUERY_TEXT=$(sed "s/@DAY@/$day/g" "$base.sql"); _t0=$(date +%s)
+        NO_RETRY_TIMEOUT=1; STEP_LOCK=$STEP_ID
+        if retry "$step ($day)" statement "$base.sql" >/dev/null; then
+          _filled=$((_filled + 1)); echo "schema: step $step: day $day filled in $(( $(date +%s) - _t0 )) s" >&2
+        else
+          _bad=1
+        fi
+        QUERY_TEXT=""; unset QUERY_TEXT; NO_RETRY_TIMEOUT=""; STEP_LOCK=""
+        [ -z "$_bad" ] || break
+      done
+      if [ -n "$BUSY" ]; then wait_turn "$step" && continue; break; fi
+      if [ -n "$_bad" ]; then fail_step "$step"; else applied=$((applied + 1)); echo "schema: step $step: applied ($_filled days)" >&2; fi
+      break
+    fi
+    if [ -f "$base.report" ]; then
+      # a report step changes nothing: its statement lists what to look at (one line each), the step is counted as failed with those lines as its last answer, so the run ends
+      # red AFTER every other step has run (a failed step never stops the later ones)
+      if retry "$step" report "$base.sql" >/dev/null; then
+        # nothing listed (healed since the guard): nothing to report; the step is not a failure
+        if [ -z "$RETRY_OUT" ]; then skipped=$((skipped + 1)); break; fi
+        echo "schema: step $step: $(cat "$base.report")" >&2
+        printf '%s\n' "$RETRY_OUT" | cut -c1-200 | head -5 | while IFS= read -r _l; do echo "schema: step $step:   $_l" >&2; done
+        LAST_ERR=$(printf '%s' "$RETRY_OUT" | head -5 | tr '\n' ';' | cut -c1-400)
+      fi
+      fail_step "$step"; break
+    fi
+    echo "schema: step $step: applying" >&2
+    STEP_LOCK=$STEP_ID
+    if retry "$step" statement "$base.sql" >/dev/null; then
+      applied=$((applied + 1)); echo "schema: step $step: applied" >&2
+    elif [ -n "$BUSY" ]; then
+      STEP_LOCK=""
+      wait_turn "$step" && continue
+    else
+      fail_step "$step"
+    fi
+    STEP_LOCK=""
+    break
+  done
 done
-echo "schema: applied $applied, already in place $skipped, failed $(printf '%s' "$failed" | wc -w | tr -d ' ')" >&2
+echo "schema: applied $applied, already in place $skipped, failed $(printf '%s' "$failed" | wc -w | tr -d ' ')$([ "$left" -eq 0 ] || echo ", left to another run $left")" >&2
 if [ -n "$failed" ]; then
   for s in $failed; do echo "schema: FAILED step $s (its statement is in the ConfigMap key $s.sql)" >&2; done
   printf '%s' "$ERRS" | while IFS= read -r _l; do [ -n "$_l" ] && echo "schema: last answer for step ${_l%%|*}: ${_l#*|}" >&2; done

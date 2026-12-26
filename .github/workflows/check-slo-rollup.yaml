@@ -16,10 +16,12 @@ on:
       - "charts/krateo-observability/values.yaml"
       - ".github/workflows/check-slo-rollup.yaml"
       - ".github/actions/install-helm-unittest/**"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
       - "charts/krateo-slo-rollup/**"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

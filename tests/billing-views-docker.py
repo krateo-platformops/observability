@@ -45,6 +45,9 @@ import tempfile
 import time
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/krateo-observability"
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
@@ -197,7 +200,7 @@ def check_render(root, docs):
     # The collector tables (otel_*, krateo_audit, the trace-id lookup table and its view, their window and column steps) come from the same Job
     # since 0.1.122; tests/otel-dedup-window-docker.py holds their DDL. This test is about the billing and health objects.
     COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_",
-                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
+                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
     q = [s for s in scripts if not re.sub(r"^\d+-", "", s["name"]).startswith(COLLECTOR) and "non_replicated_deduplication_window" not in s["query"]
          and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"] and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
@@ -323,7 +326,7 @@ class Server:
             os.unlink(os.path.join(d, k))
         os.rmdir(d)
 
-    def apply(self, user="chart_ddl", attempts=3, path=None):
+    def apply(self, user="chart_ddl", attempts=3, path=None, extra_env=None):
         """Run the Job's script inside the server container, as the Job does (clickhouse-client, CLICKHOUSE_PASSWORD from env)."""
         env = ["-e", "CH_HOST=127.0.0.1", "-e", f"CH_USER={user}", "-e", f"CLICKHOUSE_PASSWORD={self.pws[user]}",
                "-e", "SCHEMA_BACKOFF=1", "-e", f"SCHEMA_ATTEMPTS={attempts}"]
@@ -331,6 +334,8 @@ class Server:
             env += ["-e", "PAGE_DDL_USER=page_ddl", "-e", f"PAGE_DDL_PASSWORD={self.pws['page_ddl']}"]
         if path:
             env += ["-e", f"PATH={path}"]
+        for k_, v_ in (extra_env or {}).items():   # e.g. SCHEMA_RUN=cronjob: the pod's own marker of the kind of run
+            env += ["-e", f"{k_}={v_}"]
         p = subprocess.run(["docker", "exec", *env, self.name, "sh", "/schema/apply.sh"], capture_output=True, text=True)
         return p.returncode, p.stderr
 
@@ -367,10 +372,7 @@ def start(chc):
     fd = os.open(envfile, os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write("\n".join(env_lines + ["CLICKHOUSE_SKIP_USER_SETUP=1"]) + "\n")
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = free_port()
     name = f"ch-billing-test-{port}"
     subprocess.run(["docker", "run", "-d", "--name", name, "--env-file", envfile,
                     "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", IMAGE], check=True, capture_output=True)

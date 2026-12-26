@@ -19,6 +19,10 @@ What it holds:
          chart_ddl cannot read krateo_audit; the two definers read and write exactly what they were given;
        - the three alert conditions, as rendered, are quiet when healthy and fire when the check stops, when the table holds more than the source and
          when the feed stops.
+  3. With AUDIT_PAGE_CONCURRENT=K, instead of the rest of 2: overlapping runs. Two runs at the same moment, K times over an empty table and K times over a table that
+     has no rows for one day; a fill that is running while another run creates rv_page; a statement sent after rv_page was created; a run that finds the id held. None
+     leaves a double row. The same cases without the query id (without the condition, for the late statement) are the controls: they must double.
+AUDIT_PAGE_REPLICATED=1 makes `default` a Replicated database first, for 2 and 3.
 Needs docker, helm with the chart's subchart vendored under charts/, PyYAML.
 Run: python3 tests/audit-page-table-docker.py [repo-root]     (--render-only: step 1 only, no docker; --self-test: no docker, no helm)
 Exit 0 = every check passed, 1 = at least one did not."""
@@ -31,6 +35,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import time
 
 import yaml
@@ -39,6 +44,8 @@ CHART = "charts/krateo-observability"
 DOC = "docs/audit-page-table.md"
 ALERTS = ("sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-audit-page-check-stopped")
 EVERY = 10  # auditPage.refreshSeconds in the server part: ten runs of the check are 100 s
+LOCK_STEPS = ("backfill-recent", "view-rv_page-create", "backfill-depth")
+LOCK_ID = "krateo-audit-page-fill"
 
 failures = []
 
@@ -69,6 +76,11 @@ def self_test():
         print(("ok   " if cond else "FAIL ") + name)
         ok &= bool(cond)
     t("the three alerts are named", len(ALERTS) == 3 and all(a.startswith("sre-audit-page-") for a in ALERTS))
+    log = "\n".join(("schema: step 040-report-page-doubled:   day 2026-12-24 table 90 audit log 45", "schema: step 040-report-page-doubled:   day 2026-12-23 table 90 audit log 45",
+                     "schema: last answer for step 040-report-page-doubled: day 2026-12-24 table 90 audit log 45;day 2026-12-23 table 90 audit log 45"))
+    t("a day that the report prints twice is read once", named_days(log) == ["2026-12-24", "2026-12-23"])
+    cm = {"data": {"1-a.sql": "x", "1-a.lock": "id"}}
+    t("the control drops the query id only", without_lock(cm)["data"] == {"1-a.sql": "x"} and "1-a.lock" in cm["data"])
     t("a day key is a date", bool(re.match(r"^\d{4}-\d{2}-\d{2}$", "2026-12-25")))
     return 0 if ok else 1
 
@@ -78,7 +90,8 @@ def self_test():
 def steps(cm):
     d = cm["data"]
     return [{"key": k[:-len(".guard.sql")], "name": re.sub(r"^\d+-", "", k[:-len(".guard.sql")]), "guard": d[k], "query": d[k[:-len(".guard.sql")] + ".sql"],
-             "login": d.get(k[:-len(".guard.sql")] + ".login"), "each": d.get(k[:-len(".guard.sql")] + ".each.sql")}
+             "login": d.get(k[:-len(".guard.sql")] + ".login"), "each": d.get(k[:-len(".guard.sql")] + ".each.sql"),
+             "lock": d.get(k[:-len(".guard.sql")] + ".lock"), "only": d.get(k[:-len(".guard.sql")] + ".only"), "report": d.get(k[:-len(".guard.sql")] + ".report")}
             for k in sorted(d) if k.endswith(".guard.sql")]
 
 
@@ -92,7 +105,7 @@ def check_render(B, root, docs, docs_off, docs_src):
     names = [s["name"] for s in page_steps(sts)]
     want = ["table-krateo_audit_page_data", "table-page_check", "view-krateo_audit_page-source", "backfill-recent", "view-rv_page-create",
             "view-rv_page-modify-query", "view-rv_page-modify-refresh", "view-rv_page-comment", "view-rv_check-create", "view-rv_check-modify-query",
-            "view-rv_check-modify-refresh", "view-rv_check-comment", "backfill-depth", "view-krateo_audit_page-table"]
+            "view-rv_check-modify-refresh", "view-rv_check-comment", "backfill-depth", "view-krateo_audit_page-table", "report-page-doubled"]
     check(names == want, f"read auto: the page's steps, in this order: {want} (got {names})")
     check(all(re.match(r"SELECT ", s["guard"]) for s in sts), "every step's guard is a SELECT")
     check(all(s["login"] in (None, "page_ddl") for s in sts), "no step names another login than page_ddl")
@@ -103,6 +116,14 @@ def check_render(B, root, docs, docs_off, docs_src):
                   f"{s['name']}: the statement is per day (@DAY@) and idempotent (a row already in the table is not copied again)")
             check(s["guard"].count("SELECT count() FROM (") >= 1 and ") > 0" in s["guard"], f"{s['name']}: the guard is 'the `each` query returns a day'")
     by = {s["name"]: s for s in sts}
+    check({s["name"]: s["lock"] for s in sts if s["lock"]} == {x: LOCK_ID for x in LOCK_STEPS},
+          "both fills and the creation of rv_page carry the same fixed query id, and no other step has one (the server runs one of them at a time)")
+    check(by["backfill-recent"]["query"].rstrip().endswith("AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page') = 0"),
+          "the recent fill looks for rv_page in the statement itself, not only in its guard")
+    rp = by["report-page-doubled"]
+    check(rp["only"] == "cronjob" and rp["report"] and "t > s" in rp["guard"] and "t > s" in rp["query"] and "INSERT" not in rp["query"].upper() and "ALTER" not in rp["query"].upper(),
+          "the report step: CronJob only, changes nothing, lists the days whose table holds MORE rows than the audit log (guard and statement)")
+    check(all(s["only"] is None and s["report"] is None for s in sts if s["name"] != "report-page-doubled"), "no other step is CronJob-only or a report")
     check("system.tables" in by["table-krateo_audit_page_data"]["guard"] and "= 0" in by["table-krateo_audit_page_data"]["guard"],
           "the table is created only when it does not exist (and krateo_audit does)")
     check("rv_page') = 0" in by["backfill-recent"]["guard"], "the first fill of the newest days runs only while rv_page does not exist (one writer)")
@@ -126,6 +147,11 @@ def check_render(B, root, docs, docs_off, docs_src):
     sts_off = steps(B.schema_cm(docs_off))
     check(not page_steps(sts_off) and not any(s["each"] for s in sts_off), "auditPage.enabled false: no page step at all")
 
+    def job_pod_env(dd):
+        cmx = B.schema_cm(dd)
+        job = next(x for x in dd if x["kind"] == "Job" and x["metadata"]["name"] == cmx["metadata"]["name"])
+        return job["spec"]["template"]["spec"]["containers"][0]["env"]
+
     def job_env(dd):
         cmx = B.schema_cm(dd)
         job = next(x for x in dd if x["kind"] == "Job" and x["metadata"]["name"] == cmx["metadata"]["name"])
@@ -139,6 +165,9 @@ def check_render(B, root, docs, docs_off, docs_src):
     cj = next(x for x in docs if x["kind"] == "CronJob" and x["metadata"]["name"] == "krateo-observability-clickhouse-schema")
     cenv = {e["name"] for e in cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]}
     check({"PAGE_DDL_USER", "PAGE_DDL_PASSWORD"} <= cenv, "the CronJob's pod has them too (it does the switch)")
+    run_of = lambda c: next((e.get("value") for e in c if e["name"] == "SCHEMA_RUN"), None)
+    check(run_of(job_pod_env(docs)) == "job" and run_of(cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]) == "cronjob",
+          "the install/upgrade Job's pod says SCHEMA_RUN=job, the CronJob's pod SCHEMA_RUN=cronjob")
     chc = next(x for x in docs if x["kind"] == "ClickHouseCluster")
     users = chc["spec"]["settings"]["extraUsersConfig"]["users"]
     ddl = users["chart_ddl"]["grants"][0]["query"]
@@ -309,6 +338,220 @@ def make_replicated(srv):
           f"`default` is a Replicated database ({p.stderr.strip()[:200] or 'ok'})")
 
 
+def extra_days(srv):
+    """The days (all of them) whose table holds more rows than the audit log: [(day, rows too many)]."""
+    out = n(srv, "SELECT toString(d), t - s FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit "
+                 "GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data GROUP BY d) GROUP BY d HAVING t > s) ORDER BY d")
+    return [(l.split("\t")[0], int(l.split("\t")[1])) for l in out.splitlines() if l.strip()]
+
+
+def two_at_once(srv):
+    """Two runs of the applier at the same moment (the install/upgrade Job and the CronJob, or any two): [(rc, log), (rc, log)]."""
+    res, bar = [None, None], threading.Barrier(2)
+
+    def go(i):
+        bar.wait()
+        res[i] = srv.apply(extra_env={"SCHEMA_RUN": "cronjob" if i else "job"})
+    th = [threading.Thread(target=go, args=(i,)) for i in (0, 1)]
+    [t.start() for t in th]
+    [t.join() for t in th]
+    return res
+
+
+def without_lock(cm):
+    """The control: the same steps without their query id, so nothing holds a second run back."""
+    return dict(cm, data={k: v for k, v in cm["data"].items() if not k.endswith(".lock")})
+
+
+def slowed(cm, seconds):
+    """The two fills with a pause per copied row, after the statement has taken its view of both tables: two runs that start together then overlap for certain."""
+    d = dict(cm["data"])
+    keys = [k for k in d if "-backfill-" in k and k.endswith(".sql") and not k.endswith((".guard.sql", ".each.sql"))]
+    check(len(keys) == 2, f"the test finds the statements of the two fills ({keys})")
+    for k in keys:
+        d[k] = d[k].rstrip() + f" AND sleepEachRow({seconds}) = 0"
+    return dict(cm, data=d)
+
+
+def named_days(log):
+    """The days that the report names. Only the summary's line is read: the run prints each day once when the step runs and once more in the summary."""
+    return re.findall(r"day (\d{4}-\d\d-\d\d) table", " ".join(l for l in log.splitlines() if "last answer for step" in l and "report-page-doubled" in l))
+
+
+def drop_page(srv):
+    for s_ in ("DROP VIEW IF EXISTS default.rv_page SYNC", "DROP VIEW IF EXISTS default.rv_check SYNC", "DROP VIEW IF EXISTS default.krateo_audit_page",
+               "DROP TABLE IF EXISTS default.krateo_audit_page_data SYNC", "DROP TABLE IF EXISTS default.page_check SYNC"):
+        out = srv.s(s_)
+        if out.startswith("ERR"):
+            check(False, f"(setup) {s_}: {out}")
+
+
+def fresh_start(srv, cm):
+    """A complete table without doubles, made by one run."""
+    drop_page(srv)
+    srv.load_schema(cm)
+    rc, _ = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    ok, msg = equal_to_source(srv)
+    return check(rc == 0 and ok and extra_days(srv) == [], f"(setup) one run fills the table without doubles (else NOT JUDGED): rc {rc}, {msg}")
+
+
+def judge(srv, label, control, rcs, logs):
+    """After an overlap: the doubled days, the table against the source, and the CronJob's report. Returns the rows too many."""
+    dd = extra_days(srv)
+    tot = sum(e for _, e in dd)
+    rc_c, log_c = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+    named = named_days(log_c)
+    newest = sorted((d for d, _ in dd), reverse=True)[:5]   # the report lists the newest five
+    check((rc_c == 1 and named == newest) if dd else (rc_c == 0 and not named),
+          f"{label}: the CronJob's report names exactly the newest doubled days, each once (expected {newest or 'none'}, named {named or 'none'}, rc {rc_c})")
+    if not control:
+        check(tot == 0, f"{label}: no row twice ({dd or 'none'})")
+        check(all(r == 0 for r in rcs), f"{label}: both runs exit 0 ({rcs})")
+        if any(r != 0 for r in rcs):
+            info(" | ".join(l[:300] for log in logs for l in log.splitlines() if "last answer" in l or "Code:" in l)[:1500])
+        ok, msg = equal_to_source(srv)
+        check(ok, f"{label}: the table equals the source: {msg}")
+    return tot
+
+
+def waited(logs):
+    return any("another run is working on it" in log for log in logs)
+
+
+def overlap_two_runs(srv, cm, reps, case, control):
+    """Two runs at the same moment, `reps` times. case "empty": the first fill, at its natural speed. case "one-day": a complete table that has no rows for one day,
+    with the slowed fill, because at natural speed the second run often finds the day already there and the case would show nothing."""
+    cm_x = slowed(cm, 0.05) if case == "one-day" else cm   # 45 rows of a day: 2.25 s (the server allows 3 s of sleep per block)
+    if control:
+        cm_x = without_lock(cm_x)
+    hits = extra = waits = judged = 0
+    for rep in range(1, reps + 1):
+        label = f"{'control, no query id' if control else 'chart'}, {case} {rep}"
+        if case == "one-day":
+            if not fresh_start(srv, cm):
+                continue
+            day = n(srv, "SELECT toString(toDate(now()) - 11)")
+            srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{day}'")
+            if not check(n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '{day}'") == "0"
+                         and n(srv, f"SELECT count() FROM default.krateo_audit WHERE toDate(Timestamp) = '{day}'") == "45", f"{label}: (setup) {day} has 45 records and no row in the table"):
+                continue
+        else:
+            drop_page(srv)
+        srv.load_schema(cm_x)
+        (rc1, log1), (rc2, log2) = two_at_once(srv)
+        judged += 1
+        tot = judge(srv, label, control, (rc1, rc2), (log1, log2))
+        hits += bool(tot)
+        extra += tot
+        waits += waited((log1, log2))
+    info(f"RESULT concurrent {'control' if control else 'chart'} {case}: {hits} of {judged} repetitions left double rows ({extra} rows too many in all); a run waited for the other in {waits}")
+    check(judged == reps, f"{case}: every repetition was judged ({judged} of {reps})")
+    if control:
+        check(hits >= 1, f"control, {case}: without the query id the overlap does leave double rows ({hits} of {judged}), so the check above can be red")
+    else:
+        check(hits == 0, f"{case}: two runs at once leave no double row ({hits} of {judged})")
+        check(waits >= 1, f"{case}: the runs did overlap, one waited for the other at least once ({waits} of {judged})")
+
+
+def fill_against_refresh(srv, cm, control):
+    """A fill of today that is still running when another run creates rv_page: the refresh would copy the same new records. The fill is sent by hand, as page_ddl
+    with the step's own text and id, slowed; the run beside it is the applier."""
+    label = "control, no query id: rv_page created during a fill" if control else "rv_page created during a fill"
+    if not fresh_start(srv, cm):
+        return
+    srv.s("DROP VIEW default.rv_page SYNC")
+    today = n(srv, "SELECT toString(toDate(now()))")
+    key = next(k for k in sorted(cm["data"]) if k.endswith("-backfill-recent.sql"))
+    tag = "race" + ("0" if control else "1")
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    plant(srv, [row_json(tsfmt(now - dt.timedelta(milliseconds=10 * i)), tag, f"user{i % 7}") for i in range(15)])
+    sql = cm["data"][key].replace("@DAY@", today).rstrip() + " AND sleepEachRow(2.5) = 0"   # 15 rows: at least 37 s, longer than the run beside it and the first refresh need
+    qid = "page-fill-by-hand" if control else LOCK_ID
+    res = []
+    th = threading.Thread(target=lambda: res.append(srv.cli(sql, "page_ddl", settings=("--query_id", qid, "--function_sleep_max_microseconds_per_block=600000000"))))
+    th.start()
+    running = lambda: n(srv, f"SELECT count() FROM system.processes WHERE query_id = '{qid}'") == "1"
+    if not check(wait_until(running, 10, 0.2) is not None, f"{label}: (setup) the fill is running"):
+        th.join()
+        info(str(res)[:300])
+        return
+    time.sleep(1)
+    srv.load_schema(without_lock(cm) if control else cm)
+    box = []
+    th2 = threading.Thread(target=lambda: box.append(srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})))
+    th2.start()
+    seen_during = wait_until(lambda: running() and n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page'") == "1", 30, 0.3) is not None
+    th.join()
+    th2.join()
+    rc, log = box[0]
+    check(res and res[0][0], f"{label}: the fill ended without an error ({res})")
+    got = wait_until(lambda: int(n(srv, f"SELECT uniqExact(c_hash, c_rn) FROM default.krateo_audit_page_data WHERE c_action = '{tag}'") or 0) == 15, 60)
+    check(got is not None, f"{label}: the 15 new records are in the table ({got} s)")
+    time.sleep(2 * EVERY + 2)   # two more refreshes
+    rows = n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE c_action = '{tag}'")
+    info(f"RESULT fill against refresh, {'control' if control else 'chart'}: {rows} rows for 15 records; rv_page appeared while the fill ran: {seen_during}")
+    if control:
+        check(seen_during and int(rows) > 15, f"{label}: the records are there twice ({rows} rows), so the check below can be red")
+    else:
+        check(not seen_during and "view-rv_page-create: another run is working on it" in log, f"{label}: the creation waited for the fill to end")
+        check(rc == 0 and rows == "15" and extra_days(srv) == [], f"{label}: 15 records, {rows} rows, no day with rows too many (rc {rc})")
+        check(n(srv, "SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page'") == "1", f"{label}: rv_page exists after the run")
+
+
+def late_statement(srv, cm):
+    """A run asked its guard before rv_page existed and sends its statement afterwards: the statement copies nothing. With the look for rv_page taken out it does."""
+    if not fresh_start(srv, cm):
+        return
+    key = next(k for k in sorted(cm["data"]) if k.endswith("-backfill-recent.sql"))
+    own = " AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page') = 0"
+    srv.s("SYSTEM STOP VIEW default.rv_page")
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    plant(srv, [row_json(tsfmt(now - dt.timedelta(milliseconds=10 * i)), "latestmt", "userq") for i in range(5)])
+    sql = cm["data"][key].replace("@DAY@", n(srv, "SELECT toString(toDate(now()))")).rstrip()
+    check(sql.endswith(own), "the recent fill's statement ends with its own look for rv_page")
+    count = lambda: n(srv, "SELECT count() FROM default.krateo_audit_page_data WHERE c_action = 'latestmt'")
+    r = srv.cli(sql, "page_ddl")
+    check(r[0] and count() == "0", f"rv_page exists: a recent fill that is sent late copies nothing ({count()} rows, {r})")
+    r = srv.cli(sql[:-len(own)], "page_ddl")
+    check(r[0] and count() == "5", f"control: without that condition it copies the 5 records ({count()} rows, {r})")
+    srv.s("SYSTEM START VIEW default.rv_page")
+
+
+def held_id(srv, cm):
+    """While a query holds the id a run waits, then leaves the step to the other run. The id is free as soon as that query has ended, and the next run completes a day
+    that was filled in part."""
+    if not fresh_start(srv, cm):
+        return
+    key = next(k for k in sorted(cm["data"]) if k.endswith("-backfill-depth.sql"))
+    day = n(srv, "SELECT toString(toDate(now()) - 11)")
+    in_day = lambda: n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '{day}'")
+    srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{day}'")
+    holder = threading.Thread(target=lambda: srv.cli("SELECT sleep(60)", "page_ddl", settings=("--query_id", LOCK_ID, "--function_sleep_max_microseconds_per_block=100000000")))
+    holder.start()
+    held = wait_until(lambda: n(srv, f"SELECT count() FROM system.processes WHERE query_id = '{LOCK_ID}'") == "1", 10, 0.2)
+    check(held is not None, "a query holds the id")
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "job", "SCHEMA_BUSY_WAIT": "2", "SCHEMA_BUSY_STEP": "1"})
+    check(rc == 0 and "left to another run 1" in log and in_day() == "0", f"while the id is held a run waits, then leaves the day to the other run and exits 0 (rc {rc}, {in_day()} rows)")
+    srv.s(f"KILL QUERY WHERE query_id = '{LOCK_ID}' SYNC")
+    holder.join()
+    r = srv.cli(cm["data"][key].replace("@DAY@", day).rstrip() + " LIMIT 7", "page_ddl")
+    check(r[0] and in_day() == "7", f"(setup) the day is filled in part ({in_day()} rows, {r})")
+    rc, log = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+    ok, msg = equal_to_source(srv)
+    check(rc == 0 and ok and not waited((log,)) and in_day() == "45" and extra_days(srv) == [], f"the holder has ended: the next run completes the day without waiting and without doubles (rc {rc}, {msg})")
+
+
+def concurrent_fill(srv, cm, reps):
+    """AUDIT_PAGE_CONCURRENT=K: overlapping runs, K repetitions of each case, each with a control that must double."""
+    for case in ("empty", "one-day"):
+        overlap_two_runs(srv, cm, reps, case, control=True)
+        overlap_two_runs(srv, cm, reps, case, control=False)
+    fill_against_refresh(srv, cm, control=True)
+    fill_against_refresh(srv, cm, control=False)
+    late_statement(srv, cm)
+    held_id(srv, cm)
+
+
 def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill1440):
     srv, files = B.start(chc)
     try:
@@ -335,6 +578,9 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
             for _ in range(5):  # five identical keyless records: one nanosecond, every value the same
                 rows.append(row_json(tsfmt(base + dt.timedelta(seconds=500)), "dup", "userx", dup=1))
         plant(srv, rows)
+        if os.environ.get("AUDIT_PAGE_CONCURRENT"):
+            concurrent_fill(srv, cm, int(os.environ["AUDIT_PAGE_CONCURRENT"]))
+            return
         for s_ in ("DROP VIEW default.rv_page", "DROP VIEW default.rv_check", "DROP VIEW default.krateo_audit_page", "DROP TABLE default.krateo_audit_page_data SYNC",
                    "DROP TABLE default.page_check SYNC"):
             srv.s(s_)
@@ -589,6 +835,16 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
                                                                     "FROM default.page_check ORDER BY checked_at DESC, d DESC LIMIT 12").splitlines()))
         doubled_case("five rows copied twice in a day older than eight days", 12, 10, False)
         doubled_case("five rows copied twice in a day inside the window", 7, 1, True)
+        # --- the report (CronJob form only): the two doubled days are named with both numbers; the install/upgrade Job's form does not look at it. Every other step has run
+        #     before the run goes red (a failed step never stops the later ones), so the run is red only because of the report.
+        rc_c, log_c = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+        lines_c = [l for l in log_c.splitlines() if "last answer for step" in l and "report-page-doubled" in l]
+        info(lines_c[0][:300] if lines_c else (log_c.strip().splitlines() or [""])[-1])
+        days_c = re.findall(r"day (\d{4}-\d\d-\d\d) table (\d+) audit log (\d+)", lines_c[0]) if lines_c else []
+        check(rc_c == 1 and len(days_c) == 2 and all(int(t_) == int(s_) + 5 for _, t_, s_ in days_c) and "FAILED step" in log_c and log_c.count("FAILED step") == 1,
+              f"the CronJob's run is red ONLY for the report and names two days with five rows too many ({days_c}, rc {rc_c})")
+        rc_j, log_j = srv.apply(extra_env={"SCHEMA_RUN": "job"})
+        check(rc_j == 0 and "failed 0" in log_j, f"the install/upgrade Job's form does not look at it (rc {rc_j})")
     finally:
         if failures:
             subprocess.run(["docker", "logs", "--tail", "60", srv.name])

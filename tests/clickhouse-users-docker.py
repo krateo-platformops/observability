@@ -80,6 +80,8 @@ import yaml
 
 from clickhouse_users_expected import GRANTS_FIXTURE, apply_schema, parse_grant, privset  # noqa: E402
 from vendored import published_secrets, require as require_vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/krateo-observability"
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
@@ -451,6 +453,9 @@ def check_render(root, docs):
           "extraConfig has no startup_scripts (ClickHouse runs them in one try/catch: one failure skipped the rest); the schema Job applies the DDL")
     cm = next(x for x in docs if x["kind"] == "ConfigMap" and x["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))
     cmk = sorted(k for k in cm["data"] if k.endswith(".sql") and not k.endswith(".guard.sql") and not k.endswith(".each.sql"))
+    reports = [k for k in cmk if k[:-len(".sql")] + ".report" in cm["data"]]   # a report step lists what to look at and changes nothing
+    check(all(cm["data"][k].startswith("SELECT ") for k in reports), f"a report step of the schema is a SELECT ({reports})")
+    cmk = [k for k in cmk if k not in reports]
     qs = [cm["data"][k] for k in cmk]
     check(qs[0].strip() == CMP_STEP and qs[-1].strip() == LLM_USAGE_STEP,
           "the schema ConfigMap: CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
@@ -638,10 +643,7 @@ def dash_pw():
     return "-" + secrets.token_urlsafe(23)
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 LOCAL_ONLY = {"billing-mv-definer", "page_feed", "page_view"}  # users whose `networks` is localhost: a login from the host through the port is refused
@@ -1555,7 +1557,7 @@ def check_assistants_open_session(port, pws, usersd):
         """The answer and the local port: the same port twice is the same connection."""
         try:
             conn.request("POST", "/?readonly=1", body=q, headers=hdr)
-            local = conn.sock.getsockname()[1] if conn.sock else None
+            local = conn.sock.getsockname()[1] if conn.sock else None  # free-ports: ok (the local port of a client connection, not a port handed to another program)
             r = conn.getresponse()
             body = r.read().decode(errors="replace")
         except Exception as e:  # a connection the server closed

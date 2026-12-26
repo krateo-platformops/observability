@@ -55,7 +55,7 @@
 {{- if $s.needs }}
 {{- $guard = printf "SELECT %s AND (SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0%s" $needs (index $parts 0) (index $parts 1) (ternary (printf " AND %s" $s.ready) "" (ne (default "" $s.ready) "")) }}
 {{- end }}
-{{- $steps = append $steps (dict "name" (printf "%s-create" $s.name) "login" $login
+{{- $steps = append $steps (dict "name" (printf "%s-create" $s.name) "login" $login "lock" (default "" $s.lock)
       "guard" $guard
       "query" (printf "CREATE MATERIALIZED VIEW IF NOT EXISTS %s %sTO %s\nDEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view (ternary (printf "REFRESH %s " $refresh) "" (ne $refresh "")) $s.target $s.definer $body $marker)) }}
 {{- $steps = append $steps (dict "name" (printf "%s-modify-query" $s.name) "login" $login "guard" $stale "query" (printf "ALTER TABLE %s MODIFY QUERY\n%s" $s.view $body)) }}
@@ -79,11 +79,11 @@
       "query" (printf "CREATE OR REPLACE VIEW %s DEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view $s.definer $body $marker)) }}
 {{- else if $s.each }}
 {{- /* One statement per day that the `each` query returns; the guard is "it returns a day" (and the step's needs and also). */}}
-{{- $steps = append $steps (dict "name" $s.name "login" $login "each" $s.each
+{{- $steps = append $steps (dict "name" $s.name "login" $login "lock" (default "" $s.lock) "each" $s.each
       "guard" (printf "SELECT %s%s AND (SELECT count() FROM (%s)) > 0" $needs (ternary (printf " AND %s" $s.also) "" (ne (default "" $s.also) "")) $s.each)
       "query" (trim $s.query)) }}
 {{- else }}
-{{- $steps = append $steps (dict "name" $s.name "login" $login "guard" $s.guard "query" (trim $s.query)) }}
+{{- $steps = append $steps (dict "name" $s.name "login" $login "guard" $s.guard "query" (trim $s.query) "only" (default "" $s.only) "report" (default "" $s.report)) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -94,6 +94,9 @@
 {{- $_ := set $data (printf "%s.sql" $key) $s.query }}
 {{- if $s.login }}{{ $_ := set $data (printf "%s.login" $key) $s.login }}{{ end }}
 {{- if $s.each }}{{ $_ := set $data (printf "%s.each.sql" $key) $s.each }}{{ end }}
+{{- if $s.lock }}{{ $_ := set $data (printf "%s.lock" $key) $s.lock }}{{ end }}
+{{- if $s.only }}{{ $_ := set $data (printf "%s.only" $key) $s.only }}{{ end }}
+{{- if $s.report }}{{ $_ := set $data (printf "%s.report" $key) $s.report }}{{ end }}
 {{- end }}
 {{- $spec := .Values.clickstack.clickhouse.cluster.spec }}
 {{- $img := default (dict) (dig "containerTemplate" "image" (dict) $spec) }}
@@ -135,7 +138,7 @@ spec:
         app.kubernetes.io/component: clickhouse-schema
         app.kubernetes.io/part-of: krateo-observability-stack
     spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn) | nindent 6 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn "run" "job") | nindent 6 }}
 {{- if .Values.schemaApplier.cronjob.enabled }}
 ---
 apiVersion: batch/v1
@@ -161,6 +164,6 @@ spec:
             app.kubernetes.io/component: clickhouse-schema
             app.kubernetes.io/part-of: krateo-observability-stack
         spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn) | nindent 10 }}
+{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" $pageOn "run" "cronjob") | nindent 10 }}
 {{- end }}
 {{- end }}

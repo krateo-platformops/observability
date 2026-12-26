@@ -26,6 +26,8 @@ import urllib.request
 
 import yaml
 from vendored import require as require_vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 DS, EX = "charts/otel-collector-daemonset", "charts/otel-collector-export"
 FIX = json.loads((pathlib.Path(__file__).resolve().parent / "fixtures" / "error-full-lines.json").read_text())
@@ -47,10 +49,7 @@ def render(root, chart, *extra):
     return yaml.safe_load(cm["data"][key]), wl["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 def run(image, cfg, files, otlp_bodies, wait_files, mounts=(), after=None):
@@ -129,12 +128,16 @@ def otlp(bodies=(), attrs=None, res=None, n=1):
 
 def go_sender(port):
     """The OpenTelemetry slog bridge in a small Go program (tests/otelslog-sender), straight to the collector's OTLP/HTTP port: what the
-    bridge really sends, not a hand-written body. The modules are vendored (go.mod and go.sum are committed, the vendor folder is only in the package), so the build needs no network."""
+    bridge really sends, not a hand-written body. go.mod and go.sum are committed and the vendor folder is not, so the modules come from the module
+    proxy (checked against go.sum). A package that carries a vendor folder made with `go mod vendor` from the same go.mod is built from it, with no network."""
+    sender = pathlib.Path(__file__).resolve().parent / "otelslog-sender"
+    vendored = (sender / "vendor" / "modules.txt").is_file()
     src = pathlib.Path(tempfile.mkdtemp(prefix="sender-"))
-    shutil.copytree(pathlib.Path(__file__).resolve().parent / "otelslog-sender", src, dirs_exist_ok=True)  # go.mod, go.sum and the vendor folder
+    shutil.copytree(sender, src, dirs_exist_ok=True)
     os.chmod(src, 0o777)
+    flags = ["-e", "GOFLAGS=-mod=vendor", "-e", "GOPROXY=off"] if vendored else ["-e", "GOFLAGS=-mod=readonly", "-e", "GOPROXY=https://proxy.golang.org,direct"]
     r = sh("docker", "run", "--rm", "--network", "host", "-v", f"{src}:/src", "-w", "/src", "-e", f"ENDPOINT=127.0.0.1:{port}", "-e", f"SAMPLE={SAMPLE}",
-           "-e", "GOFLAGS=-mod=vendor", "-e", "GOPROXY=off", "-e", "GOTOOLCHAIN=local", "golang:1.26", "go", "run", ".", check=False)
+           *flags, "-e", "GOTOOLCHAIN=local", "-e", "GOCACHE=/tmp/gocache", "-e", "HOME=/tmp", "golang:1.26", "go", "run", ".", check=False)
     shutil.rmtree(src, ignore_errors=True)
     if r.returncode:
         print("FAIL the Go sender did not run:\n" + (r.stdout + r.stderr)[-2500:], flush=True)
@@ -287,6 +290,9 @@ def main():
             sent = []
             res = run(img, bcfg, {}, [], ["o.jsonl", "raw.jsonl"], after=lambda port: sent.append(go_sender(port)))
             check(bool(sent) and sent[0], f"bridge/{label}: the Go sender ran")
+            if not (sent and sent[0]):
+                print(f"NOT JUDGED bridge/{label}: the sender did not run, so nothing was sent and no case below can say anything", flush=True)
+                continue
             raw, got = records(res["raw.jsonl"]), records(res["o.jsonl"])
             print(f"--- bridge/{label}: what the bridge sent (before any processor)", flush=True)
             for r in raw:
@@ -301,7 +307,7 @@ def main():
                           f"bridge/node agent: {b!r} stays, without the field, with its other attribute")
             else:
                 for b in BR[1:]:
-                    check(b not in bodies, f"bridge/export: {b!r} is dropped")
+                    check("bridge control" in bodies and b not in bodies, f"bridge/export: {b!r} is dropped (the control record arrived, so a missing record is a drop)")
 
     if "--cost" in sys.argv:
         cost(root, image, relay)

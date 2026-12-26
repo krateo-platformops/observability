@@ -130,7 +130,8 @@ type: application
 # address and the one that answers needs a way in from sse-proxy. Only the causes named in auth.sessionCheckEndingCauses (default SessionEnded, TokenExpired, TokenInvalid, KeyNotPublished) end a stream; any other cause is no answer, with a warning in the log. The address must be snowplow 1.12.98 or later. Needs the 1.11.1 image to exist; roll with the value empty first.
 # 0.1.40: service.nodePort is written to the Service only when service.type is NodePort (sse-proxy#54). Before, a nodePort set with another type made the apiserver refuse the whole Service; authn and frontend already gate it on the type. With type NodePort, or with no nodePort set, the render is unchanged; with another type the nodePort is now ignored.
 # 0.1.41: clickhouse.tls (false by default; the render is then what it was): CLICKHOUSE_URL is clickhouse.tls.url (https, the server's 8443) and the CA from a ConfigMap is mounted and named in SSL_CERT_FILE, which Go reads for every certificate check of the process.
-version: 0.1.41
+# 0.1.42: the chart's test takes its ports from one helper and has a time limit on every docker call; nothing rendered changes.
+version: 0.1.42
 appVersion: "1.11.1"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg

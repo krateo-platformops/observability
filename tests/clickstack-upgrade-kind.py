@@ -269,6 +269,8 @@ import urllib.parse
 
 import clickhouse_users_expected as expected
 from vendored import published_secrets, require as require_vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 NS = "krateo-system"
 REL = "krateo-observability"
@@ -451,10 +453,7 @@ def audit_sealer_run(kube, chart):
     check(ch(kube, "SELECT count() FROM default.krateo_audit_seal").strip() == "2", "the second run wrote the second seal")
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 class PortForward:

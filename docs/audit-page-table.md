@@ -38,13 +38,28 @@ audit insert is not slowed, refused or written twice because of it.
    only while `rv_page` does not exist: afterwards the refresh heals those days itself and a second writer would copy rows twice;
 4. `rv_page` and `rv_check` are created, only when step 3 left no differing day, so `page_check` shows real differences from its first row and the alerts
    are quiet during the roll;
-5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day (nobody else writes those days);
+5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day (the refresh does not write those days);
 6. the switch: `CREATE OR REPLACE VIEW krateo_audit_page ... FROM krateo_audit_page_data`, atomic. With `auditPage.read: auto` only when every day is filled,
    both refreshable views exist and the newest three checks show no difference.
+7. the report (CronJob runs only): a day whose table holds more rows than the audit log. It changes nothing. The run ends red with the day, both numbers and the
+   name of the runbook (see `sre-audit-page-table-doubled`), after every other step has run; the whole `auditPage.depthDays` is looked at, not only the newest eight
+   days. The install/upgrade Job does not look at it (`SCHEMA_RUN` is `job` there, `cronjob` in the CronJob's pod).
 
 Every step has a guard (a SELECT that says whether it still has to run), so a run against a complete schema issues no DDL. The CronJob repeats the run, so a
 stopped fill resumes by itself and the switch happens by itself, at most one schedule interval after the table is complete. A fill that times out is not
 repeated within the same run (the server may still be running it); the statements are idempotent and the next run starts from the days that still differ.
+
+### Two runs at the same time
+
+The Job of an install or upgrade and the CronJob can run at the same moment (`concurrencyPolicy: Forbid` only keeps the CronJob from overlapping itself). The
+INSERTs of steps 3 and 5 and the creation of `rv_page` therefore carry one fixed query id, `krateo-audit-page-fill`. ClickHouse refuses a second query with the id
+of a query that is still running (`Code: 216`), so it runs one of these statements at a time, and each INSERT compares with a table that already holds everything the
+one before it wrote. The recent fill also looks for `rv_page` in the statement itself, because a run may have asked its guard before another run created the view.
+
+A run that is refused waits five seconds and asks the step's guard again: what the other run has filled meanwhile is no longer in its list. After 600 seconds of
+waiting in all it leaves the step to the other run, says so in its log and ends green; the next run of the CronJob looks again. The id needs no release and no expiry
+time: it is free when the query has ended, also when the client or the pod that sent it is gone. It needs no table and no right either. It holds on one ClickHouse
+server, as the table does (a plain `MergeTree`, also where the database `default` is Replicated).
 
 A server restarted onto an empty volume starts again at step 1 and the view returns to `krateo_audit`: the page never reads an empty table.
 
@@ -87,7 +102,8 @@ Like the other alerts that gate on a table or a counter (the maintenance-window 
 | `sre-audit-page-check-stopped` | the newest check is older than ten intervals, or there is none and the table is older than `auditPage.firstFillMinutes`. |
 
 Never repair a difference by deleting rows from `krateo_audit`. Only the table is rebuilt: stop `rv_page` (`SYSTEM STOP VIEW`), drop the day's partition of
-`krateo_audit_page_data`, start the view again; the refresh compares whole days that differ and copies the day back.
+`krateo_audit_page_data`, start the view again; the refresh compares whole days that differ and copies the day back. A day older than the newest nine is filled by the
+next run of the schema CronJob.
 
 ## The way back, piece by piece
 
@@ -102,4 +118,5 @@ Each alone; `krateo_audit` is not changed by any of them.
 
 `tests/audit-page-table-docker.py` (a step of the `check-billing-views` workflow) renders the chart, runs its schema on ClickHouse 26.10.3.7 and proves: the
 fill and the switch, equality with the source row for row, a late and a new record, no DDL on a complete schema, the way back and forth, the rights, and
-the three alerts as rendered, healthy and broken. `tests/clickstack-upgrade-kind.py` names the one roll as the change `audit-page-table`.
+the three alerts as rendered, healthy and broken. With `AUDIT_PAGE_CONCURRENT=K` it proves instead that overlapping runs leave no row twice, each case with a control
+without the query id that does; `AUDIT_PAGE_REPLICATED=1` makes `default` a Replicated database for either. `tests/clickstack-upgrade-kind.py` names the one roll as the change `audit-page-table`.

@@ -25,6 +25,8 @@ on:
       - "docs/billing-views.md"
       - "docs/audit-page-table.md"
       - ".github/workflows/check-billing-views.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -32,6 +34,8 @@ on:
       - "tests/billing-views-docker.py"
       - "tests/audit-page-table-docker.py"
       - "tests/vendored.py"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -74,4 +78,8 @@ jobs:
       - name: The audit page's own helpers
         run: python3 -I tests/audit-page-table-docker.py --self-test
       - name: The audit page's table, views and alerts on ClickHouse 26.10.3.7
+        run: python3 tests/audit-page-table-docker.py .
+      - name: The audit page's table when two runs of the schema applier overlap
+        env:
+          AUDIT_PAGE_CONCURRENT: "2"
         run: python3 tests/audit-page-table-docker.py .

@@ -1,0 +1,17 @@
+ok   sre-image-pull-failure renders once with the default values (1)
+ok   the control where (before the span rule) is the rendered one without its last term
+FAIL one: the front opened 0 window(s) of the 1 it holds and refused 0 request(s) (VOID if not)
+FAIL one: the kubelet's events carry a failed pull image row (0 rows) (VOID if not)
+ok   one: the pod ends Running after the faults (Running/) (VOID if not)
+FAIL one: the failure lasted under 180 s on the event's own timestamps (max span -1)
+FAIL two: the front opened 0 window(s) of the 2 it holds and refused 0 request(s) (VOID if not)
+FAIL two: the kubelet's events carry a failed pull image row (0 rows) (VOID if not)
+FAIL two: the kubelet recorded the failed pull twice (largest count on the event 0) (VOID if not)
+ok   calm: no pull failure row at all
+ok   one: the where counts nothing at any of 9 evaluations
+FAIL one: control, the where of before the span rule counts it at 0 of 9 evaluations
+ok   calm: neither where counts anything
+FAIL wrong: it starts to count between 3 and 7 minutes after its first row (None)
+FAIL wrong: once it counts it counts at every evaluation to the end (0 of 0)
+
+7 failure(s)

@@ -26,6 +26,8 @@ on:
       - "tests/vendored.py"
       - ".github/workflows/check-llm-usage-writer.yaml"
       - ".github/actions/install-helm-unittest/**"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -34,6 +36,7 @@ on:
       - "docs/llm-usage-writer.md"
       - "tests/llm-usage-writer-docker.py"
       - "tests/fixtures/fake-showback.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

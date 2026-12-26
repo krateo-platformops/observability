@@ -36,6 +36,8 @@ import urllib.error
 import urllib.request
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/otel-collector-export"
 NS = "krateo-system"
@@ -147,11 +149,7 @@ def helm_render(root, values):
     return next(d for d in docs if d["kind"] == "ConfigMap"), next(d for d in docs if d["kind"] == "Deployment")
 
 
-def free_port():
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
 class Rig:

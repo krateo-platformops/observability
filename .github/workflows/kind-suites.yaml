@@ -11,6 +11,8 @@
 #   volume-events      tests/volume-events-kind.py (creates its own kind cluster): a real FailedMount event through sre-volume-attach-failure
 #   slo-dashboard      tests/slo-dashboard-kind.py (creates its own kind cluster): the dashboard provisioner
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
+#   definition-row     tests/definition-row-collector-kind.py (creates its own kind cluster; about 6 minutes): a CompositionDefinition row through the chart's collector image into
+#                      ClickHouse, then the where of sre-krateo-definition-waiting-for-controller over it
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
 #                      pull requests that touch it)
 #
@@ -30,6 +32,7 @@ on:
       - "tests/clickstack-upgrade-kind.py"
       - "tests/slo-dashboard-kind.py"
       - "tests/volume-events-kind.py"
+      - "tests/definition-row-collector-kind.py"
       - "tests/customer-order-alerts-docker.py"
       - "tests/export-identity-kind.py"
       - "tests/slo_grid.py"
@@ -38,6 +41,8 @@ on:
       - "charts/krateo-slo-rollup/tests/**"
       - "charts/krateo-store-backup/tests/**"
       - "ops/slo-alert/sli-span-metrics.sql"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   schedule:
     - cron: "17 4 * * 1" # Mondays 04:17 UTC
   workflow_dispatch:
@@ -205,6 +210,26 @@ jobs:
         uses: ./.github/actions/install-kind
       - name: A real FailedMount event from a kind cluster through sre-volume-attach-failure
         run: python3 tests/volume-events-kind.py
+  definition-row-collector:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: A CompositionDefinition row through the chart's collector, then the where of sre-krateo-definition-waiting-for-controller over it
+        run: python3 tests/definition-row-collector-kind.py .
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90

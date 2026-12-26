@@ -19,6 +19,8 @@ on:
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
       - ".github/workflows/check-gateway-refused-hop.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -27,6 +29,8 @@ on:
       - "tests/vendored.py"
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

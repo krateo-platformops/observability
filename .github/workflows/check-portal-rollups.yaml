@@ -31,6 +31,8 @@ on:
       - "charts/krateo-observability/values.yaml"
       - ".github/workflows/check-portal-rollups.yaml"
       - ".github/actions/install-helm-unittest/**"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -43,6 +45,8 @@ on:
       - "docs/portal-rollups.md"
       - "tests/portal-rollups-docker.py"
       - "charts/krateo-observability/values.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

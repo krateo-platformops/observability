@@ -19,6 +19,8 @@ containers:
         value: {{ .connect | quote }}
       - name: CH_QUERY_TIMEOUT
         value: {{ .query | quote }}
+      - name: SCHEMA_RUN
+        value: {{ .run | default "job" | quote }}
       {{- if .tls.enabled }}
       - name: CH_PORT
         value: {{ .tls.port | default 9440 | quote }}

@@ -20,6 +20,9 @@ import time
 import uuid
 
 import yaml
+import sys as _sys, pathlib as _pathlib  # noqa: E401,E402
+_sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[3] / "tests"))  # noqa: E402
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[3]).resolve()
 CHART, OBS = ROOT / "charts/krateo-slo-rollup", ROOT / "charts/krateo-observability"

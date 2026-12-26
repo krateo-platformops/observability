@@ -217,6 +217,32 @@ SH
   else fail "schema applier, silent failure: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"; fi
 fi
 
+# --- 3f. the schema applier and a step whose query id is in use (Code 216): the run waits and asks the guard again, without counting an attempt; after SCHEMA_BUSY_WAIT
+# seconds it leaves the step to the other run and stays green. Only the statement carries the id, never the guard.
+mkdir -p "$W/stub216" "$W/schema-lock"; echo G > "$W/schema-lock/3-z.guard.sql"; echo S > "$W/schema-lock/3-z.sql"; echo one-at-a-time > "$W/schema-lock/3-z.lock"
+cat > "$W/stub216/clickhouse-client" <<'SH'
+#!/bin/sh
+q=""; id=""; while [ $# -gt 0 ]; do case "$1" in --query) q=$2 ;; --query_id) id=$2 ;; esac; shift; done
+if [ "$q" = G ]; then [ -z "$id" ] || { echo "the guard carries an id" >&2; exit 1; }; echo 1; exit 0; fi
+[ "$id" = one-at-a-time ] || { echo "the statement carries no id" >&2; exit 1; }
+n=$(cat /tmp/stub216.n 2>/dev/null || echo 0); echo $((n + 1)) > /tmp/stub216.n
+if [ "$n" -lt "$BUSY_TIMES" ]; then echo "Code: 216. DB::Exception: Received from 127.0.0.1:9000. DB::Exception: Query with id = one-at-a-time is already running. (QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING)" >&2; exit 216; fi
+echo done
+SH
+chmod 755 "$W/stub216/clickhouse-client"; chmod -R a+rX "$W"
+if [ -f "$W/run-schema/apply.sh" ]; then
+  run216() { # how often the id is in use, SCHEMA_BUSY_WAIT
+    docker exec chl-listen rm -f /tmp/stub216.n >/dev/null 2>&1 </dev/null
+    timeout 100 docker exec -e BUSY_TIMES="$1" -e PATH="/w/stub216:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-lock -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      -e SCHEMA_BUSY_WAIT="$2" -e SCHEMA_BUSY_STEP=1 chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null; }
+  out=$(run216 3 60); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'applied 1, already in place 0, failed 0$' && [ "$(printf '%s\n' "$out" | grep -c 'another run is working on it; waiting')" = 1 ] && ! printf '%s' "$out" | grep -q 'attempt'; then ok "schema applier: a query id in use three times is waited for, one line, no attempt counted, then the step is applied"
+  else fail "schema applier, id in use: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
+  out=$(run216 100000 3); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'failed 0, left to another run 1'; then ok "schema applier: a query id that stays in use: the step is left to the other run, the run exits 0"
+  else fail "schema applier, id stays in use: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
+else fail "schema applier's script not rendered: the query id cases did not run"; fi
+
 # --- 4. a real server: the server's own limit, then a paused server
 docker rm -f chl-server >/dev/null 2>&1 </dev/null
 # The client runs in a container of its own, over a network: pausing the server must not freeze the client and its timeout with it.

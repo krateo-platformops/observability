@@ -23,6 +23,9 @@ on:
       - "tests/collector-queue-filling-docker.py"
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
+      - "tests/error-full-docker.py"
+      - "tests/definition-row-trim-render.py"
+      - "tests/fixtures/error-full-lines.json"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
@@ -31,6 +34,8 @@ on:
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-otlp-sources-values.yaml"
       - ".github/workflows/check-otlp-log-routing.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -43,6 +48,9 @@ on:
       - "tests/collector-queue-filling-docker.py"
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
+      - "tests/error-full-docker.py"
+      - "tests/definition-row-trim-render.py"
+      - "tests/fixtures/error-full-lines.json"
       - "charts/otel-collector-*/**"
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
@@ -50,6 +58,8 @@ on:
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-otlp-sources-values.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -111,3 +121,9 @@ jobs:
       - name: The bounds on the gateway's access-log row (a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/gateway-row-bounds-docker.py .
+      - name: error_full reaches neither the store nor an export (the rendered node-agent and export collectors, a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/error-full-docker.py .
+      - name: The definitions row keeps status.scaleToZero.waitingSince and nothing else under scaleToZero (rendered config)
+        if: ${{ !cancelled() }}
+        run: python3 tests/definition-row-trim-render.py .

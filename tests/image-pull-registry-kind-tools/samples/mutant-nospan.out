@@ -1,0 +1,12 @@
+mutated: no span term
+FAIL the control where (before the span rule) is the rendered one without its last term
+ok   one: the front opened 1 window(s) of the 1 it holds and refused 2 request(s) (VOID if not)
+ok   two: the front opened 2 window(s) of the 2 it holds and refused 4 request(s) (VOID if not)
+ok   calm: no pull failure row at all
+FAIL one: the where counts nothing at any of 17 evaluations
+ok   one: control, the where of before the span rule counts it at 16 of 17 evaluations
+FAIL two: the where counts nothing at any of 17 evaluations
+FAIL wrong: nothing counted in the first 3 minutes (12 evaluations)
+FAIL wrong: it starts to count between 3 and 7 minutes after its first row (0.0)
+
+5 failure(s)

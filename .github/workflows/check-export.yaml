@@ -58,6 +58,8 @@ on:
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/fixtures/collector-*.yaml"
       - ".github/workflows/check-export.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   push:
     branches: [main]
     paths:
@@ -80,6 +82,8 @@ on:
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/fixtures/collector-*.yaml"
+      - "tests/free_ports.py"
+      - "tests/docker_guard.py"
   workflow_dispatch:
   workflow_call:
     inputs:

@@ -33,6 +33,8 @@ import uuid
 import yaml
 from vendored import require as require_vendored
 import chart_schema
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CHART = "charts/otel-collector-daemonset"
 NS, REL, CLUSTER = "krateo-system", "audit-test", "audit-" + uuid.uuid4().hex[:6]
