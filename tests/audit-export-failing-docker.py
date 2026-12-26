@@ -4,9 +4,9 @@
 From core-provider 2.13.185 (and every composition controller) a program whose audit records cannot reach the OTLP endpoint
 writes ERROR "audit records are not reaching the OTLP endpoint" (endpoint, error, since) when it starts and at most once an
 hour while it lasts, and INFO "audit records reach the OTLP endpoint again" (endpoint, since, failedExports) when it ends.
-The alert fires while a failure line of the last 2 hours is NEWER than the latest recovery line of the SAME pod, and only a failure line older than 5 minutes counts (0.1.128): a failure and its recovery a few seconds apart never fire.
+The alert fires while a failure line of the last 2 hours is NEWER than the latest recovery line of the SAME pod (paired by the pod's name), and only a failure line older than 5 minutes counts (0.1.128): a failure and its recovery a few seconds apart never fire.
 A second vocabulary (authn 0.84.0): JSON lines "OTLP export failed" / "OTLP export works again" (only signal audit counts, compared per
-service, namespace, pod and signal; msg and signal are read and no other field, so any program that writes the two sentences counts) and "audit records dropped: the export queue was full" (red for 24 hours). The runbook's two sum queries
+pod and signal; msg and signal are read and no other field, so any program that writes the two sentences counts) and "audit records dropped: the export queue was full" (red for 24 hours). The runbook's two sum queries
 are run too: recordsLost is the total of the whole outage (highest per outage, never added), recordsDropped is added up.
 
 1. Render: core tier, signal containerLogs, High, above 1 over 15m, a runbook HyperDX accepts, a description that starts by
@@ -22,7 +22,8 @@ are run too: recordsLost is the total of the whole outage (highest per outage, n
    same service in two namespaces, one recovered: fires (the tenant's failure is not hidden by the main platform's recovery)
    not counted: the same text on another telemetry.source; a different sentence
 3. The runbook query, run on the same rows, names the service, the endpoint and the since of the failure line.
-4. Per pod (0.1.130): the group is service, namespace, POD and signal, so one instance's recovery does not hide another's failure, and a
+4. Per pod (0.1.130): the lines of one pod are paired by the pod's name, per signal, so one instance's recovery does not hide another's failure
+   (service and namespace separate two lines only when both lines carry them and they differ; a line without a pod name is never closed by a pod's line), and a
    pod the cluster collector proves GONE (k8s.pod.phase reported in the last 2 hours, not in the last 15 minutes, other pods of its
    namespace reported in the last 15 minutes) stops counting. Every other case keeps the 2 hours: no reading of the pod, a cluster collector
    that is down, a namespace with no other pod reporting, a pod name the log row does not carry. The cases are below; the cost of the where
@@ -56,7 +57,17 @@ NS = "krateo-system"
 BAD = "audit records are not reaching the OTLP endpoint"
 OK = "audit records reach the OTLP endpoint again"
 WANT = {"threshold": 1, "thresholdType": "above", "interval": "15m", "severity": "High"}
+# the part of the where that says which recovery line fits a failure line
+TOLERANT = "(pod != '' AND (r.1 = ServiceName OR r.1 = '' OR ServiceName = '') AND (r.2 = namespace OR r.2 = '' OR namespace = ''))"
 FAILS = 0
+# The control: the same two kinds of line grouped by service, namespace and signal, without the pod. A line that lacks one of the two is another group there.
+BY_SERVICE = (
+    "(SELECT count() FROM (SELECT ServiceName, ResourceAttributes['k8s.namespace.name'] AS namespace, maxIf(Timestamp, (JSONExtractString(Body, 'msg') = 'audit records are not reaching the OTLP endpoint' OR (JSONExtractString(Body, 'msg') = 'OTLP export failed' AND JSONExtractString(Body, 'signal') = 'audit'))) "
+    "AS failing_at, maxIf(Timestamp, (JSONExtractString(Body, 'msg') = 'audit records reach the OTLP endpoint again' OR (JSONExtractString(Body, 'msg') = 'OTLP export works again' AND JSONExtractString(Body, 'signal') = 'audit'))) AS again_at "
+    "FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND (hasAllTokens(lower(Body), ['audit', 'records', 'otlp', 'endpoint']) OR hasAllTokens(lower(Body), ['otlp', 'export'])) "
+    "AND ((JSONExtractString(Body, 'msg') IN ('audit records are not reaching the OTLP endpoint', 'audit records reach the OTLP endpoint again')) OR (JSONExtractString(Body, 'msg') IN ('OTLP export failed', 'OTLP export works again') AND JSONExtractString(Body, 'signal') = 'audit')) "
+    "AND Timestamp >= now() - INTERVAL 7200 SECOND GROUP BY ServiceName, namespace, JSONExtractString(Body, 'signal') "
+    "HAVING failing_at > again_at)) > 0")
 
 
 def check(ok, msg):
@@ -80,10 +91,10 @@ def render(root):
     check(not any(k in spec for k in ("groupBy", "metricRef", "aggregation", "value", "source", "consecutiveWindows")),
           f"{NAME}: a plain count of log rows")
     where = spec.get("where", "")
-    check(where.startswith("((SELECT count() FROM (SELECT ServiceName, namespace, pod, sig, maxIf(ts, is_fail = 1 AND ts < now() - INTERVAL 300 SECOND) AS failing_at, max(rec_at) AS again_at FROM (")
-          and "PARTITION BY ServiceName, namespace, pod, sig" in where and "HAVING failing_at > again_at AND (namespace, pod) NOT IN (SELECT ns, p FROM (" in where
+    check(where.startswith("((SELECT count() FROM (SELECT ServiceName, namespace, pod, failing_at, groupArray((ServiceName, namespace, again_at)) OVER (PARTITION BY pod, sig) AS recoveries FROM (")
+          and "AND Timestamp < now() - INTERVAL 300 SECOND) AS failing_at" in where and TOLERANT in where and "recoveries) AND (namespace, pod) NOT IN (SELECT n, p FROM (" in where
           and ")) > 0 OR (SELECT count() FROM otel_logs WHERE" in where and where.endswith("INTERVAL 86400 SECOND) > 0)"),
-          f"{NAME}: the where compares the lines per ServiceName, namespace, pod and signal, lets a failure line count once it is 5 minutes old, drops a pod that is gone, and counts the dropped lines of a day")
+          f"{NAME}: the where pairs the lines of one pod by the pod's name (and the signal), lets a failure line count once it is 5 minutes old, drops a pod that is gone, and counts the dropped lines of a day")
     check("MetricName = 'k8s.pod.phase'" in where and "INTERVAL 7200 SECOND GROUP BY ns, p" in where and "last_seen < now() - INTERVAL 900 SECOND AND ns_last >= now() - INTERVAL 900 SECOND" in where,
           f"{NAME}: a pod is gone when the cluster collector reported it in 2 hours, not in 15 minutes, and reported others of its namespace in 15 minutes")
     check("otel_metrics_sum" not in where and "container.cpu" not in where, f"{NAME}: the node agents' metrics are not read")
@@ -116,6 +127,7 @@ def ch(port, sql, data=None):
 def row(ts, msg, service, source="", namespace=NS, pod="pod-1", **fields):
     body = {"timestamp": ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "level": "INFO", "msg": msg, **fields}
     res = {"k8s.namespace.name": namespace, "service.name": service, "telemetry.source": source, "k8s.pod.name": pod}
+    res = {k: v for k, v in res.items() if v}  # an empty argument is an attribute the line does not carry
     return {"Timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": service, "Body": json.dumps(body),
             "ResourceAttributes": res, "SeverityText": "", "LogAttributes": {}}
 
@@ -295,6 +307,36 @@ def main():
                     ("gone: a finished Job pod that was deleted", [fail(ago(minutes=40), "ctrl-a", pod="job-pod")], False, seen("job-pod", 20) + seen("pod-9", 0)),
                     ("gone: a finished Job pod that still exists (still reported)", [fail(ago(minutes=40), "ctrl-a", pod="job-pod")], True, seen("job-pod", 0) + seen("pod-9", 0)),
                     ("gone: dropped lines are not affected", [drop(ago(minutes=10), 5)], True, seen("pod-1", 20) + seen("pod-9", 0)),
+                    # the lines of one pod are paired by the pod's name (a line may carry no service or no namespace); 24 minutes between the two lines
+                    ("by pod: the failure line has no service", [fail(ago(minutes=40), ""), ok(ago(minutes=16), "ctrl-a")], False),
+                    ("by pod: the failure line has no namespace", [fail(ago(minutes=40), "ctrl-a", ns=""), ok(ago(minutes=16), "ctrl-a")], False),
+                    ("by pod: the failure line has neither", [fail(ago(minutes=40), "", ns=""), ok(ago(minutes=16), "ctrl-a")], False),
+                    ("by pod: the recovery line has no service", [fail(ago(minutes=40), "ctrl-a"), ok(ago(minutes=16), "")], False),
+                    ("by pod: the recovery line has no namespace", [fail(ago(minutes=40), "ctrl-a"), ok(ago(minutes=16), "ctrl-a", ns="")], False),
+                    ("by pod: the recovery line has neither", [fail(ago(minutes=40), "ctrl-a"), ok(ago(minutes=16), "", ns="")], False),
+                    ("by pod: the failure line has no service, the recovery line no namespace", [fail(ago(minutes=40), ""), ok(ago(minutes=16), "ctrl-a", ns="")], False),
+                    ("by pod: authn, the failure line has no service", [axf(ago(minutes=40), 10, svc=""), axo(ago(minutes=16), 10)], False),
+                    ("by pod: authn, no service, and the recovery is of the traces export", [axf(ago(minutes=40), 10, svc=""), axo(ago(minutes=16), 10, signal="traces")], True),
+                    ("by pod: no service, no recovery line", [fail(ago(minutes=40), "")], True),
+                    ("by pod: no namespace, no recovery line", [fail(ago(minutes=40), "ctrl-a", ns="")], True),
+                    ("by pod: no service, the recovery line is OLDER", [ok(ago(minutes=40), "ctrl-a"), fail(ago(minutes=16), "")], True),
+                    ("by pod: no service, the recovery line is another pod's", [fail(ago(minutes=40), "", pod="pod-1"), ok(ago(minutes=16), "ctrl-a", pod="pod-2")], True),
+                    ("by pod: no service, but both lines name a namespace and they differ", [fail(ago(minutes=40), "", ns="tenant-a"), ok(ago(minutes=16), "ctrl-a")], True),
+                    ("by pod: no namespace, but both lines name a service and they differ", [fail(ago(minutes=40), "ctrl-a", ns=""), ok(ago(minutes=16), "ctrl-b")], True),
+                    ("by pod: recovered, then a failure line without a service", [fail(ago(minutes=60), "ctrl-a"), ok(ago(minutes=40), "ctrl-a"), fail(ago(minutes=16), "")], True),
+                    # a line without a pod name is never closed by the line of a pod, and holds for its 2 hours
+                    ("no pod name: a recovery line of a pod does not close it", [fail(ago(minutes=40), "ctrl-a", pod=""), ok(ago(minutes=16), "ctrl-a")], True),
+                    ("no pod name: a recovery line without a pod name, same service and namespace, does", [fail(ago(minutes=40), "ctrl-a", pod=""), ok(ago(minutes=16), "ctrl-a", pod="")], False),
+                    ("no pod name: a recovery line without a pod name and without a service does not", [fail(ago(minutes=40), "ctrl-a", pod=""), ok(ago(minutes=16), "", pod="")], True),
+                    ("no pod name, no service, no namespace", [fail(ago(minutes=40), "", ns="", pod="")], True),
+                    ("no pod name: 3 hours old", [fail(ago(hours=3), "ctrl-a", pod="")], False),
+                    # a pod that is gone, and a failure line that lacks one of the two
+                    ("gone: the failure line has no service", [fail(ago(minutes=40), "")], False, seen("pod-1", 20) + seen("pod-9", 0)),
+                    ("gone: the failure line has no namespace", [fail(ago(minutes=40), "ctrl-a", ns="")], False, seen("pod-1", 20) + seen("pod-9", 0)),
+                    ("gone: the failure line has no namespace, the pod is still reported", [fail(ago(minutes=40), "ctrl-a", ns="")], True, seen("pod-1", 0) + seen("pod-9", 0)),
+                    ("gone: the failure line has no namespace, a pod of that name lives in another namespace", [fail(ago(minutes=40), "ctrl-a", ns="")], True,
+                     seen("pod-1", 20) + seen("pod-9", 0) + seen("pod-1", 0, ns="tenant-a")),
+                    ("gone: neither namespace nor pod name in the failure line", [fail(ago(minutes=40), "ctrl-a", ns="", pod="")], True, seen("pod-1", 20) + seen("pod-9", 0)),
                     # a crash loop keeps its pod name; a Deployment whose new pods never become ready makes new names
                     ("crash loop: the same pod, a failure line at every start, reported", [fail(ago(minutes=60), "ctrl-a"), fail(ago(minutes=30), "ctrl-a"), fail(ago(minutes=6), "ctrl-a")], True,
                      seen("pod-1", 0)),
@@ -318,9 +360,28 @@ def main():
                 check(any_signal != where and fires(port, any_signal, [raw(ago(minutes=10), raw_logs)]), "counter-test: without its signal terms the where fires on the line with signal logs")
                 other_msg = where.replace("'OTLP export failed'", "'OTLP export did not work'")
                 check(other_msg != where and not fires(port, other_msg, [raw(ago(minutes=10), raw_fail)]), "counter-test: with another sentence in the where the other program's failure is silent")
-                per_service = where.replace("PARTITION BY ServiceName, namespace, pod, sig", "PARTITION BY ServiceName, namespace, sig")
+                per_service = where.replace("OVER (PARTITION BY pod, sig)", "OVER (PARTITION BY sig)")
                 check(per_service != where and not fires(port, per_service, [raw(ago(minutes=40), raw_fail), raw(ago(minutes=9), raw_ok, pod="pod-2")]),
                       "counter-test: without the pod in the partition one pod's recovery hides the other's failure")
+                exact = where.replace(TOLERANT, "0")
+                for what, kw in (("service", {"svc": ""}), ("namespace", {"svc": "ctrl-a", "ns": ""})):
+                    check(exact != where and fires(port, exact, [fail(ago(minutes=40), **kw), ok(ago(minutes=16), "ctrl-a")]),
+                          f"counter-test: when only exactly equal names pair, a failure line without a {what} stays open")
+                any_pod = where.replace("(pod != '' AND ", "(")
+                check(any_pod != where and not fires(port, any_pod, [fail(ago(minutes=40), "ctrl-a", pod=""), ok(ago(minutes=16), "", pod="")]),
+                      "counter-test: without its pod name term the where closes a failure line that names no pod")
+                one_ns = where.replace("ARRAY JOIN [ns, ''] AS n", "ARRAY JOIN [ns] AS n")
+                check(one_ns != where and fires(port, one_ns, [fail(ago(minutes=40), "ctrl-a", ns="")], seen("pod-1", 20) + seen("pod-9", 0)),
+                      "counter-test: without the empty namespace in the list of gone pods, a failure line without a namespace stays open")
+                # the pair through its two hours, on the same rows: the control holds until the failure line is 2 hours old, the where is quiet
+                for what, kw in (("service", {"svc": ""}), ("namespace", {"svc": "ctrl-a", "ns": ""})):
+                    for age, held in ((30, True), (75, True), (118, True), (122, False)):
+                        at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=age)
+                        pair = [fail(at, **kw), ok(at + dt.timedelta(minutes=23, seconds=50), "ctrl-a")]
+                        check(fires(port, BY_SERVICE, pair) == held,
+                              f"control, no {what}, the failure line {age} minutes old and recovered: grouped by service and namespace it {'stays on' if held else 'has ended'}")
+                        check(not fires(port, where, pair), f"no {what}, the failure line {age} minutes old and recovered: the where does not fire")
+                check(not fires(port, BY_SERVICE, [fail(ago(minutes=40), "ctrl-a"), ok(ago(minutes=16), "ctrl-a")]), "control: with both names on both lines it ends with the recovery line")
                 # the cost of the where (0.1.130): a realistic table, the cluster collector's pod readings of 7 days and a day of log rows around the failure lines.
                 # 400 pods x one reading per 30 s x 7 days = 8.1 million points, plus other gauges of the same table that the where must not read.
                 ch(port, "TRUNCATE TABLE otel_metrics_gauge")
