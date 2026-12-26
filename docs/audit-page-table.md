@@ -38,7 +38,7 @@ audit insert is not slowed, refused or written twice because of it.
    only while `rv_page` does not exist: afterwards the refresh heals those days itself and a second writer would copy rows twice;
 4. `rv_page` and `rv_check` are created, only when step 3 left no differing day, so `page_check` shows real differences from its first row and the alerts
    are quiet during the roll;
-5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day (the refresh does not write those days);
+5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day. The refresh does not write those days, see below;
 6. the switch: `CREATE OR REPLACE VIEW krateo_audit_page ... FROM krateo_audit_page_data`, atomic. With `auditPage.read: auto` only when every day is filled,
    both refreshable views exist and the newest three checks show no difference.
 7. the report (CronJob runs only): a day whose table holds more rows than the audit log. It changes nothing. The run ends red with the day, both numbers and the
@@ -63,6 +63,12 @@ A run that is refused waits five seconds and asks the step's guard again: what t
 waiting in all it leaves the step to the other run, says so in its log and ends green; the next run of the CronJob looks again. The id needs no release and no expiry
 time: it is free when the query has ended, also when the client or the pod that sent it is gone. It needs no table and no right either. It holds on one ClickHouse
 server, as the table does (a plain `MergeTree`, also where the database `default` is Replicated).
+
+### The refresh and the older days
+
+`rv_page` and `rv_check` keep to the newest nine days (today and eight back) and step 5 to the days before them, so the two never write the same day. One hour before
+midnight, by the server's clock, the views let go of the oldest of the nine, so that no refresh is still writing it when it becomes a day of step 5. A record that arrives
+late for that day in this hour is not counted by the check and reaches the table with the first run of the CronJob after midnight.
 
 A server restarted onto an empty volume starts again at step 1 and the view returns to `krateo_audit`: the page never reads an empty table.
 

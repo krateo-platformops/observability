@@ -20,7 +20,7 @@ What it holds:
        - the three alert conditions, as rendered, are quiet when healthy and fire when the check stops, when the table holds more than the source and
          when the feed stops.
   3. With AUDIT_PAGE_CONCURRENT=K, instead of the rest of 2: overlapping runs. Two runs at the same moment, K times over an empty table and K times over a table that
-     has no rows for one day; records that count only after a run made its list of days; a fill that is running while another run creates rv_page; a statement sent after rv_page was created; a run that finds the id held. None
+     has no rows for one day; records that count only after a run made its list of days; a fill that is running while another run creates rv_page; a statement sent after rv_page was created; a run that finds the id held; the refresh beside the fill of an older day. None
      leaves a double row. The same cases without the query id (without the condition, for the late statement) are the controls: they must double.
 AUDIT_PAGE_SEQUENCE=K (by hand, not in the workflow) repeats one sequence of these cases K times on one server, to show a rare fault: see sequence().
 AUDIT_PAGE_REPLICATED=1 makes `default` a Replicated database first, for all of these.
@@ -47,6 +47,7 @@ ALERTS = ("sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-au
 EVERY = 10  # auditPage.refreshSeconds in the server part: ten runs of the check are 100 s
 LOCK_STEPS = ("backfill-recent", "view-rv_page-create", "backfill-depth")
 LOCK_ID = "krateo-audit-page-fill"
+NEWEST = "toDate(Timestamp) >= toDate(now() + INTERVAL 1 HOUR) - 8 AND "   # what keeps the refresh to the newest nine days
 
 failures = []
 
@@ -140,6 +141,8 @@ def check_render(B, root, docs, docs_off, docs_src):
     src = by["view-krateo_audit_page-source"]
     check("FROM default.krateo_audit\n" in src["query"] + "\n" and "krateo_audit_page_data" not in src["query"].split("AS\n", 1)[1], "the view starts over krateo_audit")
     check("krateo_audit_page_data" not in src["guard"], "the source view needs nothing but krateo_audit")
+    check(rv["query"].count(NEWEST) == 4 and by["view-rv_check-create"]["query"].count(NEWEST) == 2 and by["view-rv_page-modify-query"]["query"].count(NEWEST) == 4
+          and NEWEST not in by["backfill-depth"]["query"], "both refreshable views keep to the newest nine days in every read of the two tables that decides what is copied or counted")
     check({s["name"] for s in sts if s["pending"]} == {"view-rv_page-create", "view-rv_check-create", "view-krateo_audit_page-table"}
           and all(s["guard"].startswith(s["pending"] + " AND ") for s in sts if s["pending"]),
           "the three steps that wait for a condition carry the same guard without it, so a run can say that they are still to be done")
@@ -664,6 +667,76 @@ def held_id(srv, cm):
     check(rc == 0 and ok and not waited((log,)) and in_day() == "45" and extra_days(srv) == [], f"the holder has ended: the next run completes the day without waiting and without doubles (rc {rc}, {msg})")
 
 
+def refresh_against_old_day(srv, cm, control, midnight):
+    """The refresh beside the fill of a day that is the fill's. The fill is the step's own statement, sent by hand and slowed; rv_page is created while it runs.
+    midnight False: the table is empty and the audit log holds nothing newer than ten days, so a refresh without a limit starts with the oldest day.
+    midnight True: the clock of rv_page is set to one minute before the next midnight, and three checks have just found a difference in the oldest of the nine days, the
+    day that becomes the fill's one minute later.
+    The control is the same refresh without the limit to the newest nine days: it has to double the day."""
+    label = f"the refresh beside the fill of {'the day that leaves the nine at midnight' if midnight else 'the oldest day'}{', control without the limit' if control else ''}"
+    d = dict(cm["data"])
+    key = next(k for k in d if k.endswith("-view-rv_page-create.sql"))
+    if control:
+        check(d[key].count(NEWEST) == 4, "the test finds the limit in rv_page")
+        d[key] = d[key].replace(NEWEST, "")
+    clock = n(srv, "SELECT toString(toStartOfDay(now() + INTERVAL 1 DAY) - INTERVAL 1 MINUTE)")
+    if midnight:
+        check("now()" in d[key], "the test finds the clock in rv_page")
+        d[key] = d[key].replace("now()", f"toDateTime('{clock}')")
+    if not fresh_start(srv, cm):   # by the chart's own refresh, for the control too; the one under test is made below
+        return
+    back = 8 if midnight else 12
+    day = n(srv, f"SELECT toString(toDate(now()) - {back})")
+    in_day = lambda: n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '{day}'")
+    want = n(srv, f"SELECT count() FROM default.krateo_audit WHERE toDate(Timestamp) = '{day}'")
+    srv.s("DROP VIEW default.rv_page SYNC")
+    if midnight:
+        srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{day}'")
+        srv.s("INSERT INTO default.page_check (checked_at, d, source_rows, page_rows, diff) SELECT toDateTime('" + clock + f"') - 30 * (number + 1), '{day}', {want}, 0, {want} FROM numbers(3)")
+    else:
+        for b in (10, 11, 12):
+            srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{n(srv, f'SELECT toString(toDate(now()) - {b})')}'")
+    left = n(srv, "SELECT count() FROM default.krateo_audit_page_data")
+    if not check(want == "45" and in_day() == "0" and (midnight or left == "0"), f"{label}: (setup) {day} has {want} records and no row in the table, which holds {left}"):
+        return
+    sql = cm["data"][next(k for k in cm["data"] if k.endswith("-backfill-depth.sql"))].replace("@DAY@", day).rstrip() + " AND sleepEachRow(0.6) = 0"   # 27 s: more than two refreshes
+    res = []
+    th = threading.Thread(target=lambda: res.append(srv.cli(sql, "page_ddl", settings=("--query_id", LOCK_ID, "--function_sleep_max_microseconds_per_block=600000000"))))
+    since = mark(srv)
+    th.start()
+    up = wait_until(lambda: n(srv, f"SELECT count() FROM system.processes WHERE query_id = '{LOCK_ID}'") == "1", 10, 0.2)
+    time.sleep(1)
+    made = srv.cli(d[key], "page_ddl")   # its first refresh starts at once
+    th.join()
+    time.sleep(EVERY + 2)
+    ran = n(srv, "SELECT concat(toString(status), ' ', toString(last_success_time), ' ', exception) FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'")
+    fresh = n(srv, f"SELECT ifNull(max(last_success_time), toDateTime(0)) >= toDateTime(toDateTime64('{since}', 6)) FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page'")
+    info(f"RESULT {label}: {in_day()} rows for {want} records; rv_page: {ran}")
+    check(up is not None and made[0] and res and res[0][0] and fresh == "1", f"{label}: the fill ended without an error and the refresh ran ({res}, {made}, {ran})")
+    if control:
+        check(in_day() == "90", f"{label}: the day is there twice, so the check of the chart can be red ({in_day()} rows)")
+        return
+    check(in_day() == want and extra_days(srv) == [], f"{label}: every record once ({in_day()} rows)")
+    if not midnight:
+        rc, _ = srv.apply(extra_env={"SCHEMA_RUN": "cronjob"})
+        plant(srv, [row_json(tsfmt(dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)), "awake", "userz")])
+        got = wait_until(lambda: n(srv, "SELECT count() FROM default.krateo_audit_page_data WHERE c_action = 'awake'") == "1", 4 * EVERY + 10)
+        ok, msg = equal_to_source(srv, "now64(9) + INTERVAL 1 DAY")
+        check(rc == 0 and got is not None and ok, f"{label}: the next run fills the other old days, and the first new record after the pause reaches the table ({got} s, {msg})")
+
+
+def refresh_and_old_days(srv, cm):
+    """Last, because it takes the newest days out of the audit log."""
+    for control in (True, False):
+        refresh_against_old_day(srv, cm, control, midnight=True)
+    for b in range(0, 10):
+        srv.s(f"ALTER TABLE default.krateo_audit DROP PARTITION '{n(srv, f'SELECT toString(toDate(now()) - {b})')}'")
+    newest = n(srv, "SELECT dateDiff('day', max(toDate(Timestamp)), toDate(now())) FROM default.krateo_audit")
+    if check(newest == "10", f"(setup) the newest record of the audit log is ten days old ({newest})"):
+        for control in (True, False):
+            refresh_against_old_day(srv, cm, control, midnight=False)
+
+
 def concurrent_fill(srv, cm, reps):
     """AUDIT_PAGE_CONCURRENT=K: overlapping runs, K repetitions of each case, each with a control that must double."""
     if not check(reps >= 1, f"at least one repetition ({reps})"):
@@ -677,6 +750,7 @@ def concurrent_fill(srv, cm, reps):
     records_during_fill(srv, cm, control=False)
     late_statement(srv, cm)
     held_id(srv, cm)
+    refresh_and_old_days(srv, cm)
 
 
 def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill1440):
