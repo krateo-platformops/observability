@@ -95,10 +95,11 @@ check(fetch_url.PAUSES == (2, 5, 15, 30), "the pauses without FETCH_PAUSES are 2
 
 # Who reads raw.githubusercontent.com uses the helper.
 USES = re.compile(r"^\s*from fetch_url import fetch\b", re.M)
+NAMES = re.compile(r"\braw\.githubusercontent\.com\b")
 
 
 def past_the_helper(files):
-    return sorted(n for n, text in files.items() if "raw.githubusercontent.com" in text and not USES.search(text))
+    return sorted(n for n, text in files.items() if NAMES.search(text) and not USES.search(text))
 
 
 root = HERE.parent
