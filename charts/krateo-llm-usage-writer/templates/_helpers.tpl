@@ -118,6 +118,20 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   value: {{ .Values.record.unit | quote }}
 - name: LOOKBACK_WINDOWS
   value: {{ .Values.lookbackWindows | quote }}
+- name: CATCH_UP
+  value: {{ .Values.catchUp.enabled | quote }}
+- name: OLDER_BLOCK
+  value: {{ mul (int64 .Values.catchUp.blockHours) 3600 | quote }}
+- name: SUM_CALLS
+  value: {{ int64 .Values.catchUp.maxSumCalls | quote }}
+- name: BATCH_MAX_RECORDS
+  value: {{ int64 .Values.batch.maxRecords | quote }}
+- name: BATCH_MAX_BYTES
+  value: {{ int64 .Values.batch.maxBytes | quote }}
+- name: SPLIT_REQUESTS
+  value: {{ int64 .Values.batch.splitRequests | quote }}
+- name: PASS_BUDGET
+  value: {{ div (mul (int64 .Values.activeDeadlineSeconds) 5) 8 | quote }}
 - name: RETRY_ATTEMPTS
   value: {{ .Values.retry.attempts | quote }}
 - name: RETRY_INITIAL_BACKOFF
