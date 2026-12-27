@@ -336,6 +336,10 @@ def main():
              lambda t: [span(t, "krateo-frontend", "krateo.widget.read.loop",
                              {"http.route": "/call", "krateo.read_loop.changes": 25}, status=2)])
 
+        # the portal's report of a dropped live list: always status ERROR. The span metrics leave it out, so otel_traces is where it can be read.
+        case("dropped live list reported by the frontend (krateo.live.list.dropped, ERROR, no HTTP status)", True,
+             lambda t: [span(t, "krateo-frontend", "krateo.live.list.dropped", {"http.route": "/dashboard"}, status=2)])
+
         case("audited write (krateo.audit.recorded=true)", True,
              lambda t: portal_trace(t, attrs={"krateo.audit.recorded": True}))
         case("snowplow call not audited (krateo.audit.recorded=false)", "sampled",
@@ -391,6 +395,14 @@ def main():
                         span(t, "sse-proxy", "GET /events", {"http.response.status_code": 500}, status=2)])
         case("SSE stream that errors (sse-proxy, on the portal path)", True,
              lambda t: sse_trace(t, status=2))
+
+        # WHY the dropped live list is kept: the same span 400 times with status ERROR and 400 times without. Nothing else differs, so what keeps
+        # the first group and not the second is the rule on the status.
+        live_list = {}
+        for status in (2, 0):
+            live_list[status] = [tid() for _ in range(400)]
+            for t in live_list[status]:
+                post(port, [span(t, "krateo-frontend", "krateo.live.list.dropped", {"http.route": "/dashboard"}, status=status)])
 
         ok_ids = [tid() for _ in range(400)]
         for t in ok_ids:
@@ -492,6 +504,12 @@ def main():
     within_br = SAMPLED_MIN <= n_br <= SAMPLED_MAX
     failed |= not within_br
     print(f"{'ok  ' if within_br else 'FAIL'} plain browser-originated portal traces kept: {n_br}/{len(browser_ids)}, expected about 5%")
+
+    n_err, n_unset = (sum(1 for t in live_list[status] if t in kept) for status in (2, 0))
+    err_ok, unset_ok = n_err == len(live_list[2]), SAMPLED_MIN <= n_unset <= SAMPLED_MAX
+    failed |= not err_ok or not unset_ok
+    print(f"{'ok  ' if err_ok else 'FAIL'} krateo.live.list.dropped with status ERROR kept: {n_err}/{len(live_list[2])}, expected all")
+    print(f"{'ok  ' if unset_ok else 'FAIL'} the same span without ERROR kept: {n_unset}/{len(live_list[0])}, expected about 5%")
 
     n_sse = sum(1 for t in sse_ids if t in kept)
     within_sse = SAMPLED_MIN <= n_sse <= SAMPLED_MAX

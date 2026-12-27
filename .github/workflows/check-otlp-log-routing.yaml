@@ -22,6 +22,7 @@ on:
       - "tests/collector-queue-filling-docker.py"
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
+      - "tests/gateway-proxy-warning-docker.py"
       - "tests/error-full-docker.py"
       - "tests/collector-image-compare-docker.py"
       - "tests/export_senders_lib.py"
@@ -50,6 +51,7 @@ on:
       - "tests/collector-queue-filling-docker.py"
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
+      - "tests/gateway-proxy-warning-docker.py"
       - "tests/error-full-docker.py"
       - "tests/collector-image-compare-docker.py"
       - "tests/export_senders_lib.py"
@@ -124,6 +126,10 @@ jobs:
       - name: The bounds on the gateway's access-log row (a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/gateway-row-bounds-docker.py .
+      # The gateway proxy's warnings: the log files of two proxies and of another program through the chart's own receiver; with the control that takes the rule out.
+      - name: The gateway proxy's warnings are stored without the answer's text (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/gateway-proxy-warning-docker.py .
       - name: error_full reaches neither the store nor an export (the rendered node-agent and export collectors, a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/error-full-docker.py .

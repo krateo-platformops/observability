@@ -428,7 +428,7 @@ def read_out(path):
     recs = []
     if not path.exists():
         return recs
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         for rl in json.loads(line).get("resourceLogs", []):
@@ -627,7 +627,7 @@ def verify(work, cases, binary, logs):
     met = (work / "out" / "metrics.jsonl")
     counts = {}
     if met.exists():
-        for line in met.read_text().splitlines():
+        for line in met.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
             for rm in json.loads(line).get("resourceMetrics", []):
                 for sm in rm.get("scopeMetrics", []):
                     for m in sm.get("metrics", []):

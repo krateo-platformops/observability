@@ -17,7 +17,9 @@ Proves, each against a positive control in the same run:
   * krateo.page.load and a snowplow server span keep exactly the row keys they had before;
   * krateo.page.widgets and krateo.page.widgets_errored are on no row;
   * krateo.widget.read.loop (ERROR, no HTTP status) makes no point in either span metric, a real ERROR
-    span without an HTTP status still does, and the loop span still reaches the `traces` pipeline.
+    span without an HTTP status still does, and the loop span still reaches the `traces` pipeline;
+  * krateo.live.list.dropped (always ERROR) makes no point in either span metric and still reaches the
+    `traces` pipeline; a span whose name only starts the same way still counts (the name is compared whole).
 
 Second phase, same run: the metrics pipeline ALSO exports through the chart's own clickhouse/metrics
 exporter (only the endpoint and credentials are replaced) to a real ClickHouse, and the checks read
@@ -103,6 +105,10 @@ def spans():
         # not a failed call, so it makes no point in either span metric (but reaches otel_traces).
         span("krateo.widget.read.loop", 5, error=True, http__route="/call", krateo__widget__resource="widgets",
              krateo__widget__namespace="demo", krateo__widget__name="w1", krateo__read_loop__changes=25),
+        # the portal's report of a dropped live list: always ERROR, not counted as a failed call
+        span("krateo.live.list.dropped", 5, error=True, http__route="/dashboard"),
+        # control: another name with the same start counts
+        span("krateo.live.list.dropped.other", 5, error=True, http__route="/dashboard"),
         # control: a real error span without an HTTP status still counts
         span("krateo.widget.fetch", 40, error=True, http__route="/call"),
     ]
@@ -272,6 +278,12 @@ def main():
     traces_out = (work / "out" / "traces.json").read_text() if (work / "out" / "traces.json").exists() else ""
     check("krateo.widget.read.loop" in traces_out and "krateo.widget.fetch" in traces_out,
           "the loop span still reaches the traces pipeline (otel_traces), next to the control")
+    # The report of a dropped live list: the same, by its exact name.
+    points = lambda name: sorted((m.rsplit(".", 1)[-1], r["count"]) for (m, _), r in rows.items() if sv(r, "span.name") == name)
+    check(points("krateo.live.list.dropped") == [], f"krateo.live.list.dropped makes no point in either span metric ({points('krateo.live.list.dropped')})")
+    check(points("krateo.live.list.dropped.other") == [("calls", 1), ("duration", 1)],
+          f"control: a span whose name only starts the same way is in both span metrics ({points('krateo.live.list.dropped.other')})")
+    check('"name":"krateo.live.list.dropped"' in traces_out, "the span krateo.live.list.dropped still reaches the traces pipeline (otel_traces)")
     check("filter/slo-spans" not in relay["service"]["pipelines"]["traces"]["processors"], "the traces pipeline has no SLO filter")
     check(not leak and len(rows) > 0, f"krateo.page.widgets and krateo.page.widgets_errored are on no row ({len(rows)} rows read)")
     print("ClickHouse page.ready rows:", cols)

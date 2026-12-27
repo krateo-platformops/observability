@@ -225,13 +225,9 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-# This revision (otel-collector-daemonset 0.1.70): the collector image moves to 0.167.0. One line per pod template in the render: the node agent or the
-# child's Deployment, and the audit collector when it is on. The label app.kubernetes.io/version is the wrapped chart's and does not move.
-# The entries of 0.1.67 and before are gone: the base has them.
-IMAGE = "        image: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:"
-IMG_ADD, IMG_DEL = [IMAGE + "0.167.0"], [IMAGE + "0.158.0"]
-INTENDED_ADDED = {"default values": IMG_ADD, "auditCollector on": IMG_ADD * 2, "child mode": IMG_ADD}
-INTENDED_REMOVED = {"default values": IMG_DEL, "auditCollector on": IMG_DEL * 2, "child mode": IMG_DEL}
+# None now: the entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
+# undo_sign_in_parameters_and_live_list in without_this_release below.
+INTENDED_ADDED, INTENDED_REMOVED = {}, {}
 
 
 def without_url_masking(text):
@@ -244,6 +240,23 @@ def without_url_masking(text):
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             d["data"]["relay"] = undo_gateway_bounds(undo_forwarded_chain(undo_agent_content(undo_address_form(undo_error_full(undo_collector_statistics(undo_url_masking(undo_stored_names(yaml.safe_load(d["data"]["relay"])))))))))
+        ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
+        if ann:
+            ann.pop("checksum/config", None)
+        out.append(d)
+    return out
+
+
+def without_this_release(text):
+    """The render as objects, minus the config changes of 0.1.71 (sign-in parameters, the gateway proxy's warnings, the span of a dropped live list) and the
+    config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
+    from export_senders_lib import undo_sign_in_parameters_and_live_list
+    out = []
+    for d in yaml.safe_load_all(text):
+        if not d:
+            continue
+        if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
+            d["data"]["relay"] = undo_sign_in_parameters_and_live_list(yaml.safe_load(d["data"]["relay"]))
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -292,11 +305,15 @@ def test_identity(root, new, tmp):
                          or "raw_peer_address" not in a.stdout and "raw_peer_address" in b.stdout
                          or "transform/address-minimise" not in a.stdout and "transform/address-minimise" in b.stdout
                          or "otlp/self" not in a.stdout and "otlp/self" in b.stdout
-                         or "error_full" not in a.stdout and "error_full" in b.stdout
-                         or "transform/address-minimise" in a.stdout and "transform/address-minimise" in b.stdout and a.stdout != b.stdout):
+                         or "error_full" not in a.stdout and "error_full" in b.stdout):
             # This revision's intended change (0.1.57), undone on the new side only: the base lacks it. Any other difference still shows.
             al = yaml.safe_dump_all(without_url_masking(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
             bl = yaml.safe_dump_all(without_url_masking(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+        if rendered and "transform/address-minimise" in a.stdout and "transform/address-minimise" in b.stdout and a.stdout != b.stdout:
+            # The base has every earlier change, so only what THIS revision declares is undone, on both sides. The earlier releases' undo functions are not used here:
+            # they take whole processors and statements out of both renders, and a change inside one of those would go unseen.
+            al = yaml.safe_dump_all(without_this_release(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_this_release(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
         if rendered and "min_size: 1048576" not in a.stdout and "min_size: 1048576" in b.stdout:
             # This revision's intended change (0.1.64, the ClickHouse exporters batch and no batch processor stands in front of them), undone on both
             # sides through the one definition export_senders_lib.undo_exporter_batching; any other difference still shows.
