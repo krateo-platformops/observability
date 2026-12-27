@@ -88,6 +88,16 @@ def self_test():
     t("the control drops the query id only", without_lock(cm)["data"] == {"1-a.sql": "x"} and "1-a.lock" in cm["data"])
     t("the hour ahead is a whole hour and the zone makes it midnight or 23:00", all(
         x[0] % 3600 == 0 and x[0] - time.time() >= 299 and (x[0] // 3600 - int(x[1][7:] or 0)) % 24 == h for h in (0, 23) for x in [hour_ahead(5, h)]))
+    clocks = [dt.datetime(2026, 12, 27, *c) for c in ((0, 0, 0), (0, 0, 30), (0, 36, 49), (2, 55, 0), (2, 58, 30), (2, 59, 59), (3, 0, 0), (12, 0, 0), (23, 59, 59))]
+    good = lambda now, starts: (len(starts) == 13 and starts == sorted(starts, reverse=True) and len({s.date() for s in starts}) == 13
+                                and all(s.date() == (s + dt.timedelta(seconds=LAST_AFTER)).date() and s + dt.timedelta(seconds=LAST_AFTER) < now - dt.timedelta(minutes=2) for s in starts))
+    t("at any time of the day the 13 planted days are 13 calendar days, each whole and past", all(good(c, day_starts(c)) for c in clocks))
+    # the control: today always three hours back, as it was
+    always = lambda now: [now - dt.timedelta(hours=3)] + [(now - dt.timedelta(days=d)).replace(hour=3, minute=0, second=0, microsecond=0) for d in range(1, 13)]
+    t("(control) with today always three hours back it is so from 03:00 on only", [good(c, always(c)) for c in clocks] == [c.hour >= 3 for c in clocks])
+    fills = {"data": {"1-backfill-recent.sql": "a", "1-backfill-recent.guard.sql": "b", "2-backfill-depth.sql": "c"}}
+    t("the pause of a slowed fill does not depend on the number of its rows", slowed(fills, 2.25)["data"] == {
+        "1-backfill-recent.sql": "a AND sleep(2.25) = 0", "1-backfill-recent.guard.sql": "b", "2-backfill-depth.sql": "c AND sleep(2.25) = 0"})
     t("a day key is a date", bool(re.match(r"^\d{4}-\d{2}-\d{2}$", "2026-12-25")))
     return 0 if ok else 1
 
@@ -235,6 +245,16 @@ def row_json(ts, action, user, dup=0):
 
 def tsfmt(t):
     return t.strftime("%Y-%m-%d %H:%M:%S.%f") + "000"
+
+
+LAST_AFTER = 500   # seconds from the first to the last record of a planted day
+
+
+def day_starts(now):
+    """The first record of each of the 13 planted days, newest first; each day lies in one calendar day and is over before `now`. Today is one of them from 03:00 on, three hours
+    back. Earlier than that three hours back is yesterday, which has its own records already and would hold twice as many: the 13 days then end with yesterday."""
+    early = (now - dt.timedelta(hours=3)).date() != now.date()
+    return [now - dt.timedelta(hours=3) if day == 0 else (now - dt.timedelta(days=day)).replace(hour=3, minute=0, second=0, microsecond=0) for day in range(int(early), 13 + int(early))]
 
 
 def plant(srv, rows):
@@ -398,12 +418,13 @@ def without_lock(cm):
 
 
 def slowed(cm, seconds):
-    """The two fills with a pause per copied row, after the statement has taken its view of both tables: two runs that start together then overlap for certain."""
+    """The two fills with a pause of `seconds`, after the statement has taken its view of both tables: two runs that start together then overlap for certain.
+    The pause is per block and not per row, so it does not grow with the records of a day (the server allows 3 s per block)."""
     d = dict(cm["data"])
     keys = [k for k in d if "-backfill-" in k and k.endswith(".sql") and not k.endswith((".guard.sql", ".each.sql"))]
     check(len(keys) == 2, f"the test finds the statements of the two fills ({keys})")
     for k in keys:
-        d[k] = d[k].rstrip() + f" AND sleepEachRow({seconds}) = 0"
+        d[k] = d[k].rstrip() + f" AND sleep({seconds}) = 0"
     return dict(cm, data=d)
 
 
@@ -490,7 +511,7 @@ def waited(logs):
 def overlap_two_runs(srv, cm, reps, case, control):
     """Two runs at the same moment, `reps` times. case "empty": the first fill, at its natural speed. case "one-day": a complete table that has no rows for one day,
     with the slowed fill, because at natural speed the second run often finds the day already there and the case would show nothing."""
-    cm_x = slowed(cm, 0.05) if case == "one-day" else cm   # 45 rows of a day: 2.25 s (the server allows 3 s of sleep per block)
+    cm_x = slowed(cm, 2.25) if case == "one-day" else cm
     if control:
         cm_x = without_lock(cm_x)
     hits = extra = waits = judged = 0
@@ -590,10 +611,10 @@ def without_second_pass(cm):
 def records_during_fill(srv, cm, control, by_age=False):
     """Records that count only after the run made its list of days: the day they belong to differs again when the other days are done, so rv_page may not be created yet.
     The chart's run asks again, fills that day and creates rv_page. The control goes over its list once: rv_page is left out, and the run says so.
-    by_age False: records three minutes old arrive while the fill is at work. True: they are there before the run, 108 seconds old, on a day (today) that holds nothing older."""
+    by_age False: records three minutes old arrive while the fill is at work. True: they are there before the run, 108 seconds old, on a day (today, just after midnight yesterday) that holds nothing older."""
     label = f"records {'that turn two minutes old' if by_age else 'that arrive'} during the fill{', control, one pass' if control else ''}"
     drop_page(srv)
-    srv.load_schema(slowed(without_second_pass(cm) if control else cm, 0.05))   # 2.25 s per day
+    srv.load_schema(slowed(without_second_pass(cm) if control else cm, 2.25))   # at least 2.25 s per day
     tag = ("aged" if by_age else "arrived") + ("0" if control else "1")
     since = mark(srv)
 
@@ -601,7 +622,9 @@ def records_during_fill(srv, cm, control, by_age=False):
         t = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(seconds=age)
         plant(srv, [row_json(tsfmt(t - dt.timedelta(milliseconds=10 * i)), tag, f"user{i % 7}") for i in range(15)])
     if by_age:
-        srv.s(f"ALTER TABLE default.krateo_audit DROP PARTITION '{n(srv, 'SELECT toString(toDate(now()))')}'")   # an older record would put today on the list
+        # an older record would put their day on the list; in the first two minutes after midnight their day is yesterday
+        for day in set(n(srv, "SELECT concat(toString(toDate(now())), ' ', toString(toDate(now() - INTERVAL 110 SECOND)))").split()):
+            srv.s(f"ALTER TABLE default.krateo_audit DROP PARTITION '{day}'")
         put(108)
     box = []
     th = threading.Thread(target=lambda: box.append(srv.apply(extra_env={"SCHEMA_RUN": "job"})))
@@ -725,7 +748,9 @@ def refresh_against_old_day(srv, cm, control, midnight):
         d[key] = d[key].replace("now()", f"toDateTime('{clock}')")
     if not fresh_start(srv, cm):   # by the chart's own refresh, for the control too; the one under test is made below
         return
-    back = 8 if midnight else 12
+    # the oldest day of the audit log: 12 days back, or 13 when midnight has passed or the days were planted before 03:00
+    oldest = int(n(srv, "SELECT dateDiff('day', min(toDate(Timestamp)), toDate(now())) FROM default.krateo_audit") or 0)
+    back = 8 if midnight else oldest
     day = n(srv, f"SELECT toString(toDate(now()) - {back})")
     in_day = lambda: n(srv, f"SELECT count() FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '{day}'")
     want = n(srv, f"SELECT count() FROM default.krateo_audit WHERE toDate(Timestamp) = '{day}'")
@@ -736,7 +761,7 @@ def refresh_against_old_day(srv, cm, control, midnight):
         window = f"SELECT count() FROM default.page_check WHERE d = '{day}' AND diff > 0 AND checked_at >= toDateTime('{clock}') - {5 * EVERY}"
         check(int(n(srv, window) or 0) >= 3, f"{label}: (setup) three checks with a difference are in the window that rv_page looks at")
     else:
-        for b in (10, 11, 12):
+        for b in range(10, oldest + 1):
             srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{n(srv, f'SELECT toString(toDate(now()) - {b})')}'")
     left = n(srv, "SELECT count() FROM default.krateo_audit_page_data")
     if not check(want == "45" and in_day() == "0" and (midnight or left == "0"), f"{label}: (setup) {day} has {want} records and no row in the table, which holds {left}"):
@@ -1109,14 +1134,11 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
         # --- the new-and-empty moment: days of records, the page's objects gone
         now = dt.datetime.utcnow()
         rows = []
-        for day in range(0, 13):
-            base = (now - dt.timedelta(days=day)).replace(hour=3, minute=0, second=0, microsecond=0)
-            if day == 0:
-                base = now - dt.timedelta(hours=3)
+        for base in day_starts(now):
             for i in range(40):
                 rows.append(row_json(tsfmt(base + dt.timedelta(seconds=7 * i)), "login" if i % 3 else "get", f"user{i % 7}"))
             for _ in range(5):  # five identical keyless records: one nanosecond, every value the same
-                rows.append(row_json(tsfmt(base + dt.timedelta(seconds=500)), "dup", "userx", dup=1))
+                rows.append(row_json(tsfmt(base + dt.timedelta(seconds=LAST_AFTER)), "dup", "userx", dup=1))
         if os.environ.get("AUDIT_PAGE_SEQUENCE"):   # today holds nothing but what the sequence plants, at any time of the day
             today = n(srv, "SELECT toString(toDate(now()))")
             plant(srv, [r for r in rows if json.loads(r)["Timestamp"][:10] < today])
