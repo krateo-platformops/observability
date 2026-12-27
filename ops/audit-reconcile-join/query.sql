@@ -5,11 +5,12 @@
 -- it. A write no reconcile followed still gets a row (reconciles = 0).
 --
 -- Join key, all exact (see README.md for why each part holds):
---   audit  concat(k8s.resource.group, '/', k8s.resource.version, '/', k8s.resource.resource)
+--   audit  concat(api_group, '/', api_version, '/', resource) of krateo.audit.object_ref
 --     =    the span's composition GVR: span attribute krateo.composition.gvr (cdc >= 2.13.100),
 --          else resource attribute krateo.io/composition-gvr (same "<group>/<version>/<plural>")
---   audit  k8s.resource.name   = span k8s.object.name
+--   audit  krateo.audit.object_ref.name = span k8s.object.name
 --   audit  k8s.namespace.name  = span k8s.object.namespace   ('' on both sides for a cluster-scoped object)
+-- The object and the outcome are read under the older names (k8s.resource.*, outcome) for a record that has only those.
 --
 -- Ambiguity is reported, never resolved: a reconcile whose window also holds another write to the
 -- same object counts towards every candidate write, and is flagged in ambiguous_reconciles. If the
@@ -30,17 +31,17 @@ writes AS
         LogAttributes['session.id'] AS session_id,
         if(LogAttributes['user.name'] != '', LogAttributes['user.name'], LogAttributes['enduser.id']) AS actor,
         LogAttributes['http.request.method'] AS method,
-        LogAttributes['k8s.resource.group'] AS res_group,
-        LogAttributes['k8s.resource.version'] AS res_version,
-        LogAttributes['k8s.resource.resource'] AS res_resource,
-        LogAttributes['k8s.resource.name'] AS obj_name,
+        if(LogAttributes['krateo.audit.object_ref.api_group'] != '', LogAttributes['krateo.audit.object_ref.api_group'], LogAttributes['k8s.resource.group']) AS res_group,
+        if(LogAttributes['krateo.audit.object_ref.api_version'] != '', LogAttributes['krateo.audit.object_ref.api_version'], LogAttributes['k8s.resource.version']) AS res_version,
+        if(LogAttributes['krateo.audit.object_ref.resource'] != '', LogAttributes['krateo.audit.object_ref.resource'], LogAttributes['k8s.resource.resource']) AS res_resource,
+        if(LogAttributes['krateo.audit.object_ref.name'] != '', LogAttributes['krateo.audit.object_ref.name'], LogAttributes['k8s.resource.name']) AS obj_name,
         LogAttributes['k8s.namespace.name'] AS obj_namespace,
         concat(res_group, '/', res_version, '/', res_resource) AS gvr
     FROM default.krateo_audit
     WHERE Timestamp >= {from:DateTime64(9)} AND Timestamp < {to:DateTime64(9)}
       AND LogAttributes['event.name'] = 'audit'
       AND LogAttributes['krateo.action'] = 'call'
-      AND LogAttributes['outcome'] = 'success'
+      AND if(LogAttributes['krateo.audit.outcome'] != '', LogAttributes['krateo.audit.outcome'], LogAttributes['outcome']) = 'success'
       AND method IN ('POST', 'PUT', 'PATCH', 'DELETE')
       -- snowplow's own AuditRecord write follows every audited call; it is the record, not an action.
       AND res_group != 'audit.krateo.io'
