@@ -99,19 +99,6 @@
             }
           }
         },
-        "hyperdxApi": {
-          "type": "object",
-          "additionalProperties": false,
-          "description": "Limits of HyperDX's API (/api/v2).",
-          "properties": {
-            "requestsPerMinute": {
-              "type": "integer",
-              "minimum": 100,
-              "maximum": 1000000,
-              "description": "How many API requests a minute HyperDX accepts for each key. A change restarts HyperDX."
-            }
-          }
-        },
         "otelDedup": {
           "type": "object",
           "additionalProperties": false,
@@ -427,6 +414,18 @@
           "type": "object",
           "additionalProperties": true,
           "properties": {
+            "config": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "HyperDX's settings, one key for each environment variable; merged with the chart's own.",
+              "properties": {
+                "EXTERNAL_API_RATE_LIMIT_MAX": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{2,6}$",
+                  "description": "How many API requests a minute HyperDX accepts for each key: a text of digits, at least 100. A change restarts HyperDX."
+                }
+              }
+            },
             "enabled": {
               "type": "boolean"
             },

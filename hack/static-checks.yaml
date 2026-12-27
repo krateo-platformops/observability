@@ -173,7 +173,7 @@ checks:
   cmd: ["python3", "tests/reports-to-makers-render.py", ".", "${HELM3}"]
 - id: hyperdx-api-requests-render
   title: The number of API requests HyperDX accepts reaches it, whatever env list is set
-  was: added with global.hyperdxApi.requestsPerMinute
+  was: added with clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX
   cmd: ["python3", "tests/hyperdx-api-requests-render.py", ".", "${HELM3}"]
 - id: collector-helm4-render
   title: The collector charts render the same under helm 3 and helm 4

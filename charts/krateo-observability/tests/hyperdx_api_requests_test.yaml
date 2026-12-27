@@ -15,15 +15,15 @@ tests:
         - {name: EXTERNAL_API_RATE_LIMIT_MAX, value: "50"}
     asserts:
       - failedTemplate:
-          errorPattern: set global.hyperdxApi.requestsPerMinute instead
-  - it: an own text for the key is refused
+          errorPattern: set clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX instead
+  - it: an own number is accepted
     set:
-      clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX: "50"
+      clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX: "900"
     asserts:
-      - failedTemplate:
-          errorPattern: leave it as the chart sets it
+      - hasDocuments:
+          count: 0
   - it: under 100 is refused by the schema
     set:
-      global.hyperdxApi.requestsPerMinute: 99
+      clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX: "99"
     asserts:
       - failedTemplate: {}
