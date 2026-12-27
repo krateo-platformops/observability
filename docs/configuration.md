@@ -1476,6 +1476,16 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
 - **The composition types are generated, not authored.** Change the chart values /
   `values.schema.json` surface and let `core-provider` re-derive the CRD ([api](./api.md)).
 
+## How many API requests HyperDX accepts: `clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX` (0.1.136)
+
+How many API requests a minute HyperDX accepts for each key: `"600"` by default, a text of digits, at least `"100"`. HyperDX answers more with `429` until the minute has passed. It holds for
+`/api/v2` only; sign-in and HyperDX's own pages do not use it. alert-provider reads its alerts over this API with one key, once a minute (its `config.reconcileInterval`): 3 requests for a pass, 1 for each
+alert, 1 more for each metric alert and 1 more for each alert with `groupBy`. With HyperDX's own default of 100, that is reached with about 80 alerts, and then every alert waits
+for the next minute (`Synced` is `False`, reason `ReconcileDeferred`), so incidents open and close later. A change restarts HyperDX.
+
+The key sits in `clickstack.hyperdx.config`, which is merged with your own keys, and not in `clickstack.hyperdx.deployment.env`, where an own list replaces the chart's.
+`templates/hyperdx-api-requests-guard.yaml` refuses that name in the env list, because it would win.
+
 ## HyperDX may notify alert-provider inside the cluster (0.1.123)
 
 HyperDX 2.46 refuses a notification whose host resolves to a private or reserved address ("Webhook URL resolves to a private or reserved address"), which

@@ -1,0 +1,29 @@
+suite: how many API requests a minute HyperDX accepts for each key (0.1.136)
+templates:
+  - templates/hyperdx-api-requests-guard.yaml
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: the guard renders nothing with the chart's values
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: a second place in the env list is refused
+    set:
+      clickstack.hyperdx.deployment.env:
+        - {name: EXTERNAL_API_RATE_LIMIT_MAX, value: "50"}
+    asserts:
+      - failedTemplate:
+          errorPattern: set clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX instead
+  - it: an own number is accepted
+    set:
+      clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX: "900"
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: under 100 is refused by the schema
+    set:
+      clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX: "99"
+    asserts:
+      - failedTemplate: {}
