@@ -99,6 +99,19 @@
             }
           }
         },
+        "hyperdxApi": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Limits of HyperDX's API (/api/v2).",
+          "properties": {
+            "requestsPerMinute": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 1000000,
+              "description": "How many API requests a minute HyperDX accepts for each key. A change restarts HyperDX."
+            }
+          }
+        },
         "otelDedup": {
           "type": "object",
           "additionalProperties": false,

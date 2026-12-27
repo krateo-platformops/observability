@@ -1,0 +1,17 @@
+{{- /*
+  How many API requests a minute HyperDX accepts for each key has ONE place: global.hyperdxApi.requestsPerMinute (0.1.136). The chart writes it as
+  EXTERNAL_API_RATE_LIMIT_MAX into HyperDX's config map. This refuses, naming the value, a second place that would win over it without a word:
+  an entry of that name in clickstack.hyperdx.deployment.env (env wins over the ConfigMap), or an own text for the key in clickstack.hyperdx.config.
+  Both value spellings are read, as in hyperdx-dashboards-guard.yaml. Renders nothing.
+*/}}
+{{- $_ := include "clickstack.normalizeValues" (dict "Values" .Values.clickstack) }}
+{{- $sub := .Values.clickstack.clickstack }}
+{{- $name := "EXTERNAL_API_RATE_LIMIT_MAX" }}
+{{- range $e := (default (list) (default (dict) $sub.deployment).env) }}
+{{- if eq (toString $e.name) $name }}
+{{- fail (printf "clickstack.hyperdx.deployment.env: remove %s and set global.hyperdxApi.requestsPerMinute instead (a number, at least 100). An entry here would win over that value." $name) }}
+{{- end }}
+{{- end }}
+{{- if not (contains ".Values.global.hyperdxApi.requestsPerMinute" (toString (get (default (dict) $sub.config) $name))) }}
+{{- fail (printf "clickstack.hyperdx.config.%s: leave it as the chart sets it and set global.hyperdxApi.requestsPerMinute instead (a number, at least 100)." $name) }}
+{{- end }}

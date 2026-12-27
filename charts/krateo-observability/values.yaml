@@ -96,6 +96,14 @@ global:
     securityLogDays: 732
     securityLogOrdinaryDays: 366
 
+  # hyperdxApi.requestsPerMinute (0.1.136): how many API requests a minute HyperDX accepts for each key. It answers what is over the limit with 429 until
+  # the minute has passed. HyperDX's own default is 100. alert-provider reads every alert over this API once a minute, with one key: about 3 requests a pass, 1 for each
+  # alert, 1 more for each metric alert and 1 more for each alert with groupBy, so 100 is reached with about 80 alerts, and all of them then wait. 600
+  # leaves room for a few hundred. It holds for /api/v2 only; sign-in and the pages of HyperDX do not use it. A change restarts HyperDX. At least 100.
+  # Under `global` because the HyperDX subchart writes it into its ConfigMap and sees no other key of this chart.
+  hyperdxApi:
+    requestsPerMinute: 600
+
 # ---------------------------------------------------------------------------
 # Krateo additions (rendered by this chart's own templates)
 # ---------------------------------------------------------------------------
@@ -3946,6 +3954,9 @@ clickstack:
       # HyperDX sends usage figures to its maker, and with it loads a third-party script (reo.dev) in the browser; a private platform sends nothing
       # outside without being asked (0.1.116). A string, like the key upstream renders ("true"); set "true" to switch it back on.
       USAGE_STATS_ENABLED: "false"
+      # From global.hyperdxApi.requestsPerMinute: change it there. In this map and not in deployment.env, because an own env list replaces the chart's whole
+      # list, while an own config map is merged with this one. templates/hyperdx-api-requests-guard.yaml refuses a second place for it.
+      EXTERNAL_API_RATE_LIMIT_MAX: "{{ int64 .Values.global.hyperdxApi.requestsPerMinute }}"
       # Added by clickstack 3.5.0: the retention its bundled collector gives the tables it creates.
       # Only HyperDX's OpAMP config template reads it (opampController.js, with its own 720h
       # default), for the bundled collector this chart disables. The collectors that create otel_*
