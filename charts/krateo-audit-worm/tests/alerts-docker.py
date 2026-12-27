@@ -13,6 +13,8 @@ the script that writes it.
 For every rendered Alert, a case below: quiet, firing, the way back to quiet; a line just inside and just outside the gate's look-back; a line of another job or
 another kind that must not count; and (for each Alert) no line at all. An Alert with no case fails the test, so nobody adds one without it.
 
+Each condition of the log query is needed (namespace, scope, mark, time): each one is also taken out alone, as a control.
+
 Run: python3 charts/krateo-audit-worm/tests/alerts-docker.py        Needs docker, helm, PyYAML. Exit 0 = all passed.
 """
 import json
@@ -93,7 +95,7 @@ try:
             break
         time.sleep(1)
     DDL = ("CREATE TABLE otel_logs (Timestamp DateTime64(9), TraceId String, SpanId String, SeverityText LowCardinality(String), SeverityNumber UInt8, "
-           "ServiceName LowCardinality(String), Body String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) "
+           "ServiceName LowCardinality(String), Body String, ScopeName String, ResourceAttributes Map(LowCardinality(String), String), LogAttributes Map(LowCardinality(String), String)) "
            "ENGINE = MergeTree ORDER BY (ServiceName, Timestamp)")
 
     ENVV = ["-e", "CH_HOST=127.0.0.1", "-e", "CH_PORT=9000", "-e", "CH_DB=default", "-e", "CLICKHOUSE_USER=e2e", "-e", "CLICKHOUSE_PASSWORD=e2e"]
@@ -142,17 +144,19 @@ try:
         if heartbeat:
             plant(60, "unrelated pipeline row", "somebody-else")
 
-    def plant(ago, body, svc=None):
+    def plant(ago, body, svc=None, ns="obs", scope="", unverified=False):
+        """One row. `ago` below zero: dated in the future. ns, scope and unverified: the columns the conditions read."""
         svc = svc or SVC
-        ch(f"INSERT INTO otel_logs (Timestamp, ServiceName, Body) VALUES (now64(9) - INTERVAL {int(ago)} SECOND, '{svc}', '{body.replace(chr(39), chr(39) * 2)}')")
+        ra = f"map('k8s.namespace.name', '{ns}'" + (", 'krateo.identity.unverified', 'true')" if unverified else ")")
+        ch(f"INSERT INTO otel_logs (Timestamp, ServiceName, ScopeName, ResourceAttributes, Body) VALUES (now64(9) - toIntervalSecond({int(ago)}), '{svc}', '{scope}', {ra}, '{body.replace(chr(39), chr(39) * 2)}')")
 
-    def count(spec):
+    def count(spec, where=None):
         assert spec["interval"] == "15m", spec["interval"]
-        return int(ch(f"SELECT count() FROM otel_logs WHERE Timestamp >= now() - INTERVAL 15 MINUTE AND ({spec['where']})"))
+        return int(ch(f"SELECT count() FROM otel_logs WHERE Timestamp >= now() - INTERVAL 15 MINUTE AND ({where or spec['where']})"))
 
-    def fires(name):
+    def fires(name, where=None):
         spec = alerts[name]
-        n = count(spec)
+        n = count(spec, where)
         return n >= spec["threshold"] if spec["thresholdType"] == "above" else n < spec["threshold"]
 
     # ---- the cases. A state Alert: each (BAD, CLEAR) pair is a bad line and the healthy line of the SAME job that puts it back; LOOK is the gate's look-back in seconds;
@@ -179,7 +183,9 @@ try:
     state("verifier-out-of-time", DAY, [(lambda: BUDGET("fast"), V_OK), (lambda: BUDGET("full"), lambda: verifier("ok", "full"), FULL_AGE, [V_OK])],
           other=[V_BAD("tampered"), V_BAD("unknown"), V_BAD("unreadable"), S_OK], keep=[S_OK])
     state("checkpoint-invalid", DAY, [(V_BAD("checkpoint_invalid"), V_OK), (lambda: sealer("head_detached"), S_OK)],
-          other=[V_BAD("tampered"), S_OK, V_OK], keep=[lambda: export("success", extra=ex_key("days_exported", 1))])
+          other=[V_BAD("tampered"), S_OK, V_OK, lambda: sealer("signer_unavailable")],
+          # a run says "audit seal written" (ok) before it says what became of the head, and a warning of the signer says nothing about the head: neither puts a refusal back
+          keep=[lambda: export("success", extra=ex_key("days_exported", 1)), lambda: sealer("ok", "krateo.audit.seal"), lambda: sealer("signer_unavailable"), lambda: sealer("head_race")])
     state("checkpoint-key-unpinned", DAY, [(V_BAD("checkpoint_key_unpinned"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
     state("signer-unavailable", DAY, [(V_BAD("signer_unavailable"), V_OK)], other=[V_BAD("checkpoint_invalid"), S_OK], keep=[S_OK])
     state("head-stale", DAY, [(V_BAD("stale_head"), V_OK), (V_BAD("anchor_overdue"), V_OK)], other=[V_BAD("signer_unavailable"), S_OK], keep=[S_OK])
@@ -327,6 +333,58 @@ try:
             plant(look + 600, g)
             plant(100, g)
             check(not fires(name), f"{name}: an old line and a new one: quiet; the way back after a fire")
+    # ---- the conditions of the log query
+    print("\n== the conditions of the log query ==")
+    PART = {"namespace": " AND ResourceAttributes['k8s.namespace.name'] = 'obs'", "scope": " AND ScopeName = ''",
+            "unverified": " AND ResourceAttributes['krateo.identity.unverified'] = ''", "future": " AND Timestamp <= now() + INTERVAL 300 SECOND"}
+    OWN = f"ServiceName = '{SVC}'" + "".join(PART.values())
+    # one row for each condition: (seconds ago, how the row is stored)
+    ROWS = {"namespace": (50, {"ns": "other"}), "scope": (50, {"scope": "request"}), "unverified": (50, {"unverified": True}), "future": (-3600, {})}
+    SAY = {"namespace": "namespace", "scope": "scope", "unverified": "mark", "future": "time"}
+    for name, spec in alerts.items():
+        n = spec["where"].count("FROM otel_logs")
+        check(n > 0 and spec["where"].count(f"FROM otel_logs WHERE {OWN}") == n, f"{name}: each of its {n} looks into the log names the service, the namespace, the scope, the mark and the time")
+
+    hl = lambda n: job_line("krateo-audit-verifier", "ok", extra=f",'krateo.audit.verify.mode','fast','krateo.audit.checked_seals','3','krateo.audit.head_seal_seq','{n}'")  # noqa: E731
+    for name, c in CASES.items():
+        if name not in alerts:
+            continue
+        # (what, the rows before, the next line, the answer)
+        if c["kind"] == "state":
+            looks = [("a problem, then ok", [(600, p[0]())], p[1](), True) for p in c["pairs"]] + [("one problem", [], c["pairs"][0][0](), False)]
+        elif c["kind"] == "absence":
+            looks = [("silence, then ok", [], c["good"](), True)]
+        elif name == "chain-shorter":
+            looks = [("a shorter chain, then a high number", [(7200, hl(50)), (600, hl(3))], hl(60), True)]
+        else:
+            looks = [("no comparison, then one", [(UH + 600, cmp_line("ok", "fast")), (600, NOLOGIN())], cmp_line("ok", "fast"), True)]
+        for what, before, line, keeps in looks:
+            for part, (ago, how) in ROWS.items():
+                reset()
+                for a, b in before:
+                    plant(a, b)
+                plant(ago, line, **how)
+                without = alerts[name]["where"].replace(PART[part], "")
+                check(fires(name) == keeps, f"{name}: {what}: the condition on the {SAY[part]} is needed, the Alert {'fires' if keeps else 'is quiet'}")
+                check(fires(name, without) != keeps, f"CONTROL {name}: without the condition on the {part} the answer is the other one")
+            reset()
+            for a, b in before:
+                plant(a, b)
+            plant(-120, line)
+            check(fires(name) != keeps, f"{name}: {what}, two minutes ahead: within the condition on the time")
+    # the README's query for the newest status line holds the same conditions
+    m = re.search(r"    SELECT\n      JSONExtractString\(Body, 'attributes', 'krateo\.audit\.status'\).*?LIMIT 1\n", (CHART / "README.md").read_text(), re.S)
+    check(bool(m) and "<namespace>" in m.group(0), "the README holds the query for the newest status line, with <namespace>")
+    if m:
+        reset()
+        plant(600, verifier("tampered"))
+        for part, (ago, how) in ROWS.items():
+            plant(ago, verifier("ok"), **how)
+        got = ch(m.group(0).replace("<namespace>", "obs"))
+        check(got.split("\t")[0] == "tampered", f"the README's query for the newest status line holds each condition: {got[:120]}")
+        got = ch("SELECT JSONExtractString(Body, 'attributes', 'krateo.audit.status') FROM otel_logs WHERE JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier' ORDER BY Timestamp DESC LIMIT 1")
+        check(got == "ok", f"CONTROL the same rows without these conditions: the other status ({got})")
+
     # ---- after an upgrade from 0.2.1: its hourly line has no krateo.audit.verify.mode and checked the whole chain, so it counts as BOTH modes until a newer line of each
     # exists; and the export's verify Job writes under the verifier's service name with no status at all, which must never be the line that clears or hides a state.
     print("\n== lines of 0.2.1 (no mode) and of the export's verify Job (no status) ==")

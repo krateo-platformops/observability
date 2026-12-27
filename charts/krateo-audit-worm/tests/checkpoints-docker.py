@@ -76,7 +76,7 @@ def readme_query():
 def readme_line_query(copy_id):
     """The query that compares a copy with its log line, as it is printed in the README ('' if it is not found)."""
     m = re.search(r"    SELECT l\.Timestamp AS line_at,\n.*?ORDER BY line_at DESC\n", (CHART / "README.md").read_text(), re.S)
-    return m.group(0).replace("<copy_id>", copy_id) if m and "<copy_id>" in m.group(0) else ""
+    return m.group(0).replace("<copy_id>", copy_id).replace("<namespace>", "obs") if m and "<copy_id>" in m.group(0) and "<namespace>" in m.group(0) else ""
 
 
 def b64u(b):
@@ -1286,14 +1286,14 @@ with tempfile.TemporaryDirectory() as tmp:
         lq = readme_line_query(cid)
         check(bool(lq) and len(cid) == 64, "the README holds the query for the log line", cid)
         q("DROP TABLE IF EXISTS otel_logs")
-        q("CREATE TABLE otel_logs (Timestamp DateTime64(9), ServiceName LowCardinality(String), Body String) ENGINE = MergeTree ORDER BY Timestamp")
+        q("CREATE TABLE otel_logs (Timestamp DateTime64(9), ServiceName LowCardinality(String), Body String, ScopeName String, ResourceAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
 
-        def compared(*bodies):
-            """The README's query over these lines: its rows, as (line_seq, line_signature, line_is_the_copy)."""
+        def compared(*bodies, ns="obs", scope="", more="", ahead=0):
+            """The README's query over these lines: its rows, as (line_seq, line_signature, line_is_the_copy). ns, scope, more, ahead: the columns the conditions read."""
             q("TRUNCATE TABLE otel_logs")
             for b in bodies:
                 esc = b.replace("\\", "\\\\").replace("'", "\\'")
-                q(f"INSERT INTO otel_logs VALUES (now64(9), 'krateo-audit-worm', '{esc}')")
+                q(f"INSERT INTO otel_logs VALUES (now64(9) + toIntervalSecond({ahead}), 'krateo-audit-worm', '{esc}', '{scope}', map('k8s.namespace.name', '{ns}'{more}))")
             check(q("SELECT count() FROM otel_logs") == str(len(bodies)), f"(setup) {len(bodies)} lines are stored", q("SELECT Body FROM otel_logs"))
             return [(r[1], r[4], r[5]) if len(r) == 6 else tuple(r) for r in (l.split("\t") for l in q(lq).splitlines())]
 
@@ -1313,6 +1313,10 @@ with tempfile.TemporaryDirectory() as tmp:
         r_ = compared(line, changed("krateo.audit.checkpoint.signature"))
         check(sorted(x[2] for x in r_) == ["0", "1"], "two different lines for one seal: both are shown, one 1 and one 0", r_)
         check(compared() == [], "no line: no row", compared())
+        for what, how in (("namespace", {"ns": "other"}), ("scope", {"scope": "request"}),
+                          ("mark", {"more": ", 'krateo.identity.unverified', 'true'"}), ("time", {"ahead": 3600})):
+            r_ = compared(line, **how)
+            check(r_ == [], f"the condition on the {what} is needed: no row", r_)
         q("DROP TABLE otel_logs")
         # END line comparison
         snap()   # the suite goes on with the new key

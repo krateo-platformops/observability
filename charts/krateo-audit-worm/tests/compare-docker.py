@@ -372,13 +372,14 @@ with tempfile.TemporaryDirectory() as tmp:
     @scenario
     def full_ends_the_alert():
         # the mismatch Alert holds until a full run says ok, and a mismatch after that opens it again
-        mm = next(d for d in docs if d["kind"] == "Alert" and d["metadata"]["name"].endswith("-compare-mismatch"))["spec"]["where"]
+        mm = next(d for d in docs if d["kind"] == "Alert" and d["metadata"]["name"].endswith("-compare-mismatch"))
+        ALERT_NS, mm = mm["metadata"]["namespace"], mm["spec"]["where"]
         ch("DROP TABLE IF EXISTS otel_logs SYNC")
-        ch("CREATE TABLE otel_logs (Timestamp DateTime64(9), ServiceName LowCardinality(String), Body String) ENGINE = MergeTree ORDER BY Timestamp")
+        ch("CREATE TABLE otel_logs (Timestamp DateTime64(9), ServiceName LowCardinality(String), Body String, ScopeName String, ResourceAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
 
         def line(status, mode, ago):
             body = json.dumps({"attributes": {"event.name": "krateo.audit.compare", "krateo.audit.status": status, "krateo.audit.compare.mode": mode}})
-            ch(f"INSERT INTO otel_logs SELECT now64(9) - INTERVAL {ago} SECOND, 'krateo-audit-worm', '{body}'")
+            ch(f"INSERT INTO otel_logs SELECT now64(9) - INTERVAL {ago} SECOND, 'krateo-audit-worm', '{body}', '', map('k8s.namespace.name', '{ALERT_NS}')")
         firing = lambda: ch(f"SELECT toUInt8({mm})")
         check(firing() == "0", "no line: the Alert is quiet", firing())
         line("compare_mismatch", "night", 1000)
