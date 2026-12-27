@@ -8,7 +8,13 @@ server) is left out. A writer appends numbered CRI log lines without pausing whi
 stopped for several seconds and started again; a second container starts AND finishes while the
 agent is down. Every line must reach the exporter.
 
+The agent has no saved position at its very first start, and then reads a file that already exists from
+its end (start_at). "Everything is ready" is logged BEFORE that first look at the files, so the writer
+starts only once a line of a probe file has arrived.
+
 Controls, so a pass means something:
+  * the probe file's line from before the agent's start must NOT arrive: it shows that a line written
+    before the first look is skipped, which is why the writer waits;
   * the same run without checkpoints must LOSE lines (the defect this fixes);
   * the agent as the image's own user must NOT be able to use a root-owned checkpoint directory,
     which is what kubelet creates for the hostPath (why the chart sets runAsUser 0).
@@ -92,6 +98,22 @@ while n < count and not os.path.exists("/ctl/stop"):
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")
     f.write('%s stdout F {"tag":"%s","n":%d}\\n' % (ts, tag, n)); time.sleep(rate)
 open("/ctl/last-" + tag, "w").write(str(n))
+"""
+
+
+# Appends a line to the probe file until one of them is in the exporter's output: the agent's first look is over.
+PROBE = """
+import sys, time, datetime
+end = time.monotonic() + 60; n = 1
+while time.monotonic() < end:
+    n += 1
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")
+    with open("/pods/ns_probe_0p/app/0.log", "a") as f: f.write('%s stdout F {"tag":"probe","n":%d}\\n' % (ts, n))
+    time.sleep(0.2)
+    try:
+        if "logRecords" in open("/out/logs.jsonl").read(): sys.exit(0)
+    except FileNotFoundError: pass
+sys.exit(1)
 """
 
 
@@ -193,9 +215,12 @@ class Case:
         return int(self.helper(f"print(open('/ctl/last-{tag}').read())").strip())
 
     def run(self, stop="stop", rotate=False, down=6):
+        self.helper("import os; os.makedirs('/pods/ns_probe_0p/app'); open('/pods/ns_probe_0p/app/0.log','w')"
+                    ".write('2026-01-01T00:00:00.000000000Z stdout F {\"tag\":\"probe\",\"n\":1}\\n')")
         self.agent()
         if not self.ready():
             raise SystemExit("agent did not start:\n" + self.logs()[-1500:])
+        self.helper(PROBE)  # ends with an error, and so ends the test, if no line of the probe arrives within 60 s
         self.helper(WRITER, "a", "/pods/ns_app-a_0a/app/0.log", "1000000", "0.01", detach="wa")
         time.sleep(5)
         sh("docker", stop, *(["-t", "30"] if stop == "stop" else []), f"{self.id}-agent")
@@ -228,6 +253,8 @@ class Case:
             gone = sorted(set(range(1, n + 1)) - set(seen))
             res[t] = {"written": n, "missing": len(gone), "duplicates": len(seen) - len(set(seen)), "ranges": ranges(gone)}
         res["a"]["stop_returned_at"] = at_stop
+        probe = got.get("probe", [])
+        check(bool(probe) and 1 not in probe, f"CONTROL {self.id}: the probe's line from before the agent's start is skipped, later ones arrive ({sorted(probe)[:3]})")
         res["torn_fragments"] = self.torn
         if self.torn and stop != "kill":
             check(False, f"{self.id}: {self.torn} torn fragment(s) in the exporter output after a clean {stop}")
