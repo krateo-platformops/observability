@@ -216,10 +216,8 @@ spec:
                 - name: VERIFY_FAST_WINDOW_HOURS
                   value: {{ $.Values.verify.fastWindowHours | quote }}
                 {{- if $cp }}
-                {{- $acks := list }}
-                {{- range $.Values.checkpoint.acknowledgedForks }}{{ $acks = append $acks (printf "%d:%s" (int .seq) .sha256) }}{{ end }}
                 - name: VERIFY_ACK_FORKS
-                  value: {{ join " " $acks | quote }}
+                  value: {{ include "krateo-audit-worm.ackForks" $ | quote }}
                 {{- end }}
                 {{- include "krateo-audit-worm.cpEnv" $ | nindent 16 }}
                 {{- include "krateo-audit-worm.chEnv" (dict "root" $ "secret" $.Values.verify.credentialsSecret "qt" $.Values.verify.queryTimeoutSeconds) | nindent 16 }}

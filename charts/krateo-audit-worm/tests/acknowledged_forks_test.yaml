@@ -1,0 +1,38 @@
+suite: checkpoint.acknowledgedForks reaches the seal Job and the verify Job as the same text
+templates:
+  - templates/cronjob-seal.yaml
+  - templates/cronjob-verify.yaml
+release:
+  name: audit
+  namespace: obs
+values:
+  - ../ci/checkpoints-values.yaml
+tests:
+  - it: two entries, in the order they are declared
+    set:
+      checkpoint.acknowledgedForks:
+        - {seq: 12, sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", reason: "restore of the head record"}
+        - {seq: 7, sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", reason: "an earlier restore"}
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content:
+            name: SEAL_ACK_FORKS
+            value: "12:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 7:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        template: templates/cronjob-seal.yaml
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: VERIFY_ACK_FORKS
+            value: "12:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 7:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        template: templates/cronjob-verify.yaml
+        documentIndex: 0
+
+  - it: with none declared the seal step gets an empty list
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env
+          content:
+            name: SEAL_ACK_FORKS
+            value: ""
+        template: templates/cronjob-seal.yaml

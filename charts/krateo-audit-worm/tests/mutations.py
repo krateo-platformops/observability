@@ -18,7 +18,7 @@ CHART = pathlib.Path(__file__).resolve().parent.parent
 MUTATIONS = {
     "owed-from-sealed-at": (
         "the head is behind by sealed_at, not window_end",
-        [("seal_seq > $H_SEQ AND window_end < now64(9) - toIntervalSecond($((LAGS + G)))\")\n", "seal_seq > $H_SEQ AND sealed_at < now64(9) - toIntervalSecond($((LAGS + G)))\")\n")],
+        [("seal_seq > $H_SEQ AND window_end < $RUN_T - toIntervalSecond($((LAGS + G)))\")\n", "seal_seq > $H_SEQ AND sealed_at < $RUN_T - toIntervalSecond($((LAGS + G)))\")\n")],
         "stale_head (High)"),
     "unchecked-signature-written": (
         "a signature that fails the pinned-key check is written anyway",
@@ -45,6 +45,22 @@ MUTATIONS = {
         "the verifier accepts a copy whose signature does not verify",
         [("openssl dgst -sha256 -verify \"$_pem\" -signature \"$W/s.der\" \"$4\" >/dev/null 2>&1 || { echo invalid; return; }", "openssl dgst -sha256 -verify \"$_pem\" -signature \"$W/s.der\" \"$4\" >/dev/null 2>&1 || true")],
         "junk and forged copies change no status"),
+    "signer-ignores-copies-above": (
+        "the seal pod signs although a verified copy is above the record",
+        [("printf '%s\\n' \"$ASEQ\" > \"$W/above.ok\"", ":")],
+        "signer: the record is one head back"),
+    "signer-believes-every-row": (
+        "a stored copy blocks the signer without its signature being checked",
+        [("if [ \"$(check_one \"$AKID\" \"$ASNS\" \"$ASIG\" \"$W/a.msg\")\" = \"ok\" ]; then", "if true; then")],
+        "signer: 100 false copies above the head"),
+    "signer-no-second-read": (
+        "a copy above the head that was read is a regression, without reading the head again",
+        [("elif [ \"$NSEQ\" -ge \"$ASEQ\" ]; then", "elif false; then")],
+        "the head has caught up since: head_race"),
+    "signer-keeps-the-signature": (
+        "a signature that is not written stays on the volume",
+        [("trap 'rm -f \"$W/out/sig\" \"$W/head.json\"' EXIT", ":")],
+        "the signature that was not written is nowhere"),
     "walk-ignores-same-seal": (
         "two different messages for one seal (and two heads that name one predecessor) are not a violation",
         [("if ((pd[d] in fk) && fk[pd[d]] != d) { viol[d] = 1; viol[fk[pd[d]]] = 1 } else fk[pd[d]] = d", "fk[pd[d]] = d"),
@@ -69,6 +85,7 @@ def run(copy_chart):
 names = sys.argv[1:] or ["control", *MUTATIONS]
 bad = 0
 with tempfile.TemporaryDirectory() as tmp:
+    shutil.copytree(CHART.parents[1] / "tests", pathlib.Path(tmp) / "tests")   # the suite imports docker_guard from the repository's tests, three levels above its own directory
     for name in names:
         dst = pathlib.Path(tmp) / name / "krateo-audit-worm"
         shutil.copytree(CHART, dst)
