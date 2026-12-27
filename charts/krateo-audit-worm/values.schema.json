@@ -419,7 +419,7 @@
         },
         "acknowledgedForks": {
           "type": "array",
-          "description": "Signed heads that were left aside on purpose (a restore of the key service's record to an older version). One entry per left-aside branch, naming its NEWEST head: the number and the sha256 of its message, as the status line shows them (left_aside_seq, left_aside_sha256), and why. It covers that head and the heads it names down to the fork, not a head that names it later. Never an off switch: a head added to that branch afterwards is not covered.",
+          "description": "Signed heads that were left aside on purpose (a restore of the key service's record to an older version). One entry per left-aside branch, naming its NEWEST head: the number and the sha256 of its message, as the status line shows them (left_aside_seq, left_aside_sha256), and why. It covers that head and the heads it names down to the fork, not a head that names it later. Never an off switch: a head added to that branch afterwards is not covered. The seal Job reads the same list: it signs nothing while a stored copy above the signed head verifies and is not named here.",
           "items": {
             "type": "object",
             "additionalProperties": false,

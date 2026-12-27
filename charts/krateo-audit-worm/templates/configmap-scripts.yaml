@@ -433,7 +433,8 @@ data:
     # newest seal signed, its signature, its number and hash). This decides whether the newest seal is to be signed and builds the one message; the pod's later
     # steps sign it, check the signature against the pinned key and write the head in ONE check-and-set. Nothing is written anywhere before the signature exists
     # and has been checked, so a stop at any point leaves no trace. The database holds a COPY of every head written (written after it); no decision here trusts it
-    # except to refuse once: copies with no head in the key service (head_missing). A rolled-back head is the verifier's to see, from copies that verify.
+    # except to refuse: copies with no head in the key service (head_missing), and a copy ABOVE the head that verifies against a pinned key (head_regression). The
+    # second is decided by the later steps: copies_above lists the candidates, check.sh verifies them, put.sh reads the head once more.
     #   - no record in the key service: with copies in the database, head_missing (a record that was deleted for good); with none, the first anchor over the
     #     newest seal, and only if the whole chain verifies.
     #   - a record whose data is gone (deleted or destroyed version) or that is not a well-formed message: head_missing, head_detached. Never "empty".
@@ -495,8 +496,47 @@ data:
       if [ "$(wc -l < /work/msg)" != "16" ] || [ "$(msgf /work/msg seq)" != "$SEAL_TOP" ] || [ "$(msgf /work/msg seal_hash)" != "$(CHQ -q "SELECT seal_hash FROM $SEALT WHERE seal_seq = $SEAL_TOP")" ]; then
         echo "the message of seal $SEAL_TOP could not be built" >&2; : > /work/msg; return 2
       fi
+      if [ "$KIND" = "head" ]; then copies_above; fi
       printf 'SEQ=%s\nKIND=%s\n' "$SEAL_TOP" "$KIND" > /work/plan.env
       echo "to sign: seal $SEAL_TOP ($KIND)"
+    }
+
+    # copies_above: the stored copies whose number is above the head's, newest first, for check.sh (/work/above.tsv: seal, key id, signing time, signature, message in hex).
+    # Left out: rows that are not in the sealer's form, and the heads named in checkpoint.acknowledgedForks with the heads they name.
+    # At most ABOVE_LIMIT copies are handed on and ABOVE_ROWS looked at; more is head_copies_over_limit (WARN).
+    ABOVE_LIMIT=200
+    ABOVE_ROWS=20000
+    copies_above() {
+      : > /work/above.tsv
+      ABOVE_N=$(CHQ -q "SELECT count() FROM $CPT WHERE seal_seq > $H_SEQ")
+      [ "$ABOVE_N" != "0" ] || return 0
+      _form="length(message) <= 4096 AND length(signature) <= 1024 AND match(signature, '^vault:v[0-9]+:[A-Za-z0-9+/=]+$') AND match(extract(message, '(?m)^key_id=([^\n]*)$'), '^[a-z0-9._-]{1,64}\\\\.v[0-9]+$') AND match(extract(message, '(?m)^signed_at_ns=([^\n]*)$'), '^[0-9]{1,19}$') AND position(message, concat(char(10), 'seq=', toString(seal_seq), char(10))) > 0"
+      _dig="lower(hex(SHA256(message)))"
+      _row="lower(hex(SHA256(concat(message, signature))))"
+      CHQ -q "SELECT DISTINCT seal_seq, $_dig, extract(message, '(?m)^prev_head_sha256=([0-9a-f]{64})$'), $_row AS r FROM $CPT WHERE seal_seq > $H_SEQ AND $_form ORDER BY seal_seq DESC, r LIMIT $((ABOVE_ROWS + 1)) FORMAT TSV" > /work/above.ids
+      : > /work/above.pick
+      _o=$(awk -F'\t' -v acks="${SEAL_ACK_FORKS:-}" -v lim="$ABOVE_LIMIT" -v max="$ABOVE_ROWS" '
+        { n++; dg[n] = $2; rw[n] = $4; if (!($2 in sq)) { sq[$2] = $1; pd[$2] = $3 } }
+        END {
+          na = split(acks, A, " ")
+          skip = (n > max && na > 0) ? 1 : 0
+          for (i = 1; i <= na; i++) { split(A[i], P, ":"); d = P[2]
+            if (!(d in sq) || sq[d] != P[1]) continue
+            while ((d in sq) && !(d in cov)) { cov[d] = 1; d = pd[d] } }
+          c = 0; t = 0
+          for (i = 1; i <= n; i++) { if (dg[i] in cov) continue
+            c++; if (!skip && t < lim) { t++; print rw[i] > "/work/above.pick" } }
+          printf "%d %d\n", c, t }' /work/above.ids)
+      rm -f /work/above.ids
+      ABOVE_LEFT=${_o% *}; ABOVE_TAKEN=${_o#* }
+      if [ "$ABOVE_LEFT" -gt "$ABOVE_TAKEN" ]; then
+        EVENT=krateo.audit.checkpoint emit krateo-audit-sealer head_copies_over_limit WARN 13 "audit signed head: $ABOVE_LEFT stored copies above the signed head, only $ABOVE_TAKEN are checked before signing" ",'krateo.audit.checkpoint.copies_above','$ABOVE_LEFT','krateo.audit.checkpoint.copies_above_checked','$ABOVE_TAKEN'"
+      fi
+      if [ "$ABOVE_TAKEN" != "0" ]; then
+        _list=$(sed "s/.*/'&'/" /work/above.pick | paste -sd, -)
+        CHQ -q "SELECT seal_seq, extract(message, '(?m)^key_id=([^\n]*)$'), extract(message, '(?m)^signed_at_ns=([^\n]*)$'), signature, lower(hex(message)) FROM $CPT WHERE seal_seq > $H_SEQ AND $_form AND $_row IN ($_list) ORDER BY seal_seq DESC, $_row LIMIT 1 BY $_row FORMAT TSV" > /work/above.tsv
+      fi
+      rm -f /work/above.pick
     }
 
     # head_event STATUS TEXT: a tamper-class reason: the pod's last step fails the Job with it, and the sealer's own event says it for the Alert.
@@ -1284,18 +1324,46 @@ data:
     esac
     set_status sign ok "" ""
 
+  lib-sig.sh: |
+    # Shared by check.sh (seal pod) and sig.sh (verify pod): one definition of what a signature that verifies is. Runs in the OpenSSL image, with the pinned keys at /keys.
+    . /scripts/lib.sh
+    W=/work
+    TAB=$(printf '\t')
+
+    # check_one KEY_ID SIGNED_AT_NS SIGNATURE MESSAGE_FILE: prints ok, unpinned or invalid.
+    check_one() {
+      case "$1" in ''|*[!a-z0-9._-]*) echo invalid; return ;; esac
+      [ "$(msgf "$4" key_id)" = "$1" ] || { echo invalid; return; }
+      _sv=${3#vault:v}; _sv=${_sv%%:*}
+      printf '%s' "$3" | sed 's/^vault:v[0-9]*://' | base64 -d > "$W/s.der" 2>/dev/null
+      _pem="/keys/$1.pem"; _pinned=1
+      if [ ! -r "$_pem" ]; then _pinned=0; _pem="$W/svc/$1.pem"; [ -r "$_pem" ] || { echo invalid; return; }; fi
+      # the fingerprint of a key, once per key and run
+      _fpf="$W/fp.$1.$_pinned"
+      if [ -s "$_fpf" ]; then _fp=$(cat "$_fpf")
+      else _fp=$(openssl pkey -pubin -in "$_pem" -outform DER 2>/dev/null | sha256sum | cut -c1-16); [ -z "$_fp" ] || printf '%s' "$_fp" > "$_fpf"; fi
+      if [ "$(msgf "$4" key_fp)" != "$_fp" ] || [ "$_sv" != "${1##*.v}" ]; then echo invalid; return; fi
+      if [ "$_pinned" = "1" ]; then
+        _exp=$(awk -F"$TAB" -v k="$1" '$1 == k { print $2 }' /keys/validity.tsv 2>/dev/null)
+        if [ -n "$_exp" ] && [ $(($2 / 1000000000)) -gt "$_exp" ]; then echo invalid; return; fi
+      fi
+      openssl dgst -sha256 -verify "$_pem" -signature "$W/s.der" "$4" >/dev/null 2>&1 || { echo invalid; return; }
+      if [ "$_pinned" = "1" ]; then echo ok; else echo unpinned; fi
+    }
+
   check.sh: |
     #!/bin/sh
     # Step 4 of the seal pod, in the OpenSSL image, holding no credential: check the signature against the PINNED public key (the release's checkpoint.publicKeys,
     # mounted at /keys) before anything is written. A signature that does not verify is never written: the head stays as it was, and the next run signs again once
-    # the pin is right. A key version that is not pinned is written but marked unpinned, if it verifies against the key the service just returned (it is genuine,
+    # the pin is right. Then the stored copies above the head (work/above.tsv), newest first, up to the first that verifies against a pinned key: its number goes to work/above.ok.
+    # A signature that is not written is deleted. A key version that is not pinned is written but marked unpinned, if it verifies against the key the service just returned (it is genuine,
     # the operator has not pinned it); the verifier says checkpoint_key_unpinned until the pin is added.
     set -u
-    . /scripts/lib.sh
-    W=/work
+    . /scripts/lib-sig.sh
     [ "${CP_ENABLED:-0}" = "1" ] || exit 0
     [ ! -e "$W/stop" ] || exit 0
     [ -s "$W/plan.env" ] && [ -s "$W/out/sig" ] || exit 0
+    trap 'rm -f "$W/sig.der" "$W/s.der" "$W/a.msg" "$W/above.tsv"' EXIT
     MSG="$W/msg"
     KID=$(msgf "$MSG" key_id); MFP=$(msgf "$MSG" key_fp)
     case "$KID" in ''|*[!a-z0-9._-]*) KID=invalid ;; esac
@@ -1312,17 +1380,32 @@ data:
     else BAD="the signature does not verify and $KID is not pinned"; fi
     if [ -n "$BAD" ]; then
       echo "check: $BAD"; : > "$W/stop"; set_status check fail signature_invalid "$BAD"
-    else
-      set_status check ok "" ""
+      rm -f "$W/out/sig"
+      exit 0
     fi
+    if [ -s "$W/above.tsv" ]; then
+      while IFS="$TAB" read -r ASEQ AKID ASNS ASIG AHEX; do
+        [ -n "$AHEX" ] || continue
+        printf '%s' "$AHEX" | xxd -r -p > "$W/a.msg"
+        if [ "$(check_one "$AKID" "$ASNS" "$ASIG" "$W/a.msg")" = "ok" ]; then
+          printf '%s\n' "$ASEQ" > "$W/above.ok"
+          echo "check: the stored copy of the head of seal $ASEQ is above the signed head and verifies against the pinned key $AKID"
+          break
+        fi
+      done < "$W/above.tsv"
+    fi
+    set_status check ok "" ""
 
   put.sh: |
     #!/bin/sh
     # Step 5 of the seal pod, in the key service's image, token only: write the signed head in ONE check-and-set write, against the version the keyinfo step read
     # (0 when there was no record), and only if the signature was checked. The record is complete in that one write: the message, its signature, its number and
     # hash. A refused write means another pod wrote first: nothing else was changed anywhere, this pod is done (head_race, a warning, not a tamper).
+    # A verified copy above the head (work/above.ok): write nothing and read the head once more. It has reached the copy's number: head_race. If not: head_regression.
     set -u
     . /scripts/lib-bao.sh
+    # the signature is removed
+    trap 'rm -f "$W/out/sig" "$W/head.json"' EXIT
     [ "${CP_ENABLED:-0}" = "1" ] || exit 0
     [ ! -e "$W/stop" ] || exit 0
     [ -e "$W/ok" ] || exit 0
@@ -1331,6 +1414,24 @@ data:
     HV=$(sed -n 's/^HEAD_VERSION=//p' "$W/head.env")
     case "$HV" in ''|*[!0-9]*) set_status put fail unexpected "the record's version was not read unambiguously: nothing written"; echo "put: unexpected: no unambiguous version"; exit 0 ;; esac
     bao_login put "$BAO_ROLE"
+    if [ -s "$W/above.ok" ]; then
+      ASEQ=$(cat "$W/above.ok")
+      mkdir -p "$W/now"
+      read_head put "$W/now"
+      NSTATE=$(sed -n 's/^HEAD_STATE=//p' "$W/now/head.env"); NSEQ=$(msgf "$W/now/head.msg" seq)
+      case "$NSEQ" in ''|*[!0-9]*) NSEQ=0 ;; esac
+      if [ "$NSTATE" != "exists" ]; then
+        set_status put fail head_missing "the signed head's data is gone from the key service"
+        echo "put: head_missing: nothing written"
+      elif [ "$NSEQ" -ge "$ASEQ" ]; then
+        set_status put fail head_race "another pod wrote the signed head first: this one changed nothing"
+        echo "put: head_race: another pod wrote the signed head first (seal $NSEQ)"
+      else
+        set_status put fail head_regression "the signed head is seal $NSEQ, and a stored copy of the head of seal $ASEQ verifies against a pinned key"
+        echo "put: head_regression: the signed head is seal $NSEQ, a verified copy of the head of seal $ASEQ is above it: nothing written until the record is restored or the head is acknowledged"
+      fi
+      exit 0
+    fi
     printf '{"options":{"cas":%s},"data":{"seq":"%s","seal_hash":"%s","key_id":"%s","at":"%s","message_b64":"%s","signature":"%s"}}' "$HV" "$SEQ" "$SH" "$KID" "$SNS" "$ENC" "$SIG" > "$W/head.json"
     if bao write -format=json "$HEAD_MOUNT/data/$HEAD_PATH" @"$W/head.json" >/dev/null 2>"$ERRF"; then
       cp "$W/msg" "$W/head.msg"; cp "$W/out/sig" "$W/head.sig"; : > "$W/committed"
@@ -1491,34 +1592,11 @@ data:
     # key: genuine, not yet pinned; with no such copy it is invalid, so a made-up key id is never "unpinned"). A pinned key that differs from the service's copy is
     # listed in /work/keychanged.
     set -u
-    . /scripts/lib.sh
-    W=/work
+    . /scripts/lib-sig.sh
     [ "${CP_ENABLED:-0}" = "1" ] || exit 0
     BI=${BATCH_INDEX:-0}
     [ ! -e "$W/nospace" ] || { echo "sig: the work volume is full; nothing to check"; rm -f "$W/chk.tsv"; exit 0; }
     if [ "$BI" = "0" ]; then : > "$W/sig.tsv"; : > "$W/keychanged"; fi
-    TAB=$(printf '\t')
-
-    # check_one KEY_ID SIGNED_AT_NS SIGNATURE MESSAGE_FILE: prints ok, unpinned or invalid.
-    check_one() {
-      case "$1" in ''|*[!a-z0-9._-]*) echo invalid; return ;; esac
-      [ "$(msgf "$4" key_id)" = "$1" ] || { echo invalid; return; }
-      _sv=${3#vault:v}; _sv=${_sv%%:*}
-      printf '%s' "$3" | sed 's/^vault:v[0-9]*://' | base64 -d > "$W/s.der" 2>/dev/null
-      _pem="/keys/$1.pem"; _pinned=1
-      if [ ! -r "$_pem" ]; then _pinned=0; _pem="$W/svc/$1.pem"; [ -r "$_pem" ] || { echo invalid; return; }; fi
-      # the fingerprint of a key is worked out once per key and run, not once per copy (70,000 copies would run it 70,000 times)
-      _fpf="$W/fp.$1.$_pinned"
-      if [ -s "$_fpf" ]; then _fp=$(cat "$_fpf")
-      else _fp=$(openssl pkey -pubin -in "$_pem" -outform DER 2>/dev/null | sha256sum | cut -c1-16); [ -z "$_fp" ] || printf '%s' "$_fp" > "$_fpf"; fi
-      if [ "$(msgf "$4" key_fp)" != "$_fp" ] || [ "$_sv" != "${1##*.v}" ]; then echo invalid; return; fi
-      if [ "$_pinned" = "1" ]; then
-        _exp=$(awk -F"$TAB" -v k="$1" '$1 == k { print $2 }' /keys/validity.tsv 2>/dev/null)
-        if [ -n "$_exp" ] && [ $(($2 / 1000000000)) -gt "$_exp" ]; then echo invalid; return; fi
-      fi
-      openssl dgst -sha256 -verify "$_pem" -signature "$W/s.der" "$4" >/dev/null 2>&1 || { echo invalid; return; }
-      if [ "$_pinned" = "1" ]; then echo ok; else echo unpinned; fi
-    }
 
     while IFS="$TAB" read -r SEQ KID KIND SNS MATCH SIG HEX DIG; do
       [ -n "$SEQ" ] || continue
@@ -1622,7 +1700,8 @@ data:
     ATTR_SLICE=$MODE
 
     # line STATUS SEVERITY NUMBER BODY EXTRA: one line, built by the database.
-    line() { emit "$SVC" "$1" "$2" "$3" "$4" ",'krateo.audit.compare.mode','$MODE'${5:-}"; }
+    SERVER_TZ=unknown
+    line() { emit "$SVC" "$1" "$2" "$3" "$4" ",'krateo.audit.compare.mode','$MODE','krateo.audit.compare.server_time_zone','$SERVER_TZ'${5:-}"; }
     # local_line STATUS BODY ERROR TABLE CODE: the same line built without the database (a table that cannot be read says so without asking again).
     local_line() { emit_local "$SVC" "$1" ERROR 17 "$2" "$3" ",\"krateo.audit.compare.mode\":\"$MODE\",\"krateo.audit.compare.table\":\"${4:-none}\",\"krateo.audit.compare.code\":\"${5:-none}\""; }
     # fail_q TEXT: a query failed. The three outcomes the Alerts tell apart: the login may not read a table, a time limit, anything else.
@@ -1672,6 +1751,11 @@ data:
     for _x in "$SRC" "$WORM" "$SEAL"; do
       qq "SELECT 1 FROM $_x LIMIT 1 FORMAT TSV" "$W/cmp.probe"
     done
+
+    # The server's time zone, for the line.
+    qq "SELECT serverTimezone() FORMAT TSV" "$W/cmp.tz"
+    SERVER_TZ=$(tr -cd 'A-Za-z0-9/_+-' < "$W/cmp.tz" | cut -c1-64)
+    [ -n "$SERVER_TZ" ] || SERVER_TZ=unknown
 
     # The types of the eight hashed columns in the source and in the copy (a LowCardinality wrapper gives the same text and is not a difference). A time precision or zone that is
     # not the same gives another text, and then every older row would look different: the line names the columns, so that is what is looked at first. It changes no status.

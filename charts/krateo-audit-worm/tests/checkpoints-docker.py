@@ -47,6 +47,7 @@ BAO_IMAGE = "{repository}:{tag}".format(**VALUES["images"]["keyService"])
 SSL_IMAGE = "{repository}:{tag}".format(**VALUES["images"]["openssl"])
 TZ = os.environ.get("SERVER_TZ", "UTC")
 KEY = "audit" + "-checkpoint"
+KEY_IN_USE = [KEY]   # checkpoint.signer.transit.keyName as the pods get it
 HEADP = "audit-worm/head"
 AUD = "audit-test"
 fails = 0
@@ -64,6 +65,18 @@ def check(ok, what, detail=""):
     global fails
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  {what}{'' if ok else '  ' + str(detail)[:500] + '  ' + DIAG[0][:900]}", flush=True)
+
+
+def readme_query():
+    """The query of the README's recovery, as it is printed there ('' if it is not found)."""
+    m = re.search(r"    SELECT lower\(hex\(SHA256\(concat\(c\.message.*?LIMIT 20\n", (CHART / "README.md").read_text(), re.S)
+    return m.group(0) if m else ""
+
+
+def readme_line_query(copy_id):
+    """The query that compares a copy with its log line, as it is printed in the README ('' if it is not found)."""
+    m = re.search(r"    SELECT l\.Timestamp AS line_at,\n.*?ORDER BY line_at DESC\n", (CHART / "README.md").read_text(), re.S)
+    return m.group(0).replace("<copy_id>", copy_id) if m and "<copy_id>" in m.group(0) else ""
 
 
 def b64u(b):
@@ -128,7 +141,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def bao_env(role="seal-role", addr=None, token=True):
         return {"BAO_ADDR": addr if addr is not None else f"http://{BAO}:8200", "BAO_CLIENT_TIMEOUT": "5s", "BAO_MOUNT": "transit",
-                "BAO_AUTH_MOUNT": "kubernetes", "BAO_ROLE": role, "JWT_FILE": "/var/run/audit-token/token", "KEY_NAME": KEY,
+                "BAO_AUTH_MOUNT": "kubernetes", "BAO_ROLE": role, "JWT_FILE": "/var/run/audit-token/token", "KEY_NAME": KEY_IN_USE[0],
                 "HEAD_MOUNT": "secret", "HEAD_PATH": HEADP}
 
     def cp_env(enabled="1", grace="3600"):
@@ -220,20 +233,21 @@ with tempfile.TemporaryDirectory() as tmp:
         FAKECH = f"{tmp}/fakech/clickhouse-client:/usr/local/bin/clickhouse-client:ro"
         STEPS = ("keyinfo", "seal", "sign", "check", "put", "copy")
 
-        def seal_pod(addr=None, grace="3600", role="seal-role", lag="0", crash=None, work="work", fail_ch_after=None):
+        def seal_pod(addr=None, grace="3600", role="seal-role", lag="0", crash=None, work="work", fail_ch_after=None, acks="", put_addr=None):
             """The pod's steps in order: keyinfo, seal, sign, check, put, copy, then finish. An init step that fails (exit != 0) ends the pod, as Kubernetes does.
             crash=<step> stops the pod after that step, as a kill or the Job's deadline would. fail_ch_after=N: the database answers N queries of the seal step, then
-            is gone (a store that goes away in the middle of a run)."""
+            is gone (a store that goes away in the middle of a run). acks = checkpoint.acknowledgedForks as the chart passes it; put_addr: the key service's address for the put step only."""
             if work == "work":
                 wipe_work()
             out = {"signs": "", "puts": ""}
             cpe = cp_env(grace=grace)
             env = {**cpe, **bao_env(role=role, addr=addr)}
-            chenv = {**cpe, **ch_env(), "LAG_SECONDS": lag}
+            chenv = {**cpe, **ch_env(), "LAG_SECONDS": lag, "SEAL_ACK_FORKS": acks}
+            putenv = env if put_addr is None else {**env, "BAO_ADDR": put_addr}
             if fail_ch_after is not None:
                 chenv["FAIL_AFTER"] = str(fail_ch_after)
             for name, image, e, m in (("keyinfo", BAO_IMAGE, env, [TOK]), ("seal", CH_IMAGE, chenv, [FAKECH] if fail_ch_after is not None else []),
-                                      ("sign", BAO_IMAGE, env, [TOK]), ("check", SSL_IMAGE, cpe, [KEYS]), ("put", BAO_IMAGE, env, [TOK]),
+                                      ("sign", BAO_IMAGE, env, [TOK]), ("check", SSL_IMAGE, cpe, [KEYS]), ("put", BAO_IMAGE, putenv, [TOK]),
                                       ("copy", CH_IMAGE, {**cpe, **ch_env()}, [])):
                 rc, o = run_step(image, name, e, m, network=(name != "check"), work=work)
                 out[name] = (rc, o)
@@ -352,6 +366,25 @@ with tempfile.TemporaryDirectory() as tmp:
             p = seal_pod()
             check(p["rc"] == 0 and head()["seq"] == top(), f"{label}: a new seal, and the head is the newest seal", (p["rc"], txt(p)[-300:]))
             return p
+
+        def sign_on(label):
+            """A new seal, signed over the record AS IT IS, built here without the chart's scripts: the state in which a head follows a rolled-back record. The seal pod refuses to
+            make it (section 10c), and the verifier must still find it, whoever made it."""
+            seal_only(1)
+            cur = head()
+            m0 = base64.b64decode(cur["data"]["message_b64"])
+            kid, kfp = (re.search(rf"(?m)^{k}=(.*)$", m0.decode()).group(1) for k in ("key_id", "key_fp"))
+            n = top()
+            ws, we, rows, seg, prev, seal, sat, now = q("SELECT toUnixTimestamp64Nano(window_start), toUnixTimestamp64Nano(window_end), row_count, segment_hash, prev_seal_hash, seal_hash, "
+                                                        f"toUnixTimestamp64Nano(sealed_at), toUnixTimestamp64Nano(now64(9)) FROM krateo_audit_seal WHERE seal_seq = {n}").split("\t")
+            m = (f"krateo-audit-head/v1\nalg=ecdsa-p256-sha256\nkind=head\nkey_id={kid}\nkey_fp={kfp}\nseq={n}\nwindow_start_ns={ws}\nwindow_end_ns={we}\nrow_count={rows}\n"
+                 f"segment_hash={seg}\nprev_seal_hash={prev}\nseal_hash={seal}\nsealed_at_ns={sat}\nsigned_at_ns={now}\nprev_head_seq={cur['seq']}\nprev_head_sha256={hashlib.sha256(m0).hexdigest()}\n").encode()
+            mb = base64.b64encode(m).decode()
+            rc1, sig, e1 = bao("write", "-field=signature", f"transit/sign/{KEY}/sha2-256", f"input={mb}", "marshaling_algorithm=asn1", f"key_version={kid.rsplit('.v', 1)[1]}")
+            rc2, _, e2 = bao("kv", "put", "-mount=secret", f"-cas={cur['version']}", HEADP, f"seq={n}", f"seal_hash={seal}", f"key_id={kid}", f"at={now}", f"message_b64={mb}", f"signature={sig}")
+            r = q("INSERT INTO krateo_audit_checkpoint (seal_seq, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, message, signature) "
+                  f"SELECT {n}, 'head', '{kid}', '{kfp}', fromUnixTimestamp64Nano(toInt64({now})), {cur['seq']}, '{hashlib.sha256(m0).hexdigest()}', unhex('{m.hex()}'), '{sig}'")
+            check(rc1 == 0 and rc2 == 0 and head()["seq"] == n and ncopies(n) == 1, f"(setup) {label}: a head over the newest seal that names the record as it is", (rc1, e1, rc2, e2, r))
 
         def rewrite(victim, body):
             """What someone with write access to the tables does: replace a row (its content and its row_hash, so the row still hashes), then
@@ -536,8 +569,12 @@ with tempfile.TemporaryDirectory() as tmp:
         check(rc == 0 and head()["seq"] == int(older["seq"]) < h_new["seq"], "(setup) the record is rolled back one head (an older, valid record, written as the newest version)", (rc, e))
         out, a = verify_pod()
         check(out["rc"] != 0 and st(a) == "head_regression", "rolled back: the verifier says head_regression (a copy that verifies is above the record)", (out["rc"], st(a)))
+        # The signer does not extend a rolled-back record: the copy above it verifies, so the record is older than one it held. (Section 10c has every case of it.) The verifier
+        # must find the extended record all the same, so that state is built directly.
+        hv_, n_ = head()["version"], top()
         p = seal_pod()
-        check(p["rc"] == 0 and head()["seq"] == top(), "the signer extends the rolled-back record (it trusts only the key service)", (p["rc"], txt(p)[-200:]))
+        check(p["rc"] != 0 and "head_regression" in txt(p) and head()["version"] == hv_ and top() == n_ + 1, "the signer refuses to extend the rolled-back record (head_regression, the Job fails), and the seal is committed", (p["rc"], head()["version"], hv_, top(), n_, txt(p)[-300:]))
+        sign_on("rolled back and then extended")
         out, a = verify_pod()
         check(out["rc"] != 0 and st(a) == "head_regression", "rolled back and then extended: still head_regression (a verified copy lies between the head and its predecessor)", (out["rc"], st(a)))
         restore_all()
@@ -685,6 +722,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for n in (1, 2, 3):
             p = seal_pod()
             check(p["rc"] != 0 and "signature_invalid" in txt(p), f"a wrong pin, run {n}: refused (signature_invalid), the Job fails", (p["rc"], txt(p)[-300:]))
+            check(not (tmp / "work" / "out" / "sig").exists() and not (tmp / "work" / "sig.der").exists() and "vault:v" not in txt(p), f"a wrong pin, run {n}: the signature that was not written is nowhere", txt(p)[-200:])
         check(head()["version"] == hw["version"] and ncopies(top()) == 0, "nothing was written in any of them: the head did not move, no copy")
         write_keys([(f"{KEY}.v1", PEM1, ""), (f"{KEY}.v2", PEM2, "")])
         p = seal_pod()
@@ -777,7 +815,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(out["rc"] != 0 and st(a) == "head_regression", "walk: an acknowledgement with the wrong seq changes nothing", (out["rc"], st(a)))
         # --- then new heads on the rolled-back record: red each time
         for n in (1, 2, 3, 4):
-            sign_one(f"walk: new head {n} after the rollback")
+            sign_on(f"walk: new head {n} after the rollback")   # built directly: the seal pod refuses this state
             out, a = verify_pod()
             check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "left_aside_seq") == str(dC["seq"]) and w(a, "left_aside_sha256") == shaC,
                   f"walk: rolled back, then {n} new head{'s' if n > 1 else ''}: head_regression" + (" (still)" if n > 1 else ""), (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
@@ -811,7 +849,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check(put_record(dA) and head()["seq"] == int(dA["seq"]), "(setup) the record is rolled back to head A, past the head whose copy is gone", head())
         for n, more in ((1, 1), (2, 1), (4, 2)):
             for _ in range(more):
-                sign_one("walk: new head after the rollback past the missing copy")
+                sign_on("walk: new head after the rollback past the missing copy")   # built directly: the seal pod refuses this state
             out, a = verify_pod()
             check(out["rc"] != 0 and st(a) == "head_regression" and w(a, "left_aside_seq") == str(dC["seq"]) and w(a, "left_aside_sha256") == shaC,
                   f"walk: copy of B missing, rolled back to A, then {n} new head{'s' if n > 1 else ''} naming A: head_regression (C lies between A and the new head)", (out["rc"], st(a), {k: w(a, k) for k in NEWF}))
@@ -888,6 +926,152 @@ with tempfile.TemporaryDirectory() as tmp:
                 sh("sudo", "-n", "umount", str(tmp / sw), check=False)
         snap()
 
+        # ===== 10c. the seal pod and a record that is older than a copy that verifies =========================================
+        print("== the seal pod signs nothing while a verified copy is above the record ==", flush=True)
+        dA, dB, dC = baseline("signer")
+        snap()
+        shaB, shaC = dig(dB), dig(dC)
+
+        def no_signature_left(p):
+            """The signature that was not written: not on the volume, not in the log (the copy step prints a signature only with a new copy)."""
+            left = [f for f in ("out/sig", "sig.der", "s.der", "head.json", "above.tsv") if (tmp / "work" / f).exists()]
+            return not left and "vault:v" not in txt(p), left
+
+        def refused(label, **kw):
+            time.sleep(1.1)
+            insert(1)
+            v0, n0, c0 = head()["version"], top(), ncopies()
+            p = seal_pod(**kw)
+            clean, left = no_signature_left(p)
+            check(p["rc"] != 0 and '"krateo.audit.status":"head_regression"' in p["finish"][1] and head()["version"] == v0 and ncopies() == c0,
+                  f"signer: {label}: head_regression, the Job fails, no head and no copy is written", (p["rc"], head()["version"], v0, ncopies(), c0, txt(p)[-400:]))
+            check(top() == n0 + 1, f"signer: {label}: the seal is committed all the same", (top(), n0))
+            check(clean, f"signer: {label}: the signature that was not written is nowhere", left)
+            return p
+
+        def signs(label, warn=None, **kw):
+            time.sleep(1.1)
+            insert(1)
+            v0 = head()["version"]
+            p = seal_pod(**kw)
+            line = [json.loads(x)["attributes"] for x in p["seal"][1].splitlines() if '"head_copies_over_limit"' in x]
+            got = (line[0].get("krateo.audit.checkpoint.copies_above"), line[0].get("krateo.audit.checkpoint.copies_above_checked")) if line else None
+            check(p["rc"] == 0 and head()["seq"] == top() and head()["version"] == v0 + 1 and ncopies(top()) == 1, f"signer: {label}: the newest seal is signed", (p["rc"], head(), top(), txt(p)[-400:]))
+            check(got == warn, f"signer: {label}: " + (f"one warning line with the counts {warn}" if warn else "no warning about copies above the head"), got)
+            return p
+
+        def false_rows(n, above):
+            """n rows above every seal, in the form the sealer writes, whose signature is a real one of another message."""
+            c0 = ncopies()
+            r = q("INSERT INTO krateo_audit_checkpoint SELECT s, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, "
+                  "replaceOne(message, concat(char(10), 'seq=', toString(seal_seq), char(10)), concat(char(10), 'seq=', toString(s), char(10))), signature "
+                  f"FROM (SELECT *, {above} + n AS s FROM krateo_audit_checkpoint ARRAY JOIN range(1, {n + 1}) AS n WHERE seal_seq = {dC['seq']} LIMIT {n})")
+            check(ncopies() == c0 + n, f"(setup) {n} false copies above the head", (r, c0, ncopies()))
+
+        # rolled back by one head, by several, with seal runs in between that signed nothing
+        put_record(dB)
+        refused("the record is one head back")
+        refused("the same, the next run")
+        base = dC
+        reset(base)
+        put_record(dA)
+        refused("the record is two heads back")
+        reset(base)
+        put_record(dA)
+        seal_only(2)
+        refused("two heads back, with two unsigned seals since")
+        # the operator compares the newest copy with the seal, with the query of the README as it is printed there, and writes the copy back
+        rq = readme_query()
+        check(bool(rq), "the README holds the query")
+        got = [l.split("\t") for l in q(rq).splitlines()] if rq else []
+        check(bool(got) and got[0][1] == str(dC["seq"]) and got[0][5] == dC["seal_hash"] and got[0][6] == "1",
+              "the README's query puts the newest copy first, with its seal_hash (not the prev_seal_hash), and compares it with the seal", (got[:2], dC["seq"], dC["seal_hash"]))
+        put_record(dC)
+        signs("CONTROL the newest copy written back")
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok", "signer: written back and signed on: the verifier says ok", (out["rc"], st(a)))
+        # the copy of the head in between is gone: the newest one is enough
+        reset(base)
+        q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq = {dC['seq']} SETTINGS mutations_sync = 2")
+        put_record(dA)
+        refused("two heads back, only the copy of the middle one is left")
+
+        # acknowledged: the entry covers its head and the heads it names, nothing else
+        reset(base)
+        put_record(dA)
+        refused("the middle head acknowledged, the newest one not", acks=f"{dB['seq']}:{shaB}")
+        bad = ("0" if shaC[0] != "0" else "1") + shaC[1:]
+        refused("an acknowledgement with a wrong digest", acks=f"{dC['seq']}:{bad}")
+        refused("an acknowledgement with a wrong number", acks=f"{int(dC['seq']) + 1000}:{shaC}")
+        signs("the newest head acknowledged (it covers the head it names)", acks=f"{dC['seq']}:{shaC}")
+        out, a = verify_pod(acks=f"{dC['seq']}:{shaC}")
+        check(out["rc"] == 0 and st(a) == "ok" and w(a, "forks_acknowledged") == "1", "signer: acknowledged and signed on: the verifier says ok", (out["rc"], st(a)))
+
+        # false rows: they block nothing, below and above the limit, and below it they hide nothing
+        reset(base)
+        false_rows(100, 100000)
+        signs("100 false copies above the head")
+        reset(base)
+        false_rows(300, 100000)
+        signs("300 false copies above the head", warn=("300", "200"))
+        reset(base)
+        false_rows(100, 100000)
+        put_record(dB)
+        refused("the record one head back, with 100 false copies above the real one")
+        reset(base)
+        # the genuine message once more under a false signature: the genuine row is still the one that counts
+        q(f"INSERT INTO krateo_audit_checkpoint SELECT seal_seq, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, message, concat(signature, 'AAAA') FROM krateo_audit_checkpoint WHERE seal_seq = {dC['seq']}")
+        put_record(dB)
+        refused("the record one head back, the newest message stored a second time under a false signature")
+        reset(base)
+        q(f"INSERT INTO krateo_audit_checkpoint SELECT seal_seq + 100000, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, concat(message, repeat('x', 5000)), signature FROM krateo_audit_checkpoint WHERE seal_seq = {dC['seq']}")
+        signs("a row longer than any message")
+
+        # the races
+        reset(base)
+        q(f"ALTER TABLE krateo_audit_checkpoint DELETE WHERE seal_seq = {dC['seq']} SETTINGS mutations_sync = 2")
+        signs("the head is written, its copy is not there yet")
+        reset(base)
+        (tmp / "work2").mkdir(exist_ok=True)
+        (tmp / "work2").chmod(0o777)
+        sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "rm -rf /t/work2/* /t/work2/.[!.]*", check=False)
+        cpe, env = cp_env(), {**cp_env(), **bao_env()}
+        run_step(BAO_IMAGE, "keyinfo", env, [TOK], work="work2")       # the second pod has read the head
+        signs("the first of two pods")                                 # the first pod writes a newer head and its copy
+        time.sleep(1.1)
+        insert(1)
+        v0, c0, race = head()["version"], ncopies(), []
+        for name, image, e, m in (("seal", CH_IMAGE, {**cpe, **ch_env(), "LAG_SECONDS": "0"}, []), ("sign", BAO_IMAGE, env, [TOK]), ("check", SSL_IMAGE, cpe, [KEYS]),
+                                  ("put", BAO_IMAGE, env, [TOK]), ("copy", CH_IMAGE, {**cpe, **ch_env()}, []), ("finish", CH_IMAGE, {**cpe, **ch_env()}, [])):
+            race.append((name, *run_step(image, name, e, m, network=(name != "check"), work="work2")))
+        alltxt = "\n".join(x[2] for x in race)
+        check("is above the signed head and verifies" in race[2][2], "(setup) the second pod, with the head it read before, sees the first pod's copy above it", race[2])
+        check(race[-1][1] == 0 and "head_race" in alltxt and "head_regression" not in alltxt and head()["version"] == v0 and ncopies() == c0,
+              "signer: a copy above the head that was read, and the head has caught up since: head_race, a warning, nothing written", (race[-1], head()["version"], v0, alltxt[-400:]))
+        signs("the run after the race")
+
+        # the write of the head fails: nothing is left that could stop the next run
+        reset(base)
+        time.sleep(1.1)
+        insert(1)
+        v0, c0 = head()["version"], ncopies()
+        p = seal_pod(put_addr="http://127.0.0.1:9")
+        clean, left = no_signature_left(p)
+        check(p["rc"] == 0 and "unreachable" in txt(p) and head()["version"] == v0 and ncopies() == c0 and clean, "signer: the write of the head fails: a warning, no head, no copy, no signature left", (p["rc"], left, txt(p)[-300:]))
+        signs("the run after a failed write")
+        # a verified copy above the head, and the key service gone before the second read: nothing is concluded, nothing written
+        reset(base)
+        put_record(dB)
+        time.sleep(1.1)
+        insert(1)
+        v0 = head()["version"]
+        p = seal_pod(put_addr="http://127.0.0.1:9")
+        check(p["rc"] == 0 and "unreachable" in txt(p) and "head_regression" not in txt(p) and head()["version"] == v0, "signer: the head cannot be read a second time: unreachable (a warning), nothing written", (p["rc"], txt(p)[-300:]))
+        reset(base)
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok", "CONTROL the record and the tables restored: ok", (out["rc"], st(a)))
+        snap()
+
         # ===== 11. two pods racing ==============================================================================================
         print("== two seal pods race ==", flush=True)
         for d in ("work", "work2"):
@@ -902,15 +1086,15 @@ with tempfile.TemporaryDirectory() as tmp:
         run_step(CH_IMAGE, "seal", {**cpe, **ch_env(), "LAG_SECONDS": "0"}, work="work")
         sh("docker", "run", "--rm", "-v", f"{tmp}:/t", "--entrypoint", "sh", SSL_IMAGE, "-c", "cp -a /t/work/. /t/work2/", check=False)   # the second pod read the same head
         newest, hr = top(), head()
-        for w in ("work", "work2"):
-            run_step(BAO_IMAGE, "sign", env, [TOK], work=w)
-            run_step(SSL_IMAGE, "check", cpe, [KEYS], network=False, work=w)
+        for wdir in ("work", "work2"):
+            run_step(BAO_IMAGE, "sign", env, [TOK], work=wdir)
+            run_step(SSL_IMAGE, "check", cpe, [KEYS], network=False, work=wdir)
         pA = run_step(BAO_IMAGE, "put", env, [TOK], work="work")
         pB = run_step(BAO_IMAGE, "put", env, [TOK], work="work2")
         check("is now seal" in pA[1] and "head_race" not in pA[1], "the first pod writes the head", pA[1][-300:])
         check("head_race" in pB[1] and "is now seal" not in pB[1], "the second pod, with the version it read, loses the check-and-set and writes nothing", pB[1][-300:])
-        for w in ("work", "work2"):
-            run_step(CH_IMAGE, "copy", {**cpe, **ch_env()}, work=w)
+        for wdir in ("work", "work2"):
+            run_step(CH_IMAGE, "copy", {**cpe, **ch_env()}, work=wdir)
         fA = run_step(CH_IMAGE, "finish", {**cpe, **ch_env()}, work="work")
         fB = run_step(CH_IMAGE, "finish", {**cpe, **ch_env()}, work="work2")
         check(ncopies(newest) == 1 and head()["seq"] == newest and head()["version"] == hr["version"] + 1, "exactly one head advance and one copy for the seal both pods tried to sign", (ncopies(newest), head()["version"], hr["version"]))
@@ -971,6 +1155,167 @@ with tempfile.TemporaryDirectory() as tmp:
         out, a = verify_pod()
         check(out["rc"] == 0 and st(a) == "ok", "verify: ok", (out["rc"], st(a)))
         snap()
+
+        # ===== 13b. a copy signed with a key version made after the record's ==================================================
+        print("== a copy signed with a newer key version than the record ==", flush=True)
+        sign_one("key versions: a head with the version in use")
+        rec_old = head()["data"]
+        bao("write", "-f", f"transit/keys/{KEY}/rotate")
+        PEM4 = key_pem(4)
+        pins = [(f"{KEY}.v1", PEM1, ""), (f"{KEY}.v2", PEM2, ""), (f"{KEY}.v3", PEM3, ""), (f"{KEY}.v4", PEM4, "")]
+        write_keys(pins)
+        sign_one("key versions: a head with the new version")
+        rec_new = head()["data"]
+        snap()
+        check(rec_old["key_id"] == f"{KEY}.v3" and rec_new["key_id"] == f"{KEY}.v4", "(setup) the head before was signed with v3, the newest with v4", (rec_old["key_id"], rec_new["key_id"]))
+        put_record(rec_old)
+        time.sleep(1.1)
+        insert(1)
+        v0 = head()["version"]
+        p = seal_pod()
+        check(p["rc"] != 0 and "head_regression" in txt(p) and head()["version"] == v0, "signer: the copy above the record is signed with a newer pinned key: head_regression", (p["rc"], txt(p)[-300:]))
+        write_keys(pins[:3] + [(f"{KEY}.v4", PEM4, "2020-01-01T00:00:00Z")])
+        time.sleep(1.1)
+        p = seal_pod()
+        check(p["rc"] == 0 and head()["version"] == v0 + 1, "signer: a copy signed after its key's validUntil does not verify, so it blocks nothing", (p["rc"], txt(p)[-300:]))
+        write_keys(pins)
+        reset(rec_new)
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok", "CONTROL the record, the tables and the pins restored: ok", (out["rc"], st(a)))
+        snap()
+
+        # ===== 13c. a key with a new NAME in the middle of the chain ==========================================================
+        print("== the key's name changes: older heads name the old key, newer ones the new key ==", flush=True)
+        KEYB = KEY + "-b"
+        bao("write", "-f", f"transit/keys/{KEYB}", "type=ecdsa-p256", "exportable=false", "allow_plaintext_backup=false")
+        for pol, sign_ in (("audit-sign", True), ("audit-read", False)):
+            body = "".join(f'path "transit/keys/{k}" {{ capabilities = ["read"] }}\n' for k in (KEY, KEYB))
+            body += f'path "secret/data/{HEADP}" {{ capabilities = {json.dumps(["read", "create", "update"] if sign_ else ["read"])} }}\n'
+            if sign_:
+                body += "".join(f'path "transit/sign/{k}/*" {{ capabilities = ["update"] }}\n' for k in (KEY, KEYB))
+            rc, o, e = bao("policy", "write", pol, "-", inp=body)
+            check(rc == 0, f"(setup) the policy {pol} covers both keys", e)
+        PEMB = json.loads(bao("read", "-format=json", f"transit/export/public-key/{KEYB}/1")[1])["data"]["keys"]["1"]
+        both = pins + [(f"{KEYB}.v1", PEMB, "")]
+        old_top = head()["seq"]
+        KEY_IN_USE[0] = KEYB
+        write_keys(both)
+        sign_one("key names: the first head with the new key")
+        recB = head()["data"]
+        check(recB["key_id"] == f"{KEYB}.v1" and rec_new["key_id"] == f"{KEY}.v4", "(setup) the head before names the old key (v4), this one the new key (v1)", (rec_new["key_id"], recB["key_id"]))
+        for md in (None, "fast"):
+            out, a = verify_pod(mode=md)
+            check(out["rc"] == 0 and st(a) == "ok" and w(a, "head_key_id") == f"{KEYB}.v1" and w(a, "head_forks") == "0" and w(a, "head_copies_missing") == "0",
+                  f"both keys pinned: ok, the walk passes from the new key's head to the old key's ({md or 'full'})", (out["rc"], st(a), {k: v for k, v in a.items() if "checkpoint." in k}))
+        sign_one("key names: a second head with the new key")
+        recB2 = head()["data"]
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok" and w(a, "head_forks") == "0", "a head after it: ok", (out["rc"], st(a)))
+        snap()
+        write_keys(pins)
+        for md in (None, "fast"):
+            out, a = verify_pod(mode=md)
+            check(out["rc"] != 0 and st(a) == "checkpoint_key_unpinned", f"the new key not pinned: checkpoint_key_unpinned, the Job fails ({md or 'full'})", (out["rc"], st(a)))
+        KEY_IN_USE[0] = KEY
+        out, a = verify_pod()
+        check(out["rc"] != 0 and st(a) == "checkpoint_invalid", "the new key neither pinned nor the one in use: checkpoint_invalid, the Job fails", (out["rc"], st(a)))
+        KEY_IN_USE[0] = KEYB
+        write_keys(pins + [(f"{KEYB}.v1", PEM4, "")])
+        out, a = verify_pod()
+        check(out["rc"] != 0 and st(a) in ("checkpoint_key_changed", "checkpoint_invalid"), "the new key pinned with the old key's PEM: the Job fails", (out["rc"], st(a)))
+        write_keys(both)
+        check(put_record(rec_new) and head()["seq"] == old_top, "(setup) the record is put back to the last head of the old key", head())
+        out, a = verify_pod()
+        check(out["rc"] != 0 and st(a) == "head_regression", "verify: the new key's heads above the record are found: head_regression", (out["rc"], st(a)))
+        time.sleep(1.1)
+        insert(1)
+        v0 = head()["version"]
+        p = seal_pod()
+        check(p["rc"] != 0 and "head_regression" in txt(p) and head()["version"] == v0, "signer: nothing is signed over it: head_regression", (p["rc"], txt(p)[-300:]))
+
+        # --- the README's own way back, with its own query, on this state: the record deleted softly, and rows that do not verify above the newest real copy
+        print("== the recovery as the README describes it ==", flush=True)
+        q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq + 7, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, replaceOne(message, concat(char(10), 'seq=', toString(seal_seq)), concat(char(10), 'seq=', toString(seal_seq + 7))), signature FROM krateo_audit_checkpoint WHERE seal_seq = " + recB2["seq"])
+        q("INSERT INTO krateo_audit_checkpoint SELECT seal_seq + 5, kind, key_id, key_fp, signed_at, prev_seq, prev_digest, message, 'vault:v1:AAAA' FROM krateo_audit_checkpoint WHERE seal_seq = " + recB2["seq"])
+        bao("kv", "delete", "-mount=secret", HEADP)
+        check(head()["deleted"], "(setup) the record is deleted softly", head())
+        sql = readme_query()
+        check(bool(sql), "the README holds the query")
+        found = None
+        pem_by_id = {k: p_ for k, p_, _ in both}
+        rows_ = [l.split("\t") for l in q(sql).splitlines()] if sql else []
+        check(len(rows_) >= 4 and all(len(x) == 7 for x in rows_), "the README's query answers", (rows_ or ["nothing"])[:2])
+        for copy_id, seq_, kid_, kfp_, at_, sh_c, same_ in rows_:
+            for col, name_ in (("message", "message.txt"), ("signature", "signature.txt")):
+                raw = subprocess.run(["docker", "exec", CH, "clickhouse-client", "--user", "e2e", "--password", CHPW, "-q",
+                                      f"SELECT {col} FROM krateo_audit_checkpoint WHERE lower(hex(SHA256(concat(message, signature)))) = '{copy_id}' LIMIT 1 FORMAT RawBLOB"], capture_output=True, stdin=subprocess.DEVNULL).stdout
+                (tmp / "pub" / name_).write_bytes(raw)
+            (tmp / "pub" / "sig.der").write_bytes(base64.b64decode((tmp / "pub" / "signature.txt").read_text().split(":", 2)[2]))
+            if kid_ not in pem_by_id:
+                continue
+            (tmp / "pub" / "pub.pem").write_text(pem_by_id[kid_])
+            good, _ = offline_verify("/pub/message.txt", "/pub/sig.der", "/pub/pub.pem")
+            if good and same_ == "1":
+                found = (copy_id, seq_, kid_, kfp_, at_, sh_c)
+                break
+        check(found is not None and found[1] == recB2["seq"] and rows_[0][1] != recB2["seq"], "the newest copy that verifies and is the seal is the last real head, not the highest number", (found, rows_[:3]))
+        meta = json.loads(bao("kv", "metadata", "get", "-format=json", "-mount=secret", HEADP)[1])["data"]
+        rc, o, e = bao("kv", "put", "-mount=secret", f"-cas={meta['current_version']}", HEADP, f"seq={found[1]}", f"seal_hash={found[5]}", f"key_id={found[2]}", f"at={found[4]}",
+                       "message_b64=" + base64.b64encode((tmp / "pub" / "message.txt").read_bytes()).decode(), "signature=" + (tmp / "pub" / "signature.txt").read_text())
+        check(rc == 0 and head()["data"] == recB2, "written back with the version from the metadata: the record is what it was", (rc, e))
+        out, a = verify_pod()
+        check(st(a) in ("ok", "stale_head"), "verify after it: ok or stale_head", (out["rc"], st(a)))
+        p = seal_pod()
+        check(p["rc"] == 0 and head()["seq"] == top(), "the next run signs the newest seal", (p["rc"], txt(p)[-300:]))
+        out, a = verify_pod()
+        check(out["rc"] == 0 and st(a) == "ok", "verify: ok", (out["rc"], st(a)))
+        # --- the README's comparison of a copy with its log line, on a real line whose signature holds a "/" (written "\\/" in the line)
+        print("== the copy and its log line, compared as the README describes it ==", flush=True)
+        for _ in range(20):   # about three signatures in four hold one
+            p = sign_one("a head for the log line")
+            rec_line = head()["data"]
+            if "/" in rec_line["signature"]:
+                break
+        # BEGIN line comparison
+        lines = [x for x in p["copy"][1].splitlines() if '"krateo.audit.checkpoint.signature"' in x]
+        check("/" in rec_line["signature"] and len(lines) == 1, "(setup) one log line, its signature holds a slash", (rec_line["signature"], lines))
+        line = lines[0] if lines else "{}"
+        check(rec_line["signature"] not in line and rec_line["signature"].replace("/", "\\/") in line and json.loads(line)["attributes"]["krateo.audit.checkpoint.signature"] == rec_line["signature"],
+              "CONTROL the raw line does not hold the signature as it is, the decoded one does", line[-300:])
+        cid = q(f"SELECT lower(hex(SHA256(concat(message, signature)))) FROM krateo_audit_checkpoint WHERE seal_seq = {rec_line['seq']} AND signature = '{rec_line['signature']}'")
+        lq = readme_line_query(cid)
+        check(bool(lq) and len(cid) == 64, "the README holds the query for the log line", cid)
+        q("DROP TABLE IF EXISTS otel_logs")
+        q("CREATE TABLE otel_logs (Timestamp DateTime64(9), ServiceName LowCardinality(String), Body String) ENGINE = MergeTree ORDER BY Timestamp")
+
+        def compared(*bodies):
+            """The README's query over these lines: its rows, as (line_seq, line_signature, line_is_the_copy)."""
+            q("TRUNCATE TABLE otel_logs")
+            for b in bodies:
+                esc = b.replace("\\", "\\\\").replace("'", "\\'")
+                q(f"INSERT INTO otel_logs VALUES (now64(9), 'krateo-audit-worm', '{esc}')")
+            check(q("SELECT count() FROM otel_logs") == str(len(bodies)), f"(setup) {len(bodies)} lines are stored", q("SELECT Body FROM otel_logs"))
+            return [(r[1], r[4], r[5]) if len(r) == 6 else tuple(r) for r in (l.split("\t") for l in q(lq).splitlines())]
+
+        def changed(field):
+            """The line with one character of this value changed."""
+            old = json.loads(line)["attributes"][field].replace("/", "\\/")
+            i = max(n for n in range(1, len(old)) if old[n].isalnum() and old[n - 1] != "\\")
+            new = old[:i] + ("A" if old[i] != "A" else "B") + old[i + 1:]
+            check(line.count(old) == 1 and len(new) == len(old), f"(setup) one character of {field} is changed", (old, new))
+            return line.replace(old, new)
+
+        good = (str(rec_line["seq"]), rec_line["signature"], "1")
+        check(compared(line) == [good], "the real line: one row, the signature decoded, line_is_the_copy = 1", compared(line))
+        for field in ("krateo.audit.checkpoint.signature", "krateo.audit.checkpoint.key_fp", "krateo.audit.checkpoint.key_id"):
+            r_ = compared(changed(field))
+            check(len(r_) == 1 and r_[0][2] == "0", f"CONTROL one character of {field} changed: line_is_the_copy = 0", r_)
+        r_ = compared(line, changed("krateo.audit.checkpoint.signature"))
+        check(sorted(x[2] for x in r_) == ["0", "1"], "two different lines for one seal: both are shown, one 1 and one 0", r_)
+        check(compared() == [], "no line: no row", compared())
+        q("DROP TABLE otel_logs")
+        # END line comparison
+        snap()   # the suite goes on with the new key
 
         # ===== 14. the chain, rewritten ABOVE the head: signed as it stands (the stated residual), and never below ==================
         print("== a rewrite above the head is signed as it stands; nothing at or below it ==", flush=True)
