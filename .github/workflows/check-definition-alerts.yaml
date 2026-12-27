@@ -14,8 +14,11 @@
 #     contract at the pinned tag by the gate in 1.
 #  5. a composition whose chart is refused is sre-krateo-composition-refused's and not also
 #     sre-krateo-composition-observe-failure's (tests/composition-refused-alert-docker.py), on the table the chart's own statement makes.
-#  6. sre-job-failed counts a Job past its deadline, and not the same reason on another object (tests/job-failed-alert-docker.py).
+#  6. sre-job-failed counts a Job past its deadline and a Job ended by its podFailurePolicy, and not the same reason on another object (tests/job-failed-alert-docker.py).
 #  7. the usage writer's lines: usage that is not accepted for 30 minutes, per part and per older block, and a refused record (tests/llm-usage-alerts-docker.py).
+#  8. a composition deleted without its Helm release, and an object in two releases (tests/composition-release-alerts-docker.py).
+#  9. snowplow's register of dependencies, more than 80 percent full or full, per pod (tests/snowplow-register-alerts-docker.py).
+# 10. an object snowplow could not refresh by itself, and snowplow without the API server for 10 minutes (tests/snowplow-refresh-alerts-docker.py).
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
@@ -41,6 +44,10 @@ on:
       - "tests/error-text-forms-docker.py"
       - "tests/relay-permission-alerts-docker.py"
       - "tests/composition-refused-alert-docker.py"
+      - "tests/composition-release-alerts-docker.py"
+      - "tests/snowplow-register-alerts-docker.py"
+      - "tests/snowplow-refresh-alerts-docker.py"
+      - "tests/session-relay-alerts-docker.py"
       - "tests/job-failed-alert-docker.py"
       - "tests/llm-usage-alerts-docker.py"
       - "tests/chart_schema.py"
@@ -67,6 +74,10 @@ on:
       - "tests/error-text-forms-docker.py"
       - "tests/relay-permission-alerts-docker.py"
       - "tests/composition-refused-alert-docker.py"
+      - "tests/composition-release-alerts-docker.py"
+      - "tests/snowplow-register-alerts-docker.py"
+      - "tests/snowplow-refresh-alerts-docker.py"
+      - "tests/session-relay-alerts-docker.py"
       - "tests/job-failed-alert-docker.py"
       - "tests/llm-usage-alerts-docker.py"
       - "tests/chart_schema.py"
@@ -130,3 +141,9 @@ jobs:
         run: python3 tests/relay-permission-alerts-docker.py .
       - name: A composition whose chart is refused opens one alert, and one refusal opens none
         run: python3 tests/composition-refused-alert-docker.py .
+      - name: Objects left without their Helm release, and objects of two releases, open an alert each
+        run: python3 tests/composition-release-alerts-docker.py .
+      - name: snowplow's register of dependencies fills up, is full, and a restart with a higher limit ends both
+        run: python3 tests/snowplow-register-alerts-docker.py .
+      - name: An object snowplow could not refresh, and snowplow without the API server, open an alert each
+        run: python3 tests/snowplow-refresh-alerts-docker.py .

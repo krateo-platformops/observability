@@ -26,6 +26,8 @@ sre-alert-provider-stalled: {policy: Suppress, why: "the provider is one of the 
 sre-krateo-composition-reconcile-error: {policy: Suppress, why: "controllers fail while their targets restart"}
 sre-krateo-composition-observe-failure: {policy: Suppress, why: "same: a target is down"}
 sre-krateo-composition-refused: {policy: Suppress, why: "an upgrade of charts or of chart-inspector refuses compositions for a while, and one that stays refused fires after the window"}
+sre-krateo-composition-release-lost: {policy: Ignore, why: "the event can come a single time, so one that falls inside a window would be lost"}
+sre-krateo-composition-objects-shared: {policy: Suppress, why: "a move of objects between releases is planned work, and a state that stays fires after the window"}
 sre-krateo-provider-connection-failure: {policy: Suppress, why: "a restart of the target system is an ordinary cause, and an expired credential still fires after the window"}
 sre-krateo-definition-not-ready: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
 sre-krateo-definition-stuck-converging: {policy: Suppress, why: "definitions go not Ready while their controller restarts"}
@@ -58,6 +60,10 @@ sre-audit-queue-not-sent: {policy: Ignore, why: "records a program could not sen
 sre-authn-not-running: {policy: Suppress, why: "authn is down while its pod or its node is being restarted"}
 sre-authn-signing-key-changed: {policy: Ignore, why: "downtime never changes a key, and a key changed without a plan must not be missed"}
 sre-collector-queue-filling: {policy: Suppress, why: "a collector's queue fills while ClickHouse restarts or is upgraded; the data is held, not lost"}
+sre-snowplow-register-filling: {policy: Suppress, why: "a restart empties and refills the register, and a state that stays fires after the window"}
+sre-snowplow-register-full: {policy: Suppress, why: "the count stays until a restart, so it fires after the window unless the planned work ended it"}
+sre-snowplow-object-not-refreshed: {policy: Ignore, why: "the line can come a single time, so one that falls inside a window would be lost"}
+sre-snowplow-api-server-unreachable: {policy: Suppress, why: "planned work on the control plane or the network causes it, and a state that stays fires after the window"}
 sre-collector-audit-queue-copy-gone: {policy: Suppress, why: "a copy is away while its node is drained or replaced; the records wait on its volume and come back with the pod"}
 sre-collector-requests-refused: {policy: Ignore, why: "a refused request is a sender's fault (a body that is unreadable or over the limit), not a node being drained"}
 sre-collector-export-copies-dropped: {policy: Suppress, why: "the copy is dropped while the export collector restarts; the data is not lost"}

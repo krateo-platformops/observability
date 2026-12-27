@@ -258,6 +258,9 @@ def day_starts(now):
 
 
 def plant(srv, rows):
+    # Not covered: several cases read today's date and plant at the current time in two steps, up to 15 records 10 ms apart. If midnight UTC falls in
+    # exactly that second, the records lie on the next day, or on both, and the case can be red without a fault in the chart. Run it again then; a
+    # red case whose planting line is not at 00:00:00 UTC, give or take a second or two, has another cause.
     ok, out = srv.cli("INSERT INTO default.krateo_audit FORMAT JSONEachRow", "default", "\n".join(rows) + "\n")
     return check(ok, f"{len(rows)} audit records planted ({'' if ok else out})")
 

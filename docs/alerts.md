@@ -112,7 +112,7 @@ about whether your cluster has that problem.
 | `sre-pod-sandbox-failure` | core | events | above 0 | 5m | 0 |
 | `sre-probe-failing` | core | events, liveness or startup probe event repeated 3+ times | above 5 | 15m | 1 (0 firing windows) |
 | `sre-container-not-ready` | core | metric `k8s.container.ready`, max per container | below 1 for 5 consecutive 1m windows | 1m | 1 firing run (the CMP team's test) |
-| `sre-job-failed` | core | events; `DeadlineExceeded` only on a Job (0.1.130) | above 0 | 15m | 0 |
+| `sre-job-failed` | core | events; `DeadlineExceeded` (0.1.130) and `PodFailurePolicy` (0.1.136) only on a Job | above 0 | 15m | 0 |
 | `sre-volume-attach-failure` | core | events | above 3 | 15m | 218 |
 | `sre-pvc-provisioning-failure` | core | events | above 0 | 15m | 0 |
 | `sre-node-not-ready` | core | events | above 0 | 5m | 0 |
@@ -124,6 +124,8 @@ about whether your cluster has that problem.
 | `sre-krateo-composition-reconcile-error` | core | logs | above 2 | 15m | 59,811 |
 | `sre-krateo-composition-observe-failure` | core | events | above 3 | 15m | 930 events in 7 days (0.1.74) |
 | `sre-krateo-composition-refused` | core | logs, the `composition refused` lines of a composition that span at least 5 minutes within 15 | above 1 | 15m | n/a (0.1.130, silent without that line) |
+| `sre-krateo-composition-release-lost` | core | events, a Warning `ReleaseLost` of a composition controller | above 1 | 15m | n/a (0.1.136, silent without that event) |
+| `sre-krateo-composition-objects-shared` | core | metric `composition_shared_objects` with `owner` `exists`, max per controller | above 1 for 2 consecutive windows | 15m | n/a (0.1.136, silent without that metric) |
 | `sre-krateo-provider-connection-failure` | core | events | above 10 | 15m | 1,706 |
 | `sre-rest-controller-vendor-5xx` | core | logs, generated REST controllers' failed observes with a vendor 5xx | above 19 for 2 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
 | `sre-rest-controller-vendor-5xx-persistent` | core | logs, the same rows | above 3 for 4 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
@@ -142,6 +144,10 @@ about whether your cluster has that problem.
 | `sre-collector-queue-filling` | core | logs, a gate on `otel_metrics_gauge`: an exporter's `otelcol_exporter_queue_size` / `queue_capacity` stayed above 0.5 for 15 minutes (12 of 15 readings) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.64; cannot be evaluated while ClickHouse is away) |
 | `sre-collector-audit-queue-copy-gone` | core | logs, a gate on `otel_metrics_gauge`: a `...-audit-<n>` pod whose last `otelcol_exporter_queue_size` reading was above 0 and that has been silent for 15 minutes (last 24 h) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.65 with the disk queue) |
 | `sre-collector-requests-refused` | core | logs, a gate on `otel_metrics_sum`: `krateo_collector_requests_refused` rose in the last 5 minutes | above 1 | 5m | n/a (needs otel-collector-daemonset 0.1.65) |
+| `sre-snowplow-register-filling` | core | logs, a gate on `otel_metrics_gauge`: `snowplow_deps` `records` / `max_records` of one pod stayed above 0.8 for 15 minutes (12 of 15 readings) | above 1 | 15m | n/a (0.1.136, silent without that metric) |
+| `sre-snowplow-register-full` | core | logs, a gate on `otel_metrics_gauge`: the newest `snowplow_deps` `dropped_cap` of a pod that reported in the last 15 minutes is above 0 | above 1 | 15m | n/a (0.1.136, silent without that metric) |
+| `sre-snowplow-object-not-refreshed` | core | logs, snowplow's line `cache.store.repair_unsupported` | above 1 | 15m | n/a (0.1.136, silent without that line) |
+| `sre-snowplow-api-server-unreachable` | core | logs, a gate on `otel_metrics_sum`: `snowplow_informer_watch` (`confirm_retained_unknown_total` + `watch_errors_total`) of one pod rose by at least a quarter of its registered kinds in 10 of the last 16 minutes | above 1 | 5m | n/a (0.1.136, silent without those metrics) |
 | `sre-collector-export-copies-dropped` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` of an export exporter rose in the last hour | above 1 | 15m | n/a (0.1.117) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
 | `sre-jwt-in-traces` | core | traces | above 1 | 15m | 0 of 45,180 spans |
@@ -242,6 +248,8 @@ in `values.yaml` and in this table:
 | `sre-krateo-composition-reconcile-error` | core | High | controllers fail to reconcile while resources still show Ready, a degradation that goes unseen. |
 | `sre-krateo-composition-observe-failure` | core | High | a composition is not reconciled against its external resource, a degradation. |
 | `sre-krateo-composition-refused` | core | High | a composition is not created or updated until its values or its chart are changed. |
+| `sre-krateo-composition-release-lost` | core | Medium | objects of a deleted composition are left behind; a person looks at them within a day. |
+| `sre-krateo-composition-objects-shared` | core | Medium | nothing is broken yet; deleting or upgrading one of the two releases changes the other. |
 | `sre-krateo-provider-connection-failure` | core | High | a provider cannot reach its system, often expired credentials; it stays down until fixed. |
 | `sre-krateo-definition-not-ready` | core | High | a CompositionDefinition is not Ready for a reason outside start-up, so its compositions cannot be created or updated. |
 | `sre-krateo-definition-stuck-converging` | core | Medium | a spec change older than 30 minutes is not acted on; the old version keeps serving. |
@@ -260,6 +268,10 @@ in `values.yaml` and in this table:
 | `sre-collector-losing-data` | core | High | a collector failed to send, queue or accept telemetry; ClickHouse or the memory limit is the usual cause. |
 | `sre-collector-audit-queue-copy-gone` | core | High | a copy of the audit collector left records in its queue on its volume and stopped reporting (scaled down, or its node or zone is lost); the volume waits for a pod of the same name. |
 | `sre-collector-requests-refused` | core | High | a collector refused a request as unreadable or over the size limit (HTTP 400, 413; gRPC RESOURCE_EXHAUSTED, INVALID_ARGUMENT); nothing of it was stored; the sender is told. |
+| `sre-snowplow-register-filling` | core | Medium | snowplow's register of dependencies stays above 80 percent of its limit; nothing is lost yet, and raising the limit is a planned change. |
+| `sre-snowplow-register-full` | core | High | some page parts may show old data without any sign of it, and it does not end without a restart. |
+| `sre-snowplow-object-not-refreshed` | core | High | pages can show an older state of these objects, and a restart is needed when it does not settle. |
+| `sre-snowplow-api-server-unreachable` | core | Medium | snowplow answers from copies that can be out of date; it ends by itself when the API server answers again. |
 | `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
 | `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
@@ -325,12 +337,17 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-audit-queue-not-sent` | core | gate | a gate on `otel_metrics_sum` (a counter series of `krateo.audit.queue.not_sent` rose in the last 24 h, or the shutdown message of the queue was written in that time, the program's own message and not a text that contains it); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
 | `sre-llm-usage-not-accepted`, `sre-llm-usage-record-refused` | core | gate | the fixed lines of krateo-llm-usage-writer, `telemetry.source = ''`, the exact `msg` and `component`; the rows counted are any log rows |
 | `sre-collector-audit-records-lost`, `sre-collector-losing-data` | core | gate | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h); the rows counted are any log rows. Marked `containerLogs` so that an install with no log collection (a child cluster) does not render them (and, with the marker, they carry the container-log `evidenceWhere`) |
+| `sre-snowplow-register-filling`, `sre-snowplow-register-full` | core | gate | a gate on `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
+| `sre-snowplow-object-not-refreshed` | core | container-log | snowplow's line `cache.store.repair_unsupported`, `telemetry.source = ''`, the exact `msg`, any service name |
+| `sre-snowplow-api-server-unreachable` | core | gate | a gate on `otel_metrics_sum` and `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout (`403 Forbidden` too, a refused pass of a controller counted once, 0.1.130), and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout, refused and `DNS lookup failed` text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76), without the message `prewarm.engine.seed.expected_deny` (0.1.120); or the message `prewarm.seed_loopback_token_unavailable` with an `err` text that begins `authn returned 401: ` or `authn returned 403: ` (0.1.120); no `telemetry.source` predicate |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
 | `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
 | the 15 core event rules (`sre-pod-crashloop` to `sre-loadbalancer-failure`, `sre-krateo-provider-connection-failure`) and the 4 extended event rules (`sre-volume-resize-issue`, `sre-krateo-external-resource-failure`, `sre-kubernetes-warning-burst`, `sre-kubernetes-events-missing`) | core, extended | not | `telemetry.source = 'k8s-events'`, written by the k8s-events collector, not read from a container |
+| `sre-krateo-composition-release-lost` | core | not | `telemetry.source = 'k8s-events'` |
+| `sre-krateo-composition-objects-shared` | core | not | a metric the composition controllers send over OTLP |
 | `sre-krateo-definition-not-ready`, `-stuck-converging`, `-converging-too-long`, `-waiting-for-controller` | core | not | `telemetry.source = 'k8s-objects'` |
 | `sre-jwt-in-traces`, `sre-credential-header-in-traces` | core | not | traces |
 | `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
@@ -1401,6 +1418,72 @@ events count in the observe-failure alert. An own copy under another name does n
 `tests/composition-refused-alert-docker.py` runs each reason, the short refusals, the clock of a refusal of 40 minutes, both alerts over the same rows, the runbook's query, and a counter-test for each term.
 `tests/default-alerts-customise.py` renders the observe-failure alert with this one on and off in each of these ways, with a counter-test.
 
+## `sre-krateo-composition-release-lost` and `sre-krateo-composition-objects-shared` (0.1.136)
+
+Both read what core-provider's composition controllers report about Helm releases. They match reasons, types, the component and attribute values, never a text.
+
+**`sre-krateo-composition-release-lost`** (Medium). A composition is deleted when its Helm release is already gone. The controller then deletes the objects recorded in the composition's status and writes the event
+`ReleaseLost` on the CompositionDefinition, with the composition as the related object. The alert counts the event only with type `Warning`: objects are left that do not carry the release's marks, that could not be read or
+deleted, that did not finish in time, or that stay because it is not known whether the composition was replaced. A `Normal` one does not count: everything was deleted, is kept as the chart asks, belongs to a successor, or could not be looked at again after an earlier pass had finished with it. The alert goes
+back to `OK` about 15 minutes after the last event, and the incident holds the state until a person closes it. It is not a gate that looks back a day: while an alert is red alert-provider hands it on at every poll, and
+a gate matches ordinary log rows, so the incident would be compared with rows of any workload, and one that was closed would be followed by a second one for the same event. The Alert carries
+`observability.krateo.io/analysis: human`: the open incident takes every further event without a comparison, also one of another composition, and the runbook's query lists all of them. It sets `Ignore` for maintenance
+windows, because the event can come a single time. It does not see a composition whose CompositionDefinition cannot be read: the controller then writes only to its log. The
+counter `composition_teardown_without_release_objects_total` is not used, because a series that starts with its first count shows no rise.
+
+**`sre-krateo-composition-objects-shared`** (Medium). An object of a composition's chart also belongs to another Helm release that exists: each overwrites the other, and deleting either deletes the object for both. The event
+`ObjectsShared` comes only when the list changes, so the alert reads the gauge `composition_shared_objects`, which stays above 0 as long as the state does. Only `owner` `exists` counts: `gone` puts nobody in danger, and
+`unknown` and `unread` are look-ups that failed. One series per controller (`service.instance.id`, its Deployment); two 15-minute windows in a row, because an object that moves between two releases is in both for a moment. The
+controllers send the metric only with `otel.enabled` in core-provider's chart. As a metric alert it is a notification and opens no incident. It goes back to `OK` when the reading is 0 and also when the series ends (a controller that stopped), so OK is not proof.
+
+**Without the event or the metric both stay `OK`.** `tests/composition-release-alerts-docker.py` runs both conditions and both runbook queries over rows that must fire and rows that must not, with a counter-test for each term.
+
+## `sre-snowplow-register-filling` and `sre-snowplow-register-full` (0.1.136)
+
+snowplow keeps a register of which stored page part depends on which object, up to a limit (`env.DEPS_MAX_RECORDS` in snowplow's values). A dependency that finds no room is not recorded: the page part is then renewed only
+when its time runs out, and may show old data until then. snowplow reports the register as the gauge `snowplow_deps`, by the attribute `stat`: `records` (held now), `max_records` (the limit) and `dropped_cap` (dependencies
+that found no room, counted since the process started).
+
+- **`-filling`** (Medium): `records / max_records` of one pod was above 0.8 in every reading of the last 15 minutes, with at least 12 minutes read. A short peak does not fire it. A limit of 0 or no limit: no alert.
+- **`-full`** (High): the newest `dropped_cap` of a pod that reported in the last 15 minutes is above 0. The count does not go down, so the alert stays on until snowplow restarts.
+
+Both are log alerts with a gate, the shape of `sre-collector-queue-filling`. A metric alert's `ratio` adds all pods together and cannot be grouped, so an empty pod would hide a full one, and a metric alert opens no incident.
+They read per namespace and pod, and take the limit from the metric. Both are on while the register is full: an `OK` of the early one would read as a recovery.
+
+**After a restart with a higher limit** the old pods' readings stop and the new pods start with an empty register. HyperDX looks once per 15 minutes, on the clock. `-filling` needs 12 minutes with a reading, so it is
+off at the first look after the old pod has been silent for about 4 minutes: within 20 minutes. `-full` lets go of the old pod 15 minutes after its last reading: within about 30 minutes. When the process
+restarts inside the same pod, both are off at the first look, because its newest readings are low. If the new limit is too low as well, they fire again.
+
+Limits: `OK` also comes when a pod stops reporting, so neither is closed by the program, and both carry `observability.krateo.io/analysis: human`. An incident of `-full` that is closed before the restart is followed by a
+new one. `-filling` needs a reading about once a minute, which is the default; with a longer `OTEL_METRIC_EXPORT_INTERVAL` it stays silent. Neither can fire while no log row arrives in the window. A maintenance window holds
+both back, and a state that is still there fires afterwards.
+
+**Without the metric both stay `OK`.** `tests/snowplow-register-alerts-docker.py` runs both conditions and the runbook's query over rows that must fire and rows that must not, the restart minute by minute, and a counter-test
+for each term.
+
+## `sre-snowplow-object-not-refreshed` and `sre-snowplow-api-server-unreachable` (0.1.136)
+
+snowplow answers from copies of the objects it shows. It keeps them current with subscriptions to the API server, and compares each kind with the API server from time to time.
+
+**`sre-snowplow-object-not-refreshed`** (High). snowplow reports an object it could not refresh by itself: the comparison found a difference, and the copy of this kind cannot be read anew while the process runs. It writes the
+line `cache.store.repair_unsupported` with the kind (`gvr`) and the number of objects (`keys`), and adds 1 to the counter `snowplow_store_verification` (`stat` `store_repair_unsupported_total`). The alert reads the line: it comes
+with every count, names the kind, which the counter does not, and needs no comparison across a restart. Every line counts. The line comes again at the next check of that kind, an hour later by default, so the alert is `OK` in
+between, and the incident holds the state until a person closes it (`observability.krateo.io/analysis: human`). The runbook lists the kinds, shows with the gauge `snowplow_store_factory_divergence_age_seconds` whether the
+difference is still there, and names what helps: a restart of all snowplow pods. It sets `Ignore` for maintenance windows, because the line can come a single time.
+
+**`sre-snowplow-api-server-unreachable`** (Medium). A snowplow pod got no usable answer from the Kubernetes API server for about 10 minutes. The pod stays Ready and answers from its copies, so no alert about pods sees it, and `sre-upstream-timeouts` (extended) can at most count the first lines, not the state. It is a log alert
+with a gate on two counters of `snowplow_informer_watch`: `confirm_retained_unknown_total` (questions about a kind without a usable answer, asked every 30 seconds) and `watch_errors_total` (broken or failed subscriptions). A minute
+counts when both together rose by at least a quarter of the kinds the pod follows (`snowplow_informer_servable`, `state` `registered`), and 10 such minutes of the last 16 fire it. One API group that is down stays far below, and a
+restart of the API server is over sooner. HyperDX looks every 5 minutes, so an outage of 10 minutes is not missed between two looks. The rise is taken from reading to reading within one pod and one process start, so a restart of snowplow is no rise.
+
+The two limits, a quarter of the kinds and 10 of 16 minutes, are chosen, not measured in operation.
+
+Limits: when packets are dropped without an answer, snowplow waits for each timeout, so the counters rise more slowly and the alert can come later. It needs a reading about once a minute, which is the default. It does not see a
+pod that never became Ready (`sre-container-not-ready`) or that sends no metrics. `OK` is not proof for either alert. Neither can fire while no log row arrives.
+
+**Without the line or the metrics both stay `OK`.** `tests/snowplow-refresh-alerts-docker.py` runs both conditions and the runbooks' queries over rows that must fire and rows that must not, a restart of the pod among them, and a
+counter-test for each term.
+
 ## The session relay alerts (0.1.105)
 
 Four core metric alerts, and a fifth behind a switch (below), over what the session relay pushes by OTLP (scope `krateo.llm.relay`, cumulative,
@@ -1527,8 +1610,9 @@ A pass in which nothing at all was accepted blames no record: that is the first 
 
 It counts Kubernetes events with the reason `BackoffLimitExceeded`, `JobFailed` or `FailedCreate`, and `DeadlineExceeded` when the event's object
 (`involvedObject.kind`) is a `Job`. The Job controller writes `DeadlineExceeded` on a Job that ran past `activeDeadlineSeconds`. The kubelet writes the
-same reason on a Pod with a deadline of its own, and that one does not count. `FailedCreate` counts on every controller that cannot create its pods,
-for instance because the ServiceAccount is missing.
+same reason on a Pod with a deadline of its own, and that one does not count. `PodFailurePolicy` (0.1.136) counts on a `Job` too: the Job controller writes
+it when a rule with the action `FailJob` in the Job's `podFailurePolicy` matches, for instance on an exit code, and the Job ends without another try. `FailedCreate` counts on every
+controller that cannot create its pods, for instance because the ServiceAccount is missing.
 
 All events are counted together, with no group: one or more in 15 minutes fires the one alert. Several events of one Job open one incident, and
 another Job that fails while the alert fires joins the same incident. An alert on log rows cannot be grouped (a rule of the Alert CRD), so the incident

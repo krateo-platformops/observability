@@ -24,6 +24,8 @@ sre-loadbalancer-failure: the row thins out while the fault stands (the kubelet 
 sre-krateo-composition-reconcile-error: not measured yet, treated as a one-off event (controller back-off up to about 16 minutes)
 sre-krateo-composition-observe-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
 sre-krateo-composition-refused: 'OK also comes when the composition''s controller is at rest or stopped and so writes no line, or when the composition is deleted, not only when its chart is accepted'
+sre-krateo-composition-release-lost: 'a one-off event: OK says only that no new one came, not that the objects are cleaned up'
+sre-krateo-composition-objects-shared: 'OK also comes when the composition''s controller is at rest or stopped, or its telemetry is off, and so sends no reading, not only when the object has one owner'
 sre-krateo-provider-connection-failure: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
 sre-rest-controller-vendor-5xx: not measured yet, treated as a one-off event
 sre-rest-controller-vendor-5xx-persistent: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
@@ -81,3 +83,7 @@ sre-kubernetes-warning-burst: not measured yet, treated as a one-off event (a bu
 sre-audit-page-table-behind: "its evidence is the page's check table, not a stream of rows: the alert is quiet whenever one check agrees, which a refresh that has only just resumed can also give; a person closes it"
 sre-audit-page-table-doubled: "rows copied twice are not repaired by anything, so quiet after ten intervals means only that the checks stopped seeing them; a person closes it"
 sre-audit-page-check-stopped: "its evidence is the page's check table, not a stream of rows; a person closes it"
+sre-snowplow-register-filling: "OK also comes when the pod's readings stop, not only when its register has room; a person closes it"
+sre-snowplow-register-full: "OK also comes when the pod's readings stop, and a restart without a higher limit fills the register again; a person closes it"
+sre-snowplow-object-not-refreshed: "a one-off line: OK says only that no new one came, not that the objects are current; a person closes it"
+sre-snowplow-api-server-unreachable: "OK also comes when the pod's readings stop; a person closes it"
