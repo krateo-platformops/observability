@@ -206,6 +206,7 @@ top-level `global` propagates into clickstack and all its subcharts
   | `audit_export_verifier` (independent check of the export, `0.1.113`) | `default` | SELECT on `krateo_audit_export`; SELECT, INSERT, CREATE TABLE on `krateo_audit_export_verify`, its only writable table. Secret `clickhouse-audit-export-verifier-credentials`. It cannot write the export table or an audit table. Adding it rolls ClickHouse once |
   | `audit_export_reader` (a check outside the chart, `0.1.113`) | `audit_readonly`: readonly=2 | exactly one grant: SELECT on `krateo_audit_export`. Secret `clickhouse-audit-export-reader-credentials`. It cannot read `krateo_audit`, `krateo_audit_worm` or `krateo_audit_export_verify` |
   | `maintenance_sync` (maintenance-window sync, `0.1.109`) | `default` | SELECT, INSERT on `krateo_maintenance_windows`, the one table it writes (created by `chart_ddl`). Secret `clickhouse-maintenance-sync-credentials`. Adding it rolls ClickHouse once. `hyperdx` also reads that table, and `chart_ddl` may CREATE it |
+  | `security_writer`, `security_reader`, `security_check` (`0.1.134`) | `default`, `audit_readonly`, `default` | the logins of the table for security logs: INSERT on it; SELECT on it; the definer of its check view (localhost only). See [security-log-table](security-log-table.md). Adding them rolls ClickHouse once |
   | `backup` (native BACKUP, `0.1.112`) | `backup`: readonly=0, 6 h (not raisable), 4 threads, 2 GiB, 8 at a time (2 in `0.1.112`) | BACKUP and SELECT on `showback.*` and on `krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and `krateo_audit_checkpoint` and, since `0.1.113`, `krateo_audit_export` and `krateo_audit_export_verify` (the records that decide which copy in the bucket is genuine; not `krateo_audit_signer_state`); READ and WRITE on S3; SELECT on `system.backups`. Secret `clickhouse-backup-credentials`. Valid before `showback` exists. **READ, WRITE ON S3 cannot be limited to a bucket**: this user may use the `s3()` functions on any URL. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Adding it rolls ClickHouse once. |
   | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the five telemetry tables `mcp_reader` reads and on `krateo_audit`, on `krateo_maintenance_windows` (`0.1.109`) and on `system.data_skipping_indices` |
@@ -330,6 +331,25 @@ one, the server starts anyway, and nothing runs them again before the next start
   the views in the same run when their sources exist (the CronJob picks up the rest). The collectors' exporters retry until a table exists.
 - **Values.** `schemaApplier.enabled` (bool, `true`; `false` renders neither object), `schemaApplier.cronjob.enabled` (bool, `true`),
   `schemaApplier.cronjob.schedule` (string, `"*/15 * * * *"`).
+
+### How long the tables keep their rows: `global.otelRetention`
+
+Days, written into the TTL of a table when the schema Job creates it. The expiry of a table that already exists is never changed.
+
+| Key | Default | Tables |
+|---|---|---|
+| `days` | 7 | `otel_logs`, `otel_traces`, `otel_traces_trace_id_ts` and the five `otel_metrics_*` tables |
+| `auditDays` | 732 | `krateo_audit`; keep it equal to the retention of krateo-audit-worm |
+| `healthDays` (`0.1.132`) | 400 | `cmp.health_records`, counted from `checked_at` |
+| `securityLogDays` (`0.1.134`) | 732 | `krateo_security.krateo_security_logs`, class A; only with `securityLogs.enabled` ([security-log-table](security-log-table.md)) |
+| `securityLogOrdinaryDays` (`0.1.134`) | 366 | the same table, class B |
+
+Health records expire after `global.otelRetention.healthDays` (400 days by default) in new installations. A `cmp.health_records` that exists without
+that expiry, or with another one, stays as it is: the schema Job, and the CronJob once a day, write one line that begins with
+`schema: WARN table cmp.health_records:`, with the expiry found, the one expected and the statement that sets it, and ends without an error. The
+statement deletes the rows that are older, so it is for a person to run, as a user that may alter the table. The other keys have no such line.
+The CronJob writes it in the first run of a UTC day; the last line of its other runs ends with `not as expected 1 (named once a day)`. That holds for a
+`schemaApplier.cronjob.schedule` of the form `*/N * * * *`, like the default; with any other schedule every run writes the line.
 
 ### Maintenance windows (`0.1.109`)
 

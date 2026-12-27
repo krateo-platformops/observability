@@ -47,6 +47,8 @@ sre-collector-audit-records-lost: 'reads an increase of a counter: OK means no n
 sre-llm-usage-not-accepted: 'OK also comes when the writer stops or has nothing to send for hours, not only when showback accepts the usage again'
 sre-llm-usage-record-refused: 'OK means that no such line came for 24 hours; a record older than 32 hours is not sent again and stays out'
 sre-audit-queue-not-sent: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-authn-not-running: 'OK also comes when the other container logs of the namespace stop arriving (the alert then cannot judge), not only when authn writes its line again'
+sre-authn-signing-key-changed: 'OK comes 24 hours after the change by itself; it does not say that the change was explained'
 sre-collector-losing-data: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-collector-audit-queue-copy-gone: 'goes quiet 24 hours after the last reading whether or not the volume was drained: OK is no proof that the records were delivered'
 sre-collector-requests-refused: 'goes quiet 5 minutes after the last refusal whether or not the sender was fixed: OK is no proof that the sender stopped sending such requests'

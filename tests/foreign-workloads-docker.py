@@ -22,6 +22,11 @@ match the SAME entry. The vcluster's control plane pod shares the host namespace
    (6) an empty list: every row fires, and the where is the values.yaml text
    (7) a pattern that matches only partly: "vcluster" does not match "vcluster-a"; two entries do not mix their halves
    (8) a backslash and a quote in a pattern reach ClickHouse as the pattern wrote them
+   (10) entries with the same name and exceptName share one term: the same rows count as with one term per entry; a namespace that is not listed
+       fires, also one that only begins like a listed one (tenant-a, tenant-ab), in both directions
+
+3. The length of a condition: HyperDX refuses more than 10,000 characters. With the list the chart renders up to 9,000 and refuses above, by the
+   alert's name; without it, up to 10,000. (tests/ has no HyperDX; the limit was measured on 2.46.0.)
 
 Run: python3 tests/foreign-workloads-docker.py [repo-root]       (needs Docker and Helm, like definition-alerts-docker.py)
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -149,7 +154,7 @@ def main():
     long_list = helm(root, {"foreignWorkloads": many})
     for n in [*MARKED, VOLUME]:
         s = long_list[n]
-        da.check(total(s) <= 4096 and "one of the 200 entries" in s["description"] and "exceptName" in s["description"] and all(e["namespace"] in s["where"] for e in many),
+        da.check(total(s) <= 4096 and "one of the 200 entries" in s["description"] and "exceptName" in s["description"] and all(e["namespace"] in s["where"] for e in many) and len(s["where"]) <= 9000,
                  f"{n}: 200 entries render, the text fits ({total(s)}) and the where holds them all")
     da.check("the ones " + base[VOLUME]["skipsForeignWorkloadsNote"] in long_list[VOLUME]["description"], f"{VOLUME}: with 200 entries the description still says which rows are left out")
     with_exc = helm(root, {"foreignWorkloads": [EXC]})
@@ -187,6 +192,32 @@ def main():
     for label, (lst, word) in bad.items():
         p = helm(root, {"foreignWorkloads": lst}, fail=True)
         da.check(p.returncode != 0 and word in (p.stderr or ""), f"a bad entry fails the render: {label} (names {word!r})")
+    # the length of a condition: the longest list that renders, and one entry more, per form of entry
+    def longest(make):
+        lo, hi = 1, 3000
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if helm(root, {"foreignWorkloads": [make(i) for i in range(mid)]}, fail=True).returncode == 0:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+    for form, make in (("namespaces of one group", lambda i: {**EXC, "namespace": f"tenant-{i:04d}"}), ("entries that share nothing", lambda i: {**EXC, "namespace": f"tenant-{i:04d}", "name": f"app-{i:04d}-.+"})):
+        n = longest(make)
+        fits = helm(root, {"foreignWorkloads": [make(i) for i in range(n)]})
+        top = max(len(fits[a]["where"]) for a in [*MARKED, VOLUME])
+        p = helm(root, {"foreignWorkloads": [make(i) for i in range(n + 1)]}, fail=True)
+        step = 12 if form.startswith("namespaces") else 340
+        da.check(9000 - step <= top <= 9000 and p.returncode != 0 and "foreignWorkloads is too long" in p.stderr and VOLUME in p.stderr and str(n + 1) in p.stderr,
+                 f"{form}: {n} entries render (the longest condition has {top} characters), {n + 1} are refused, with the alert's name")
+    da.check(max(len(a.get("where", "")) for a in default.values()) <= 9000, "every default condition is far enough from the limit")
+    plain = {"name": "x-long", "displayName": "x", "threshold": 1, "thresholdType": "above", "interval": "5m"}
+    at = lambda k: helm(root, {"extraAlerts": [{**plain, "where": "Body = '" + "a" * (k - 9) + "'"}]}, fail=True)
+    da.check(at(10000).returncode == 0, "a condition of 10,000 characters without the list renders")
+    p = at(10001)
+    da.check(p.returncode != 0 and "x-long" in p.stderr and "10001" in p.stderr, "one of 10,001 characters is refused, with the alert's name")
+
     # an entry that nothing uses is still checked
     p = helm(root, {"foreignWorkloads": [{"namespace": "a("}], "alerts": []}, fail=True)
     da.check(p.returncode != 0, "a bad entry fails even when no alert carries the marker")
@@ -349,6 +380,49 @@ def main():
         for n in MARKED:
             da.check(count(n, [event(now, n, "tenant-b", "k-x-kyverno-x-b")], two_e[n]["where"]) == 0, f"{n} (9): an exception of entry 1 does not keep entry 2's pod")
             da.check(count(n, [event(now, n, "tenant-a", "k-x-kyverno-x-a")], two_e[n]["where"]) >= 1, f"{n} (9): entry 1's exception keeps its own pod")
+        # (10) entries that share name and exceptName are one term. The same rows, one by one, against the condition written with one term per entry.
+        def one_by_one(alert, lst):
+            f = "JSONExtractString(Body, 'object', 'involvedObject', '%s')"
+            q = lambda s: s.replace("\\", "\\\\").replace("'", "\\'")
+            terms = [f"(match({f % 'namespace'}, '^(?:{q(e['namespace'])})$') AND match({f % 'name'}, '^(?:{q(e['name'])})$')"
+                     + (f" AND NOT match({f % 'name'}, '^(?:{q(e['exceptName'])})$')" if e.get("exceptName") else "") + ")" for e in lst]
+            return f"{base[alert]['where']} AND NOT ({f % 'namespace'} != '' AND {f % 'name'} != '' AND ({' OR '.join(terms)}))"
+
+        X, K = ".+-x-.+-x-.+", ".+-x-kyverno-x-.+"
+        lists = {
+            "two namespaces, one group": ([{"namespace": "tenant-a", "name": X}, {"namespace": "tenant-b", "name": X}], 1),
+            "a group, and an exceptName of its own": ([{"namespace": "tenant-a", "name": X}, {"namespace": "tenant-b", "name": X, "exceptName": K}, {"namespace": "tenant-c", "name": X}], 2),
+            "the same exceptName, another name": ([{"namespace": "tenant-a", "name": X, "exceptName": K}, {"namespace": "tenant-b", "name": "web-.+", "exceptName": K}], 2),
+            "an alternative inside a pattern": ([{"namespace": "tenant-a|tenant-c", "name": X}, {"namespace": "tenant-b", "name": X}], 1),
+            "a flag stays with its own entry": ([{"namespace": "(?i)TENANT-A", "name": X}, {"namespace": "tenant-b", "name": X}], 2),
+            "a flag behind a plain entry": ([{"namespace": "tenant-b", "name": X}, {"namespace": "(?i)TENANT-A", "name": X}, {"namespace": "TENANT-C", "name": X}], 2),
+            "the same group name twice": ([{"namespace": "(?P<n>tenant-a)", "name": X}, {"namespace": "(?P<n>tenant-b)", "name": X}], 2),
+            "a quoted part": ([{"namespace": "\\Qtenant-a\\E", "name": X}, {"namespace": "tenant-b", "name": X}], 2),
+            "a backslash and a quote": ([{"namespace": "tenant\\-a", "name": "it's-x-a-x-b"}, {"namespace": "tenant-b", "name": "it's-x-a-x-b"}], 1),
+        }
+        spaces = ["tenant-a", "tenant-ab", "tenant-b", "tenant-c", "xtenant-a", "tenant-", "TENANT-B", "TENANT-C", "tenant-x", None]
+        names = [SYNCED, "k-x-kyverno-x-a", "web-1", "a-0", "it's-x-a-x-b", None]
+        for label, (lst, groups) in lists.items():
+            r = wh(lst)
+            for n in ("sre-pod-crashloop", "sre-job-failed"):
+                w, o = r[n]["where"], one_by_one(n, lst)
+                da.check(w.count("'involvedObject', 'namespace'), '^") - base[n]["where"].count("'involvedObject', 'namespace'), '^") == groups, f"{n} (10), {label}: {groups} term(s) for {len(lst)} entries")
+                differ, left_out = [], 0
+                for ns in spaces:
+                    for nm in names:
+                        a = count(n, [event(now, n, ns, nm)], w)
+                        b = db.count(o)   # the same row
+                        left_out += b == 0
+                        if a != b:
+                            differ.append((ns, nm, a, b))
+                da.check(not differ and 0 < left_out < len(spaces) * len(names), f"{n} (10), {label}: {len(spaces) * len(names)} rows count as with one term per entry, {left_out} of them left out ({differ[:3]})")
+        for listed, other in (("tenant-a", "tenant-ab"), ("tenant-ab", "tenant-a")):
+            r = wh([{"namespace": listed, "name": X}, {"namespace": "tenant-z", "name": X}])
+            for n in MARKED:
+                w = r[n]["where"]
+                da.check(count(n, [event(now, n, listed, SYNCED)], w) == 0 and count(n, [event(now, n, other, SYNCED)], w) >= 1 and count(n, [event(now, n, "tenant-x", SYNCED)], w) >= 1,
+                         f"{n} (10): {listed} is left out, {other} and the unlisted tenant-x fire")
+
         # one alert's rows never reach another's where: a DELETED row stays out for the alert's own reason
         deleted = json.loads(event(now, "sre-pod-crashloop", "tenant-x", "p")["Body"])
         deleted["type"] = "DELETED"

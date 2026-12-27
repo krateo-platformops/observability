@@ -78,6 +78,24 @@
               "minimum": 1,
               "maximum": 36500,
               "description": "krateo_audit. Keep equal to the retention of krateo-audit-worm."
+            },
+            "healthDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500,
+              "description": "cmp.health_records, counted from checked_at."
+            },
+            "securityLogDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500,
+              "description": "krateo_security.krateo_security_logs, every row that is not class B. Not shorter than securityLogOrdinaryDays."
+            },
+            "securityLogOrdinaryDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 36500,
+              "description": "krateo_security.krateo_security_logs, rows of class B (attribute krateo.security.class is exactly B)."
             }
           }
         },
@@ -626,6 +644,21 @@
             "certificateAuthorities": {
               "type": "boolean",
               "description": "Ship sre-certificate-authority-expires-soon, sre-certificate-authority-expires-very-soon and sre-certificate-authority-not-readable, over the lines krateo-certificate-probe writes about the CA files in its authorities list. Turn it on together with that list, before TLS is switched on for ClickHouse."
+            },
+            "authnRunningLine": {
+              "type": "boolean",
+              "description": "Ship sre-authn-not-running and sre-authn-signing-key-changed, over the line 'authn is running' that authn writes once an hour. Turn it on once the installed authn writes the line: without it the first alert would fire for ever."
+            }
+          }
+        },
+        "authn": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "description": "The namespace this platform's authn runs in; the two authn alerts read only its lines, so a customer platform's authn neither keeps them quiet nor raises them. Empty = the release's namespace."
             }
           }
         },
@@ -724,7 +757,7 @@
         },
         "foreignWorkloads": {
           "type": "array",
-          "description": "Objects of other platforms that run on this cluster, left out of the alerts that carry skipsForeignWorkloads. An entry is {namespace, name}, each a full-match RE2 pattern, both required; an event is left out only when the involved object's namespace and name match the same entry. Default [] changes nothing.",
+          "description": "Objects of other platforms that run on this cluster, left out of the alerts that carry skipsForeignWorkloads. An entry is {namespace, name}, each a full-match RE2 pattern, both required; an event is left out only when the involved object's namespace and name match the same entry. Default [] changes nothing. The chart refuses a list that makes the condition of an alert longer than 9000 characters.",
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -823,6 +856,89 @@
         }
       }
     },
+    "securityLogs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A table of its own for security logs, off by default (docs/security-log-table.md): database, table, check table and the refreshable check view, made by the schema applier.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "false renders none of it. Needs schemaApplier.enabled and at least one source."
+        },
+        "checkSeconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 3600,
+          "description": "How often the check view runs."
+        },
+        "sources": {
+          "type": "array",
+          "maxItems": 50,
+          "description": "The expected sources: each has a row in every check, also when it has never written.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "maxSilenceMinutes"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+                "description": "The value of the row attribute krateo.security.source."
+              },
+              "maxSilenceMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 43200,
+                "description": "How long the source may be silent; 0 = no limit."
+              },
+              "otelLogs": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "How the same rows are recognised in default.otel_logs: scopeNames, or namespace and container. Empty: not compared.",
+                "properties": {
+                  "scopeNames": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
+                  "namespace": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                  },
+                  "container": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                  },
+                  "excludeText": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    },
+                    "description": "Lines that hold one of these texts are left out of the comparison, as the collector leaves them out."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "auditPage": {
       "type": "object",
       "additionalProperties": false,
@@ -830,7 +946,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "false renders none of it and the page reads krateo_audit as before. Needs schemaApplier.enabled."
+          "description": "false: the applier makes none of it and removes the three views; the two tables stay. Whatever reads krateo_audit_page must read krateo_audit before. Needs schemaApplier.enabled."
         },
         "read": {
           "type": "string",
@@ -1117,6 +1233,7 @@
             "gates.postgresBackupCheck",
             "gates.gatewayWarningsMetric",
             "gates.certificateAuthorities",
+            "gates.authnRunningLine",
             "maintenanceSync",
             "auditPage"
           ],

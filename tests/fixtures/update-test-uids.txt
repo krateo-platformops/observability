@@ -44,6 +44,10 @@ secret/clickhouse-audit-export-reader-credentials
 ~secret/clickhouse-page-ddl-credentials
 ~secret/clickhouse-page-feed-credentials
 ~secret/clickhouse-page-view-credentials
+# 0.1.134 logins (securityLogs), the same way
+~secret/clickhouse-security-writer-credentials
+~secret/clickhouse-security-reader-credentials
+~secret/clickhouse-security-check-credentials
 secret/clickhouse-backup-credentials
 secret/clickhouse-otel-writer-credentials
 secret/clickhouse-slo-rollup-credentials

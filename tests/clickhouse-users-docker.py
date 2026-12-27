@@ -146,12 +146,13 @@ USERS = {
     "backup": ("CLICKHOUSE_USER_BACKUP_SHA256", "clickhouse-backup-credentials", "backup",
                {**{f"default.{t}": "BACKUP, SELECT" for t in ("krateo_audit", "krateo_audit_seal", "krateo_audit_worm", "krateo_audit_checkpoint",
                                                               "krateo_audit_export", "krateo_audit_export_verify")},
+                "krateo_security.krateo_security_logs": "BACKUP, SELECT",
                 "showback.*": "BACKUP, SELECT", "S3": "READ, WRITE", "system.backups": "SELECT"}),
     "otel_writer": ("CLICKHOUSE_USER_OTEL_WRITER_SHA256", "clickhouse-otel-writer-credentials", "default",
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
-                {**d(*TELEMETRY6, "krateo_maintenance_windows", "page_check"), "system.data_skipping_indices": "SELECT"}),   # page_check: the page alerts
+                {**d(*TELEMETRY6, "krateo_maintenance_windows", "page_check", "security_log_check"), "system.data_skipping_indices": "SELECT"}),   # page_check: the page alerts
     "slo_rollup": ("CLICKHOUSE_USER_SLO_ROLLUP_SHA256", "clickhouse-slo-rollup-credentials", "default",
                    {**d("otel_metrics_sum", "otel_metrics_histogram", "krateo_maintenance_windows"),
                     "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY",
@@ -201,7 +202,7 @@ USERS = {
     # tests/billing-views-docker.py proves it creates and changes them and is refused everything else.
     "chart_ddl": ("CLICKHOUSE_USER_CHART_DDL_SHA256", "clickhouse-chart-ddl-credentials", "default",
                   {"cmp.*": "CREATE DATABASE", "showback.*": "CREATE DATABASE", "llm_usage.*": "CREATE DATABASE",
-                   "default.otel_logs": "CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING",
+                   "default.otel_logs": "CREATE TABLE, ALTER ADD COLUMN, ALTER MODIFY SETTING, SELECT(Body, ResourceAttributes, ScopeName, Timestamp)",
                    **{f"default.{x}": "CREATE TABLE, ALTER MODIFY SETTING" for x in
                       ("otel_metrics_histogram", "otel_metrics_exponential_histogram", "otel_metrics_summary")},
                    "default.otel_traces": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
@@ -214,6 +215,13 @@ USERS = {
                    **{v: "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT" for v in
                       ("showback.mv_otel_usage_gauge", "showback.mv_otel_usage_sum", "cmp.mv_otel_health")},
                    "default.krateo_maintenance_windows": "CREATE TABLE",
+                   # the table for security logs (0.1.134): chart_ddl creates it and reads two columns of it, never a text; the four columns of otel_logs are for
+                   # the narrow view it creates
+                   "krateo_security.*": "CREATE DATABASE", "krateo_security.krateo_security_logs": "CREATE TABLE, SELECT(Source, Timestamp)",
+                   "default.security_log_check": "CREATE TABLE, SELECT, INSERT",
+                   "krateo_security.rv_security_log_check": "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT",
+                   "krateo_security.v_security_rows": "CREATE VIEW, DROP VIEW, SELECT", "krateo_security.v_otel_rows": "CREATE VIEW, DROP VIEW, SELECT",
+                   "security_check": "SET DEFINER",
                    "`billing-mv-definer`": "SET DEFINER"}),
     # The audit page's table (0.1.129, docs/audit-page-table.md, tests/audit-page-table-docker.py proves it): the two DEFINERs (page_feed: the refreshable
     # views, reads the audit table, writes the page's table and its check table; page_view: the page's view reads both) and the schema applier's second
@@ -226,8 +234,17 @@ USERS = {
                  {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT, INSERT, CREATE TABLE",
                   "default.page_check": "SELECT, INSERT, CREATE TABLE",
                   "default.krateo_audit_page": "CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT",
-                  **{f"default.{v}": "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT" for v in ("rv_page", "rv_check")},
+                  **{f"default.{v}": "CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT" for v in ("rv_page", "rv_check")},
                   "page_feed": "SET DEFINER", "page_view": "SET DEFINER"}),
+    # The table for security logs (0.1.134, docs/security-log-table.md, tests/security-log-table-docker.py proves it): the collector's login writes and
+    # cannot read, the reader reads and cannot write, the DEFINER of the check view reads two columns.
+    "security_writer": ("CLICKHOUSE_USER_SECURITY_WRITER_SHA256", "clickhouse-security-writer-credentials", "default",
+                        {"krateo_security.krateo_security_logs": "INSERT"}),
+    "security_reader": ("CLICKHOUSE_USER_SECURITY_READER_SHA256", "clickhouse-security-reader-credentials", "audit_readonly",
+                        {"krateo_security.krateo_security_logs": "SELECT"}),
+    "security_check": ("CLICKHOUSE_USER_SECURITY_CHECK_SHA256", "clickhouse-security-check-credentials", "default",
+                       {"krateo_security.krateo_security_logs": "SELECT(Source, Timestamp)", "default.otel_logs": "SELECT(Body, ResourceAttributes, ScopeName, Timestamp)",
+                        "default.security_log_check": "SELECT, INSERT", "krateo_security.v_security_rows": "SELECT", "krateo_security.v_otel_rows": "SELECT"}),
     # The maintenance-window sync CronJob's user (0.1.109): SELECT and INSERT on the one table chart_ddl creates for it.
     "maintenance_sync": ("CLICKHOUSE_USER_MAINTENANCE_SYNC_SHA256", "clickhouse-maintenance-sync-credentials", "default",
                          {"default.krateo_maintenance_windows": "SELECT, INSERT"}),
@@ -277,7 +294,7 @@ def env_file_lines(pws):
 # Single system tables a user may read, per user; never system.* wholesale.
 # The one wildcard grant a chart user may hold: CREATE VIEW in the database that exists for it alone.
 WILDCARD_ALLOWED = {"llm_usage_ddl": {"llm_usage.*"}, "showback_app": {"showback.*", "*.*"}, "backup": {"showback.*"},
-                    "chart_ddl": {"cmp.*", "showback.*", "llm_usage.*"}}
+                    "chart_ddl": {"cmp.*", "showback.*", "llm_usage.*", "krateo_security.*"}}
 SYSTEM_GRANTS_ALLOWED = {"hyperdx": {"system.data_skipping_indices"}, "backup": {"system.backups"},
                          "chops": {"system.disks", "system.parts", "system.tables"}}
 
@@ -459,9 +476,11 @@ def check_render(root, docs):
     qs = [cm["data"][k] for k in cmk]
     check(qs[0].strip() == CMP_STEP and qs[-1].strip() == LLM_USAGE_STEP,
           "the schema ConfigMap: CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic first and llm_usage last")
-    check(all(re.match(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ", x)
-              for x in qs),
-          "every schema statement is a CREATE ... IF NOT EXISTS, the dedup window ALTER, ADD COLUMN IF NOT EXISTS TimestampTime, a view's MODIFY QUERY / COMMENT / REFRESH, or (0.1.129) the audit page's day INSERT and its one view's CREATE OR REPLACE (nothing drops)")
+    faults = schema_faults(cm["data"])
+    check(faults == [], f"every schema statement is a CREATE ... IF NOT EXISTS, the dedup window ALTER, ADD COLUMN IF NOT EXISTS TimestampTime, a view's MODIFY QUERY / COMMENT / REFRESH, or (0.1.129) the audit page's day INSERT and its one view's CREATE OR REPLACE or (0.1.132) the one line about the expiry of cmp.health_records (nothing drops) ({faults})")
+    for what, change, key in schema_controls(cm["data"]):
+        got = schema_faults({**cm["data"], **change})
+        check(got == [key], f"(control) refused, and by name: {what} ({got})")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for n_, u in users.items() if u.get("grants") and n_ not in ("showback_app", "chart_ddl")),
           "no user but showback_app and chart_ddl is granted CREATE DATABASE")
@@ -475,11 +494,11 @@ def check_render(root, docs):
     # billing-mv-definer is only ever a SQL SECURITY DEFINER, never a login: localhost only, two ip items.
     check(users.get("billing-mv-definer", {}).get("networks") == {"ip": ["::1", "127.0.0.1"]},
           "billing-mv-definer: networks are ::1 and 127.0.0.1 (two ip items), nothing else")
-    for definer in ("page_feed", "page_view"):
+    for definer in ("page_feed", "page_view", "security_check"):
         check(users.get(definer, {}).get("networks") == {"ip": ["::1", "127.0.0.1"]},
               f"{definer}: networks are ::1 and 127.0.0.1 (two ip items), nothing else (it is only ever a DEFINER)")
-    check(sorted(u for u, v in users.items() if "networks" in v) == ["billing-mv-definer", "default", "exec_reader", "page_feed", "page_view"],
-          "only default, exec_reader, billing-mv-definer, page_feed and page_view carry a `networks` limit")
+    check(sorted(u for u, v in users.items() if "networks" in v) == ["billing-mv-definer", "default", "exec_reader", "page_feed", "page_view", "security_check"],
+          "only default, exec_reader, billing-mv-definer, page_feed, page_view and security_check carry a `networks` limit")
     check(sorted(u for u, v in users.items() if v.get("profile") == "ingest") == ["gateway-writer"],
           "only gateway-writer runs under the ingest profile; otel_writer stays on default (audit and trace views stay strict)")
     check("default" in users and "no_password" not in users["default"], "users.default is the chart's switch, never no_password")
@@ -504,6 +523,50 @@ def check_render(root, docs):
 
 
 DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
+
+
+SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ")
+# The one step that only warns, whole: anything else in it, or any other step of that kind, is refused.
+EXPIRY = "toDateTime(checked_at) + toIntervalDay(400)"
+FOUND = "extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')"
+EXPIRY_LINE = (f"SELECT concat('table cmp.health_records: expiry found: ', if({FOUND} = '', 'none', {FOUND}), ', expected: {EXPIRY} (global.otelRetention.healthDays). "
+               "Nothing was changed. To set it by hand, as a user that may alter the table (rows older than 400 days are then deleted): "
+               f"ALTER TABLE cmp.health_records MODIFY TTL {EXPIRY}') FROM system.tables WHERE database = 'cmp' AND name = 'health_records'")
+
+
+def schema_faults(data):
+    """The statements of the schema ConfigMap that are not on the list: what the Job may run, so that nothing is deleted or changed unnoticed."""
+    bad = []
+    for k in sorted(data):
+        if not k.endswith(".sql") or k.endswith((".guard.sql", ".each.sql")):
+            continue
+        step, text = k[:-len(".sql")], data[k].strip()
+        if step + ".report" in data:
+            ok = text.startswith("SELECT ")
+        elif step + ".warn" in data:
+            ok = re.fullmatch(r"\d+-expiry-cmp\.health_records", step) is not None and text == EXPIRY_LINE
+        else:
+            ok = SCHEMA_STATEMENT.match(text) is not None
+        if not ok:
+            bad.append(k)
+    return bad
+
+
+def schema_controls(data):
+    """(what, the change to the ConfigMap, the key that must be refused)"""
+    warn = next((k[:-len(".warn")] for k in sorted(data) if k.endswith(".warn")), "none")
+    ttl = f"ALTER TABLE cmp.health_records MODIFY TTL {EXPIRY}"
+    new = "999-control.sql"
+    return [
+        ("a step that changes an expiry", {new: ttl}, new),
+        ("a step that changes the expiry of a collector table", {new: "ALTER TABLE default.otel_logs MODIFY TTL toDateTime(Timestamp) + toIntervalDay(1)"}, new),
+        ("a step that deletes rows by ALTER", {new: "ALTER TABLE cmp.health_records DELETE WHERE 1"}, new),
+        ("a step that deletes rows by DELETE", {new: "DELETE FROM cmp.health_records WHERE 1"}, new),
+        ("the warning step with the ALTER as its statement", {warn + ".sql": ttl}, warn + ".sql"),
+        ("the warning step with a second statement behind its own", {warn + ".sql": EXPIRY_LINE + "; " + ttl}, warn + ".sql"),
+        ("another step that is marked as a warning", {new: EXPIRY_LINE, "999-control.warn": "true"}, new),
+        ("the line as a step that is not marked as a warning", {new: EXPIRY_LINE}, new),
+    ]
 
 
 def check_default_user(root, open_docs, closed_docs):
@@ -646,7 +709,7 @@ def dash_pw():
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 
-LOCAL_ONLY = {"billing-mv-definer", "page_feed", "page_view"}  # users whose `networks` is localhost: a login from the host through the port is refused
+LOCAL_ONLY = {"billing-mv-definer", "page_feed", "page_view", "security_check"}  # users whose `networks` is localhost: a login from the host through the port is refused
 CONTAINER = [None]
 
 

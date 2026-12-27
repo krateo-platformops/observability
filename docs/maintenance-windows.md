@@ -322,10 +322,10 @@ incident of an Alert whose firing a window explains. This chart decides, for eac
 ### What it never does
 
 - It never holds back an alert whose `spec.maintenancePolicy` is `Ignore`: such an alert is judged as if no window existed, and its firing opens its
-  incident at once. Of the 84 default alerts, 37 set `Ignore`. They are the ones planned downtime cannot cause and that would hurt if missed:
+  incident at once. Of the 86 default alerts, 38 set `Ignore`. They are the ones planned downtime cannot cause and that would hurt if missed:
   tampering and leaked secrets (a JWT or a credential in telemetry or traces), refused or abused access and rights, lost audit, collector and billing records (a loss inside a window is still a loss), certificates (about to expire, a wrong
   name or chain), an Alert that was refused, a full or filling volume and the telemetry store's disk, a backup that is not good, a gateway
-  configuration that was refused, and the session relay's credit state and permissions. The table, one reason each, is `hack/maintenance-policy.yaml`;
+  configuration that was refused, a changed sign-in key, and the session relay's credit state and permissions. The table, one reason each, is `hack/maintenance-policy.yaml`;
   `hack/check-maintenance-policy.py` (in lint) fails for a default alert with no line in it, or one whose value in `values.yaml` differs.
 - It never changes what HyperDX says: `status.state` is what HyperDX reports. It never deletes or edits an Alert.
 - It never silences on a failure to read: if alert-provider cannot read the windows, a firing opens its incident as if none was declared, and the Alert

@@ -27,6 +27,10 @@
 #    release or to expire: the id is free when the query has ended, whatever became of the client that sent it. A refused run waits
 #    (SCHEMA_BUSY_STEP seconds, 5, at a time) and asks the step's guard again; after SCHEMA_BUSY_WAIT seconds of waiting in all (600) it leaves the
 #    step to the other run, which is not a failure (the next run of the CronJob looks again).
+#  - A step may have a file <n>-<name>.warn: it changes nothing. When its guard says 1, the one line its statement returns is written as `schema: WARN ...`
+#    and counted as a warning in the last line; the run does not fail for it. The Job always writes it. A CronJob that runs every few minutes gets
+#    SCHEMA_WARN_SECONDS, the seconds between two of its runs, and writes it only in the first run of a UTC day; its other runs write no WARN line and end
+#    their last line with `not as expected N (named once a day)`.
 #  - A step that still fails does not stop the others. The run ends with one line per failed step and exits 1.
 # Environment: CH_HOST, CH_PORT (9000), CH_USER, CLICKHOUSE_PASSWORD (read by clickhouse-client), SCHEMA_DIR (/schema).
 set -u
@@ -118,7 +122,9 @@ wait_turn() {
   sleep "$BUSY_STEP"; _spent=$((_spent + BUSY_STEP))
   return 0
 }
-applied=0; skipped=0; failed=""; notyet=0; unfinished=0
+applied=0; skipped=0; failed=""; notyet=0; unfinished=0; warned=0; quiet=0
+WARN_NOW=yes
+if [ "${SCHEMA_RUN:-job}" = cronjob ] && [ -n "${SCHEMA_WARN_SECONDS:-}" ] && [ $((T_START % 86400)) -ge "$SCHEMA_WARN_SECONDS" ]; then WARN_NOW=""; fi
 for g in "$DIR"/*.guard.sql; do
   base=${g%.guard.sql}
   step=$(basename "$base")
@@ -188,6 +194,17 @@ for g in "$DIR"/*.guard.sql; do
       _prev=$days
       continue
     fi
+    if [ -f "$base.warn" ]; then
+      if [ -z "$WARN_NOW" ]; then quiet=$((quiet + 1)); break; fi
+      if retry "$step" warning "$base.sql" >/dev/null; then
+        # nothing returned (put right since the guard): nothing to say
+        if [ -z "$RETRY_OUT" ]; then skipped=$((skipped + 1)); break; fi
+        warned=$((warned + 1)); echo "schema: WARN $(printf '%s' "$RETRY_OUT" | tr '\n' ' ' | cut -c1-800)" >&2
+      else
+        fail_step "$step"
+      fi
+      break
+    fi
     if [ -f "$base.report" ]; then
       # a report step changes nothing: its statement lists what to look at (one line each), the step is counted as failed with those lines as its last answer, so the run ends
       # red AFTER every other step has run (a failed step never stops the later ones)
@@ -214,7 +231,7 @@ for g in "$DIR"/*.guard.sql; do
     break
   done
 done
-echo "schema: applied $applied, already in place $skipped, failed $(printf '%s' "$failed" | wc -w | tr -d ' ')$([ "$left" -eq 0 ] || echo ", left to another run $left")$([ "$unfinished" -eq 0 ] || echo ", not finished $unfinished")$([ "$notyet" -eq 0 ] || echo ", not yet $notyet")" >&2
+echo "schema: applied $applied, already in place $skipped, failed $(printf '%s' "$failed" | wc -w | tr -d ' ')$([ "$left" -eq 0 ] || echo ", left to another run $left")$([ "$unfinished" -eq 0 ] || echo ", not finished $unfinished")$([ "$notyet" -eq 0 ] || echo ", not yet $notyet")$([ "$warned" -eq 0 ] || echo ", warnings $warned")$([ "$quiet" -eq 0 ] || echo ", not as expected $quiet (named once a day)")" >&2
 if [ -n "$failed" ]; then
   for s in $failed; do echo "schema: FAILED step $s (its statement is in the ConfigMap key $s.sql)" >&2; done
   printf '%s' "$ERRS" | while IFS= read -r _l; do [ -n "$_l" ] && echo "schema: last answer for step ${_l%%|*}: ${_l#*|}" >&2; done

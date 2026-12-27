@@ -16,6 +16,44 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: CH_CONNECT_TIMEOUT, value: "30"}
+  - it: the Job writes its warnings in every run
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: SCHEMA_WARN_SECONDS}
+          any: true
+  - it: the CronJob of every 15 minutes writes its warnings in the first 900 seconds of a day
+    documentSelector:
+      path: kind
+      value: CronJob
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SCHEMA_WARN_SECONDS, value: "900"}
+  - it: the time follows the schedule
+    set:
+      schemaApplier.cronjob.schedule: "*/5 * * * *"
+    documentSelector:
+      path: kind
+      value: CronJob
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SCHEMA_WARN_SECONDS, value: "300"}
+  - it: a schedule of another form writes its warnings in every run
+    set:
+      schemaApplier.cronjob.schedule: "30 */6 * * *"
+    documentSelector:
+      path: kind
+      value: CronJob
+    asserts:
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content: {name: SCHEMA_WARN_SECONDS}
+          any: true
   - it: refuses a limit the CronJob's deadline cannot hold
     set:
       schemaApplier.queryTimeoutSeconds: 900

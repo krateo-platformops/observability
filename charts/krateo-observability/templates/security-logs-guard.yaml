@@ -1,0 +1,4 @@
+{{- /* securityLogs (values.yaml, docs/security-log-table.md) is made by the schema applier: switched on without it, nothing would be there. */}}
+{{- if and .Values.securityLogs.enabled (not (and .Values.clickstack.clickhouse.enabled .Values.schemaApplier.enabled)) }}
+{{- fail "securityLogs.enabled is true, and the table is made by the schema applier: it needs schemaApplier.enabled and clickstack.clickhouse.enabled" }}
+{{- end }}

@@ -18,7 +18,7 @@ from drifting apart:
 3. References. Every rendered metric Alert names a rendered Metric (alert-provider refuses one whose
    Metric is missing).
 4. Counts and gates. Default render: 67 Alerts (the core tier) and 12 Metrics; with defaultAlerts.extended,
-   74 Alerts; with defaultAlerts.gates.certificateAuthorities, 3 more of each (70 and 77); with defaultAlerts.enabled=false, none of either.
+   74 Alerts; with defaultAlerts.gates.certificateAuthorities, 3 more of each (70 and 77); with defaultAlerts.gates.authnRunningLine, 2 more (69); with defaultAlerts.enabled=false, none of either.
 5. Threshold. The `threshold` of every rendered Alert is a YAML number, and only the ratio alert's is a
    fraction.
 
@@ -45,6 +45,7 @@ COUNTS = {  # (Alerts, Metrics)
     "extended": (74, 12),
     "authorities": (70, 12),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
     "extended+authorities": (77, 12),
+    "authn": (69, 12),  # with defaultAlerts.gates.authnRunningLine: the two authn alerts
     "disabled": (0, 0),
 }
 
@@ -152,6 +153,7 @@ def main():
     for label, args in (("default", ()), ("extended", ("--set", "defaultAlerts.extended=true")),
                         ("authorities", ("--set", "defaultAlerts.gates.certificateAuthorities=true")),
                         ("extended+authorities", ("--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.gates.certificateAuthorities=true")),
+                        ("authn", ("--set", "defaultAlerts.gates.authnRunningLine=true")),
                         ("disabled", ("--set", "defaultAlerts.enabled=false"))):
         rendered = docs if label == "default" else render(root, *args)
         alerts = sum(1 for d in rendered if d["kind"] == "Alert")
