@@ -189,7 +189,7 @@ def wrap_shape(req, shape16):
 
 # ----------------------------------------------------------------------------------------- run --
 def read_lines(path):
-    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
+    return [json.loads(l) for l in path.read_text().rpartition("\n")[0].splitlines() if l.strip()] if path.exists() else []  # whole lines only: the collector may be writing the last one
 
 
 def points(work):

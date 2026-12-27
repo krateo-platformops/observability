@@ -241,7 +241,7 @@ def run_collector(image, cfg, requests, signal="logs"):
         time.sleep(6)
         rows = {}
         path = work / "out" / "logs.jsonl"
-        for line in path.read_text().splitlines() if path.exists() else []:
+        for line in path.read_text().rpartition("\n")[0].splitlines() if path.exists() else []:  # whole lines only: the collector may be writing the last one
             for rl in json.loads(line).get("resourceLogs", []):
                 for sl in rl.get("scopeLogs", []):
                     for lr in sl.get("logRecords", []):

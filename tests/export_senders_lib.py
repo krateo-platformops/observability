@@ -770,6 +770,38 @@ def undo_gateway_bounds(relay):
     return cfg
 
 
+MORE_SIGN_IN = "|session_state|session_code|id_token_hint"  # the names added to the list of parameters masked in addresses
+LIVE_LIST_SPAN = 'name == "krateo.live.list.dropped"'
+
+
+PROXY_CONTAINER = 'resource.attributes["k8s.container.name"] == "agentgateway"'
+PROXY_ERROR = ('replace_pattern(attributes["error"], "([\\\\s,]body=)', 'replace_pattern(attributes["error"], "((?i:fail(?:ed)? to ', 'replace_pattern(attributes["error"], "((?i:invalid ')
+
+
+def undo_sign_in_parameters_and_live_list(relay):
+    """The collectors after 0.1.70 (daemonset): three more names in the list of parameters masked in addresses, the statements that mask `state`
+    beside a sign-in parameter, the SLO filter's condition on the portal's report of a dropped live list, and the two groups and the three
+    statements for the gateway proxy's warnings (tests/gateway-proxy-warning-docker.py). Applied to BOTH sides, so a base
+    that has the change loses the same parts. What is masked is proved by tests/otlp-log-routing-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for name in ("transform", "transform/definitions"):
+        for key in ("log_statements", "trace_statements"):
+            for block in (procs.get(name) or {}).get(key) or []:
+                if isinstance(block, dict) and isinstance(block.get("statements"), list):
+                    block["statements"] = [x.replace(MORE_SIGN_IN, "") for x in block["statements"] if "((?i:state))=" not in x]
+    tr = procs.get("transform") or {}
+    if tr.get("log_statements"):
+        tr["log_statements"] = [b for b in tr["log_statements"] if not (isinstance(b, dict) and any(PROXY_CONTAINER in c for c in b.get("conditions") or []))]
+        for block in tr["log_statements"]:
+            if isinstance(block, dict) and isinstance(block.get("statements"), list):
+                block["statements"] = [x for x in block["statements"] if not x.startswith(PROXY_ERROR)]
+    spans = ((procs.get("filter/slo-spans") or {}).get("traces") or {}).get("span")
+    if spans:
+        procs["filter/slo-spans"]["traces"]["span"] = [x for x in spans if x != LIVE_LIST_SPAN]
+    return cfg
+
+
 IMAGE_TAG_PROCESSORS = ("transform/image-tag-claim", "transform/image-tag")
 FILE_SCOPE = "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filelogreceiver"
 
