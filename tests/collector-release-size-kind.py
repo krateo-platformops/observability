@@ -9,16 +9,16 @@ kind, one node. The chart is packaged as for a release and installed in the two 
   shipper  the tenant shipper, which replaces the node agent, with the same 40 entries in its values.
 Each is upgraded once, so that the stored older revision is measured beside the current one. Nothing waits for a pod: only what the API server stores counts.
 
-Checked: every release Secret is at most SECRET_CAP bytes, the agent's ConfigMap at most the SIZE_CAP of tests/address-equality-docker.py.
-CONTROLS: a release made larger with values nobody reads is over SECRET_CAP and refused by the same check; one that is larger still is refused by the API
+Checked: every release Secret is at most RELEASE_CAP bytes, the agent's ConfigMap at most the SIZE_CAP of tests/address-equality-docker.py.
+CONTROLS: a release made larger with values nobody reads is over RELEASE_CAP and refused by the same check; one that is larger still is refused by the API
 server itself, which shows that the limit is the Secret's and that the bytes are counted the way Kubernetes counts them.
 
 Run: python3 tests/collector-release-size-kind.py [repo-root] [--keep]   Needs docker, kind, kubectl, helm. Own kubeconfig, never the caller's. Exit 0 = passed."""
 import base64
 import importlib.util
 import json
+import os
 import pathlib
-import secrets
 import shutil
 import subprocess
 import sys
@@ -35,18 +35,25 @@ E = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(E)  # the 40 entries and the figure for the ConfigMap
 
 LIMIT = 1_048_576        # Kubernetes: the data of one ConfigMap, the data of one Secret
-SECRET_CAP = 700_000     # two thirds of it
+RELEASE_CAP = 700_000     # two thirds of it
 CHART = "charts/otel-collector-daemonset"
 CLUSTER = "relsize-" + uuid.uuid4().hex[:6]
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="relsize-"))
 KC = str(WORK / "kubeconfig")
 ENTRIES = {"config": {"addressMinimisation": {"audit": {"exactAddress": {"resources": E.entries40()}}}}}
+SHIPPER = yaml.safe_load("""
+enabled: true
+name: tenant-ada-3f9a1c2b4d
+tenantNamespace: tenant-ada
+childName: ada
+endpoint: ada-clickhouse.tenant-ada.svc:9000
+secretName: ada-chlog-writer
+""")
 FORMS = {
     "agent": ("krateo-system", {"opentelemetry-collector": ENTRIES, "auditCollector": {"enabled": True, "queue": {"disk": {"enabled": True}}}}),
     "shipper": ("krateo-tenant-logs", {
         "opentelemetry-collector": ENTRIES, "hostAgent": {"enabled": False}, "global": {"compositionId": "0a1b2c3d-1111-2222-3333-444455556666"},
-        "tenantShipper": {"enabled": True, "name": "tenant-ada-3f9a1c2b4d", "tenantNamespace": "tenant-ada", "childName": "ada",
-                          "endpoint": "ada-clickhouse.tenant-ada.svc:9000", "secretName": "ada-chlog-writer"}}),
+        "tenantShipper": SHIPPER}),
 }
 FAILS = []
 
@@ -76,7 +83,7 @@ def helm(package, form, values, must=True):
     return run("helm", "--kubeconfig", KC, "upgrade", "--install", form, package, "-n", ns, "--create-namespace", "-f", f, must=must)
 
 
-def secret_sizes(form):
+def release_sizes(form):
     """revision -> bytes of the release's Secret, as Kubernetes counts them (the value after the API's own base64)."""
     return {int(s["metadata"]["labels"]["version"]): sum(len(base64.b64decode(v)) for v in s["data"].values())
             for s in objects("secret", FORMS[form][0], "-l", f"owner=helm,name={form}")}
@@ -87,12 +94,12 @@ def config_sizes(form):
 
 
 def within(size):
-    return 0 < size <= SECRET_CAP
+    return 0 < size <= RELEASE_CAP
 
 
 def larger(values, bytes_more):
     """The same values with text nobody reads. Random hex digits: compressed and encoded they take about three quarters of their length."""
-    g = {**values.get("global", {}), "sizeControl": secrets.token_hex(int(bytes_more / 0.75) // 2)}
+    g = {**values.get("global", {}), "sizeControl": os.urandom(int(bytes_more / 0.75) // 2).hex()}
     return {**values, "global": g}
 
 
@@ -107,21 +114,21 @@ def main():
             print(f"--- {form}", flush=True)
             helm(package, form, values)
             helm(package, form, {**values, "global": {**values.get("global", {}), "revision": "two"}})
-            sizes, configs = secret_sizes(form), config_sizes(form)
+            sizes, configs = release_sizes(form), config_sizes(form)
             print(f"MEASURED {form}: the release's Secret, bytes per revision: {sizes}; ConfigMaps with a collector config, bytes: {configs}; the limit of each is {LIMIT}", flush=True)
             check(sorted(sizes) == [1, 2], f"{form}: the older and the current revision are stored ({sorted(sizes)})")
             for rev, n in sorted(sizes.items()):
-                check(within(n), f"{form}: revision {rev}: the release's Secret has {n} bytes, at most {SECRET_CAP} ({100 * n // LIMIT}% of the limit)")
+                check(within(n), f"{form}: revision {rev}: the release's Secret has {n} bytes, at most {RELEASE_CAP} ({100 * n // LIMIT}% of the limit)")
             want = 2 if form == "agent" else 1
             check(len(configs) == want and all(0 < n <= E.SIZE_CAP for n in configs.values()), f"{form}: {want} collector config(s), each at most {E.SIZE_CAP} bytes: {configs}")
 
         print("--- CONTROLS", flush=True)
         ns, values = FORMS["agent"]
-        now = max(secret_sizes("agent").values())
-        if check(now < 850_000, f"CONTROL: there is room for a release between {SECRET_CAP} and {LIMIT} bytes"):
+        now = max(release_sizes("agent").values())
+        if check(now < 850_000, f"CONTROL: there is room for a release between {RELEASE_CAP} and {LIMIT} bytes"):
             helm(package, "agent", larger(values, 870_000 - now))
-            n = secret_sizes("agent")[3]
-            check(SECRET_CAP < n < LIMIT and not within(n), f"CONTROL: a larger release is stored with {n} bytes and the check refuses it")
+            n = release_sizes("agent")[3]
+            check(RELEASE_CAP < n < LIMIT and not within(n), f"CONTROL: a larger release is stored with {n} bytes and the check refuses it")
         r = helm(package, "agent", larger(values, 1_300_000 - now), must=False)
         check(r.returncode != 0 and "Too long" in r.stderr and str(LIMIT) in r.stderr, f"CONTROL: a release over the limit is refused by the API server ({r.stderr.strip()[-200:]!r})")
     finally:
