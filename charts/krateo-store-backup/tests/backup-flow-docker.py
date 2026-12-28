@@ -130,10 +130,21 @@ try:
     ok(L.ch("SELECT dictGet('scratch.dict', 'v', toUInt32(3))", check=False) in ("n3",), "the dictionary restored and answers", L.ch("SELECT dictGet('scratch.dict', 'v', toUInt32(3))", check=False))
     ok(L.ch("SELECT name FROM system.tables WHERE database = 'scratch' AND name IN ('daily_mv', 'v') ORDER BY name") == "daily_mv\nv", "the materialized view and the view restored")
     live_daily = L.ch("SELECT sum(c) FROM appdb.daily")
-    # The target table holds what the backup held; if the view had fired on the restored events it would hold them counted again.
-    ok(L.ch("SELECT sum(c) FROM scratch.daily") == L.ch("SELECT count() FROM scratch.events"),
-       "the materialized view did not fire on the restored rows: scratch.daily counts the events once (it would count them twice)",
-       (L.ch("SELECT sum(c) FROM scratch.daily"), L.ch("SELECT count() FROM scratch.events")))
+    # A backup is not one instant (README): the target table is taken at another moment than the events, so while rows are being written the two may differ.
+    # Its sum lies in the range of events written during the backup. If the view had fired on the restored events, they would be counted twice.
+    def once(total):
+        return ev["rows_before"] <= total <= ev["rows_after"]
+    daily = int(L.ch("SELECT sum(c) FROM scratch.daily"))
+    ok(once(daily), f"the materialized view did not fire on the restored rows: scratch.daily counts {daily} events, within [{ev['rows_before']}, {ev['rows_after']}]", (daily, n))
+    L.ch("INSERT INTO scratch.daily SELECT toDate(ts) AS d, count() AS c FROM scratch.events GROUP BY d")  # what the view would have written
+    twice = int(L.ch("SELECT sum(c) FROM scratch.daily"))
+    ok(twice == daily + n and not once(twice), f"CONTROL the restored events counted a second time ({twice}) are refused", (daily, n, twice))
+    # The backup before, taken while nothing was written: here the two are equal, to the row.
+    L.ch("CREATE DATABASE quiet")
+    r = L.ch(restore_sql("RESTORE DATABASE appdb AS quiet", full_id, inc2), check=False)
+    pair = (L.ch("SELECT count() FROM quiet.events", check=False), L.ch("SELECT sum(c) FROM quiet.daily", check=False))
+    ok(not r.startswith("ERR") and pair == ("1750", "1750"), "a backup taken while nothing was written restores with the view's target equal to the events", (r, pair))
+    L.ch("DROP DATABASE quiet SYNC")
     mv_def = L.ch("SHOW CREATE TABLE scratch.daily_mv FORMAT TSVRaw")
     points_at_scratch = "scratch.daily" in mv_def and "appdb.daily" not in mv_def.split("AS SELECT")[0]
     print(f"INFO  the restored view in the scratch database reads: {mv_def.splitlines()[0][:160]}", flush=True)
