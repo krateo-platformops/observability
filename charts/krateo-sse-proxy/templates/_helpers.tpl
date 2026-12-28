@@ -47,6 +47,15 @@ app.kubernetes.io/name: {{ include "krateo-sse-proxy.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/*
+The names sse-proxy accepts in a token's audience, as a comma list: its own, <Service>.<namespace>, from
+the Service this chart renders (service.yaml), then auth.tokenAudiences.
+*/}}
+{{- define "krateo-sse-proxy.tokenAudiences" -}}
+{{- $own := list (printf "%s.%s" (include "krateo-sse-proxy.fullname" .) .Release.Namespace) -}}
+{{- concat $own (.Values.auth.tokenAudiences | default list) | uniq | join "," -}}
+{{- end -}}
+
 {{- define "krateo-sse-proxy.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- default (include "krateo-sse-proxy.fullname" .) .Values.serviceAccount.name -}}

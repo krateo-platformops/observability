@@ -96,6 +96,17 @@
           "type": "string",
           "description": "authn base URL for RS256/JWKS verification of end-user JWTs on /events and /notifications; the JWKS document is fetched from <urlAuthn>/.well-known/jwks.json. Empty defaults to authn in this release's namespace. Verification is mandatory by design (no open mode); set this only to point at a non-co-located authn."
         },
+        "tokenAudiences": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253,
+            "pattern": "^[^,\\s]+$"
+          },
+          "description": "Further names accepted in a token's audience, in addition to this proxy's own, <Service>.<namespace>, which is always accepted. For a service that passes its callers' tokens on: every token issued for that service is then accepted here too, also when it is sent directly. A token without an audience, which every sign-in token is, is always accepted. Rendered as TOKEN_AUDIENCE."
+        },
         "sessionCheckUrl": {
           "type": "string",
           "description": "Optional sign-in check (sse-proxy 1.11.1). Absolute http(s) URL, with a host and no user info, query or fragment, that the person's own token is shown to. Empty = off."
