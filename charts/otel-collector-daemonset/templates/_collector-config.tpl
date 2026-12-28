@@ -78,6 +78,11 @@ upstream rendered the ConfigMap.
 {{- /* config.addressMinimisation is this chart's own key too: read it, take it out of the copy. */}}
 {{- $am := $ctx.Values.config.addressMinimisation | default dict }}
 {{- $_ := unset $ctx.Values.config "addressMinimisation" }}
+{{- /* config.scriptOutput is this chart's own key too: read it, take it out of the copy. Its groups run before every other one of `transform`. */}}
+{{- $so := include "otel-collector-daemonset.scriptOutput.groups" (dict "so" $ctx.Values.config.scriptOutput "own" $ctx.Release.Namespace "shipper" false) | fromYamlArray }}
+{{- $_ := unset $ctx.Values.config "scriptOutput" }}
+{{- $tr := (($ctx.Values.config.processors).transform) | default dict }}
+{{- if and $so $tr.log_statements }}{{ $_ := set $tr "log_statements" (concat $so $tr.log_statements) }}{{ end }}
 {{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
 {{- $st := $ctx.Values.config.selfTelemetry | default dict }}
 {{- $_ := unset $ctx.Values.config "selfTelemetry" }}
@@ -174,6 +179,8 @@ upstream rendered the ConfigMap.
 {{- end }}
 {{- $base = include "otel-collector-daemonset.withOtlpLogSources" (dict "config" $base "sources" $sources) }}
 {{- end }}
+{{- /* The platform's resource names are set by the collector (see withResourceNames), in every mode. */}}
+{{- $base = include "otel-collector-daemonset.withResourceNames" (dict "config" $base) }}
 {{- /* The identity of pushed telemetry is the connection's (see withPushedIdentity). Node agent only: child mode and forwardOnly
        are not the agent's senders and export is refused there. */}}
 {{- if and (eq $ctx.Values.mode "daemonset") (not $gw.forwardOnly) }}
@@ -237,6 +244,40 @@ Empty or unset: this template is not called and the config is the one built befo
 {{- end }}
 
 {{/*
+RESOURCE NAMES OF THE PLATFORM ARE SET BY THE COLLECTOR (0.1.72), in every mode. k8sattributes stores a pod's labels under their own keys and the
+annotations resource.opentelemetry.io/<name> under <name>. The names the platform sets or reads itself (telemetry.source, k8s.*, krateo.<name>,
+service.*, container.*) all have a dot and no slash. So, for each k8sattributes:
+  - the rule that takes every pod label takes the keys with a slash (app.kubernetes.io/name, helm.sh/chart, krateo.io/composition-id) and the keys
+    without a dot (app); a key with a dot and no slash is not stored. The same for the rule of presets.kubernetesAttributes.extractAllPodAnnotations;
+  - of the annotations resource.opentelemetry.io/<name>, service.name, service.version, service.namespace, service.instance.id,
+    deployment.environment and deployment.environment.name are taken, the ones that describe a workload.
+A rule of your own that names a label or an annotation, or has another key_regex, stays as you wrote it. The collector anchors key_regex itself.
+Written here and not in values.yaml: the preset adds its rules at render time, and Helm's merge skips a `false` set over the preset's `true`.
+telemetry.source on pushed telemetry: see withPushedIdentity. tests/resource-names-kind.py, tests/export-senders-render.py.
+*/}}
+{{- define "otel-collector-daemonset.withResourceNames" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail "resource names: opentelemetry-collector.config is not valid YAML" }}{{ end }}
+{{- $keys := "[^.]*|[^/]*/.*" }}
+{{- $named := "resource\\.opentelemetry\\.io/(service\\.(?:name|version|namespace|instance\\.id)|deployment\\.environment(?:\\.name)?)" }}
+{{- range $id, $proc := ($cfg.processors | default dict) }}
+  {{- if and (has (first (splitList "/" $id)) (list "k8sattributes" "k8s_attributes")) (kindIs "map" $proc) }}
+  {{- $extract := $proc.extract | default dict }}
+  {{- range $kind := list "labels" "annotations" }}
+    {{- range $rule := (index $extract $kind | default list) }}
+      {{- if and (eq ($rule.key_regex | default "") "(.*)") (eq ($rule.from | default "pod") "pod") }}{{ $_ := set $rule "key_regex" (printf "(%s)" $keys) }}{{ end }}
+    {{- end }}
+  {{- end }}
+  {{- if $extract.otel_annotations }}
+    {{- $_ := set $extract "otel_annotations" false }}
+    {{- $_ := set $extract "annotations" (append ($extract.annotations | default list) (dict "tag_name" "$$1" "key_regex" $named "from" "pod")) }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- toYaml $cfg }}
+{{- end }}
+
+{{/*
 IDENTITY OF PUSHED TELEMETRY IS THE CONNECTION'S (0.1.54), always, node agent (mode daemonset) and the replicated audit collector
 cut from its config. Not in child mode or forwardOnly (not the agent's senders; the export copy is refused there).
 
@@ -252,6 +293,7 @@ themselves and are not touched; `logs` (filelog) and the scrapers are not touche
   1. transform/identity-claim, BEFORE k8sattributes: every identity key the sender set (k8s.namespace.name, k8s.pod.name and each key a
      k8sattributes pod_association reads from the resource: here k8s.pod.ip and k8s.pod.uid) is copied to krateo.tmp.claim.<key> and
      deleted, and a sender-set krateo.identity.unverified is deleted. Association can now only come from the connection.
+     telemetry.source is deleted too (0.1.72): the collector that reads events and objects from the Kubernetes API sets it, a sender does not.
   2. k8sattributes, as before.
   3. transform/identity-verify, right after: k8sattributes sets k8s.pod.uid when (and only when) the connection resolved to a pod,
      because the claimed one was removed and k8s.pod.uid is in its extract.metadata (the render fails if it is not).
@@ -292,8 +334,10 @@ browser span to service.name (marker included: a browser span has no identity to
 {{- $keys = $keys | uniq | sortAlpha }}
 {{- $claim := list }}
 {{- $verify := list "set(attributes[\"krateo.identity.unverified\"], \"true\")" "set(attributes[\"krateo.tmp.resolved\"], \"true\") where attributes[\"k8s.pod.uid\"] != nil" "delete_key(attributes, \"krateo.identity.unverified\") where attributes[\"krateo.tmp.resolved\"] != nil" }}
-{{- $strip := list "delete_key(attributes, \"krateo.identity.unverified\")" }}
+{{- $source := "delete_key(attributes, \"telemetry.source\")" }}
+{{- $strip := list "delete_key(attributes, \"krateo.identity.unverified\")" $source }}
 {{- $claim = append $claim "delete_key(attributes, \"krateo.identity.unverified\")" }}
+{{- $claim = append $claim $source }}
 {{- range $k := $keys }}
   {{- $claim = append $claim (printf "set(attributes[\"krateo.tmp.claim.%s\"], attributes[\"%s\"]) where attributes[\"%s\"] != nil" $k $k $k) }}
   {{- $claim = append $claim (printf "delete_key(attributes, \"%s\")" $k) }}

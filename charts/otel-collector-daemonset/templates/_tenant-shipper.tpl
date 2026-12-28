@@ -148,6 +148,10 @@ What is new here, and the reason each line exists:
 {{- $host := (index .Values "opentelemetry-collector").config }}
 {{- $operators := ((($host.receivers).filelog).operators) }}
 {{- $statements := ((($host.processors).transform).log_statements) }}
+{{- if $statements }}
+{{- $so := include "otel-collector-daemonset.scriptOutput.groups" (dict "so" $host.scriptOutput "own" (include "otel-collector-daemonset.namespace" .) "shipper" true) | fromYamlArray }}
+{{- $statements = concat $so $statements }}
+{{- end }}
 {{- $batch := (($host.processors).batch) }}
 {{- $limiter := (($host.processors).memory_limiter) }}
 {{- $am := $host.addressMinimisation | default dict }}

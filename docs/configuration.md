@@ -962,8 +962,8 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `ERROR+1` are errors too. Unknown levels keep their text with `SeverityNumber` 0. camelCase
   `traceId` is plumbing's shortid and is deliberately not mapped.
 - `config.processors.transform`: strips ANSI escapes from log bodies. The pod label
-  `krateo.io/composition-id` is on the row as a resource attribute, under that name (`k8sattributes` writes every pod
-  label under its own key; the daemonset does not run `compositionresolver`).
+  `krateo.io/composition-id` is on the row as a resource attribute, under that name (`k8sattributes` writes a pod's
+  labels under their own keys, see "Resource names of the platform"; the daemonset does not run `compositionresolver`).
 - `config.exporters.clickhouse`: same endpoint/creds as the deployment chart;
   `create_schema: true` here is what creates `otel_traces` (the gateway has no traces
   pipeline); **`ttl: 168h`** — do not remove.
@@ -1084,6 +1084,44 @@ could claim another namespace, or another pod's IP and uid, and the claim stood.
   `tests/export-senders-routing-docker.py` (claims restored and marked for an unresolved sender, deleted on the pipelines without
   `k8sattributes`, never on filelog or scrapes) and `tests/export-identity-kind.py` (a real cluster, workflow `check-export`).
 
+### Resource names of the platform are set by the collector (0.1.72)
+
+The names the platform sets or reads itself (`telemetry.source`, `k8s.*`, `krateo.<name>`, `service.*`, `container.*`) have a dot and no slash.
+`k8sattributes` stores what a pod says about itself under other names:
+
+- **Pod labels:** a key with a slash (`app.kubernetes.io/name`, `helm.sh/chart`, `krateo.io/composition-id`) or without a dot (`app`) is stored
+  under its own key. **A label whose key has a dot and no slash (`team.name`) is not stored.** To store one, add a rule for it under
+  `config.processors.k8sattributes.extract.labels`; that list replaces the default one, so repeat the default rule
+  (`tag_name: $$1`, `key_regex: (.*)`, `from: pod`), which the chart then narrows as above.
+- **Pod annotations `resource.opentelemetry.io/<name>`:** `service.name`, `service.version`, `service.namespace`, `service.instance.id`,
+  `deployment.environment` and `deployment.environment.name` are stored under `<name>`; `service.name` decides the row's `ServiceName`.
+  Others are not stored.
+- **Pushed telemetry:** `telemetry.source` is deleted from what a sender sends to the node agent. `otel-collector-deployment` sets it on the
+  events and objects it reads.
+
+This holds in every mode (node agent, audit collector, child mode; the deletion on pushed telemetry is the node agent's and the audit collector's).
+Tests: `tests/resource-names-kind.py` (workflow `check-export`) and `tests/export-senders-render.py`.
+
+### Texts that are not stored with the pod logs (`scriptOutput`, 0.1.72)
+
+The output of check and repair scripts is not stored with the pod logs. incident-provider runs every script in a pod of one namespace; a row of a pod there keeps its time, pod, container and stream, and its text is `text not stored`. The severity, the trace ids and every other log attribute are empty. Who needs the output reads it in the incident, with the rights that apply there.
+
+- `opentelemetry-collector.config.scriptOutput.namespaces` (default `[krateo-incident-checks]`) must name incident-provider's `checks.namespace`. Set both from one place. The render refuses an empty list, a name that isn't a namespace, `krateo-system`, `kube-*` and the release's own namespace.
+- A pod with exactly the name of a script pod in another namespace stores no text either. It reads `text not stored, namespace not configured`: search for that text when the namespaces of the two charts may differ.
+- These rows carry the log attribute `krateo.not_stored`, with the value `script` or `namespace not configured`. Only the collector sets it: a record that arrives with it loses it.
+- The pods of a virtual cluster are recognised by the name vcluster gives them on this cluster. That name is cut at 63 characters, so the beginning of the namespace is enough; the tenant shipper reads vcluster's annotations and compares the whole name.
+- `scriptOutput.enabled: false` stores the output again.
+
+Three more texts are left out, by the message of the line, compared whole:
+
+| Line | Left out | Stays |
+|---|---|---|
+| an assistant's `Tool execution started`, `Tool execution failed`, `Tool execution completed with error` | the values of `args`, `error`, `errorVerbose` | tool, call id, session id, `argKeys`, `reason`, `durationMs` |
+| an assistant's `Found memories`, `Searching memory`, `Failed to parse summary as JSON, using original content` | the values of `query`, `output`, `error` | everything else |
+| incident-provider's line and event with the reason `ChecksUnknown` | the output quoted after the exit code | script, runs, exit code, `reason` |
+
+Rows stored before the upgrade stay as they are.
+
 ### Visitors' addresses are shortened (`addressMinimisation`, 0.1.59)
 
 A visitor's address is personal data. Since 0.1.59 the node agent and the tenant shipper write a PUBLIC address as the network it belongs to, in two places, by two rules (`opentelemetry-collector.config.addressMinimisation`, default ON).
@@ -1111,6 +1149,14 @@ The gateway proxy's warnings about unreadable answers are stored without the ans
 - Any other error text is stored, with the masks for credentials, tokens and sign-in parameters applied to it as to every line. A provider's free text that has none of these beginnings is therefore still readable.
 - A text with several lines arrives as several log lines. In that container a stdout line that does not begin with the proxy's time and level, each followed by a tab (or `{"level":...,"time":...`), is stored as `(detail withheld)`: the row stays, so the number of lines can be seen. This also holds for the further lines of any other message with several lines.
 - stderr isn't changed. A crash report of the proxy (a Rust panic) goes there and is stored whole; its message can hold a value the program was working on.
+
+Every line of the proxy's container is masked and cut, whatever fields it has (0.1.72). The collector goes by the container's name, which it takes from the path of the log file.
+
+- `http.path` and a referer are stored without their query, `url.query` and `mcp.session.id` read `<REDACTED>`, in text and in JSON. The exported record of the same request keeps the session's handle (`sha256:` and 16 hex characters): search by it there.
+- The file reader joins a line that begins with two spaces or with `}` to the line before it. On stdout everything after the first line break of such an entry reads `(detail withheld)`.
+- A row that is withheld has no severity, and the severity text is one of the proxy's five levels or empty.
+- Every line is cut at 16384 bytes with the mark `...TRUNCATED`, not only a request line.
+- For what a request did, read the exported record; the console line is for a person looking into the proxy.
 
 Rows stored before the upgrade stay as they are.
 
