@@ -14,7 +14,6 @@ CONTROLS: a release made larger with values nobody reads is over RELEASE_CAP and
 server itself, which shows that the limit is the Secret's and that the bytes are counted the way Kubernetes counts them.
 
 Run: python3 tests/collector-release-size-kind.py [repo-root] [--keep]   Needs docker, kind, kubectl, helm. Own kubeconfig, never the caller's. Exit 0 = passed."""
-import base64
 import importlib.util
 import json
 import os
@@ -35,7 +34,7 @@ E = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(E)  # the 40 entries and the figure for the ConfigMap
 
 LIMIT = 1_048_576        # Kubernetes: the data of one ConfigMap, the data of one Secret
-RELEASE_CAP = 700_000     # two thirds of it
+RELEASE_CAP = 700_000    # two thirds of it
 CHART = "charts/otel-collector-daemonset"
 CLUSTER = "relsize-" + uuid.uuid4().hex[:6]
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="relsize-"))
@@ -55,6 +54,7 @@ FORMS = {
         "opentelemetry-collector": ENTRIES, "hostAgent": {"enabled": False}, "global": {"compositionId": "0a1b2c3d-1111-2222-3333-444455556666"},
         "tenantShipper": SHIPPER}),
 }
+COUNT = '{{range .items}}{{.metadata.labels.version}}{{range .data}} {{len (base64decode .)}}{{end}}{{"\\n"}}{{end}}'
 FAILS = []
 
 
@@ -84,9 +84,11 @@ def helm(package, form, values, must=True):
 
 
 def release_sizes(form):
-    """revision -> bytes of the release's Secret, as Kubernetes counts them (the value after the API's own base64)."""
-    return {int(s["metadata"]["labels"]["version"]): sum(len(base64.b64decode(v)) for v in s["data"].values())
-            for s in objects("secret", FORMS[form][0], "-l", f"owner=helm,name={form}")}
+    """revision -> bytes stored for it, as Kubernetes counts them (the value after the API's own base64). kubectl counts: its template gives the revision
+    and the lengths only, so what a release holds never reaches this script or its output."""
+    out = run("kubectl", "--kubeconfig", KC, "-n", FORMS[form][0], "get", "secret", "-l", f"owner=helm,name={form}", "-o", "go-template=" + COUNT).stdout
+    rows = [[int(x) for x in line.split()] for line in out.splitlines()]
+    return {row[0]: sum(row[1:]) for row in rows}
 
 
 def config_sizes(form):
