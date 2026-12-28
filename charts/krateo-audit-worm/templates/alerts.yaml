@@ -14,8 +14,8 @@
 {{- $status := "JSONExtractString(Body, 'attributes', 'krateo.audit.status')" }}
 {{- $lookSeconds := 86400 }}
 {{- /* A verifier line is one with a status: the export's verify Job writes under the same service name but has no krateo.audit.status, and its line must never be the "newest" one an argMax picks. */ -}}
-{{- $verifier := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier' AND %s != ''" (include "krateo-audit-worm.name" .) $status }}
-{{- $sealer := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.name" .) }}
+{{- $verifier := printf "%s AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier' AND %s != ''" (include "krateo-audit-worm.ownLines" .) $status }}
+{{- $sealer := printf "%s AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-sealer'" (include "krateo-audit-worm.ownLines" .) }}
 {{- $vNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $verifier $lookSeconds }}
 {{- /* A line without a mode is 0.2.1's hourly run, which checked the whole chain: it counts as BOTH until a newer line of each mode exists. The fast and the full run keep a state each: a clean hourly line must not clear what the daily full pass found, so a state Alert reads the newest line of each mode. */ -}}
 {{- /* A pass that stopped on its budget (status unknown, reason budget) is its own state here, out_of_time: nothing suspicious was found in the part it read, so it is not in chain-not-ok's list; verifier-out-of-time reads it. */ -}}
@@ -23,6 +23,10 @@
 {{- $vFast := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('fast', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $effective $verifier $lookSeconds }}
 {{- $vFull := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'krateo.audit.verify.mode') IN ('full', '') AND Timestamp >= now() - INTERVAL %d SECOND)" $effective $verifier (int (mul .Values.verify.full.maxAgeHours 3600)) }}
 {{- $sNow := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND)" $status $sealer $lookSeconds }}
+{{- /* The seal Job's newest line about the SIGNED HEAD, for checkpoint-invalid: a run writes "audit seal written" (ok) before it says what became of the head, and a warning (the key service is away) says
+   nothing about the head. Only a head that was written, or a newer refusal, decides. */ -}}
+{{- $headRefused := "'head_detached', 'head_regression', 'head_missing', 'sign_refused', 'signature_invalid'" }}
+{{- $sHead := printf "(SELECT argMax(%s, Timestamp) FROM otel_logs WHERE %s AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.checkpoint' AND %s IN ('ok', %s) AND Timestamp >= now() - INTERVAL %d SECOND)" $status $sealer $status $headRefused $lookSeconds }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -78,7 +82,7 @@ spec:
   # A declared MaintenanceWindow must never hold back this one: it reports damage that planned downtime does not cause (alert-provider-crds 0.2.97 or later).
   maintenancePolicy: Ignore
   # The tamper-class statuses of BOTH jobs: the verifier's, and the sealer's own events (the seal pod is the first to see the signed head contradict the chain).
-  where: {{ printf "%s IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_key_changed', 'head_regression', 'head_missing', 'head_detached') OR %s IN ('head_detached', 'head_regression', 'head_missing', 'sign_refused', 'signature_invalid')" $vNow $sNow | quote }}
+  where: {{ printf "%s IN ('checkpoint_invalid', 'checkpoint_mismatch', 'checkpoint_key_changed', 'head_regression', 'head_missing', 'head_detached') OR %s IN (%s)" $vNow $sHead $headRefused | quote }}
   threshold: 1
   thresholdType: above
   interval: 15m

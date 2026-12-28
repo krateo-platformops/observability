@@ -361,8 +361,14 @@ The line also carries the status surface a page or a report can read without par
       JSONExtractString(Body, 'attributes', 'krateo.audit.checkpoint.behind')     AS seals_behind,
       Timestamp                                                                   AS reported_at
     FROM otel_logs
-    WHERE JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier'
+    WHERE ServiceName = 'krateo-audit-worm' AND ResourceAttributes['k8s.namespace.name'] = '<namespace>'
+      AND ScopeName = ''
+      AND ResourceAttributes['krateo.identity.unverified'] = '' AND Timestamp <= now() + INTERVAL 300 SECOND
+      AND JSONExtractString(Body, 'attributes', 'service.name') = 'krateo-audit-verifier'
+      AND JSONExtractString(Body, 'attributes', 'krateo.audit.status') != ''
     ORDER BY Timestamp DESC LIMIT 1
+
+`<namespace>` is the namespace of the release. With `nameOverride` set, `ServiceName` is that name.
 
 A record older than `verify.staleAfterSeconds` is itself a finding (the verifier stopped).
 
@@ -512,12 +518,16 @@ which a database writer did not write:
         LIMIT 1
     ) AS c ON JSONExtractString(l.Body, 'attributes', 'krateo.audit.seal_seq') = c.seq
     WHERE l.ServiceName = 'krateo-audit-worm'
+      AND l.ResourceAttributes['k8s.namespace.name'] = '<namespace>'
+      AND l.ScopeName = ''
+      AND l.ResourceAttributes['krateo.identity.unverified'] = ''
+      AND l.Timestamp <= now() + INTERVAL 300 SECOND
       AND JSONExtractString(l.Body, 'attributes', 'event.name') = 'krateo.audit.checkpoint'
     ORDER BY line_at DESC
 
-With `nameOverride` set, `ServiceName` is that name instead of `krateo-audit-worm`.
-`line_is_the_copy` must be 1 in every row. In the raw line a `/` is written as `\/`; compare the decoded value. No row: there is no line to compare with. Container log
-lines are kept for 7 days by default. A `line_signature` that contains `<REDACTED` was masked by the collector and cannot be compared.
+`<namespace>` is the namespace of the release. With `nameOverride` set, `ServiceName` is that name instead of `krateo-audit-worm`.
+`line_is_the_copy` must be 1 in every row. In the raw line a `/` is written as `\/`; compare the decoded value. No row: there is no line to compare with; run the query once without
+the namespace and look at the column `ResourceAttributes['k8s.namespace.name']` before you conclude that. Container log lines are kept for 7 days by default. A `line_signature` that contains `<REDACTED` was masked by the collector and cannot be compared.
 If anything differs, the database is not what was signed: do not restore the head; treat it as tampering and find the chain you trust first.
 
 **4. Write it back.** The version for `-cas` is `current_version` of `bao kv metadata get -mount=<head.mountPath> <head.path>` (0 if there is no record). Take it from the metadata, not from the
@@ -532,14 +542,18 @@ A soft-deleted version can also be restored with `bao kv undelete`. A restore is
 
 1. Suspend the seal CronJob: `kubectl patch cronjob <release>-seal -p '{"spec":{"suspend":true}}'`. Wait until no seal Job runs. The chart renders `suspend: false`:
    whatever applies the chart again (an upgrade, an operator) resumes it. The refusal above holds in that case too.
+   Write down the number of the newest seal: `SELECT max(seal_seq) FROM krateo_audit_seal`.
 2. Compare the checksum of the backup file. Restore the key service. Wait until every replica is unsealed and one is active. Sign in again: a login from before the restore may be gone.
    Roles and bindings are as of the day of the backup: check that no right given for an earlier recovery has come back.
 3. Find the newest copy that verifies and compare it (1 to 3 above). Read `current_version` from the metadata.
 4. Assign the login that may read and write this path; the seal Job's own role is not meant for it. Write the copy back (4 above). Take the login away again.
-5. Run the verifier: `kubectl create job --from=cronjob/<release>-verify <name>`. It must say `ok`, or `stale_head` if seals wait for a signature. Anything else: stop here.
+5. Run the verifier: `kubectl create job --from=cronjob/<release>-verify <name>`. It must say `ok`, or `stale_head` if seals wait for a signature.
+   If sealing was suspended for longer than `verify.staleAfterSeconds` and records have arrived, it says `unsealed`: go on only if `krateo.audit.head_seal_seq` on that line is the number from step 1.
+   Anything else, or a lower number: stop here.
 6. Resume the seal CronJob (`"suspend":false`). The next run signs the newest seal.
 
-**If the signing key was newer than the backup** (a key version made after it), that version is gone from the restored service. Do this before step 6:
+**If the signing key was newer than the backup** (a key version made after it), that version is gone from the restored service. Do this after step 5. The change of
+`keyName` applies the chart, which resumes the seal CronJob: step 6 is then done.
 
 - Keep its public key in `checkpoint.publicKeys`: the heads it signed still verify with it.
 - Do not rotate that key again: the next version would take the same number with another key. Switch automatic rotation off for it, or it reaches that number by itself.
@@ -1001,7 +1015,8 @@ One JSON line per run on stdout (`event.name=krateo.audit.export`): `krateo.audi
 ### When the Alerts fire and clear
 
 Every Alert is evaluated **every 15 minutes**: HyperDX looks at one whole interval, aligned to UTC, so an interval of an hour or a day would report a problem only when it ends. What an Alert holds
-is a gate in its condition, not its interval. The Alerts select on `ServiceName`, which every pod template of this chart sets with the annotation `resource.opentelemetry.io/service.name`
+is a gate in its condition, not its interval. The Alerts select on `ServiceName`, on the release's namespace
+and on lines that were read from the pod's own log and are not dated in the future. Every pod template of this chart sets the service's name with the annotation `resource.opentelemetry.io/service.name`
 (the release's own name in `nameOverride`): the collector names a service from the pod's `app.kubernetes.io/instance` label before `app.kubernetes.io/name`, and under an operator that instance can carry a suffix, but an
 annotation is read after the labels and wins (this needs the collector's pod-metadata extraction to read that annotation). Lateness is counted from the line the job writes; add the schedule's gap for the time between the damage and the job that sees it.
 
@@ -1009,7 +1024,8 @@ A fire is a value of at least 1, and where the condition is a subquery over the 
 
 | Alert | fires | worst delay after the line | clears |
 |---|---|---|---|
-| `chain-not-ok`, `checkpoint-invalid`, `checkpoint-key-unpinned`, `signer-unavailable`, `head-stale`, `store-unreachable` | the newest line of the job (within a day) has a status in the Alert's set | 15 min | 15 min after a newer line with another status (the seal runs every 15 minutes, the verifier every hour) |
+| `checkpoint-invalid` | the newest line of the verifier, or the seal Job's newest line about the signed head, has a status in the Alert's set | 15 min | 15 min after a newer line of the same Job: from the verifier any other status, from the seal Job a head that was written |
+| `chain-not-ok`, `checkpoint-key-unpinned`, `signer-unavailable`, `head-stale`, `store-unreachable` | the newest line of the job (within a day) has a status in the Alert's set | 15 min | 15 min after a newer line with another status (the seal runs every 15 minutes, the verifier every hour) |
 | `verifier-silent` | no verifier line for `verify.silentAfterSeconds` (5400) | 15 min after the 90th minute of silence | 15 min after the next line |
 | `export-failed`, `export-object-differs`, `export-unsigned`, `export-verify-findings`, `export-unverified` | a line of that kind in the last `export.alerting.failedWindow` (a look-back, 2d, always longer than the job's cycle) that no healthy line follows | 15 min | 15 min after the next healthy line, or when the look-back passes |
 | `export-stale` | no day exported for `export.alerting.maxAgeSeconds` | 15 min | 15 min after the next day is exported |
