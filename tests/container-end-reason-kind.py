@@ -6,6 +6,8 @@ test shows it with the image the chart ships, from a real cluster into ClickHous
 chart with its default values, and pods with one container each, made when the collector runs:
   loop    passes its memory limit again and again          once    passes it a single time, then runs on
   exits   ends with exit code 1 again and again            calm    never ends
+  0. THE PREMISE, before anything is measured: Kubernetes itself gives OOMKilled as the reason for once. It can say Error for a container that the kernel stopped
+     at its memory limit (exit code 137). Then the pod is replaced by a new one under a new name, up to three times, each printed as PREMISE NOT MET. Any other end is red.
   1. The reason stands on the stored points of k8s.container.restarts, and it is the one Kubernetes has: OOMKilled for loop and once, Error for exits, none for calm.
   2. A QUERY over these points tells them apart: the restarts have risen and the newest reason is OOMKilled. It names loop and once, not exits and calm.
   3. It goes quiet: when once has run on for longer than the query looks back, it is not named any more. The query's 15 and 30 minutes are 4 and 8 here, nothing else.
@@ -45,6 +47,7 @@ PODS = {  # name -> (what it runs, the reason expected)
     "exits": ("sleep 45; exit 1", "Error"),
     "calm": ("exec sleep 36000", ""),
 }
+NEW_PODS = 3   # how often `once` is set up anew when Kubernetes does not call its end OOMKilled
 NEAR, FAR = 4, 8   # minutes; 15 and 30 where an alert uses the query
 
 
@@ -55,10 +58,43 @@ def pod(name, command):
                         "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "32Mi"}}}]}}
 
 
+def last_end(name):
+    """(restarts, how the container last ended) as the API server has them. A pod that was just made has no container status yet: no restart, no end."""
+    s = (json.loads(kc("get", "pod", name, "-o", "json"))["status"].get("containerStatuses") or [{}])[0]
+    return s.get("restartCount", 0), (s.get("lastState") or {}).get("terminated") or {}
+
+
 def in_kubernetes(name):
     """(restarts, the reason of the last end) as the API server has them."""
-    s = json.loads(kc("get", "pod", name, "-o", "json"))["status"]["containerStatuses"][0]
-    return s["restartCount"], ((s.get("lastState") or {}).get("terminated") or {}).get("reason", "")
+    restarts, end = last_end(name)
+    return restarts, end.get("reason", "")
+
+
+def premise():
+    """The name of the pod whose single stop at its memory limit Kubernetes calls OOMKilled, or None (a FAIL is written). A pod that is given up is deleted and leaves
+    PODS; the next one has a new name, so none of its points mix with those of the pod before."""
+    name = "once"
+    for again in range(NEW_PODS + 1):
+        if not check(wait(240, lambda: last_end(name)[0] > 0 and last_end(name)[1]), f"0. {name} has ended and was started again"):
+            return None
+        restarts, end = last_end(name)
+        reason, code = end.get("reason"), end.get("exitCode")
+        said = f"reason {reason!r}, exitCode {code}, signal {end.get('signal')}, {restarts} restart(s)"
+        if code != 137 or restarts != 1:
+            check(False, f"0. {name} was stopped once, with exit code 137 ({said})")
+            return None
+        if reason == "OOMKilled":
+            check(True, f"0. the premise: Kubernetes says that {name} was stopped at its memory limit ({said})")
+            return name
+        print(f"PREMISE NOT MET, {name}: {said}; {NEW_PODS - again} new pod(s) left", flush=True)
+        if again < NEW_PODS:
+            kc("delete", "pod", name, "--wait=true", "--timeout=60s")
+            what = PODS.pop(name)
+            name = f"once-{again + 2}"
+            PODS[name] = what
+            kc("apply", "-f", "-", input=json.dumps(pod(name, what[0])))
+    check(False, f"0. the premise was not met by {NEW_PODS + 1} pods: Kubernetes never said OOMKilled")
+    return None
 
 
 def named(word="OOMKilled", rise=True):
@@ -78,9 +114,9 @@ def longest_gap(name):
     return len(t), max((b - a for a, b in zip(t, t[1:])), default=None)
 
 
-def figure(label, since):
+def figure(label, name, since):
     rows, rounds, length = ch(f"SELECT count(), uniqExact(TimeUnix), round(avg(length(toString(ResourceAttributes)))) FROM default.otel_metrics_gauge WHERE startsWith(MetricName, 'k8s.container.') "
-                              f"AND {POD} = 'once' AND toUnixTimestamp(toDateTime(TimeUnix)) >= {since}").split("\t")
+                              f"AND {POD} = '{name}' AND toUnixTimestamp(toDateTime(TimeUnix)) >= {since}").split("\t")
     print(f"FIGURE {label}: {rows} rows of k8s.container.* for one container in {rounds} rounds, resource attributes {length} characters on average", flush=True)
     return int(rows) / max(int(rounds), 1)
 
@@ -132,6 +168,11 @@ def main():
         for name, (command, _) in PODS.items():
             kc("apply", "-f", "-", input=json.dumps(pod(name, command)))
 
+        print("--- 0. the premise", flush=True)
+        once = premise()
+        if not once:
+            return 1
+
         print("--- 1. the reason", flush=True)
         wait(420, lambda: all(stored_reason(n) == r and (not r or in_kubernetes(n)[0] > 0) for n, (_, r) in PODS.items()))
         for name, (_, want) in PODS.items():
@@ -140,22 +181,22 @@ def main():
             check(got == want == reason, f"1. {name}: stored reason {got!r}, in Kubernetes {reason!r}, expected {want!r} ({restarts} restarts)")
 
         print("--- 2. the query", flush=True)
-        check(wait(150, lambda: named() == ["loop", "once"]), f"2. the query names the containers that passed their memory limit, and only them ({named()})")
+        check(wait(150, lambda: named() == ["loop", once]), f"2. the query names the containers that passed their memory limit, and only them ({named()})")
         check(named("Error") == ["exits"], f"2. with the reason Error it names the one that ends with an error ({named('Error')})")
         check(named("made-up") == [], "5. CONTROL: with a word that is no reason it names none")
-        first = in_kubernetes("once")[0]
+        first = in_kubernetes(once)[0]
 
         print("--- 3. it goes quiet", flush=True)
-        check(wait(FAR * 60 + 180, lambda: "once" not in named()), f"3. once has run on: the query does not name it any more ({named()})")
-        check(in_kubernetes("once") == (first, "OOMKilled") and first == 1, f"3. it was stopped a single time ({in_kubernetes('once')})")
-        check("once" in named(rise=False), f"5. CONTROL: without the rise of the restarts it would still be named ({named(rise=False)})")
+        check(wait(FAR * 60 + 180, lambda: once not in named()), f"3. {once} has run on: the query does not name it any more ({named()})")
+        check(in_kubernetes(once) == (first, "OOMKilled") and first == 1, f"3. it was stopped a single time ({in_kubernetes(once)})")
+        check(once in named(rise=False), f"5. CONTROL: without the rise of the restarts it would still be named ({named(rise=False)})")
 
         print("--- 4. no gap", flush=True)
         for name in ("loop", "exits"):
             n, gap = longest_gap(name)
             check(n >= 10 and gap is not None and gap <= 60, f"4. {name}: {n} readings of k8s.container.ready, the longest time between two is {gap} s")
         check(stored_reason("calm", start) == "", "1. calm still has no reason")
-        with_it = figure("setting on", int(time.time()) - 240)
+        with_it = figure("setting on", once, int(time.time()) - 240)
 
         print("--- 6. the setting off", flush=True)
         helm("upgrade", D.DEPL, str(chart), "--set", "opentelemetry-collector.config.receivers.k8s_cluster.resource_attributes.k8s\\.container\\.status\\.last_terminated_reason.enabled=false")
@@ -163,9 +204,9 @@ def main():
         time.sleep(45)      # the pod before it is gone, and what it had sent has arrived
         off = int(time.time())
         time.sleep(200)
-        n = int(ch(f"SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.restarts' AND {POD} = 'once' AND toUnixTimestamp(toDateTime(TimeUnix)) >= {off}"))
-        check(n >= 3 and stored_reason("once", off) == "" and in_kubernetes("once")[1] == "OOMKilled", f"6. CONTROL: with the setting off {n} new points of once carry no reason, though Kubernetes has one")
-        without = figure("setting off", off)
+        n = int(ch(f"SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.restarts' AND {POD} = '{once}' AND toUnixTimestamp(toDateTime(TimeUnix)) >= {off}"))
+        check(n >= 3 and stored_reason(once, off) == "" and in_kubernetes(once)[1] == "OOMKilled", f"6. CONTROL: with the setting off {n} new points of {once} carry no reason, though Kubernetes has one")
+        without = figure("setting off", once, off)
         check(abs(with_it - without) < 0.5, f"6. the setting adds no row: {with_it:.1f} and {without:.1f} rows for each round of readings")
     finally:
         if D.FAILS:
