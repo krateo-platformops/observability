@@ -248,6 +248,17 @@ opentelemetry-collector:
       enabled: false
 
   config:
+    # THE OUTPUT OF CHECK AND REPAIR SCRIPTS IS NOT STORED WITH THE POD LOGS (0.1.72, templates/_script-output.tpl). incident-provider runs every such script in
+    # one namespace; a row of a pod there keeps its time, pod, container and stream, and its text is "text not stored". The output itself stands in the
+    # incident, with the rights that apply there.
+    #   enabled      only an explicit false stores the output again.
+    #   namespaces   must name incident-provider's `checks.namespace`. When it does not, a pod with the name of a script pod still stores no text; it
+    #                reads "text not stored, namespace not configured".
+    scriptOutput:
+      enabled: true
+      namespaces:
+        - krateo-incident-checks
+
     # CLICKHOUSE OVER TLS. This chart's own key, like krateoGateway: templates/_clickhouse-tls.tpl reads it and takes it out of the config.
     # enabled: false = the config is what it was, byte for byte. true = EVERY ClickHouse exporter of the config (clickhouse, clickhouse/metrics,
     # clickhouse/audit, and any added later) moves together to `port` with secure=true and tls.ca_file = <mountPath>/<caConfigMap.key>. The CA comes
@@ -760,6 +771,27 @@ opentelemetry-collector:
             statements:
               - 'set(version, "")'
               - 'set(name, "")'
+          # 0.1.72: THE ARGUMENTS AND THE ERROR TEXT OF AN ASSISTANT'S TOOL CALL ARE NOT STORED WITH THE POD LOGS. The assistants' runtime writes JSON lines; the
+          # lines are known by their message field, compared whole, and only the named fields lose their value: args, error, errorVerbose of the three lines of a
+          # tool call, query, output, error of the three lines of the memory search. Tool name, call id, session id, the names of arguments (argKeys) and
+          # reason stay, and the line stays JSON. A value cut by the file reader has no closing quote and is replaced as well. tests/script-output-docker.py.
+          - context: log
+            conditions:
+              - 'IsMatch(body.string, "Tool execution (?:started|failed|completed with error)") and IsMatch(body.string, "^\\{(?:\\x22[^\\x22\\\\]+\\x22:(?:\\x22(?:[^\\x22\\\\]|\\\\.)*\\x22|[0-9.eE+-]+|true|false|null),)*\\x22msg\\x22:\\x22(?:Tool execution (?:started|failed|completed with error))\\x22[,}]")'
+            statements:
+              - 'replace_pattern(body.string, "\\x22(args|error|errorVerbose)\\x22:\\x22(?:[^\\x22\\\\]|\\\\.)+", "\"$$1\":\"(text not stored)")'
+          - context: log
+            conditions:
+              - 'IsMatch(body.string, "Found memories|Searching memory|Failed to parse summary as JSON, using original content") and IsMatch(body.string, "^\\{(?:\\x22[^\\x22\\\\]+\\x22:(?:\\x22(?:[^\\x22\\\\]|\\\\.)*\\x22|[0-9.eE+-]+|true|false|null),)*\\x22msg\\x22:\\x22(?:Found memories|Searching memory|Failed to parse summary as JSON, using original content)\\x22[,}]")'
+            statements:
+              - 'replace_pattern(body.string, "\\x22(query|output|error)\\x22:\\x22(?:[^\\x22\\\\]|\\\\.)+", "\"$$1\":\"(text not stored)")'
+          # 0.1.72: incident-provider's line about a check without a verdict (reason ChecksUnknown) keeps the script, the runs and the exit code; the output it
+          # quotes after them is not stored. The collector of the Kubernetes events has the same statement for the event.
+          - context: log
+            conditions:
+              - 'IsMatch(body.string, "\\x22reason\\x22:\\s*\\x22ChecksUnknown\\x22")'
+            statements:
+              - 'replace_pattern(body.string, "(gave no verdict in [0-9]+ consecutive runs over [0-9a-z.]+, the last (?:exit -?[0-9]+|no exit code)): (?:[^\\x22\\\\]|\\\\.)+", "$$1: (text not stored)")'
           # 0.1.63: the agent-content families (see the span statements below) on the OTLP logs of FOREIGN producers: a GenAI library that
           # sends its "operation details" event as a log record (child mode's logs/otlp-pods, extraOtlpLogSources). The agent gateway's access
           # log (a record with the `gateway` attribute) and the audit records (event.name audit) are left as they are.
@@ -898,6 +930,26 @@ opentelemetry-collector:
               - 'resource.attributes["k8s.container.name"] == "agentgateway" and attributes["log.iostream"] == "stdout" and not IsMatch(body.string, "^(?:\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z\\t(?:trace|debug|info|warn|error)\\t|\\{\\x22level\\x22:\\x22(?:trace|debug|info|warn|error)\\x22,\\x22time\\x22:\\x22\\d{4}-|$)")'
             statements:
               - 'set(body, "(detail withheld)")'
+          # 0.1.72: EVERY LINE OF THE GATEWAY PROXY'S CONTAINER IS MASKED AND CUT ALIKE, WHATEVER FIELDS IT HAS. This group goes by the container's name, which comes from the path of the log file:
+          #   1. http.path and a referer lose the query, url.query and mcp.session.id are replaced by <REDACTED>, in text and in JSON. The exported record keeps
+          #      the handle of the session (sha256: and 16 hex characters), so two sessions can still be told apart there;
+          #   2. the file reader joins a line that begins with two spaces or with } to the line before it: on stdout everything after the first line break is "(detail withheld)";
+          #   3. the severity is read from the line's own JSON: a row that is withheld has none, and no row has a text other than the proxy's five levels.
+          # The length limit for every line of the container is below, behind the one for the request line.
+          # tests/gateway-proxy-warning-docker.py.
+          - context: log
+            conditions:
+              - 'resource.attributes["k8s.container.name"] == "agentgateway"'
+            statements:
+              - 'replace_pattern(body.string, "((?:^|\\s)(?:http\\.path|[A-Za-z0-9_.-]*[Rr]eferr?er)=(?:[^\\s\\x22?][^\\s?]*)?)\\?[^\\s]*", "$$1?<REDACTED>") where IsMatch(body.string, "\\?")'
+              - 'replace_pattern(body.string, "((?:^|\\s)(?:http\\.path|[A-Za-z0-9_.-]*[Rr]eferr?er)=\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "\\?")'
+              - 'replace_pattern(body.string, "(\\x22(?:http\\.path|[A-Za-z0-9_.-]*[Rr]eferr?er)\\x22:\\s*\\x22[^?\\x22]*)\\?[^\\x22]*", "$$1?<REDACTED>") where IsMatch(body.string, "\\?")'
+              - 'replace_pattern(body.string, "((?:^|\\s)(?:url\\.query|mcp\\.session\\.id)=)[^\\s\\x22][^\\s]*", "$$1<REDACTED>")'
+              - 'replace_pattern(body.string, "((?:^|\\s)(?:url\\.query|mcp\\.session\\.id)=\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>")'
+              - 'replace_pattern(body.string, "(\\x22(?:url\\.query|mcp\\.session\\.id)\\x22:\\s*\\x22)(?:[^\\x22\\\\]|\\\\.)+", "$$1<REDACTED>")'
+              - 'replace_pattern(body.string, "(\\n)(?s:.*)$", "$$1(detail withheld)") where attributes["log.iostream"] == "stdout"'
+              - 'set(severity_number, 0) where body.string == "(detail withheld)" or not IsMatch(severity_text, "^(?:TRACE|DEBUG|INFO|WARN|ERROR)?$")'
+              - 'set(severity_text, "") where body.string == "(detail withheld)" or not IsMatch(severity_text, "^(?:TRACE|DEBUG|INFO|WARN|ERROR)?$")'
           # 0.1.68: EVERY TEXT OF THE GATEWAY'S ACCESS-LOG ROW HAS A LENGTH LIMIT The row of the agent
           # gateway (attribute `gateway`; scope request, or agentgateway.access for the 1.6+ shape) carries the texts named here. A text longer
           # than its limit is cut to the limit in BYTES and gets "...TRUNCATED" (as user_agent.original does in transform/gateway-audit):
@@ -1009,6 +1061,12 @@ opentelemetry-collector:
               - 'replace_pattern(body.string, "((?:^|\\s)error=\\x22(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){24})(?:[^\\x22\\\\]|\\\\.)+", "$$1...TRUNCATED") where Len(body.string) > 1024 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
               - 'replace_pattern(body.string, "(\\x22error\\x22:\\s*\\x22(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){500}(?:[^\\x22\\\\]|\\\\.){24})(?:[^\\x22\\\\]|\\\\.)+", "$$1...TRUNCATED") where Len(body.string) > 1024 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
               - 'set(body, Concat([Substring(body.string, 0, 16384), "...TRUNCATED"], "")) where Len(body.string) > 16384 and (IsMatch(body.string, "(^|\\s)request gateway=") or (IsMatch(body.string, "\\x22scope\\x22:\\s*\\x22request\\x22") and IsMatch(body.string, "\\x22gateway\\x22:")))'
+          # 0.1.72: the same limit for every line of the proxy's container, whatever fields it has. A line that was cut above (16384 bytes and the mark) is not cut again.
+          - context: log
+            conditions:
+              - 'resource.attributes["k8s.container.name"] == "agentgateway"'
+            statements:
+              - 'set(body, Concat([Substring(body.string, 0, 16384), "...TRUNCATED"], "")) where Len(body.string) > 16384 and not (Len(body.string) <= 16396 and IsMatch(body.string, "[.][.][.]TRUNCATED$"))'
           - context: log
             statements:
               - 'replace_pattern(body.string, "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where Len(body.string) >= 16393 and Len(body.string) <= 16396'
@@ -1569,7 +1627,9 @@ opentelemetry-collector:
       #   krateo.audit.verb    the lowercase method (non-Kubernetes target)
       #   krateo.audit.outcome denied = the gateway itself refused (reason JwtAuth, Oidc, BasicAuth,
       #                        APIKeyAuth, ExtAuth, Authorization, RateLimit, Guardrail, Overload);
-      #                        failure = another gateway-side reason, or the backend answered >=400;
+      #                        failure = another gateway-side reason, or the backend answered >=400,
+      #                        or the line carries `error` or `mcp.error.code`,
+      #                        or every finish reason of a model call is "error";
       #                        success otherwise. `reason` is empty when the upstream answered.
       #   http.response.status_code   only when the backend answered (no gateway reason)
       #   server.address       `backend_host`, the matched route's CONFIGURED target (agentgateway-
@@ -1656,6 +1716,14 @@ opentelemetry-collector:
               - 'set(attributes["krateo.audit.outcome"], "failure") where cache["reason"] == nil and attributes["http.response.status_code"] != nil and attributes["http.response.status_code"] >= 400'
               - 'set(attributes["krateo.audit.outcome"], "failure") where cache["reason"] != nil'
               - 'set(attributes["krateo.audit.outcome"], "denied") where cache["reason"] != nil and IsMatch(cache["reason"], "^(JwtAuth|Oidc|BasicAuth|APIKeyAuth|ExtAuth|Authorization|RateLimit|Guardrail|Overload)$")'
+              # The gateway's own error fields, read after the reason and the status: they turn a success into a failure and nothing else, so a refusal stays denied.
+              # Only whether they are there counts; their text is not on the list of keys below and never reaches the record.
+              - 'set(attributes["krateo.audit.outcome"], "failure") where attributes["krateo.audit.outcome"] == "success" and attributes["error"] != nil and attributes["error"] != ""'
+              - 'set(attributes["krateo.audit.outcome"], "failure") where attributes["krateo.audit.outcome"] == "success" and attributes["mcp.error.code"] != nil'
+              # A model call whose every finish reason is exactly "error". The field is a JSON list written as text; a real list is read the same way.
+              - 'set(cache["finish"], attributes["gen_ai.response.finish_reasons"]) where IsString(attributes["gen_ai.response.finish_reasons"])'
+              - 'set(cache["finish"], String(attributes["gen_ai.response.finish_reasons"])) where IsList(attributes["gen_ai.response.finish_reasons"])'
+              - 'set(attributes["krateo.audit.outcome"], "failure") where attributes["krateo.audit.outcome"] == "success" and cache["finish"] != nil and IsMatch(cache["finish"], "^\\s*\\[\\s*\\x22error\\x22(?:\\s*,\\s*\\x22error\\x22)*\\s*\\]\\s*$")'
               # --- where
               # The route's CONFIGURED target whenever there is one, so one route's records always name
               # one target; the dialed `endpoint` only as a fallback (an older proxy config without
@@ -1765,8 +1833,8 @@ opentelemetry-collector:
       # (the billing views of krateo-observability, whose targets belong to other components); the source row is
       # stored and the view's failure is logged. Logs and traces (and the audit exporter) use the `clickhouse`
       # exporters WITHOUT the setting on purpose: a broken audit or trace view must fail its insert so the
-      # collector retries, never a silent gap in the WORM trail. The user is the same (otel_writer), whose
-      # profile does not carry the setting, so scoping it to this instance is the only place it exists.
+      # collector retries, never a silent gap in the WORM trail. The user is the same as for the other exporters, and
+      # its profile does not carry the setting, so scoping it to this instance is the only place it exists.
       clickhouse/metrics:
         endpoint: "tcp://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:9000"
         username: "${env:CH_USERNAME}"
