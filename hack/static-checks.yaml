@@ -45,7 +45,7 @@ checks:
   cmd: ["python3", "tests/default-alerts-customise.py", "."]
 - id: maintenance-sync-render
   title: The name of the maintenance-window sync's CronJob and the alert that waits for its Job's event
-  was: check-container-logs-gate.yaml/gate
+  was: added with the maintenance sync's own name
   cmd: ["python3", "tests/maintenance-sync-render.py", "."]
 - id: volume-alerts-render
   title: The volume alerts the default install renders
