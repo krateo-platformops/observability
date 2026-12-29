@@ -330,14 +330,20 @@ CH -q "ALTER TABLE krateo_audit_seal UPDATE prev_seal_hash = '$NEWPREV', seal_ha
 for B in 1 2 3; do expect "$(vrun -e VERIFY_BATCH_SEALS=$B | cut -d' ' -f1-2)" "1 tampered" "seal 3 rewritten to link elsewhere (consistent in itself): found with batches of $B, whichever batch it opens"; done
 # the mutations of this section: each must let the damage through, or the test does not cover the property
 # /scripts in the container is the bind mount of $W/scripts, so a change on the host is the change in the container
-mutated() { # NAME FILE SED-EXPRESSION: the script with one property broken (restore_script puts it back)
-  cp "$W/scripts/$2" "$W/orig-$2"; sed -i.bak "$3" "$W/scripts/$2"; rm -f "$W/scripts/$2.bak"
-  if cmp -s "$W/orig-$2" "$W/scripts/$2"; then fail "mutation $1: the sed changed nothing"; return 1; fi
+mutated() { # NAME FILE SED-EXPRESSION...: the script with one property broken (restore_script puts it back). Every expression must change the script by itself.
+  local name="$1" f="$2" e; shift 2
+  cp "$W/scripts/$f" "$W/orig-$f"
+  for e in "$@"; do
+    cp "$W/scripts/$f" "$W/before-$f"; sed -i.bak "$e" "$W/scripts/$f"; rm -f "$W/scripts/$f.bak"
+    if cmp -s "$W/before-$f" "$W/scripts/$f"; then fail "mutation $name: the sed changed nothing in $f: $e"; restore_script "$f"; return 1; fi
+  done
 }
 restore_script() { cp "$W/orig-$1" "$W/scripts/$1"; }
-if mutated carried verify-chain-range.sql 's/lagInFrame(seal_hash, 1, {prev_hash:String})/lagInFrame(seal_hash, 1, prev_seal_hash)/'; then
+# the verifier picks its file by the seal table's columns: with the four more columns, which this table has, it reads verify-chain-range-2.sql
+expect "$(CH -q "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = 'krateo_audit_seal'")" "12" "the seal table has the four more columns"
+if mutated carried verify-chain-range-2.sql 's/lagInFrame(seal_hash, 1, {prev_hash:String})/lagInFrame(seal_hash, 1, prev_seal_hash)/'; then
   expect "$(vrun -e VERIFY_BATCH_SEALS=1 | cut -d' ' -f1-2)" "0 ok" "MUTATION every batch starts from the stored hash instead of the carried one: the rewritten seal passes (so the test above covers it)"
-  restore_script verify-chain-range.sql
+  restore_script verify-chain-range-2.sql
 fi
 mini
 CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:02', 9) SETTINGS mutations_sync = 2"
@@ -426,7 +432,7 @@ if mutated empty verify.sh 's/^    OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/
   case "$R" in *" ok "*) fail "an empty answer read as ok: '$R'" ;; *) pass "an empty answer is never ok" ;; esac
   restore_script verify.sh
 fi
-if mutated emptynonum verify.sh 's/^    OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/    OLDEST=""; need_num OLDEST "$OLDEST"/;s/^need_num() {.*$/need_num() { :; }/'; then
+if mutated emptynonum verify.sh 's/^    OLDEST=\$(CHQ.*; need_num OLDEST "\$OLDEST"$/    OLDEST=""; need_num OLDEST "$OLDEST"/' 's/^need_num() {.*$/need_num() { :; }/'; then
   R=$(vrun); case "$R" in "0 ok "*) pass "MUTATION need_num a no-op: the empty answer reads ok (so the test above covers it)" ;; *) fail "MUTATION need_num a no-op: '$R'" ;; esac
   restore_script verify.sh
 fi
@@ -634,7 +640,7 @@ OUT=$(vout -e VERIFY_MODE=fast -e VERIFY_FAST_WINDOW_HOURS=1000000 -e VERIFY_BAT
 vsay "$OUT" krateo.audit.status unknown && vsay "$OUT" krateo.audit.verify.mode fast && pass "the fast run past its budget is unknown too" || fail "the fast run past its budget: $(printf '%s\n' "$OUT" | grep '"krateo.audit.status"' | tail -1 | cut -c1-200)"
 # 3b. a batch that BEGINS just before the budget ends and runs on past it still gives a line (the budget leaves room for one query; the pass starts no second batch)
 mini
-if mutated slowbatch verify.sh "/^ *RANGE=\$(CHQ /i CHQ -q \"SELECT sleep(3) FORMAT Null\" >/dev/null"; then
+if mutated slowbatch verify.sh "/^ *RANGE=\$(chain_range /i CHQ -q \"SELECT sleep(3) FORMAT Null\" >/dev/null"; then
   OUT=$(vout -e VERIFY_BATCH_SEALS=1 -e VERIFY_BUDGET_SECONDS=2); RC=$?
   expect "$RC" "1" "a slow batch begun before the budget ended: the run still ends with exit 1"
   vsay "$OUT" krateo.audit.status unknown && vsay "$OUT" krateo.audit.verify.unknown_reason budget && vsay "$OUT" krateo.audit.checked_seals 1 && pass "...and gives its line: unknown, budget, one seal checked" || fail "...no budget line after a slow batch: $(printf '%s\n' "$OUT" | tail -2 | cut -c1-300)"
@@ -663,7 +669,7 @@ fi
 OUT=$(dx "$NAME" sh -c 'set -eu; . /scripts/lib.sh; set_status ../nonexistent/x fail why "some text"; echo "went on"' 2>&1); RC=$?
 expect "$RC:$(printf '%s' "$OUT" | tail -1)" "0:went on" "set_status with nowhere to write: the script goes on, exit 0"
 planted "$OUT" 'went on' "the words of a script that goes on"
-if mutated plainstatus lib.sh 's/^\( *\)( printf /\1printf /; s/ ) 2>\/dev\/null || true$//'; then
+if mutated plainstatus lib.sh 's/^\( *\)( printf /\1printf /' 's/ ) 2>\/dev\/null || true$//'; then
   OUT=$(dx "$NAME" sh -c 'set -eu; . /scripts/lib.sh; set_status ../nonexistent/x fail why "some text"; echo "went on"' 2>&1); RC=$?
   [ "$RC" != "0" ] || fail "MUTATION set_status plain: the script ended with 0"
   seek "$OUT" 'nonexistent/x' || fail "MUTATION set_status plain: the script did not stop at the file it cannot write (output: $OUT)"
