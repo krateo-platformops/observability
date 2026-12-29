@@ -639,7 +639,7 @@ def gateway_error_fields_undo_controls():
 def gateway_scope_name_undo_controls():
     """The rows of the gateway that share a scope (0.1.73): on the chart's own statements, exactly the declared texts go back to those of before."""
     values = yaml.safe_load((ROOT / "charts" / DS / "values.yaml").read_text())["opentelemetry-collector"]["config"]["processors"]
-    new = {"processors": {k: copy.deepcopy(values[k]) for k in ("transform", "transform/gateway-audit-classify", "transform/gateway-audit")}}
+    new = ottl_text.short({"processors": {k: values[k] for k in ("transform", "transform/gateway-audit-classify", "transform/gateway-audit")}})  # as every rendered config is read here
     old = L.undo_gateway_scope_name(new)
     sort, audit = old["processors"]["transform/gateway-audit-classify"]["log_statements"][0]["statements"], old["processors"]["transform/gateway-audit"]["log_statements"]
     check(sort.count(L.GATEWAY_RENAME) == 1 and not any(L.GATEWAY_BOTH_NAMES in x for x in sort), "the statements that sort the rows are put back")

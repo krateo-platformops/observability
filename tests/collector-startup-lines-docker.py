@@ -14,7 +14,8 @@ off, so that nothing it writes is missing here:
      collector logs is compared with what the chart renders;
   4. CONTROL: with the short form sre-app-panic and sre-app-out-of-memory count the line, in every shape whose statements name their phrases.
 Changed for a container without a cluster: no kubelet and no list of Kubernetes objects is read (another receiver stands in, so every pipeline and all its processors are
-built), nobody waits for the list of pods, there is no network. What a receiver logs only with a cluster is not seen here.
+built), nobody waits for the list of pods, there is no network. What a receiver logs only with a cluster is not seen here. The image of otel-collector-deployment has no
+receiver that starts without a cluster: its start is read up to the point where that receiver asks for one, which is after all pipelines are built.
 Run: python3 tests/collector-startup-lines-docker.py [repo-root]    Needs docker, helm and openssl. Exit 0 = all passed.
 """
 import copy
@@ -49,6 +50,8 @@ da = jo.da
 LONG_FORM = "otel-collector-daemonset"
 MODIFIED = "paths were modified to include their context prefix"
 READY = "Everything is ready"
+NO_CLUSTER = "Error: cannot start pipelines: failed to fetch group version details: "  # k8s_cluster, the last to start, asks the API server which kinds it serves
+SIGNAL = {"logs": "log_statements", "metrics": "metric_statements", "traces": "trace_statements"}
 NEEDS_CLUSTER = ("kubeletstats", "k8sobjects", "k8s_objects")
 FAILS = []
 
@@ -115,7 +118,7 @@ def start(image, cfg, account, ready=90):
     text = yaml.safe_dump(cfg, sort_keys=False)
     (work / "otel.yaml").write_text(text)
     os.chmod(work / "otel.yaml", 0o644)
-    env = {n: "127.0.0.1" if n.endswith("_IP") else "made-up" for n in re.findall(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)", text)}
+    env = {n: "127.0.0.1" if n.endswith("_IP") else "tcp://made-up:9000" if n.endswith("_ENDPOINT") else "made-up" for n in re.findall(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)", text)}
     env.update(KUBERNETES_SERVICE_HOST="10.96.0.1", KUBERNETES_SERVICE_PORT="443", MY_POD_IP="127.0.0.1", K8S_NODE_NAME="made-up", OTEL_K8S_NODE_NAME="made-up")
     args = [x for k, v in env.items() for x in ("-e", f"{k}={v}")] + ["-v", f"{account}:/var/run/secrets/kubernetes.io/serviceaccount:ro", "-v", f"{work / 'otel.yaml'}:/cfg/otel.yaml:ro"]
     for i, f in enumerate(folders(cfg)):
@@ -154,14 +157,15 @@ def rewritten(lines):
 
 
 def expected(short, long):
-    """The same from the two forms of the config: every group of a transform processor that is in a pipeline, once for each pipeline."""
+    """The same from the two forms of the config: every group of a transform processor that is in a pipeline, once for each pipeline; a processor is built for the
+    pipeline's signal only, so the groups of another signal are not read there."""
     out = []
     plain = lambda s: s.replace("$$", "$")  # the collector's own way to write a dollar in its config
-    for p in long["service"]["pipelines"].values():
+    for pid, p in long["service"]["pipelines"].items():
         for name in p.get("processors") or []:
             if name.split("/")[0] != "transform":
                 continue
-            for key in ottl_text.KEYS:
+            for key in (SIGNAL[pid.split("/")[0]],):
                 for a, b in zip(short["processors"][name].get(key) or [], long["processors"][name].get(key) or []):
                     got = {f"[{i}]": {"original": plain(s), "modified": plain(t)} for i, (s, t) in enumerate(zip(a["statements"], b["statements"])) if s != t}
                     if got:
@@ -213,6 +217,9 @@ def main():
                 at = f"{chart} [{shape}] {name}"
                 lines, up = start(sorted(image)[0], startable(relay), account)
                 started += 1
+                if not up and chart == "otel-collector-deployment" and any(x.startswith(NO_CLUSTER) for x in lines[-4:]):
+                    up = True
+                    print(f"     {at}: started up to the receiver that needs a cluster")
                 check(up, f"1. {at}: it comes up ({len(lines)} lines{'' if up else ': ' + ' | '.join(lines[-4:])[-900:]})")
                 got = counted(db, wheres, lines, chart)
                 check(not got, f"1. {at}: no alert counts one of the {len(lines)} lines ({ {a: x[0][:300] for a, x in got.items()} })")
