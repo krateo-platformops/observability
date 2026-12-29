@@ -41,7 +41,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests fo
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from agentgateway_access_log_v16 import convert_request  # noqa: E402
+from agentgateway_access_log_v16 import convert_request, one_packet  # noqa: E402
 from vendored import require as require_vendored
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
@@ -155,6 +155,9 @@ def build_cases():
     add("guardrail 403", rec(ROUTE["llm"], reason="Guardrail", status=403), "refused", ("llm", "other", "403"))
     add("unknown route name", rec("krateo-system/some-other-route", reason="Authorization"), "refused", ("other", "authorization_failed", "403"))
     add("unknown reason text", rec(ROUTE["mcp"], reason="unknown-reason-text-xyz", status=403), "refused", ("mcp", "other", "403"))
+    for status in (401, 403, 429):  # known as a refusal by its status alone, on a hop that would otherwise be projected
+        add(f"unknown reason text, a2a call, {status}", rec(ROUTE["a2a"], protocol="a2a", reason="unknown-reason-text-xyz", status=status, extra={"a2a.method": "message/send"}),
+            "refused", ("a2a", "other", str(status)))
     add("no route, refused", rec(None, reason="JwtAuth", status=401), "refused", ("other", "authentication_failed", "401"))
     # NOT counted here. A verified caller (user present): projected as a denied row when it is an acting hop.
     add("verified denial, a2a", rec(ROUTE["a2a"], protocol="a2a", reason="Authorization", user="alice@example.com",
@@ -206,7 +209,7 @@ def points(work):
     return out
 
 
-def run(image, cfg, cases, shape16):
+def run(image, cfg, cases, shape16, packed=False):
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwrefused-"))
     os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
@@ -228,8 +231,9 @@ def run(image, cfg, cases, shape16):
                 time.sleep(0.5)
         if not up:
             raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
-        for _, req, _, _ in cases:
-            r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(wrap_shape(req, shape16)).encode(),
+        reqs = [wrap_shape(req, shape16) for _, req, _, _ in cases]
+        for req in one_packet(reqs) if packed else reqs:
+            r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
                                        headers={"content-type": "application/json"}, method="POST")
             urllib.request.urlopen(r, timeout=10).read()
         time.sleep(10)
@@ -328,6 +332,18 @@ def main():
             verify(cases, logs, pts, audit, work)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    # SEVERAL ROWS IN ONE REQUEST: every check again, in both orders.
+    for label, shape16 in (("agentgateway < 1.6", False), ("agentgateway >= 1.6", True)):
+        for order, some in (("in order", cases), ("reversed", cases[::-1])):
+            LABEL = f"{label}, all rows in one request, {order}"
+            packets = one_packet([wrap_shape(c[1], shape16) for c in some])
+            check(len(packets) == 1 and max(len(sl["logRecords"]) for rl in packets[0]["resourceLogs"] for sl in rl["scopeLogs"]) > 20, "more than 20 rows share one scope in one request")
+            work, logs, pts, audit = run(image, cfg, some, shape16, packed=True)
+            try:
+                verify(some, logs, pts, audit, work)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
 
     # PINNED cases, on their own so the counts are unambiguous (both shapes).
     for label, shape16 in (("agentgateway < 1.6", False), ("agentgateway >= 1.6", True)):

@@ -40,6 +40,8 @@ CASES = [
     # other spans are not touched
     ("not a model or tool span", {"http.route": "/call"}, f"kept as it is: {NAME}K", f"kept as it is: {NAME}K"),
 ]
+# a span without any of those keys whose EVENT carries the messages of a model call: only the exception's type stays on the event
+EVENTS = [("event with input messages", "gen_ai.input.messages"), ("event with output messages", "gen_ai.output.messages")]
 MUST_SURVIVE = {"error.type": "timeout", "gen_ai.usage.input_tokens": "5", "gen_ai.response.model": "m", "user.id": "u"}
 
 
@@ -63,6 +65,10 @@ def payloads():
         spans.append({"traceId": "%032x" % (i + 1), "spanId": "%016x" % (i + 1), "name": case, "kind": 1, "startTimeUnixNano": now, "endTimeUnixNano": now,
                       "status": {"code": 2, "message": msg}, "attributes": kv({**attrs, **MUST_SURVIVE}),
                       "events": [{"timeUnixNano": now, "name": "exception", "attributes": kv({"exception.type": "ToolError", "exception.message": msg, "exception.stacktrace": "at " + msg})}]})
+    for i, (case, key) in enumerate(EVENTS):
+        spans.append({"traceId": "%032x" % (i + 101), "spanId": "%016x" % (i + 101), "name": case, "kind": 1, "startTimeUnixNano": now, "endTimeUnixNano": now,
+                      "status": {"code": 2, "message": "plain"}, "attributes": kv({"http.route": "/call"}),
+                      "events": [{"timeUnixNano": now, "name": "exception", "attributes": kv({key: NAME, "exception.type": "ToolError", "exception.message": f"no {NAME}", "exception.stacktrace": f"at {NAME}", "error.message": f"no {NAME}"})}]})
     traces = {"resourceSpans": [{"resource": {"attributes": kv({"service.name": "agent"})}, "scopeSpans": [{"scope": {"name": "t"}, "spans": spans}]}]}
     base = {"gen_ai.tool.call.arguments": NAME, "gen_ai.input.messages": NAME, "mcp.request.argument.ns": NAME, "gen_ai.usage.input_tokens": "5", "user.id": "u"}
     recs = [
@@ -137,6 +143,9 @@ def main():
             check("exception.message" not in ev and "exception.stacktrace" not in ev and ev.get("exception.type") == "ToolError", f"{case}: the event keeps exception.type and loses message and stacktrace")
         else:
             check("exception.message" in ev, f"{case}: the event of another span keeps its message")
+    for case, key in EVENTS:
+        ev = {a["key"]: a["value"].get("stringValue") for sp in [spans.get(case) or {}] for e in sp.get("events", []) for a in e.get("attributes", [])}
+        check(ev == {"exception.type": "ToolError"}, f"{case}: only exception.type is left ({sorted(ev)})")
     recs = {}
     for line in raw_l.splitlines():
         for rl in json.loads(line)["resourceLogs"]:

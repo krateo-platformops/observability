@@ -43,6 +43,7 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vendored import require as require_vendored  # noqa: E402
+from agentgateway_access_log_v16 import one_packet  # noqa: E402
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
@@ -295,7 +296,7 @@ def read_series(path):
     return series
 
 
-def run(image, cfg, reqs, min_series=None, key="t"):
+def run(image, cfg, reqs, min_series=None, key="t", size=None):
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwbounds-")); os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
     (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
@@ -311,7 +312,7 @@ def run(image, cfg, reqs, min_series=None, key="t"):
                 time.sleep(0.5)
         else:
             raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
-        for _, req in reqs:
+        for req in one_packet([req for _, req in reqs], size) if size else [req for _, req in reqs]:
             post(port, req)
         want = sum(1 for _, req in reqs if '"key": "gateway"' in json.dumps(req))  # the pipeline drops a row without the attribute gateway
         for _ in range(90):
@@ -364,6 +365,14 @@ def main():
     rows, audit, series, log = run(image, build_config(relay, False), reqs)
     check("Everything is ready" in log and not errors(log), "the collector started the chart's pipelines without error" + ("" if not errors(log) else f": {errors(log)[:2]}"))
     check(len(rows) == len(reqs) - 1 and "other-program" not in rows, f"every request of the gateway reached otel_logs ({len(rows)} of {len(reqs) - 1}); the row of another program does not (the pipeline drops it)")
+    LABEL = "ten rows in one request"
+    rows10, audit10, series10, log10 = run(image, build_config(relay, False), reqs, size=10)
+    check("Everything is ready" in log10 and not errors(log10), "the collector started the chart's pipelines without error")
+    part = [{k: (attrs_of(lr), lr.get("body")) for k, (_, lr) in x.items()} for x in (audit, audit10)]
+    check(rows10 == rows and len(rows10) > 1000, f"the rows are the same as with one row in each request ({len(rows10)} and {len(rows)}, {sum(rows10.get(k) != v for k, v in rows.items())} differ)")
+    check(part[0] == part[1] and len(part[0]) > 0, f"the audit records are the same ({len(part[1])} and {len(part[0])}, {sum(part[1].get(k) != v for k, v in part[0].items())} differ)")
+    check(series10 == series and len(series) > 0, f"the counts are the same ({sum(series10.values())} and {sum(series.values())} in {len(series10)} and {len(series)} series)")
+    LABEL = "chart as rendered"
     ts_of = {cid: req["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["timeUnixNano"] for cid, req in reqs}
     # 1. labels
     mcp_l, http_l, a2a_l = labels_of(series, "mcp.method.name"), labels_of(series, "http.method"), labels_of(series, "a2a.method")

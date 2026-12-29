@@ -86,6 +86,7 @@ def main():
                 break
             except OSError:
                 time.sleep(0.5)
+        together = []
         for tid in CASES:
             team, grp = samples[tid]
             res, sc, lr = a2a
@@ -94,6 +95,13 @@ def main():
             req = G.wrap(res, sc, lr)
             urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
                                    headers={"content-type": "application/json"}, method="POST"), timeout=10).read()
+            lr = copy.deepcopy(lr); G.set_attr(lr, "user_agent", f"facts-test/{tid}/together")
+            together.append(G.convert_request(G.wrap(res, sc, lr)))
+        # the same cases once more, all in one request and in the names of agentgateway 1.6 and later
+        packets = G.one_packet(together)
+        G.check(len(packets) == 1, f"{len(together)} rows in {len(packets)} request")
+        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(packets[0]).encode(),
+                               headers={"content-type": "application/json"}, method="POST"), timeout=10).read()
         rows = {}
         for _ in range(60):
             time.sleep(1)
@@ -103,10 +111,10 @@ def main():
             for line in out.splitlines():
                 j = json.loads(line)
                 rows[j["ua"]] = j["roles"]
-            if len(rows) >= len(CASES):
+            if len(rows) >= 2 * len(CASES):
                 break
-        for tid in CASES:
-            want = json.loads(samples[tid][1])
+        for tid in [*CASES, *(f"{t}/together" for t in CASES)]:
+            want = json.loads(samples[tid.split("/")[0]][1])
             raw = rows.get(f"facts-test/{tid}")
             try:
                 got = json.loads(raw) if raw is not None else None

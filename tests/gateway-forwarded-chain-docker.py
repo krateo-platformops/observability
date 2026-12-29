@@ -41,6 +41,7 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vendored import require as require_vendored  # noqa: E402
+from agentgateway_access_log_v16 import one_packet  # noqa: E402
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
@@ -342,7 +343,7 @@ def start(image, cfg, work):
     raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
 
 
-def run(image, cfg, text_cases, rows, peers):
+def run(image, cfg, text_cases, rows, peers, packed=False):
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwxff-")); os.chmod(work, 0o755)
     name = None
     try:
@@ -353,8 +354,9 @@ def run(image, cfg, text_cases, rows, peers):
             post(p2, request(cid, body, base + i)); n_text += 1
         for j, (cid, body, _, _) in enumerate(peers):
             post(p2, request(cid, body, base + 500 + j)); n_text += 1
-        for k, (cid, chain, ex) in enumerate(rows):
-            post(p1, row_request(cid, chain, base + 900 + k, ex))
+        exported = [row_request(cid, chain, base + 900 + k, ex) for k, (cid, chain, ex) in enumerate(rows)]
+        for req in one_packet(exported) if packed else exported:
+            post(p1, req)
         for _ in range(60):
             time.sleep(1)
             txt, otel = read_out(work / "out" / "text.jsonl"), read_out(work / "out" / "otel.jsonl")
@@ -394,6 +396,8 @@ def main():
     check("Everything is ready" in log and not errors(log), "the collector started the chart's pipelines without error" + ("" if not errors(log) else f": {errors(log)[:2]}"))
     check(len(txt) == len(text_cases) + len(peers), f"every line reached otel_logs ({len(txt)} of {len(text_cases) + len(peers)})")
     check(len(otel) == len(rows), f"every exported record reached otel_logs ({len(otel)} of {len(rows)})")
+    _, together, log_t = run(image, build_config(relay, False), [], rows, [], packed=True)
+    check(together == otel and len(together) == len(rows) and not errors(log_t), f"with all exported records in one request the same is stored ({len(together)} of {len(rows)} records)")
     for cid, kind, body, want, pubs in text_cases:
         got = txt.get(cid)
         if got is None:

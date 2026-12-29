@@ -229,7 +229,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
             d["data"]["relay"] = L.undo_gateway_error_fields(d["data"]["relay"])  # declared, on both sides
             d["data"]["relay"] = L.undo_resource_names(d["data"]["relay"])  # declared, on both sides
             d["data"]["relay"] = L.undo_script_output(d["data"]["relay"])  # declared, on both sides
-            d["data"]["relay"] = L.undo_event_name(L.undo_intake_counts(L.undo_console_entries(L.undo_method_limit(L.undo_pushed_logs(d["data"]["relay"])))))  # declared, on both sides
+            d["data"]["relay"] = L.undo_event_name(L.undo_gateway_scope_name(L.undo_intake_counts(L.undo_console_entries(L.undo_method_limit(L.undo_pushed_logs(d["data"]["relay"]))))))  # declared, on both sides
             d["data"]["relay"] = L.undo_end_reason(d["data"]["relay"])  # declared, on both sides
             d["data"]["relay"] = L.undo_gateway_bounds(L.undo_forwarded_chain(L.undo_definition_waiting_since(L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))))))  # the bounds on the gateway's row and the counter labels (0.1.68), the masking of the forwarded chain in the gateway's console line (0.1.68), the wait for the list of pods on the audit copies (0.1.66), the definition rows keep status.scaleToZero.waitingSince (0.3.38), the signal attribute of the collector's counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them drops the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
@@ -634,6 +634,34 @@ def gateway_error_fields_undo_controls():
     check(all(text.count("'" + x + "'") == 1 for x in L.GATEWAY_ERROR_RULES), "the statements stand in the chart exactly once, as written here")
 
 
+def gateway_scope_name_undo_controls():
+    """The rows of the gateway that share a scope (0.1.73): on the chart's own statements, exactly the declared texts go back to those of before."""
+    values = yaml.safe_load((ROOT / "charts" / DS / "values.yaml").read_text())["opentelemetry-collector"]["config"]["processors"]
+    new = {"processors": {k: copy.deepcopy(values[k]) for k in ("transform", "transform/gateway-audit-classify", "transform/gateway-audit")}}
+    old = L.undo_gateway_scope_name(new)
+    sort, audit = old["processors"]["transform/gateway-audit-classify"]["log_statements"][0]["statements"], old["processors"]["transform/gateway-audit"]["log_statements"]
+    check(sort.count(L.GATEWAY_RENAME) == 1 and not any(L.GATEWAY_BOTH_NAMES in x for x in sort), "the statements that sort the rows are put back")
+    check(len(audit) == 1 and audit[0]["statements"][-3:-1] == L.GATEWAY_SCOPE_BEFORE and L.GATEWAY_OWN_KEYS not in audit[0]["statements"]
+          and all(audit[0]["statements"].count(b) == 1 and a not in audit[0]["statements"] for a, b in L.GATEWAY_REWRITTEN.items()), "the statements of the audit record are put back, each once")
+    events = [next(b["statements"] for b in c["processors"]["transform"]["trace_statements"] if b["context"] == "spanevent") for c in (new, old)]
+    check(events[0] != events[1] and sorted(events[0]) == sorted(events[1]) and events[1][4].startswith(L.FAILURE_TEXT_KEYS), "on span events the order alone is put back")
+    check(L.undo_gateway_scope_name(old) == old, "a base without them is unchanged")
+
+    def planted(what, change):
+        other = copy.deepcopy(new)
+        change(other["processors"]["transform/gateway-audit"]["log_statements"])
+        check(other != new and L.undo_gateway_scope_name(other) != old, f"(control) {what} is still a difference")
+    mark = next(a for a in L.GATEWAY_REWRITTEN if ",source_ips" in a)
+
+    def rewrite(groups, a, b):
+        groups[0]["statements"] = [y for x in groups[0]["statements"] for y in ([b] if b else []) * (x == a) + [x] * (x != a)]
+    planted("the scope's group missing", lambda g: g.pop())
+    planted("another name of the scope", lambda g: g[1]["statements"].__setitem__(0, 'set(scope.name, "another")'))
+    planted("the mark under another condition", lambda g: rewrite(g, mark, mark.replace('cache["peer"] == nil or ', "")))
+    planted("the mark missing", lambda g: rewrite(g, mark, ""))
+    planted("another list of own keys", lambda g: rewrite(g, L.GATEWAY_OWN_KEYS, L.GATEWAY_OWN_KEYS.replace("server", "client")))
+
+
 def wait_for_pods_undo_controls():
     """The declared 0.1.66 difference (the audit copies wait for the list of pods) is undone on the processor without a node filter only."""
     print("--- the wait-for-pods undo: the audit copies' k8sattributes only")
@@ -702,6 +730,7 @@ def main():
         forwarded_chain_undo_controls()
         gateway_bounds_undo_controls()
         gateway_error_fields_undo_controls()
+        gateway_scope_name_undo_controls()
         identity()
         if base is not None:
             off_by_default(base)

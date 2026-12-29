@@ -57,7 +57,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests fo
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from agentgateway_access_log_v16 import SCOPE_V16, convert_request  # noqa: E402
+from agentgateway_access_log_v16 import SCOPE_V16, convert_request, one_packet  # noqa: E402
 from vendored import require as require_vendored
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
@@ -233,8 +233,8 @@ def source_cases(root):
     ]
 
 
-def run(root, child, sources=False):
-    print("--- " + ("extra sources (daemonset)" if sources else "child (deployment)" if child else "parent (daemonset)"))
+def run(root, child, sources=False, packed=False):
+    print("--- " + ("all records in one request, " if packed else "") + ("extra sources (daemonset)" if sources else "child (deployment)" if child else "parent (daemonset)"))
     relay, image = render(root, child, SOURCES_VALUES if sources else None)
     cfg = test_config(relay, PIPES + (["logs/otlp-pods"] if child else []) + (["logs/otlp-sources"] if sources else []))
     # In a child the records the daemonset sends nowhere (pods' own logs come by filelog there) land
@@ -263,7 +263,7 @@ def run(root, child, sources=False):
                 time.sleep(0.5)
         if not up:
             raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
-        for tid, req, _ in cases:
+        for req in one_packet([req for _, req, _ in cases]) if packed else [req for _, req, _ in cases]:
             r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
                                        headers={"content-type": "application/json"}, method="POST")
             urllib.request.urlopen(r, timeout=10).read()
@@ -1063,6 +1063,8 @@ def main():
     for child in (False, True):
         run(root, child)
     run(root, False, sources=True)
+    for sources in (False, True):
+        run(root, False, sources=sources, packed=True)
     test_created_ttl(root)
     test_guard_coverage(render(root, False)[0])
     test_url_masking(root)

@@ -25,6 +25,7 @@ sys.path.insert(0, str(HERE))
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 import yaml  # noqa: E402
 import export_senders_lib as L  # noqa: E402
+from agentgateway_access_log_v16 import one_packet  # noqa: E402
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 spec = importlib.util.spec_from_file_location("gwwarn", HERE / "gateway-proxy-warning-docker.py")
@@ -79,7 +80,7 @@ def config(relay, out):
             "exporters": {"file/" + n.split("/")[1]: {"path": f"/out/{n.split('/')[1]}.jsonl", "flush_interval": "200ms"} for n in pipes}, "service": {"pipelines": pipes}}
 
 
-def run(image, cfg, requests):
+def run(image, cfg, requests, want=0):
     """-> ({(pipeline, case): (resource, scope, record)}, how many rows, the collector's log)"""
     port = free_port()
     c = gw.Collector(image, cfg, (port, 4318))
@@ -98,7 +99,7 @@ def run(image, cfg, requests):
                                 flat = lambda ats: {a["key"]: next(iter(a["value"].values()), None) for a in ats or []}
                                 rows[(f.stem, flat(lr.get("attributes")).get("t"))] = (flat(rl["resource"].get("attributes")), (sl.get("scope") or {}).get("name", ""), lr)
                                 n += 1
-            if n >= len(requests):
+            if n >= max(want, len(requests)):
                 break
             time.sleep(0.5)
         time.sleep(1)
@@ -158,6 +159,11 @@ def shape(label, relay, image, child):
         res = rows.get((other, "unknown"), ({}, "", {}))[0]
         check(res.get("k8s.namespace.name") == "claimed-ns" and res.get(MARK) == "true" and not [k for k in res if k.startswith("krateo.tmp")],
               f"3. {label}: a sender that is not known keeps its claim and carries the mark ({res})")
+    together, n, log = run(image, config(relay, ()), one_packet(reqs), want=len(reqs))
+    sent = {(p, c): r for p in ("gateway", other) for c, r in times(now).items()}
+    same = lambda a, k: a[k][:2] + (a[k][2].get("attributes"),) + tuple(a[k][2].get(f) for f, w in zip(("timeUnixNano", "observedTimeUnixNano"), sent.get(k, (0, 0, 0, 0))[2:]) if w is not None)
+    differ = sorted(str(k) for k in set(rows) | set(together) if k not in rows or k not in together or same(rows, k) != same(together, k))
+    check(n == len(reqs) and not differ and not errors(log), f"2. {label}: with all records in one request the same is stored ({n} rows, different: {differ[:4]})")
     # The controls: one step out at a time.
     rows, _, _ = run(image, config(relay, ("transform/pushed-time",)), reqs)
     for pipe in ("gateway", other):

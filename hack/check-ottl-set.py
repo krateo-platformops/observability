@@ -13,6 +13,7 @@ Every statement of every transform processor, in every shape the collector chart
     `<source> != ""` is NOT one: it holds for a missing source;
   - a converter this file does not know is refused, so that somebody looks it up.
 A statement that is right without a condition stands in ALLOWED with its reason; an entry that matches nothing is refused too.
+Also: no row sets the resource or the scope, and no statement group sets something else the rows of a packet share (a metric, a span for its events) and reads it: a row's statement writes only the row itself.
 The Krateo build that otel-collector-deployment runs has the old `set`; its statements are read all the same.
 Needs helm. Run: python3 hack/check-ottl-set.py [repository root]"""
 import pathlib
@@ -180,7 +181,49 @@ def statements(cfg):
                         yield pid, s, tuple(g.get("conditions") or ())
 
 
+# what the rows of one packet share, by the context a statement runs in
+SHARED = {"log": ("resource", "scope", "instrumentation_scope"), "span": ("resource", "scope", "instrumentation_scope"), "metric": ("resource", "scope", "instrumentation_scope"),
+          "spanevent": ("resource", "scope", "instrumentation_scope", "span"), "datapoint": ("resource", "scope", "instrumentation_scope", "metric")}
+WRITES = r"(?:set|append|merge_maps|flatten|limit|truncate_all|delete_\w+|keep_\w+|replace_\w+)"
+SAME_FOR_EVERY_ROW = {  # named exceptions: a deletion that asks for nothing of the row
+    'delete_key(resource.attributes,"error_full")', "flatten(resource.attributes)", r'delete_matching_keys(resource.attributes,"(?:^|\\.)error_full(?:\\.|$$)")',
+    r'delete_matching_keys(resource.attributes,"(?:^|\\.)error_full(?:\\.|$)")', 'delete_matching_keys(resource.attributes,".*")whereIsMatch(String(resource.attributes),"error_full")'}
+
+
+def shared_faults(group):
+    """The statements of a row's group that change the resource or the scope, which belong in a group of their own context, and those that change something else the rows of a packet
+    share while a statement of the same group reads it. A row's statement writes only the row itself; what rows share is written in its own context.
+    A group that does not say its context is refused whole: what its statements write cannot be told here."""
+    if not isinstance(group, dict) or not group.get("context"):
+        return ["a group without a context"]
+    names = SHARED.get(group["context"])
+    if not names:
+        return []
+    texts = [squeeze(" ".join(s.split())) for s in group.get("statements") or []]
+    out = []
+    for i, s in enumerate(texts):
+        m = re.match(r"^" + WRITES + r"\(((?:" + "|".join(names) + r")\.[a-z_]+(?:\.[a-z_]+|\[[^\]]*\])*)[,)]", s)
+        if m and s not in SAME_FOR_EVERY_ROW:
+            path = re.sub(r"^instrumentation_scope", "scope", m.group(1))
+            rest = [s[m.end():]] + texts[:i] + texts[i + 1:] + [squeeze(" ".join(c.split())) for c in group.get("conditions") or []]
+            if re.match(r"(?:resource|scope)\.", path) or any(path in re.sub(r"\binstrumentation_scope\b", "scope", x) for x in rest):
+                out.append(s)
+    return out
+
+
 def controls():
+    a, b = 'set(attributes["a"], "x") where instrumentation_scope.name == "s"', 'set(instrumentation_scope.name, "t") where instrumentation_scope.name == "s"'
+    check(len(shared_faults({"context": "log", "statements": [a, b]})) == 1 and len(shared_faults({"context": "log", "statements": [a, 'set(scope.name, "t")']})) == 1
+          and len(shared_faults({"context": "datapoint", "statements": ['set(metric.name, "t")'], "conditions": ['metric.name == "s"']})) == 1,
+          "control: a row that sets the name of the scope or of the metric, which its group reads, is found")
+    check(not shared_faults({"context": "log", "statements": ['set(attributes["a"], "x")', 'set(attributes["b"], scope.name)']}) and not shared_faults({"context": "datapoint", "statements": ['set(metric.unit, "t")']}) and not shared_faults({"context": "scope", "statements": [b]}),
+          "control: a scope that is only read, a unit nobody in the group reads, and a statement that runs once for each scope, are not")
+    check(len(shared_faults({"context": "log", "statements": ['set(scope.version, "t")']})) == 1, "control: a row that sets the scope is found, also when nobody in its group reads it")
+    more = ['replace_pattern(resource.attributes["a"], "x", "y")', 'merge_maps(resource.attributes, attributes, "upsert")', 'delete_key(resource.attributes, "a")',
+            'delete_matching_keys(scope.attributes, "a")', 'keep_keys(resource.attributes, ["a"])', "flatten(resource.attributes)"]
+    check(all(shared_faults({"context": c, "statements": [s]}) for c in ("log", "metric") for s in more[:-1]) and not shared_faults({"context": "log", "statements": more[-1:]})
+          and not any(shared_faults({"context": "resource", "statements": [s.replace("resource.", "")]}) for s in more), "control: every other function that changes them is found, in a metric's group too")
+    check(shared_faults({"statements": more[:1]}) and shared_faults("set(attributes[\"a\"], \"x\")"), "control: a group that does not say its context is refused")
     bad = ['set(attributes["a"], attributes["b"])', 'set(attributes["a"], attributes["b"]) where attributes["b"] != ""', 'set(attributes["a"], attributes["b"]) where attributes["a"] != nil',
            'set(attributes["a"], attributes["b"]) where attributes["b"] != nil or attributes["c"] != nil', 'set(attributes["a"], String(attributes["b"]))', 'set(attributes["a"], Int(attributes["b"])) where true',
            'set(attributes["a"], cache["j"]["sub"]) where cache["j"] != nil', 'set(body, attributes["b"])', 'set(attributes["a"], body)', 'set(attributes["a"], nil)', 'set(attributes["a"], Unheard(attributes["b"]))',
@@ -202,8 +245,12 @@ def main():
     check(on_disk == {s[0] for s in SHAPES}, "every collector chart is looked at")
     used = set()
     for chart, shape, args, _ in SHAPES:
-        sets, found = 0, {}
+        sets, found, groups, shared = 0, {}, 0, set()
         for cfg in relays(collector_docs(root, chart, args)).values():
+            for pid, p in (cfg.get("processors") or {}).items():
+                for g in [g for sig in ("log_statements", "trace_statements", "metric_statements") for g in (p or {}).get(sig) or []] if pid.split("/")[0] == "transform" else []:
+                    groups += 1
+                    shared |= {f"{pid}: {s[:160]}" for s in shared_faults(g)}
             for pid, s, conditions in statements(cfg):
                 f = faults(s, conditions)
                 if f is None:
@@ -216,6 +263,7 @@ def main():
         for k, f in found.items():
             print(f"     {k}\n       can be missing: {', '.join(f)}")
         check((sets > 0) != ((chart, shape) in NO_SET) and not found, f"{chart} [{shape}]: {sets} set statements, {len(found)} can write a missing value")
+        check(not shared, f"{chart} [{shape}]: {groups} statement groups, none sets what the rows of a packet share and reads it too {sorted(shared)}")
     stale = [a for i, a in enumerate(ALLOWED) if i not in used]
     check(not stale, f"every entry of ALLOWED is needed ({stale})")
     print(f"{len(fails)} failed")

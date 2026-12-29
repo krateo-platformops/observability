@@ -1220,14 +1220,15 @@ opentelemetry-collector:
           - context: spanevent
             statements:
               - 'delete_matching_keys(attributes, "(?i)(authorization|cookie)")'
+              # 0.1.63: the exception text of a model or tool call span (its events), see the span statements above.
+              # They stand first because they ask for two of the keys that the next statements delete.
+              - 'delete_key(attributes, "exception.message") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
+              - 'delete_key(attributes, "exception.stacktrace") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
+              - 'delete_key(attributes, "error.message") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
               # Agent content, as on spans above: some GenAI instrumentations emit it as span events.
               - 'delete_matching_keys(attributes, "^gcp\\.vertex\\.agent\\.(tool_response|tool_call_args|llm_request|llm_response)$")'
               - 'delete_matching_keys(attributes, "^gen_ai\\.(prompt|completion|input\\.messages|output\\.messages|system_instructions|tool_calls|tool\\.definitions|tool\\.call\\.(arguments|result)|retrieval\\.(query\\.text|documents))($|\\.)")'
               - 'delete_matching_keys(attributes, "^(mcp\\.request\\.argument\\.|traceloop\\.entity\\.(input|output)($|\\.)|llm\\.(prompts|completions)($|\\.))")'
-              # 0.1.63: the exception text of a model or tool call span (its events), see the span statements above.
-              - 'delete_key(attributes, "exception.message") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
-              - 'delete_key(attributes, "exception.stacktrace") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
-              - 'delete_key(attributes, "error.message") where (span.attributes["gen_ai.operation.name"] != nil or span.attributes["gen_ai.tool.name"] != nil or span.attributes["gen_ai.provider.name"] != nil or span.attributes["gen_ai.request.model"] != nil or span.attributes["mcp.method.name"] != nil or span.attributes["gcp.vertex.agent.invocation_id"] != nil) or attributes["gen_ai.input.messages"] != nil or attributes["gen_ai.output.messages"] != nil'
               - 'replace_all_patterns(attributes, "value", "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
               - 'replace_pattern(attributes["exception.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["exception.message"] != nil'
               - 'replace_pattern(attributes["error.message"], "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>") where attributes["error.message"] != nil'
@@ -1518,8 +1519,9 @@ opentelemetry-collector:
               # http.response.status_code, server.address), so an input left under one would survive
               # keep_keys with the gateway's raw value: server.address would be the Host header, a
               # refused hop would carry a status code. So the keys these pipelines read go back to the
-              # < 1.6 names and the colliding ones are deleted, here, before anything reads them; the
-              # scope is set last because every statement here keys on it. Both audit pipelines start
+              # < 1.6 names and the colliding ones are deleted, here, before anything reads them. The
+              # scope keeps its name here: the rows of one request share it, and the statements below
+              # take both names. Both audit pipelines start
               # with this processor, and each pipeline has its own copy of the record, so otel_logs
               # (logs/gateway) still gets what the gateway sent. Remove once no gateway < 1.6 runs AND
               # the pipelines read the new names.
@@ -1538,20 +1540,17 @@ opentelemetry-collector:
               - >-
                 delete_matching_keys(attributes, "^(http\\.request\\.method|http\\.response\\.status_code|client\\.address|server\\.address|server\\.port|url\\.(path|query|scheme)|network\\.protocol\\.version)$")
                 where instrumentation_scope.name == "agentgateway.access" and attributes["gateway"] != nil
-              - >-
-                set(instrumentation_scope.name, "request")
-                where instrumentation_scope.name == "agentgateway.access" and attributes["gateway"] != nil
               # FIRST, whatever its protocol: a request that matched NO route (the gateway's own 404;
               # the real record is protocol `http`, no `route`) has no target at all. Excluded and
               # counted before anything is derived, so its backend_host (the proxy's CEL cannot tell
               # no-route from the catch-all) is never read.
               - >-
                 set(attributes["krateo.gateway_audit.class"], "excluded")
-                where instrumentation_scope.name == "request" and attributes["gateway"] != nil
+                where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil
                 and (attributes["route"] == nil or attributes["route"] == "")
               - >-
                 set(attributes["krateo.gateway_audit.class"], "projected")
-                where instrumentation_scope.name == "request" and attributes["gateway"] != nil
+                where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil
                 and attributes["krateo.gateway_audit.class"] == nil
                 and attributes["protocol"] != nil and IsMatch(attributes["protocol"], "^(a2a|mcp|llm)$")
               - >-
@@ -1582,7 +1581,7 @@ opentelemetry-collector:
               # left out without a trace.
               - >-
                 set(attributes["krateo.gateway_audit.class"], "excluded")
-                where instrumentation_scope.name == "request" and attributes["gateway"] != nil
+                where (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access") and attributes["gateway"] != nil
                 and attributes["krateo.gateway_audit.class"] == nil
               # A THIRD CLASS, `refused`: a hop (excluded OR otherwise projected) the gateway itself
               # refused BEFORE it verified who was calling. Rule: `user` (the verified subject) is absent or empty, AND the gateway
@@ -1729,6 +1728,8 @@ opentelemetry-collector:
         log_statements:
           - context: log
             statements:
+              # The keys below are written here and nowhere before: a value of the same name in the row is not the record's own.
+              - 'delete_matching_keys(attributes, "^(server\\.address|http\\.request\\.method|http\\.request\\.method_original|http\\.response\\.status_code)$")'
               - 'set(cache["act"], ParseJSON(attributes["act"])) where attributes["act"] != nil'
               # --- who
               - 'set(attributes["user.name"], cache["act"]["sub"]) where cache["act"] != nil and cache["act"]["sub"] != nil and cache["act"]["sub"] != ""'
@@ -1827,7 +1828,7 @@ opentelemetry-collector:
               - 'set(cache["xff"], attributes["source_xff"]) where attributes["source_xff"] != nil and attributes["source_xff"] != ""'
               - 'replace_pattern(cache["xff"], "\\s+", "") where cache["xff"] != nil'
               - 'set(cache["ips"], Split(cache["xff"], ",")) where cache["xff"] != nil'
-              - 'append(cache["ips"], cache["peer"]) where cache["peer"] != nil'
+              - 'append(cache["ips"], cache["peer"]) where cache["peer"] != nil and cache["peer"] != ""'
               - 'set(attributes["krateo.request.source_ips"], cache["ips"]) where cache["ips"] != nil'
               - 'set(attributes["user_agent.original"], attributes["user_agent"]) where attributes["user_agent"] != nil and Len(attributes["user_agent"]) <= 1024'
               - 'set(attributes["user_agent.original"], Concat([Substring(attributes["user_agent"], 0, 1024), "...TRUNCATED"], "")) where attributes["user_agent"] != nil and Len(attributes["user_agent"]) > 1024'
@@ -1840,8 +1841,8 @@ opentelemetry-collector:
               - 'set(cache["gaps"], Concat([cache["gaps"], ",verb"], "")) where attributes["krateo.audit.verb"] == nil'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",method"], "")) where attributes["http.request.method"] == nil'
               # source_ips (library order: after method, before target). The gateway leaves source_xff out of the row and sets source_xff_omitted when the chain is longer than
-              # 1000 bytes. Written for true, as a bool or as text.
-              - 'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true"'
+              # 1000 bytes. Written for true, as a bool or as text. Also marked: a row that names no peer, whose last entry would not be the peer.
+              - 'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where cache["peer"] == nil or cache["peer"] == "" or (attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true")'
               - 'set(cache["gaps"], Concat([cache["gaps"], ",target"], "")) where attributes["server.address"] == nil'
               - 'replace_pattern(cache["gaps"], "^,", "")'
               - 'set(attributes["krateo.audit.incomplete"], cache["gaps"]) where cache["gaps"] != ""'
@@ -1849,8 +1850,6 @@ opentelemetry-collector:
               - 'set(attributes["event.name"], "audit")'
               - 'set(event_name, "audit")'
               - 'set(attributes["krateo.audit.schema_version"], "1")'
-              - 'set(instrumentation_scope.name, "github.com/krateo-platformops/observability/gateway-audit")'
-              - 'set(instrumentation_scope.version, "")'
               # THE CLOSED SET: only schema keys for writer G survive. Everything else the access
               # log carried (tokens_in, guardrail_detail, mcp.session.id, ...) stays in otel_logs.
               - >-
@@ -1860,6 +1859,11 @@ opentelemetry-collector:
                 "krateo.audit.outcome", "http.response.status_code", "server.address", "krateo.request.source_ips",
                 "user_agent.original", "session.id", "krateo.audit.incomplete", "krateo.audit.no_trace_context",
                 "krateo.audit.gateway.route", "krateo.audit.gateway.mcp_tool", "krateo.audit.asserted.agent_host"])
+          # The scope is shared by the rows of a request, so it is written once for each scope, after its rows.
+          - context: scope
+            statements:
+              - 'set(scope.name, "github.com/krateo-platformops/observability/gateway-audit")'
+              - 'set(scope.version, "")'
       batch:
         send_batch_size: 10000
         timeout: 5s

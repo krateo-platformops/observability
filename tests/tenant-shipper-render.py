@@ -251,14 +251,14 @@ def without_url_masking(text):
 def without_this_release(text, identity=False):
     """The render as objects, minus the config changes of 0.1.71 (sign-in parameters, the gateway proxy's warnings, the span of a dropped live list) and of
     0.1.72 (the outcome of a gateway record, the platform's resource names, the texts that are not stored) and the config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
-    from export_senders_lib import undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
+    from export_senders_lib import undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_gateway_scope_name, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
     out = []
     for d in yaml.safe_load_all(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             relay = undo_script_output(undo_resource_names(undo_gateway_error_fields(undo_sign_in_parameters_and_live_list(yaml.safe_load(d["data"]["relay"])))))
-            relay = undo_event_name(undo_intake_counts(undo_console_entries(undo_pushed_logs(undo_method_limit(relay)))))
+            relay = undo_event_name(undo_gateway_scope_name(undo_intake_counts(undo_console_entries(undo_pushed_logs(undo_method_limit(relay))))))
             d["data"]["relay"] = undo_pushed_identity(relay) if identity else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:

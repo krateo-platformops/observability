@@ -19,6 +19,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 import export_senders_lib as L  # noqa: E402
+from agentgateway_access_log_v16 import one_packet  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("names", HERE / "platform-names-docker.py")
 pn = importlib.util.module_from_spec(spec)
@@ -59,6 +60,10 @@ def senders(root, relays, image):
     files, _ = run(image, config(relays["list"], pipes), "logs", [row("made-up", "edge-a", {}, now), row("agentgateway.access", "edge-a", access, now)], reads, counter(1))
     got = total(files["metrics/gateway-senders"], CHECKED)
     check(got == {label("ok"): 1}, f"2. as rendered only the row of the gateway's access log is counted ({got})")
+    packets = one_packet([row("made-up", "edge-a", {}, now), *(row("agentgateway.access", "edge-a", access, now + i) for i in range(10)), row("agentgateway.access", "edge-a", {}, now)])
+    files, _ = run(image, config(relays["list"], pipes), "logs", packets, reads, counter(10))
+    got = total(files["metrics/gateway-senders"], CHECKED)
+    check(len(packets) == 1 and got == {label("ok"): 10}, f"2. ten rows of the gateway in one request, among others, are counted as ten ({got})")
 
 
 def refused(root):

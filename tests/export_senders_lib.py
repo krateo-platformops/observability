@@ -863,6 +863,50 @@ def undo_script_output(relay):
     return cfg
 
 
+GATEWAY_BOTH_NAMES = '(instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access")'
+GATEWAY_RENAME = 'set(instrumentation_scope.name, "request") where instrumentation_scope.name == "agentgateway.access" and attributes["gateway"] != nil'
+GATEWAY_OWN_KEYS = r'delete_matching_keys(attributes, "^(server\\.address|http\\.request\\.method|http\\.request\\.method_original|http\\.response\\.status_code)$")'
+GATEWAY_REWRITTEN = {  # the statement of 0.1.73, whole: the one it replaces
+    'append(cache["ips"], cache["peer"]) where cache["peer"] != nil and cache["peer"] != ""': 'append(cache["ips"], cache["peer"]) where cache["peer"] != nil',
+    'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where cache["peer"] == nil or cache["peer"] == "" or (attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true")':
+        'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true"'}
+GATEWAY_SCOPE_GROUP = {"context": "scope", "statements": ['set(scope.name, "github.com/krateo-platformops/observability/gateway-audit")', 'set(scope.version, "")']}
+GATEWAY_SCOPE_BEFORE = [x.replace("set(scope.", "set(instrumentation_scope.") for x in GATEWAY_SCOPE_GROUP["statements"]]
+
+
+def undo_gateway_scope_name(relay):
+    """0.1.73 (otel-collector-daemonset): the statements that sort the gateway's rows take both names of the scope and leave the name as it is; the audit record's
+    scope is written in a group of its own, its keys are the record's own, and a row without a peer is marked; on span events the exception text goes before the content keys.
+    Each of them is put back to the statement of before, and only where the whole statement (or the whole group) is the one written here: any other form stays a difference.
+    Applied to BOTH sides; a base without them is unchanged. What they do is proved by tests/gateway-audit-docker.py, tests/gateway-refused-hop-docker.py and
+    tests/agent-failure-text-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for b in (procs.get("transform/gateway-audit-classify") or {}).get("log_statements") or []:
+        s = b["statements"]
+        at = [i for i, x in enumerate(s) if x.count(GATEWAY_BOTH_NAMES) == 1]
+        if len(at) == 3 and GATEWAY_RENAME not in s:
+            s[:] = [x.replace(GATEWAY_BOTH_NAMES, 'instrumentation_scope.name == "request"') for x in s]
+            s.insert(at[0], GATEWAY_RENAME)
+    audit = procs.get("transform/gateway-audit") or {}
+    groups = audit.get("log_statements") or []
+    if len(groups) == 2 and groups[1] == GATEWAY_SCOPE_GROUP and groups[0]["statements"][-1].startswith("keep_keys(attributes, "):
+        groups[0]["statements"][-1:-1] = GATEWAY_SCOPE_BEFORE
+        del groups[1]
+    for b in groups[:1]:
+        s = b["statements"]
+        if s[0] == GATEWAY_OWN_KEYS:
+            del s[0]
+        s[:] = [GATEWAY_REWRITTEN.get(x, x) for x in s]
+    for name in ("transform", "transform/definitions"):
+        for b in (procs.get(name) or {}).get("trace_statements") or []:
+            s = b["statements"]
+            at = [i for i, x in enumerate(s) if x.startswith(FAILURE_TEXT_KEYS)] if b.get("context") == "spanevent" else []
+            if len(at) == 3 and at[2] == at[0] + 2 and all(x.startswith('delete_matching_keys(attributes, "^') for x in s[at[2] + 1:at[2] + 4]):  # the order alone; the texts stay
+                s[at[0]:at[0] + 6] = s[at[0] + 3:at[0] + 6] + s[at[0]:at[0] + 3]
+    return cfg
+
+
 def undo_method_limit(relay):
     """0.1.73 (otel-collector-daemonset): the statements that cut the HTTP method of the gateway's row at 32 characters, those on its a2a fields (which replace
     the two on a2a.method), the two names added to the counter's list, and the block for the gateway's spans. Applied to BOTH sides. What they do
