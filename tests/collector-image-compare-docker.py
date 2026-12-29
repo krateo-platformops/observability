@@ -22,6 +22,7 @@ CONTROL: a third side runs the new image without the chart's rules for the store
 must be found, or the comparison sees nothing.
 
 TWO CHARTS: with CHARTS_FROM=<git revision> the previous side runs the charts of that revision, with the image they name (PREVIOUS still overrides it).
+Each side runs every statement as its own charts render it, with the context in the paths (log.attributes["a"]) or without it (attributes["a"]).
 That is the way to show what a chart change does to the stored rows, or, from the released revision, what a whole release does.
 
 Run: python3 tests/collector-image-compare-docker.py [repo-root]   env PREVIOUS = another tag to compare with, CHARTS_FROM = a revision (see above)
@@ -360,9 +361,10 @@ class Side:
     def __exit__(self, *exc):
         self.rig.__exit__(*exc)
 
-    def collector(self, name, relay, alias, ports, env, mounts=()):
+    def collector(self, name, chart, alias, ports, env, mounts=()):
         d = self.rig.tmpdir()
-        (d / "relay.yaml").write_text(ottl_text.dump(adapt(relay)))
+        relay, texts = self.charts[chart]
+        (d / "relay.yaml").write_text(as_rendered(adapt(self.change(relay) if name == "agent" else relay), texts))
         (d / "kubeconfig").write_text(yaml.safe_dump(KUBECONFIG))
         for f in d.iterdir():
             os.chmod(f, 0o644)
@@ -388,11 +390,11 @@ class Side:
         L.sh("chmod", "-R", "a+rX", pods)
         logs = f"{pods}:/var/log/pods:ro"
         self.c = {}
-        self.c["sampler"] = self.collector("sampler", self.charts["otel-collector-tailsampling"], TS_HOST, (), {})
-        self.c["agent"] = self.collector("agent", self.change(self.charts["otel-collector-daemonset"]), "agent", (4318,), {}, [logs, "/:/hostfs:ro"])
+        self.c["sampler"] = self.collector("sampler", "otel-collector-tailsampling", TS_HOST, (), {})
+        self.c["agent"] = self.collector("agent", "otel-collector-daemonset", "agent", (4318,), {}, [logs, "/:/hostfs:ro"])
         login = f"tcp://{self.ch.user}:{self.ch.password}@{L.CH_HOST}:9000"
-        self.c["gateway"] = self.collector("gateway", self.charts["otel-collector-gateway"], "gateway", (4318,), {"CH_ENDPOINT": login})
-        self.c["shipper"] = self.collector("shipper", self.charts["shipper"], "shipper", (), {"CH_PASSWORD": self.shipper_pw}, [logs])
+        self.c["gateway"] = self.collector("gateway", "otel-collector-gateway", "gateway", (4318,), {"CH_ENDPOINT": login})
+        self.c["shipper"] = self.collector("shipper", "shipper", "shipper", (), {"CH_PASSWORD": self.shipper_pw}, [logs])
         port = {n: rig.host_port(self.c[n], 4318) for n in ("agent", "gateway")}
 
         def send(which, kind, key, items, size=50):
@@ -502,15 +504,44 @@ def show(diffs, limit=40):
         print(f"     and {len(by) - limit} more kinds")
 
 
+def groups(cfg):
+    """(processor, context, group) of every group of statements in the transform processors."""
+    for pid, p in cfg["processors"].items():
+        if pid.split("/")[0] == "transform":
+            for key, found in p.items():
+                if key.endswith("_statements"):
+                    for g in found:
+                        if isinstance(g, dict) and g.get("context") and g.get("statements"):
+                            yield pid, g["context"], g
+
+
+def rendered_texts(docs):
+    """{(processor, context, statement in the short form): the statement as the chart renders it}"""
+    raw = [yaml.safe_load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {})][0]
+    pairs = {((p, c, s), text) for (p, c, g), (_, _, h) in zip(groups(ottl_text.short(raw)), groups(raw)) for s, text in zip(g["statements"], h["statements"])}
+    check(len(pairs) == len(dict(pairs)), f"a processor has the same statement in one form only ({len(pairs)} statements)")
+    return dict(pairs)
+
+
+def as_rendered(cfg, texts):
+    """The config as text, each statement as the chart renders it; one that the test adds gets its context."""
+    cfg = copy.deepcopy(cfg)
+    for p, c, g in groups(cfg):
+        g["statements"] = [texts.get((p, c, s)) or ottl_text.lengthen(s, c) for s in g["statements"]]
+    return yaml.safe_dump(cfg, sort_keys=False)
+
+
 def render_all(root):
-    """({chart: relay}, image) of the charts under root; every one of them must run the same image."""
+    """({chart: (relay in the short form, its statements as rendered)}, image) of the charts under root; every one of them must run the same image."""
     charts, images = {}, set()
     for chart in ("otel-collector-daemonset", "otel-collector-tailsampling", "otel-collector-gateway"):
-        charts[chart], img, _ = L.render_chart(root, chart)
+        relay, img, docs = L.render_chart(root, chart)
+        charts[chart] = (relay, rendered_texts(docs))
         images.add(img)
     ship = {"hostAgent": {"enabled": False}, "global": {"compositionId": "c0ffee"}, "tenantShipper": {"enabled": True, "name": "child-a", "tenantNamespace": "tenant-a", "childName": "a",
             "endpoint": TENANT_CH, "secretName": "tenant-a-credentials"}}
-    charts["shipper"], img, _ = L.render_chart(root, "otel-collector-daemonset", ship)
+    relay, img, docs = L.render_chart(root, "otel-collector-daemonset", ship)
+    charts["shipper"] = (relay, rendered_texts(docs))
     images.add(img)
     check(len(images) == 1, f"the collector charts run one image: {sorted(images)}")
     return charts, sorted(images)[0]
@@ -528,7 +559,8 @@ def main():
         if "PREVIOUS" in os.environ:
             old_image = old_image.rsplit(":", 1)[0] + ":" + PREVIOUS
         declared = DECLARED_CHARTS + (DECLARED if old_image != image else [])
-        check(old_charts != charts, f"two revisions of the charts are compared: {CHARTS_FROM} with {old_image.rsplit(':', 1)[1]}, this one with {image.rsplit(':', 1)[1]}")
+        check(old_charts != charts, f"two revisions of the charts are compared: {CHARTS_FROM} with {old_image.rsplit(':', 1)[1]}, this one with {image.rsplit(':', 1)[1]}; "
+              f"statements that differ as text: {({c: sum(1 for k in set(old_charts[c][1]) | set(charts[c][1]) if old_charts[c][1].get(k) != charts[c][1].get(k)) for c in charts})}")
     else:
         check(old_image != image, f"two images are compared: {PREVIOUS} and {image.rsplit(':', 1)[1]}")
     if FAILS:
