@@ -447,7 +447,7 @@ class Lab:
             hashes = self.ch(f"SELECT row_hash FROM krateo_audit_worm WHERE ingested_at > fromUnixTimestamp64Nano({prev_end}) AND ingested_at <= fromUnixTimestamp64Nano({end}) ORDER BY row_hash").split()
             segment = hashlib.sha256("".join(hashes).encode()).hexdigest()
             seal = hashlib.sha256((segment + prev_hash).encode()).hexdigest()
-            self.ch("INSERT INTO krateo_audit_seal VALUES "
+            self.ch("INSERT INTO krateo_audit_seal (seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, seal_hash, sealed_at) VALUES "
                     f"({seq}, fromUnixTimestamp64Nano({prev_end}), fromUnixTimestamp64Nano({end}), {len(hashes)}, '{segment}', '{prev_hash}', '{seal}', fromUnixTimestamp64Nano({end} + 1000000000))")
             seals.append(dict(seal_seq=seq, window_start_ns=prev_end, window_end_ns=end, row_count=len(hashes), segment_hash=segment, prev_seal_hash=prev_hash, seal_hash=seal))
             prev_end, prev_hash = end, seal

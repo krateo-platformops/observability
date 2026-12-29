@@ -228,7 +228,7 @@ signer is not keeping up; not tamper), and a chain that was never anchored past 
 ### Checking a restored copy
 
 To ask only "is this the chain that was sealed" of a copy that was restored into a database of its own (a restore check, not the platform), run the same `verify.sh` with `AUDIT_VERIFY_RESTORED=true` (default off, so the
-CronJob does not change). It needs only the scripts ConfigMap's `verify.sh`, `lib.sh` and `verify-chain.sql`, and the three audit tables; it reads nothing under `/work`. It checks the seal chain (sequence, window, segment
+CronJob does not change). It needs only the scripts ConfigMap's `verify.sh`, `lib.sh` and the `verify-chain*.sql` files, and the three audit tables; it reads nothing under `/work`. It checks the seal chain (sequence, window, segment
 hash, seal hash, linkage), the hash of every row and that no row lies outside all time. It ignores the mirroring view, staleness, rows after the last seal, the signed head, the checkpoints and the signer, none of which a
 restore has. The result is `ok` (exit 0) or `tampered` (exit 1); **a copy with no seal at all is `tampered` with `no_seals`**, because a restore without seals proves nothing. Its line carries
 `service.name` `krateo-audit-restore-check`, which no Alert of this chart selects.
@@ -272,6 +272,8 @@ Limit: whoever can also delete the verifier's log lines from the log store hides
 
 `unreadable` means the verifier asked the database for a table and could not get it: a part that fails its checksum, a part that is gone, a query that failed or answered nothing. The line says which table and
 which ClickHouse error (for example `table=krateo_audit_worm code=40 name=CHECKSUM_DOESNT_MATCH`) and nothing from the rows. The verifier never calls that ok, and never tampered either: it did not read the chain.
+Every status line is valid. One with `krateo.audit.line.reduced` = `1` carries its status, severity and text and not its other fields.
+`name=VERIFY_PIN_INVALID` means that `verify.pin` holds no valid number and hash: set it back to its default.
 
 1. Run `CHECK TABLE <table>` on the table the line names (a read-only account is enough). It names the damaged part.
 2. A damaged or missing part is storage damage until shown otherwise. Restore the table from the backup that holds it (krateo-store-backup) into a database of its own and run the verifier there
@@ -322,6 +324,8 @@ verifier's own read of the key service failed), `store-unreachable` (High, the d
 | `store_unreachable` | seal, verify (any step; the first query, or the database going away in the middle) | 1 | `store-unreachable` | the audit database could not be asked a question, or a query ran past its time limit (`krateo.audit.timeout` `true`). **An outage or a stuck server: never tampering, and never the key service**; the line is written without the database |
 | `unreadable` | verify (also written without the database) | 1 | `chain-unreadable` | the verifier ended without a verdict although the database answers: a table could not be read. The line carries `table`, ClickHouse's error `code` and `name`, and no data. **Not tamper evidence and not an outage**: see "When the chain cannot be read" |
 | (any status; the head in the line) | verify | - | `chain-shorter` | the newest verifier line's `krateo.audit.head_seal_seq` (absent or not a number counts as 0, the "not initialized yet" line too) is lower than the highest one of the last seven days: see "When the chain is shorter than before"; only lines where the verifier reached a verdict count (they carry `krateo.audit.checked_seals`): `store_unreachable` and `unreadable` are left out |
+| `second_form_refused` | seal (event) | - | none (the verifier's `chain-not-ok` names the same problems) | the check before the first seal that fills the four more columns found a problem (`krateo.audit.problem_seals`); the run sealed without them. Not for use yet: see "Four more columns" |
+| `second_form_waiting` | seal (a warning line) | - | none | that check could not be finished in this run (`krateo.audit.seal_form.reason`); the run sealed without them, the next one tries again |
 | `seal_not_written`, `seal_not_unique` | seal (event) | 1 (seal) | `sealer-error` | after its insert the sealer found its seal missing from the table, or more than once; the verifier decides whether the chain holds |
 | `tampered`, `unprotected`, `unsealed`, `stale` | verify | 1 | `chain-not-ok` | the chain is damaged, mirroring is off, rows lie outside every seal, or sealing stopped |
 | `checkpoint_mismatch` | verify | 1 | `checkpoint-invalid` | a copy of a head that verifies, over a seal that is not what the chain says: the chain was rewritten |
@@ -586,6 +590,12 @@ A soft-deleted version can also be restored with `bao kv undelete`. A restore is
 - **An outage is not tampering.** The audit database being unreachable is `store_unreachable` (its own status and Alert, written without the database); the
   key service being unreachable is `signer_unavailable`, said only by the verifier's own read. Neither is a tamper-class status, and neither can be mistaken
   for the other.
+
+## Four more columns
+
+The seal table can take four more columns: `seal_form`, `newest_ns`, `period_days` and `earlier`. A new table has them; krateo-observability's schema Job adds them to a table that exists.
+**They are not used yet**, and not every path behind `seal.periodDays` and `verify.pin` is tested: leave both at their defaults. Once `seal.periodDays` has been set, an older release of
+this chart cannot read the chain any more, and an older `audit-verify-day.sh` cannot check the exported days.
 
 ## When the seal chain is dropped
 

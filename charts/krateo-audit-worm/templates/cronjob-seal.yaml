@@ -77,6 +77,7 @@ spec:
               env:
                 - name: LAG_SECONDS
                   value: {{ .Values.seal.lagSeconds | quote }}
+                {{- include "krateo-audit-worm.secondFormEnv" . | nindent 16 }}
                 - name: SEAL_ACK_FORKS
                   value: {{ include "krateo-audit-worm.ackForks" . | quote }}
                 {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
@@ -214,6 +215,7 @@ spec:
               env:
                 - name: LAG_SECONDS
                   value: {{ .Values.seal.lagSeconds | quote }}
+                {{- include "krateo-audit-worm.secondFormEnv" . | nindent 16 }}
                 {{- include "krateo-audit-worm.cpEnv" . | nindent 16 }}
                 {{- include "krateo-audit-worm.chEnv" (dict "root" . "secret" .Values.seal.credentialsSecret "qt" .Values.seal.queryTimeoutSeconds) | nindent 16 }}
               volumeMounts:
@@ -236,11 +238,12 @@ spec:
               configMap:
                 name: {{ $name }}-scripts
                 defaultMode: 0555
-            # seal.sh keeps the error text of a failed query here (a timeout is told from another failure by it), and set_status writes here
+            # seal.sh keeps the error text of a failed query here (a timeout is told from another failure by it), and set_status writes here;
+            # before the first seal of the second form also the figures of every seal so far, about 80 bytes a seal, twice
             - name: work
               emptyDir:
                 medium: Memory
-                sizeLimit: 4Mi
+                sizeLimit: 16Mi
             {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" .Values.clickhouse "cmName" (printf "%s-clickhouse-client" $name))) }}
             {{- . | nindent 12 }}
             {{- end }}
