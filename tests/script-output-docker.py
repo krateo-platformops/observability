@@ -374,7 +374,7 @@ def shapes(root):
         r = helm(*sets, ns=ns or "krateo-system")
         check(r.returncode != 0 and "scriptOutput" in r.stderr, f"9. {what}: refused ({r.stderr.strip()[-160:]!r})")
     off = helm(f"{KEY}.enabled=false")
-    check(off.returncode == 0 and f'set(body, "{GONE}")' not in off.stdout and f'set(body, "{UNSET}")' not in off.stdout and f'delete_key(attributes, "{MARK}")' in off.stdout, "9. enabled false: rendered, without the rule for script pods; a sender still cannot set the mark")
+    check(off.returncode == 0 and f'set(log.body, "{GONE}")' not in off.stdout and f'set(log.body, "{UNSET}")' not in off.stdout and f'delete_key(log.attributes, "{MARK}")' in off.stdout, "9. enabled false: rendered, without the rule for script pods; a sender still cannot set the mark")
     two = helm(f'{KEY}.namespaces=["{NS}","my-own-checks"]')
     check(two.returncode == 0 and f"(?:{NS}|my-own-checks)_" in two.stdout, "9. two namespaces: both are in the rule")
 

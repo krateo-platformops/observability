@@ -28,6 +28,8 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 
 DS, EX = "charts/otel-collector-daemonset", "charts/otel-collector-export"
 FIX = json.loads((pathlib.Path(__file__).resolve().parent / "fixtures" / "error-full-lines.json").read_text())
@@ -46,7 +48,7 @@ def render(root, chart, *extra):
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and any(k in d.get("data", {}) for k in ("relay", "config.yaml")))
     key = "relay" if "relay" in cm["data"] else "config.yaml"
     wl = next(d for d in docs if d["kind"] in ("DaemonSet", "Deployment"))
-    return yaml.safe_load(cm["data"][key]), wl["spec"]["template"]["spec"]["containers"][0]["image"]
+    return ottl_text.load(cm["data"][key]), wl["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
@@ -69,7 +71,7 @@ def run(image, cfg, files, otlp_bodies, wait_files, mounts=(), after=None):
     for f in (work / "pods").rglob("*"):
         if f.is_file():
             os.chmod(f, 0o644)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg))
     os.chmod(work / "otel.yaml", 0o644)
     port, name = free_port(), "errfull-%d" % int(time.time() * 1000)
     sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:4318", "-e", "MY_POD_IP=0.0.0.0", "-e", "K8S_NODE_NAME=n",
@@ -350,7 +352,7 @@ def cost(root, image, relay):
             os.chmod(work, 0o755)
             (work / "out").mkdir()
             os.chmod(work / "out", 0o777)
-            (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+            (work / "otel.yaml").write_text(ottl_text.dump(cfg))
             os.chmod(work / "otel.yaml", 0o644)
             port, name = free_port(), "errfullcost-%d" % int(time.time() * 1000)
             cid = sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out", image, "--config=/cfg/otel.yaml").stdout.strip()

@@ -35,6 +35,8 @@ import tempfile
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 import export_senders_lib as L  # noqa: E402
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
@@ -218,7 +220,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            relay = yaml.safe_load(d["data"]["relay"])
+            relay = ottl_text.load(d["data"]["relay"])
             relay = L.undo_stored_names(L.undo_pushed_identity(relay) if undo else relay)
             d["data"]["relay"] = L.undo_url_masking(relay, statements=unmask, controller_job=job) if (unmask or job) else relay
             if addr:
@@ -460,7 +462,7 @@ def on(base):
         if ae:
             check(ae["endpoint"] == AUD and ae["retry_on_failure"] == {"enabled": False} and ae["tls"] == {"insecure": True},
                   f"{DS} [{label}] {XA} dials the audit port, plaintext, no retry")
-        check("exportCollector" not in yaml.safe_dump(cfg), f"{DS} [{label}] the chart-own key does not reach the collector config")
+        check("exportCollector" not in ottl_text.dump(cfg), f"{DS} [{label}] the chart-own key does not reach the collector config")
         declared = set(cfg["exporters"]) | set(cfg.get("connectors", {}))
         check(all(e in declared for p in cfg["service"]["pipelines"].values() for e in p["exporters"]), f"{DS} [{label}] every exporter a pipeline names is declared")
     # without the extra-sources list there is no logs/otlp-sources pipeline to gain it
@@ -498,7 +500,7 @@ def on(base):
         check(not changed and strip_export(cfg) == off, f"{chart_name} nothing else changed (with otlp/export taken out the config equals the key-unset config)")
         check(cfg["exporters"][L.export_id(chart_name)] == {"endpoint": EP, "tls": {"insecure": True}, "timeout": "2s", "retry_on_failure": {"enabled": False},
                                                   "sending_queue": {"enabled": True, "queue_size": 100}}, f"{chart_name} exporter otlp/export as the contract says")
-        check("exportCollector" not in yaml.safe_dump(cfg), f"{chart_name} the chart-own key does not reach the collector config")
+        check("exportCollector" not in ottl_text.dump(cfg), f"{chart_name} the chart-own key does not reach the collector config")
         for p in pipes:
             check(cfg["service"]["pipelines"][p]["exporters"][-1] == L.export_id(chart_name) and len(cfg["service"]["pipelines"][p]["exporters"]) == 2,
                   f"{chart_name} {p}: exporters {cfg['service']['pipelines'][p]['exporters']} (the ClickHouse exporter first, unchanged)")

@@ -31,6 +31,8 @@ import time
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 import export_senders_lib as L  # noqa: E402
 
 # origin/main as it was before the nop pipelines (chart 0.1.7): the control.

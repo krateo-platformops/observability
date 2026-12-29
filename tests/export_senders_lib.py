@@ -27,6 +27,8 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (tests/clickhouse-image-pin.py)
 PY_IMAGE = "python:3.12-alpine"
@@ -65,7 +67,7 @@ def render_chart(root, chart, values=None, extra=()):
 def relay_of(docs, name_part=None):
     for d in docs:
         if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}) and (name_part is None or name_part in d["metadata"]["name"]):
-            return yaml.safe_load(d["data"]["relay"])
+            return ottl_text.load(d["data"]["relay"])
     raise SystemExit("no collector ConfigMap in the render")
 
 
@@ -870,8 +872,8 @@ GATEWAY_REWRITTEN = {  # the statement of 0.1.73, whole: the one it replaces
     'append(cache["ips"], cache["peer"]) where cache["peer"] != nil and cache["peer"] != ""': 'append(cache["ips"], cache["peer"]) where cache["peer"] != nil',
     'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where cache["peer"] == nil or cache["peer"] == "" or (attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true")':
         'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true"'}
-GATEWAY_SCOPE_GROUP = {"context": "scope", "statements": ['set(scope.name, "github.com/krateo-platformops/observability/gateway-audit")', 'set(scope.version, "")']}
-GATEWAY_SCOPE_BEFORE = [x.replace("set(scope.", "set(instrumentation_scope.") for x in GATEWAY_SCOPE_GROUP["statements"]]
+GATEWAY_SCOPE_GROUP = {"context": "scope", "statements": ['set(name, "github.com/krateo-platformops/observability/gateway-audit")', 'set(version, "")']}
+GATEWAY_SCOPE_BEFORE = [x.replace("set(", "set(instrumentation_scope.") for x in GATEWAY_SCOPE_GROUP["statements"]]
 
 
 def undo_gateway_scope_name(relay):

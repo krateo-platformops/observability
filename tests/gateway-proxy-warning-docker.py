@@ -41,6 +41,7 @@ sys.path.insert(0, str(HERE.parent / "hack"))
 sys.path.insert(0, str(HERE))
 from vendored import require as require_vendored  # noqa: E402
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 from collector_shapes import SHAPES, collector_docs, relays  # noqa: E402
 
@@ -338,7 +339,7 @@ class Collector:
         self.work = pathlib.Path(tempfile.mkdtemp(prefix="gwwarn-")); os.chmod(self.work, 0o755)
         for d in ("pods", "out"):
             (self.work / d).mkdir(); os.chmod(self.work / d, 0o777)
-        (self.work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(self.work / "otel.yaml", 0o644)
+        (self.work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(self.work / "otel.yaml", 0o644)
         self.name = "gwwarn-" + uuid.uuid4().hex[:8]
         ports = [x for host, inner in publish for x in ("-p", f"127.0.0.1:{host}:{inner}")]
         sh("docker", "run", "-d", "--name", self.name, "--user", "0:0", "--cpus=2", *ports, "-v", f"{self.work / 'pods'}:/var/log/pods:ro", "-v", f"{self.work}:/cfg:ro",

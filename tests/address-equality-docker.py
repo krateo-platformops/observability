@@ -41,6 +41,8 @@ import docker_guard  # noqa: E402,F401  (every docker call has a time limit and 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from vendored import require as require_vendored  # noqa: E402
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 spec = importlib.util.spec_from_file_location("addrshort", HERE / "address-shortening-docker.py")
@@ -147,7 +149,7 @@ def pattern_literals(stmt):
 
 
 def stats(relay_text):
-    relay = yaml.safe_load(relay_text)
+    relay = ottl_text.load(relay_text)
     res = {}
     for key, (name, field, _) in PROCS.items():
         groups = relay["processors"][name][field]
@@ -294,7 +296,7 @@ def run(image, cfg, requests, signal, limits=None):
     os.chmod(work, 0o755)
     (work / "out").mkdir()
     os.chmod(work / "out", 0o777)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg))
     os.chmod(work / "otel.yaml", 0o644)
     name = "addreq-" + uuid.uuid4().hex[:8]
     port = free_port()
@@ -357,7 +359,7 @@ def canon(rows):
 
 
 def cfg_for(relay_text, key, with_all=False):
-    relay = yaml.safe_load(relay_text)
+    relay = ottl_text.load(relay_text)
     name, _, sig = PROCS[key]
     names = [n for n, _, _ in PROCS.values()] if with_all else [name]
     procs = {n: copy.deepcopy(relay["processors"][n]) for n in names}
@@ -401,7 +403,7 @@ def mutation_test(new_text, old_text, image, old_image, addrs, p4, p6):
     and run the same input. Whatever is left must never let an original address out: every entry of the output is the old chart's answer,
     a placeholder, or a network at the configured length. Eight entries of the list are eight copies of the statements, so eight mutations
     run together."""
-    relay = yaml.safe_load(new_text)
+    relay = ottl_text.load(new_text)
     base = relay["processors"]["transform/address-minimise-log"]
     gi = next(i for i, g in enumerate(base["log_statements"]) if g["conditions"] == ['attributes["source_xff"] != nil'])
     stmts = base["log_statements"][gi]["statements"]
@@ -540,8 +542,8 @@ def main():
                      "--set", "tenantShipper.secretName=sec", "--set", "global.compositionId=cid", check_=False)
             docs = [d for d in yaml.safe_load_all(out.stdout) if d] if out.returncode == 0 else []
             cms = [d for d in docs if d["kind"] == "ConfigMap"]
-            ts = yaml.safe_load(next(iter(cms[0]["data"].values()))) if cms else None
-            host = yaml.safe_load(new_default if label == "new" else old_default)
+            ts = ottl_text.load(next(iter(cms[0]["data"].values()))) if cms else None
+            host = ottl_text.load(new_default if label == "new" else old_default)
             ok = bool(ts) and ts["processors"]["transform/address-minimise"]["log_statements"] == host["processors"]["transform/address-minimise-log"]["log_statements"]
             check(ok, f"{label}: the tenant shipper's address statements are the log processor's, statement for statement")
         except Exception as e:  # noqa: BLE001

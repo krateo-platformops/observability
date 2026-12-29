@@ -45,6 +45,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vendored import require as require_vendored  # noqa: E402
 from agentgateway_access_log_v16 import one_packet  # noqa: E402
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
@@ -71,7 +73,7 @@ def render(root):
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
-    return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
+    return ottl_text.load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 def bounds_blocks(tr):
@@ -299,7 +301,7 @@ def read_series(path):
 def run(image, cfg, reqs, min_series=None, key="t", size=None):
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwbounds-")); os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
     name, port = "gwbounds-" + uuid.uuid4().hex[:8], free_port()
     try:
         sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out", image, "--config=/cfg/otel.yaml")
@@ -513,7 +515,7 @@ def bench(relay, image, records=200_000, per_post=1000, repeats=3):
                "service": {"telemetry": {"metrics": {"level": "normal", "readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
                            "pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["nop"]}}}}
         work = pathlib.Path(tempfile.mkdtemp(prefix="gwbbench-")); os.chmod(work, 0o755)
-        (work / "otel.yaml").write_text(yaml.safe_dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
+        (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
         name = "gwbbench-" + uuid.uuid4().hex[:6]
         try:
             sh("docker", "run", "-d", "--name", name, "--cpus=2", "-p", f"127.0.0.1:{ports[0]}:4318", "-p", f"127.0.0.1:{ports[1]}:8888", "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")

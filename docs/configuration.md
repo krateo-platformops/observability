@@ -1129,6 +1129,12 @@ Both counters are delta sums in `otel_metrics_sum`, with the service name `otel-
 
 Tests: `tests/platform-names-docker.py`, `tests/intake-counts-docker.py`.
 
+### Paths in transform statements (0.1.73)
+
+The chart renders every path of a transform statement with the context of its group: `set(attributes["a"], "x")` in a group with `context: log` becomes
+`set(log.attributes["a"], "x")`. The meaning is the same, and the collector has nothing to rewrite when it starts. Statements you add in values can be written either way.
+`conditions` stay as you write them; write their paths without the group's own context. `otel-collector-deployment` renders the statements as they are written: its image reads only the form without the context.
+
 ### Which namespaces may send to the collectors (`networkPolicy`, 0.1.73)
 
 Off by default. With `networkPolicy.enabled: true` the chart adds a NetworkPolicy for the node agent, and one for the audit collector when that is on. Ports 4317

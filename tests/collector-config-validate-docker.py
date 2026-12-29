@@ -57,7 +57,7 @@ def main():
         for names, lines in itertools.product(("count", "remove"), ("default", "empty")):
             more = ["--set", f"{KEY}platformNamesOnPushedMetrics={names}"] + (["--set-json", f"{KEY}jsonOnlyContainers=[]"] if lines == "empty" else [])
             docs = collector_docs(root, CHART, [*args, *more])
-            configs, image = relays(docs), images(docs)
+            configs, image = relays(docs, as_rendered=True), images(docs)
             check(len(configs) == want and len(image) == 1, f"{shape}, names {names}, JSON-only list {lines}: {len(configs)} config(s), one image")
             for name, relay in configs.items():
                 rc, text = cv.validate(sorted(image)[0], without_kubelet(relay), HOST)

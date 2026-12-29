@@ -221,6 +221,8 @@ upstream rendered the ConfigMap.
 {{- $base = include "otel-collector-daemonset.withRefusedRequests" (dict "config" $base) }}
 {{- end }}
 {{- end }}
+{{- /* Last: every statement of a transform processor gets its context (templates/_context-prefix.tpl). */}}
+{{- $base = include "krateo-collector.withContextPrefix" (dict "config" $base) }}
 {{- include "krateo-collector.withClickhouseTls" (dict "config" $base "ct" $cht "oc" $ctx.Values "names" (list "CH_USERNAME" "CH_PASSWORD") "where" "opentelemetry-collector.config.clickhouseTls") }}
 {{- end }}
 

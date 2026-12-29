@@ -40,6 +40,8 @@ import docker_guard  # noqa: E402,F401  (every docker call has a time limit and 
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vendored import require as require_vendored  # noqa: E402
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
@@ -66,7 +68,7 @@ def render(root, *extra):
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     ds = next(d for d in docs if d["kind"] in ("DaemonSet", "Deployment"))
-    return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
+    return ottl_text.load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 # ----------------------------------------------------------------------------------- the oracle --
@@ -215,7 +217,7 @@ def run_collector(image, cfg, requests, signal="logs"):
     os.chmod(work, 0o755)
     (work / "out").mkdir()
     os.chmod(work / "out", 0o777)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg))
     os.chmod(work / "otel.yaml", 0o644)
     name = "addrshort-" + uuid.uuid4().hex[:8]
     port = free_port()

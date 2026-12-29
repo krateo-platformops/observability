@@ -458,6 +458,8 @@ type: application
 # 0.1.73 (also): the platform's names on pushed metrics are counted, and deleted with config.platformNamesOnPushedMetrics: remove (default count; child mode only counts). config.gatewayLogNamespaces lists the namespaces the gateway's access log comes from; it only counts. tests/platform-names-docker.py, tests/intake-counts-docker.py.
 # 0.1.73 (also): the method and a2a fields of the gateway's rows and spans have limits of 32 and 64 characters, and a2a.task.state is one of the protocol's states or "other". tests/gateway-row-bounds-docker.py, tests/gateway-span-bounds-docker.py.
 # 0.1.73 (also): networkPolicy.enabled (default false) admits connections to 4317 and 4318 only from the collectors' own namespace and networkPolicy.namespaces. A program whose namespace is not in the list cannot deliver to this collector, audit records included. tests/otlp-network-policy-render.py, tests/otlp-network-policy-kind.py.
+# 0.1.73 (also): every path of a rendered transform statement carries its context (log.attributes, resource.attributes, ...), the form the collector itself gives it, so that it has nothing
+# to rewrite at its start. A statement added in values can be written either way; conditions stay as written.
 # 0.1.73 (all): the pods restart on the roll (new config). Four new values, none renamed or removed. Rows stored before stay as they are. Way back: the previous chart version, after taking the new values out of yours.
 version: 0.1.73
 appVersion: "0.167.0"

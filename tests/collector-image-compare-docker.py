@@ -41,6 +41,8 @@ import time
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 import export_senders_lib as L  # noqa: E402
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
@@ -360,7 +362,7 @@ class Side:
 
     def collector(self, name, relay, alias, ports, env, mounts=()):
         d = self.rig.tmpdir()
-        (d / "relay.yaml").write_text(yaml.safe_dump(adapt(relay)))
+        (d / "relay.yaml").write_text(ottl_text.dump(adapt(relay)))
         (d / "kubeconfig").write_text(yaml.safe_dump(KUBECONFIG))
         for f in d.iterdir():
             os.chmod(f, 0o644)

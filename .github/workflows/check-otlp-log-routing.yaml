@@ -28,6 +28,9 @@ on:
       - "tests/script-output-docker.py"
       - "tests/console-entries-docker.py"
       - "tests/json-only-alerts-docker.py"
+      - "tests/collector-startup-lines-docker.py"
+      - "hack/ottl_text.py"
+      - "hack/collector_shapes.py"
       - "tests/hyperdx_lines.py"
       - "tests/alerts-own-text-docker.py"
       - "tests/fixtures/agentgateway-1.8.1-json.log.jsonl"
@@ -69,6 +72,9 @@ on:
       - "tests/script-output-docker.py"
       - "tests/console-entries-docker.py"
       - "tests/json-only-alerts-docker.py"
+      - "tests/collector-startup-lines-docker.py"
+      - "hack/ottl_text.py"
+      - "hack/collector_shapes.py"
       - "tests/hyperdx_lines.py"
       - "tests/alerts-own-text-docker.py"
       - "tests/fixtures/agentgateway-1.8.1-json.log.jsonl"
@@ -172,6 +178,10 @@ jobs:
       - name: Rows without their text and the alerts that look for a phrase (a real collector, ClickHouse)
         if: ${{ !cancelled() }}
         run: python3 tests/json-only-alerts-docker.py .
+      # Every collector config is started, and what it writes until it is ready goes through every alert that reads the text of a line; with the control in the short form.
+      - name: What a collector writes at its start opens no alert (every shape, a real collector, ClickHouse)
+        if: ${{ !cancelled() }}
+        run: python3 tests/collector-startup-lines-docker.py .
       # Log rows sent over OTLP, as node agent and in child mode: time, scope and sender; with the controls that take each step out.
       - name: Time, scope and sender of pushed log rows (a real collector)
         if: ${{ !cancelled() }}

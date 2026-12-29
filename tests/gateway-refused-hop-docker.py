@@ -43,6 +43,8 @@ import docker_guard  # noqa: E402,F401  (every docker call has a time limit and 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from agentgateway_access_log_v16 import convert_request, one_packet  # noqa: E402
 from vendored import require as require_vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
@@ -84,7 +86,7 @@ def render(root, *values):
     docs = [d for d in yaml.safe_load_all(sh(*args).stdout) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     wl = next(d for d in docs if d["kind"] in ("DaemonSet", "Deployment"))
-    return yaml.safe_load(cm["data"]["relay"]), wl["spec"]["template"]["spec"]["containers"][0]["image"]
+    return ottl_text.load(cm["data"]["relay"]), wl["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 def test_config(relay):
@@ -213,7 +215,7 @@ def run(image, cfg, cases, shape16, packed=False):
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwrefused-"))
     os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
     name = "gwrefused-" + uuid.uuid4().hex[:8]
     port = free_port()
     try:
@@ -299,7 +301,7 @@ def validate(image, relay, label):
     with tempfile.TemporaryDirectory() as d:
         os.chmod(d, 0o755)
         f = pathlib.Path(d) / "relay.yaml"
-        f.write_text(yaml.safe_dump(relay)); os.chmod(f, 0o644)
+        f.write_text(ottl_text.dump(relay)); os.chmod(f, 0o644)
         env = [x for k, v in {"MY_POD_IP": "127.0.0.1", "CH_USERNAME": "u", "CH_PASSWORD": "p", "OTEL_K8S_NODE_NAME": "n",
                               "OTEL_K8S_NODE_IP": "10.0.0.1", "OTEL_K8S_NAMESPACE": "krateo-system", "OTEL_K8S_POD_NAME": "p",
                               "OTEL_K8S_POD_IP": "10.0.0.2"}.items() for x in ("-e", f"{k}={v}")]

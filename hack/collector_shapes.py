@@ -4,6 +4,8 @@ import subprocess
 
 import yaml
 
+import ottl_text
+
 SHIPPER = ["hostAgent.enabled=false", "global.compositionId=c0ffee", "tenantShipper.enabled=true", "tenantShipper.name=child-a", "tenantShipper.tenantNamespace=tenant-a",
            "tenantShipper.childName=a", "tenantShipper.endpoint=ch.tenant-a.svc:9000", "tenantShipper.secretName=tenant-a-credentials"]
 # (chart, shape, helm arguments, how many collector configs with a ClickHouse exporter the render must have)
@@ -31,6 +33,7 @@ def collector_docs(root, chart, args):
     return [d for d in yaml.safe_load_all(r.stdout) if d]
 
 
-def relays(docs):
-    """{ConfigMap name: collector config} of the objects."""
-    return {d["metadata"]["name"]: yaml.safe_load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in (d.get("data") or {})}
+def relays(docs, as_rendered=False):
+    """{ConfigMap name: collector config} of the objects, the transform statements in their short form (hack/ottl_text.py) unless as_rendered."""
+    load = yaml.safe_load if as_rendered else ottl_text.load
+    return {d["metadata"]["name"]: load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in (d.get("data") or {})}

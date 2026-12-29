@@ -159,7 +159,8 @@ What is new here, and the reason each line exists:
 {{- if $statements }}
 {{- $so := include "otel-collector-daemonset.scriptOutput.groups" (dict "so" $host.scriptOutput "own" (include "otel-collector-daemonset.namespace" .) "shipper" true) | fromYamlArray }}
 {{- $so = concat $so (include "otel-collector-daemonset.jsonOnly.groups" (dict "names" $host.jsonOnlyContainers) | fromYamlArray) }}
-{{- $statements = concat $so $statements }}
+{{- $statements = concat $so $statements | toYaml | fromYamlArray }}
+{{- include "krateo-collector.prefixGroups" (dict "groups" $statements) }}
 {{- end }}
 {{- $batch := (($host.processors).batch) }}
 {{- $limiter := (($host.processors).memory_limiter) }}
@@ -218,23 +219,25 @@ processors:
       {{- toYaml $statements | nindent 6 }}
 {{- if $am.enabled }}
   {{- /* A visitor's public address in a child pod's line (the gateway's own error lines have this shape) is stored as its network, like on the node agent (0.1.59): the same statements, from the same definition. */}}
+  {{- $address := include "otel-collector-daemonset.addr.logGroups" (dict "cfg" $am) | fromYamlArray }}
+  {{- include "krateo-collector.prefixGroups" (dict "groups" $address) }}
   transform/address-minimise:
     error_mode: ignore
     log_statements:
-      {{- include "otel-collector-daemonset.addr.logGroups" (dict "cfg" $am) | fromYamlArray | toYaml | nindent 6 }}
+      {{- $address | toYaml | nindent 6 }}
 {{- end }}
   transform/tenant-names:
     error_mode: ignore
     log_statements:
       - context: log
         statements:
-          - 'delete_key(attributes, "log.file.path")'
+          - 'delete_key(log.attributes, "log.file.path")'
       - context: resource
         statements:
-          - 'set(attributes["host.pod.name"], attributes["k8s.pod.name"]) where attributes["k8s.pod.name"] != nil'
-          - 'set(attributes["k8s.pod.name"], attributes["vcluster.pod.name"]) where attributes["vcluster.pod.name"] != nil'
-          - 'set(attributes["k8s.namespace.name"], attributes["vcluster.namespace"]) where attributes["vcluster.namespace"] != nil'
-          - 'keep_matching_keys(attributes, "^(k8s\\.pod\\.name|k8s\\.namespace\\.name|k8s\\.container\\.name|k8s\\.container\\.restart_count|host\\.pod\\.name)$")'
+          - 'set(resource.attributes["host.pod.name"], resource.attributes["k8s.pod.name"]) where resource.attributes["k8s.pod.name"] != nil'
+          - 'set(resource.attributes["k8s.pod.name"], resource.attributes["vcluster.pod.name"]) where resource.attributes["vcluster.pod.name"] != nil'
+          - 'set(resource.attributes["k8s.namespace.name"], resource.attributes["vcluster.namespace"]) where resource.attributes["vcluster.namespace"] != nil'
+          - 'keep_matching_keys(resource.attributes, "^(k8s\\.pod\\.name|k8s\\.namespace\\.name|k8s\\.container\\.name|k8s\\.container\\.restart_count|host\\.pod\\.name)$")'
   batch:
     {{- toYaml $batch | nindent 4 }}
 exporters:
