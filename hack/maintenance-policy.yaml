@@ -58,6 +58,8 @@ sre-llm-usage-not-accepted: {policy: Suppress, why: "an upgrade of showback refu
 sre-llm-usage-record-refused: {policy: Suppress, why: "a record is not urgent within a window, and the line holds the alert for 24 hours, so it fires after it"}
 sre-audit-queue-not-sent: {policy: Ignore, why: "records a program could not send must be heard, inside a maintenance window too: planned work does not send them later"}
 sre-authn-not-running: {policy: Suppress, why: "authn is down while its pod or its node is being restarted"}
+sre-authn-certificates-not-issued: {policy: Suppress, why: "planned work on the control plane stops the signer, and a state that stays fires after the window"}
+sre-authn-certificates-delayed: {policy: Suppress, why: "planned work on the control plane slows the signer, and a state that stays fires after the window"}
 sre-authn-signing-key-changed: {policy: Ignore, why: "downtime never changes a key, and a key changed without a plan must not be missed"}
 sre-collector-queue-filling: {policy: Suppress, why: "a collector's queue fills while ClickHouse restarts or is upgraded; the data is held, not lost"}
 sre-snowplow-register-filling: {policy: Suppress, why: "a restart empties and refills the register, and a state that stays fires after the window"}

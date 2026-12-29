@@ -24,6 +24,7 @@ import uuid
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import line_source  # noqa: E402
 import ch_ready  # noqa: E402  (ready = the final server, not the one the image's entrypoint starts for the setup)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
@@ -68,7 +69,7 @@ def alerts():
 
 
 def fill(w):
-    return w.replace("%CERT_PROBE_NAMESPACE%", NS).replace("%CERT_PROBE_MAX_AGE_HOURS%", "13")
+    return line_source.fill(ROOT, w).replace("%CERT_PROBE_NAMESPACE%", NS).replace("%CERT_PROBE_MAX_AGE_HOURS%", "13")
 
 
 def main():
@@ -82,12 +83,12 @@ def main():
     sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-e", "CLICKHOUSE_USER=default", "-e", "CLICKHOUSE_PASSWORD=", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", CH_IMAGE)
     try:
         ch_ready.wait(name, lambda: sh("docker", "exec", name, "clickhouse-client", "-q", "SELECT 1", check=False).stdout)
-        q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String, ServiceName LowCardinality(String), ResourceAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
+        q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String, ServiceName LowCardinality(String), ResourceAttributes Map(LowCardinality(String), String), ScopeName String) ENGINE = MergeTree ORDER BY Timestamp")
 
         def row(body, age_min, ns=NS, source=None):
-            ra = f"map('k8s.namespace.name','{ns}'" + (f",'telemetry.source','{source}'" if source else "") + ")"
+            ra = f"map('k8s.namespace.name','{ns}','k8s.container.name','probe'" + (f",'telemetry.source','{source}'" if source else "") + ")"
             b = json.dumps(body).replace("'", "\\'")
-            q(name, f"INSERT INTO otel_logs VALUES (now64(9) - toIntervalSecond({int(age_min * 60)}), '{b}', 'krateo-certificate-probe', {ra})")
+            q(name, f"INSERT INTO otel_logs (Timestamp, Body, ServiceName, ResourceAttributes) VALUES (now64(9) - toIntervalSecond({int(age_min * 60)}), '{b}', 'krateo-certificate-probe', {ra})")
 
         def auth(days, age_min=5, cm="krateo-internal-ca", fp="aaaaaaaaaaaa", used=None, result="ok", reason=None, **kw):
             b = {"event": "krateo.certificate.probe.authority", "configmap": cm, "key": "ca.crt"}
@@ -104,7 +105,7 @@ def main():
 
         def clear():
             q(name, "TRUNCATE TABLE otel_logs")
-            q(name, "INSERT INTO otel_logs SELECT now64(9) - toIntervalSecond(number * 60), 'x', 'svc', map() FROM numbers(3)")
+            q(name, "INSERT INTO otel_logs (Timestamp, Body, ServiceName, ResourceAttributes) SELECT now64(9) - toIntervalSecond(number * 60), 'x', 'svc', map() FROM numbers(3)")
 
         def R(w):
             return int(q(name, f"SELECT count() FROM otel_logs WHERE Timestamp > now() - INTERVAL 15 MINUTE AND ({w})")) >= 1

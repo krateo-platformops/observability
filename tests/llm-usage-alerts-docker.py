@@ -48,7 +48,7 @@ def line(minutes, msg, part="current", ns="krateo-system", component="krateo-llm
         body.update(window_start="2026-12-21T10:00:00Z", metric="llm_cost_usd", http_status=400, reason="record not valid")
     body.update(over)
     r = da.log_row(ts, body, service, source)
-    r["ResourceAttributes"] = {"telemetry.source": source, "k8s.namespace.name": ns, "k8s.pod.name": f"krateo-llm-usage-writer-{int(ts.timestamp()) // 300}-x"}
+    r["ResourceAttributes"] = {"telemetry.source": source, "k8s.namespace.name": ns, "k8s.pod.name": f"krateo-llm-usage-writer-{int(ts.timestamp()) // 300}-x", "k8s.container.name": "writer"}
     return r
 
 

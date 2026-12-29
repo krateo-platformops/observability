@@ -119,6 +119,7 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     alerts = yaml.safe_load((root / VALUES).read_text())["defaultAlerts"]["alerts"]
     wheres = [(a["name"], a["where"]) for a in alerts if a.get("where")]
+    wheres += [(f"{a['name']} (fromContainerLogs)", a["fromContainerLogs"]["where"]) for a in alerts if a.get("fromContainerLogs")]
     body = [w for _, w in wheres if re.search(r"\bBody\b", w)]
     problems = [p for n, w in wheres for p in judge(n, w)]
     if len(body) < 20:

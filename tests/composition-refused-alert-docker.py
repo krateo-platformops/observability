@@ -13,8 +13,9 @@ namespace, name, reason, generation and traceId, once per pass that fails becaus
                 one nobody lists; the words in another field, a longer message, a line that is not JSON, another telemetry.source; two short refusals of two
                 compositions, of one name in two namespaces and of one name in two kinds
      the clock  a refusal of 40 minutes looked at every minute: silent up to minute 4, firing from 6 to 54, silent from 56 (15 minutes after the last line)
-3. One fault, one alert. The events of a refused composition count in the observe-failure alert no more, those of any other still do (another name,
-   namespace or kind; a reason that is not counted; a refusal line older than 20 minutes; no refusal line at all). With the refused alert switched off, the same rows open the observe-failure alert.
+3. One fault, one alert. The error lines of a refused composition count in the observe-failure alert no more, those of any other still do (another name,
+   namespace or kind; a reason that is not counted; a refusal line older than 20 minutes; no refusal line at all). With the refused alert switched off, the same rows open the
+   observe-failure alert; with container logs off it reads the events, and these open it.
 4. The runbook's query lists every refused composition with its newest reason, and shows a trace id only when it has 32 hex characters.
 5. Counter-tests: the where with one term changed gives the other answer on the same rows.
 
@@ -43,6 +44,7 @@ COUNTED = ("TemplateRefused", "ValuesSchemaViolation", "InspectorRejected")
 NOT_COUNTED = ("InspectorUnavailable", "UnservedKind", "AReasonNobodyLists")
 REASON_LIST = "('TemplateRefused', 'ValuesSchemaViolation', 'InspectorRejected')"
 TRACE = "0af7651916cd43dd8448eb211c80319c"
+CONTROLLER = "widgets-v1-controller"
 
 
 def ago(minutes):
@@ -56,7 +58,10 @@ def refusal(minutes, name="comp-a", namespace="team-a", kind="Widget", reason="T
             "apiVersion": "composition.example.invalid/v1-0-0", "name": name, "namespace": namespace, "queuedAt": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "reason": reason, "generation": 3}
     body.update(over)
-    return da.log_row(ts, body, service, source)
+    r = da.log_row(ts, body, service, source)
+    r["ResourceAttributes"]["k8s.container.name"] = CONTROLLER   # the container's name does not follow the release's name
+    r["LogAttributes"] = {"log.file.path": f"/var/log/pods/{da.NS}_{CONTROLLER}-7d9f-x_11111111-2222-3333-4444-555555555555/{CONTROLLER}/0.log"}
+    return r
 
 
 def passes(first, last, every=1.0, **kw):
@@ -83,6 +88,11 @@ def event(minutes, name="comp-a", namespace="team-a", kind="Widget"):
 
 def events(n=5, **kw):
     return [event(0.5 + k, **kw) for k in range(n)]
+
+
+def failures(name="comp-a", namespace="team-a", kind="Widget"):
+    """The controller's own error line of the same passes: five over 6 minutes, enough for the observe-failure alert."""
+    return [refusal(0.5 + 1.5 * k, name=name, namespace=namespace, kind=kind, msg="Cannot observe external resource", level="ERROR", reason="", err="the chart was refused") for k in range(5)]
 
 
 def main():
@@ -187,22 +197,24 @@ def main():
                      f"{label}: {REFUSED} {r} rows (want {'fires' if want_refused else 'silent'}), {OBSERVE} {o} (want {'fires' if want_observe else 'silent'}), {RECONCILE} {c} (want 0)")
 
         held = passes(8.2, 0.2)
-        both("a refused composition, its lines and its events", held + events(), True, False)
-        both("the events alone (a core-provider that writes no such line)", events(), False, True)
-        both("events of another composition", held + events(name="comp-b"), True, True)
-        both("events of the same name in another namespace", held + events(namespace="team-b"), True, True)
-        both("events of the same name of another kind", held + events(kind="Gadget"), True, True)
-        both("chart-inspector gives no answer: the events count", passes(8.2, 0.2, reason="InspectorUnavailable") + events(), False, True)
-        both("a refusal line 19 minutes old still leaves its composition out", burst(19) + events(), False, False)
-        both("a refusal line 21 minutes old does not", burst(21.5) + events(), False, True)
+        both("a refused composition, its refusal lines and its error lines", held + failures(), True, False)
+        both("the error lines alone (a core-provider that writes no refusal line)", failures(), False, True)
+        both("error lines of another composition", held + failures(name="comp-b"), True, True)
+        both("error lines of the same name in another namespace", held + failures(namespace="team-b"), True, True)
+        both("error lines of the same name of another kind", held + failures(kind="Gadget"), True, True)
+        both("chart-inspector gives no answer: the error lines count", passes(8.2, 0.2, reason="InspectorUnavailable") + failures(), False, True)
+        both("a refusal line 19 minutes old still leaves its composition out", burst(19) + failures(), False, False)
+        both("a refusal line 21 minutes old does not", burst(21.5) + failures(), False, True)
+        both("the events are not read where container logs are collected", events(), False, False)
         # with the refused alert switched off the same rows count in the observe-failure alert, so somebody hears of the composition
         for how, args in (("disabled by name", ("--set-json", f'defaultAlerts.disabled=["{REFUSED}"]')), ("containerLogs false", ("--set", "defaultAlerts.containerLogs=false"))):
             other = da.render(root, *args)
             da.check(REFUSED not in other, f"{how}: {REFUSED} does not render")
-            fires(f"{how}: the events of a refused composition open {OBSERVE}", held + events(), True, other[OBSERVE]["where"], obs_thr)
-        load(held + events() + events(name="comp-b"))
-        names = da.ch(db.port, f"SELECT DISTINCT JSONExtractString(Body, 'object', 'involvedObject', 'name') FROM otel_logs WHERE {obs}").split()
-        da.check(names == ["comp-b"], f"beside a refused composition only the other one's events count: {names}")
+            rows = events() if how == "containerLogs false" else failures()
+            fires(f"{how}: a refused composition opens {OBSERVE}", held + rows, True, other[OBSERVE]["where"], other[OBSERVE]["threshold"])
+        load(held + failures() + failures(name="comp-b"))
+        names = da.ch(db.port, f"SELECT DISTINCT JSONExtractString(Body, 'name') FROM otel_logs WHERE {obs}").split()
+        da.check(names == ["comp-b"], f"beside a refused composition only the other one's error lines count: {names}")
 
         # the runbook's query
         m = re.search(r"(SELECT .*? ORDER BY last_line DESC)\. ", rb)
@@ -229,10 +241,10 @@ def main():
               changed("'InspectorRejected')", "'InspectorRejected', 'InspectorUnavailable')"))
         fires("counter-test: without the name in the key two compositions refused once fire", two, True, changed("JSONExtractString(Body, 'name')", "''"))
         fires("counter-test: without the namespace in the key one name in two namespaces fires", two_ns, True, changed("JSONExtractString(Body, 'namespace')", "''"))
-        load(held + events())
-        cut = re.sub(r" AND \(JSONExtractString\(Body, 'object', 'involvedObject', 'kind'\).*$", "", obs)
+        load(held + failures())
+        cut = re.sub(r" AND \(JSONExtractString\(Body, 'kind'\), JSONExtractString\(Body, 'namespace'\), JSONExtractString\(Body, 'name'\), extract\([^)]*, '[^']*'\)\) NOT IN .*$", "", obs)
         da.check(cut != obs and db.count(cut) == 5 and db.count(obs) == 0,
-                 f"counter-test: the observe-failure where without its new term counts the refused composition's {db.count(cut)} events, with it {db.count(obs)}")
+                 f"counter-test: the observe-failure where without its new term counts the refused composition's {db.count(cut)} error lines, with it {db.count(obs)}")
     print(f"\n{da.FAILS} failure(s)")
     sys.exit(1 if da.FAILS else 0)
 

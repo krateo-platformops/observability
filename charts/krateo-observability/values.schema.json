@@ -660,6 +660,10 @@
             "authnRunningLine": {
               "type": "boolean",
               "description": "Ship sre-authn-not-running and sre-authn-signing-key-changed, over the line 'authn is running' that authn writes once an hour. Turn it on once the installed authn writes the line: without it the first alert would fire for ever."
+            },
+            "authnCertificateTimeouts": {
+              "type": "boolean",
+              "description": "Ship sre-authn-certificates-not-issued and sre-authn-certificates-delayed, over authn's line 'certificate not issued in time' and its certificate counters. They need authn 0.108.0 or later; with an older one both are silent."
             }
           }
         },
@@ -671,6 +675,17 @@
               "type": "string",
               "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
               "description": "The namespace this platform's authn runs in; the two authn alerts read only its lines, so a customer platform's authn neither keeps them quiet nor raises them. Empty = the release's namespace."
+            }
+          }
+        },
+        "alertProvider": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "description": "The namespace krateo-alert-provider runs in; sre-alert-provider-stalled counts only its lines there. Empty = the release's namespace."
             }
           }
         },
@@ -1246,6 +1261,7 @@
             "gates.gatewayWarningsMetric",
             "gates.certificateAuthorities",
             "gates.authnRunningLine",
+            "gates.authnCertificateTimeouts",
             "maintenanceSync",
             "auditPage"
           ],
@@ -1338,7 +1354,7 @@
         },
         "skipsForeignWorkloads": {
           "type": "boolean",
-          "description": "The alert leaves out events about the objects defaultAlerts.foreignWorkloads lists. Only for an alert whose where reads the event's involvedObject."
+          "description": "The alert leaves out events about the objects defaultAlerts.foreignWorkloads lists. Only for an alert whose where reads the event's involvedObject. With signal: containerLogs: the lines of the pods it lists, by the path of the log file."
         },
         "skipsForeignWorkloadsWhere": {
           "type": "string",
@@ -1347,6 +1363,43 @@
         "skipsForeignWorkloadsNote": {
           "type": "string",
           "description": "With skipsForeignWorkloadsWhere: the words that follow 'the ones' in the description, saying which events are left out."
+        },
+        "fromContainerLogs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "where"
+          ],
+          "description": "The container-log form of an entry that has another source without container logs: while defaultAlerts.containerLogs is true these fields replace the entry's own, and the entry counts as signal: containerLogs. While it is false they are ignored and the entry renders as it stands.",
+          "properties": {
+            "where": {
+              "type": "string",
+              "minLength": 1
+            },
+            "threshold": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "As the entry's own threshold."
+            },
+            "description": {
+              "type": "string"
+            },
+            "runbook": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 3072
+            },
+            "skipsForeignWorkloads": {
+              "type": "boolean",
+              "description": "As the entry's own marker. In this form the patterns are matched against the namespace and the name of the pod that wrote the line, read from the path of its log file."
+            }
+          }
         }
       }
     }

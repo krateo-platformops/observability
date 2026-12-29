@@ -105,7 +105,7 @@ about whether your cluster has that problem.
 | alert | tier | source | threshold | window | rows in 7d |
 |---|---|---|---|---|---|
 | `sre-pod-crashloop` | core | events | above 0 | 5m | 69 |
-| `sre-pod-oomkilled` | core | events | above 0 | 5m | 3 |
+| `sre-pod-oomkilled` | core | events, `OOMKilling` and (0.1.137) the kubelet's `SystemOOM` | above 0 | 5m | 3 |
 | `sre-image-pull-failure` | core | events, the same event (pod and message) failing for 180 s or longer (0.1.128) | above 0 | 5m | 0 |
 | `sre-pod-unschedulable` | core | events | above 0 | 15m | 0 |
 | `sre-pod-evicted` | core | events | above 0 | 5m | 0 |
@@ -122,11 +122,11 @@ about whether your cluster has that problem.
 | `sre-telemetry-pipeline-stalled` | core | all rows | below 100 | 15m | 58,302,075 |
 | `sre-alert-provider-stalled` | core | logs, krateo-alert-provider's "External resource is up to date" | below 5 | 15m | 331,491; per 15m window 462 to 495 (see below) |
 | `sre-krateo-composition-reconcile-error` | core | logs | above 2 | 15m | 59,811 |
-| `sre-krateo-composition-observe-failure` | core | events | above 3 | 15m | 930 events in 7 days (0.1.74) |
-| `sre-krateo-composition-refused` | core | logs, the `composition refused` lines of a composition that span at least 5 minutes within 15 | above 1 | 15m | n/a (0.1.130, silent without that line) |
+| `sre-krateo-composition-observe-failure` | core | logs, an object's error lines that span at least 5 minutes (0.1.137); events where container logs are not collected | above 1 (events: 3) | 15m | 930 events in 7 days (0.1.74) |
+| `sre-krateo-composition-refused` | core | logs, the `composition refused` lines of a composition that span at least 5 minutes within 15 | above 1 | 15m | n/a (0.1.130, silent before core-provider 2.13.197) |
 | `sre-krateo-composition-release-lost` | core | events, a Warning `ReleaseLost` of a composition controller | above 1 | 15m | n/a (0.1.136, silent without that event) |
 | `sre-krateo-composition-objects-shared` | core | metric `composition_shared_objects` with `owner` `exists`, max per controller | above 1 for 2 consecutive windows | 15m | n/a (0.1.136, silent without that metric) |
-| `sre-krateo-provider-connection-failure` | core | events | above 10 | 15m | 1,706 |
+| `sre-krateo-provider-connection-failure` | core | logs, an object's error lines that span at least 5 minutes (0.1.137); events where container logs are not collected | above 1 (events: 2) | 15m | 1,706 events |
 | `sre-rest-controller-vendor-5xx` | core | logs, generated REST controllers' failed observes with a vendor 5xx | above 19 for 2 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
 | `sre-rest-controller-vendor-5xx-persistent` | core | logs, the same rows | above 3 for 4 consecutive windows | 15m | 328 (1 firing run, the 2026-11-12 outage) |
 | `sre-app-panic` | core | logs | above 0 | 15m | 0 |
@@ -161,6 +161,8 @@ about whether your cluster has that problem.
 | `sre-audit-queue-not-sent` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo.audit.queue.not_sent` (per program, namespace, pod and reason) rose in the last 24 h, or the program's own shutdown message `audit queue: records could not be sent before shutdown` (container log: the exact `msg` or `message` of a JSON line, or the message of a plain text line, never a text that contains it) is that new | above 1 | 15m | n/a (0.1.125, silent until a program writes the counter or the line) |
 | `sre-authn-not-running` | core | logs, no line `authn is running` of any authn pod for 130 minutes while other container logs of the namespace arrive | above 1 | 15m | n/a (off by default, `defaultAlerts.gates.authnRunningLine`) |
 | `sre-authn-signing-key-changed` | core | logs, a new `keyThumbprint` in authn's hourly line in the last 24 h, or pods that show different ones for two windows of 65 minutes | above 1 | 15m | n/a (off by default, `defaultAlerts.gates.authnRunningLine`) |
+| `sre-authn-certificates-not-issued` | core | logs, a gate on `otel_metrics_sum`: `authn.certificate.wait.timed_out` rose and `authn.certificate.issued` of all authn pods did not, over about 9 minutes | above 1 | 5m | n/a (0.1.137, off by default, `defaultAlerts.gates.authnCertificateTimeouts`, needs authn 0.108.0) |
+| `sre-authn-certificates-delayed` | core | logs, authn's line `certificate not issued in time` while `authn.certificate.issued` rose in some pod, or while authn sends no metrics | above 1 | 5m | n/a (0.1.137, off by default, `defaultAlerts.gates.authnCertificateTimeouts`, needs authn 0.108.0) |
 | `sre-llm-usage-not-accepted` | core | logs, the usage writer's `usage not accepted` lines that span at least 30 minutes with no `usage accepted` after them, per namespace, part and older block (last 3 h) | above 1 | 15m | n/a (0.1.131, silent without krateo-llm-usage-writer 0.4.0) |
 | `sre-llm-usage-record-refused` | core | logs, a `usage record refused` line of the usage writer in the last 24 h | above 1 | 15m | n/a (0.1.131, silent without krateo-llm-usage-writer 0.4.0) |
 | `cmp-slo-api-p95` | core | metric `traces.span.metrics.duration` (snowplow), p95 | above 500 ms | 1h | n/a (0.1.52, see below) |
@@ -316,7 +318,9 @@ does not collect container logs, and every default rule whose signal is containe
 rendered. Such a rule declares it with `signal: containerLogs` in `defaultAlerts.alerts`; the one gate in
 `templates/default-alerts.yaml` reads it, so a new rule needs the marker and nothing else.
 `tests/container-logs-gate.py` fails a rule that reads `ResourceAttributes['telemetry.source'] = ''`
-without it. No Metric is dropped: none is read only by these rules. Pair `false` with the child collector's
+without it. An alert that has another source without container logs holds its container-log form under `fromContainerLogs`
+(0.1.137): `where`, and optionally `threshold`, `description`, `runbook` and `skipsForeignWorkloads`, take the place of the entry's
+own fields while the switch is `true`; with `false` the entry renders as it stands. No Metric is dropped: none is read only by these rules. Pair `false` with the child collector's
 `mode: deployment`.
 
 | rule | tier | class | why |
@@ -328,7 +332,7 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-rest-controller-vendor-5xx-persistent` | core | container-log | the same line, `telemetry.source = ''` |
 | `sre-app-panic` | core | container-log | panic and traceback text in any container's stdout, `telemetry.source = ''` |
 | `sre-app-out-of-memory` | core | container-log | out-of-memory text in any container's stdout, `telemetry.source = ''` |
-| `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''`; cert-manager's routine "Certificate needs renewal" line (`dynamic_source.go`, its own webhook certificate renewing) is excluded, and so is GKE's netd Pod-object dump (`netlink_metrics.go`, "pods are:"); cert-manager's failure lines, netd's own errors and other services' expiry text still count |
+| `sre-certificate-expiry-warning` | core | container-log | TLS text in any container's stdout, `telemetry.source = ''`; a composition controller's line that lists the objects it changed (its own field `changedObjects`, any title) and its line `composition repaired again` are excluded unless they also have the field `error`; cert-manager's routine "Certificate needs renewal" line (`dynamic_source.go`, its own webhook certificate renewing) is excluded, and so is GKE's netd Pod-object dump (`netlink_metrics.go`, "pods are:"); cert-manager's failure lines, netd's own errors and other services' expiry text still count |
 | `sre-gateway-config-rejected` | core | container-log | the controller's `ADS: ACK ERROR` JSON line, `telemetry.source = ''`, the exact `msg` |
 | `sre-gateway-config-skipped` | core | container-log | the controller's `ADS: CONFIG WARNING` JSON line, `telemetry.source = ''`, the exact `msg` |
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
@@ -345,7 +349,8 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76), without the message `prewarm.engine.seed.expected_deny` (0.1.120); or the message `prewarm.seed_loopback_token_unavailable` with an `err` text that begins `authn returned 401: ` or `authn returned 403: ` (0.1.120); no `telemetry.source` predicate |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
 | `sre-jwt-in-telemetry` | core | not | a redaction detector over every log row and attribute, whatever its source; it stays where logs exist |
-| the 15 core event rules (`sre-pod-crashloop` to `sre-loadbalancer-failure`, `sre-krateo-provider-connection-failure`) and the 4 extended event rules (`sre-volume-resize-issue`, `sre-krateo-external-resource-failure`, `sre-kubernetes-warning-burst`, `sre-kubernetes-events-missing`) | core, extended | not | `telemetry.source = 'k8s-events'`, written by the k8s-events collector, not read from a container |
+| `sre-krateo-provider-connection-failure`, `sre-krateo-composition-observe-failure` | core | both | container logs where they are collected, events where they are not (0.1.137, `fromContainerLogs`): they render in both cases |
+| the 14 core event rules (`sre-pod-crashloop` to `sre-loadbalancer-failure`) and the 4 extended event rules (`sre-volume-resize-issue`, `sre-krateo-external-resource-failure`, `sre-kubernetes-warning-burst`, `sre-kubernetes-events-missing`) | core, extended | not | `telemetry.source = 'k8s-events'`, written by the k8s-events collector, not read from a container |
 | `sre-krateo-composition-release-lost` | core | not | `telemetry.source = 'k8s-events'` |
 | `sre-krateo-composition-objects-shared` | core | not | a metric the composition controllers send over OTLP |
 | `sre-krateo-definition-not-ready`, `-stuck-converging`, `-converging-too-long`, `-waiting-for-controller` | core | not | `telemetry.source = 'k8s-objects'` |
@@ -353,6 +358,36 @@ without it. No Metric is dropped: none is read only by these rules. Pair `false`
 | `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
 
 With `false` the default render drops 8 core rules (40 -> 32), and 11 with `extended` (47 -> 36).
+
+## Whose lines an alert reads (0.1.137)
+
+An alert that looks for one program's own log line names the program whose lines it reads, and the namespace where only one counts. The same
+text can stand in many places: a program of another platform on the same cluster, a record that an application sends over OTLP. In
+`defaultAlerts.alerts` the condition is written as a token, which `templates/default-alerts.yaml` fills in:
+
+| token | what it says |
+|---|---|
+| `%COLLECTED_LINE%` | the row is a line the node collector read from a container's log file. Such a row has no `ScopeName`, a record sent over OTLP has one; it does not carry `krateo.identity.unverified`; it is not dated more than 5 minutes ahead of now, so it cannot stay the newest line |
+| `%API_ROW%` | the row is one that the cluster collector made from the Kubernetes API, an event or a CompositionDefinition: it has no `ScopeName`, it is not a line of a log file, and it does not carry `krateo.identity.unverified` |
+| `%OWN_PROBE%`, `%OWN_USAGE_WRITER%`, `%OWN_COMPOSITION_CONTROLLER%` | the container that writes the line. The charts fix its name, while `ServiceName` is the name of the release |
+| `%OWN_AUTHN%` | authn's container. Its name follows the release's name, so `authn` counts as a whole word in it, and so does the pod's label `helm.sh/chart` |
+| `%LOG_NAMESPACE%` | the namespace in the path of the log file. The certificate alerts judge an address per namespace, and a refused composition is left out of `sre-krateo-composition-observe-failure` only beside the error lines of its own controller |
+
+`sre-alert-provider-stalled` counts the lines of one namespace: `defaultAlerts.alertProvider.namespace`, empty for the release's own. Set it when
+krateo-alert-provider runs in another namespace, or the alert fires for good.
+
+The alerts that search any program's lines for a text (`sre-app-panic`, `sre-upstream-timeouts` and others) have no such condition: they have no one program to name.
+The queries in the runbooks leave the condition out, so a query can also list rows the alert does not count.
+
+Condition: the lines the node collector reads from the log files arrive in `otel_logs` with an empty `ScopeName`. The node collector charts otel-collector-daemonset 0.1.69 and 0.1.70 store them so. A collector that
+gives them a name of its own would silence these alerts, so check it before you use another node collector or version.
+
+Limit: container lines that reach `otel_logs` by another way than the node collector's file reader do not count for these alerts, for example lines that an agent or a log shipper sends over OTLP. This
+concerns a platform that collects its container logs with such an agent. Krateo's own programs write these lines to their container's log. Some also send records over OTLP (audit records, and with
+`OTEL_LOGS_ENABLED` core-provider and its composition controllers send every line too); that is a copy, the line in the container's log stays.
+A collector release that gives the event rows a scope name would silence the alerts on events and objects: `tests/definition-row-collector-kind.py` reads the rows of the real
+collector and fails then, and `sre-kubernetes-events-missing` fires on a platform.
+`tests/alert-line-source-docker.py` runs every one of them with its program's lines, with the same lines from elsewhere, and without the condition.
 
 ## Customising the alert set (0.1.98)
 
@@ -461,7 +496,7 @@ metrics are the container's (`container.cpu.time`, `k8s.pod.uptime`), which say 
 not that it evaluates. What every pass does leave, written before and regardless of any status write,
 is provider-runtime's INFO line `External resource is up to date`, one per Alert per pass.
 
-The `where` pins `ServiceName = 'krateo-alert-provider'` because 81 services log the same sentence
+The `where` pins `ServiceName = 'krateo-alert-provider'` (and, from 0.1.137, its namespace, `defaultAlerts.alertProvider.namespace`) because 81 services log the same sentence
 (every generated REST controller; alert-provider is 1,980 of the 17,221 rows an hour on a production cluster).
 Measured on a production cluster over 7 days: 331,491 rows, 671 complete 15-minute windows, **lowest window
 462, highest 495** (33 Alerts at one pass a minute is 495), none empty. `below 5`: one Alert alone
@@ -484,7 +519,7 @@ boundary case is where the difference lives:
 |---|---|---|
 | `sre-probe-failing` | >= 6 | 3.1%  (at `>= 5` it is 3.3%) |
 | `sre-volume-attach-failure` | >= 4 | 0.6%  (**at `>= 3` it is 9.4%** — a 15x difference) |
-| `sre-krateo-provider-connection-failure` | >= 11 | 1.6% |
+| `sre-krateo-provider-connection-failure` (until 0.1.136) | >= 11 | 1.6% |
 | `sre-rest-controller-vendor-5xx` | >= 20, 2 windows in a row | 3 of 678 windows ALERT (0.4%), all in one outage |
 | `sre-rest-controller-vendor-5xx-persistent` | >= 4, 4 windows in a row | 1 of 678 windows ALERT (0.1%), the same outage |
 | `sre-telemetry-pipeline-stalled` | < 100 | 0.0%  (observed floor: 67,081 rows/window) |
@@ -842,7 +877,8 @@ characters, so about 20 of those fit. An entry whose namespace pattern contains 
 | `sre-pod-unschedulable`, `sre-pod-sandbox-failure` | no | the cause is often the platform's capacity or node |
 | `sre-app-panic`, `sre-app-out-of-memory` | no | read container logs; a customer's platform does not collect them by default (`containerLogs` false), so nobody else would see these |
 | `sre-volume-attach-failure` | only some rows | a foreign pod that waits for a Secret or ConfigMap that does not exist is the customer's own fault: its `FailedMount` rows whose message is the kubelet's `MountVolume.SetUp failed for volume "v" : secret "x" not found` (or `configmap`) are left out, and so is the kubelet's grouped row `Unable to attach or mount volumes: unmounted volumes=[...] ...` (it names the volumes, not the cause) but only when the same pod (namespace, name, uid) also has such a "not found" row in the last 25 minutes; a volume that merely hangs gives that grouped row alone, and it counts. `FailedAttachVolume`, every other mount error and every row of a namespace no entry matches keep counting. What remains: a foreign pod with a missing Secret AND a hanging volume at the same time is noticed only once the Secret is there. Wording read from kubernetes v1.32.2 (`pkg/volume/util/operationexecutor`, `pkg/kubelet/kubelet.go`, `pkg/kubelet/volumemanager`); confirmed on a real node. Done with `skipsForeignWorkloadsWhere` (an SQL condition that narrows what is left out) and `skipsForeignWorkloadsNote` (the words in the description) |
-| the node, storage (other than the above), load balancer, Krateo, telemetry, gateway, SLO and security alerts | no | not a workload's own fault |
+| `sre-krateo-provider-connection-failure`, `sre-krateo-composition-observe-failure` | yes, where they read container logs (0.1.137) | a customer's own controllers can run on this cluster. The patterns are matched against the namespace and the name of the pod that wrote the line, from the path of its log file |
+| the node, storage (other than the above), load balancer, the other Krateo alerts, telemetry, gateway, SLO and security alerts | no | not a workload's own fault |
 
 **Silence is not health.** When the list is not empty, the description of each filtered alert says so and names the entries.
 
@@ -856,6 +892,7 @@ An ordinary customer order set two alerts to ALERT on the platform, and a third 
 - **The certificate probe alerts** read krateo-certificate-probe's lines (off by default, a run every 6 hours): `sre-certificate-expires-soon` (14 days), `sre-certificate-expires-very-soon` (3 days), `sre-certificate-wrong-name-or-chain`, `sre-certificate-not-served` (the last two runs of an address both failed) and `sre-certificate-probe-not-running` (the last run failed, or none for 13 hours; only where the probe ran in the last 6 days or `defaultAlerts.certificateProbe.expected` is true; it reads run lines only from the probe's namespace, `defaultAlerts.certificateProbe.namespace`, empty = the release namespace, so a customer's copied run line cannot keep it green). They differ from `sre-certificate-expiry-warning`, which reads text that other programs log about a certificate; these read what the address really serves. Each holds the latest state per address within `defaultAlerts.certificateProbe.maxAgeHours` (13 by default, a bit more than two probe intervals; at most 144), so it returns to OK at the next run after a fix. `sre-certificate-not-served` reads the last two lines of an address whatever their age, within 6 days, so a daily schedule works; its limit is that a removed address stays red until its two failed lines are 6 days old.
 - **The CA alerts** (`sre-certificate-authority-expires-soon` at 60 days, `sre-certificate-authority-expires-very-soon` at 21 days or already ended, `sre-certificate-authority-not-readable`) read the lines `krateo.certificate.probe.authority` that krateo-certificate-probe writes for each certificate in the ConfigMaps of its `authorities` list. They are off by default (`defaultAlerts.gates.certificateAuthorities`): turn them on together with that list, before TLS is switched on for ClickHouse (docs/clickhouse-tls.md). The state is the latest line of each certificate within `defaultAlerts.certificateProbe.maxAgeHours`. A certificate with `used: false` (no server sends a chain it verifies; the old one while a CA is being changed) never raises the two expiry alerts, and `used` left out (no server was read in that run) counts as used. They read the probe's own namespace only. The first two have `Ignore` as their maintenance policy: a calendar fact is never downtime. The certificate alerts above also cover the servers named in `serverAddresses`.
 - **The authn alerts** (`sre-authn-not-running`, `sre-authn-signing-key-changed`, both High) read the line `authn is running` that every authn pod writes when it is ready and then once an hour, with its text in the field `message`. They are off by default (`defaultAlerts.gates.authnRunningLine`): turn them on once the installed authn writes the line, because without it the first one fires for ever. They read one namespace, `defaultAlerts.authn.namespace` (empty = the release's), so a customer platform's authn neither keeps them quiet nor raises them. The first counts the newest line of any pod, and waits until container logs of the namespace arrived in at least 12 ten-minute pieces of the last 130 minutes, so neither a new installation nor a stopped log collection raises it; the collector's own alerts cover the latter. The second compares public thumbprints, not the key's ID (`kid`), which is a setting. A planned key change raises it too, and it ends 24 hours after the change once all pods agree. A thumbprint of the last 24 hours is new when authn did not show it just before them, so a change back to the former key counts as well. On a new platform one thumbprint raises nothing. After a week without the line there is nothing to compare with.
+- **The authn certificate alerts** (0.1.137, off by default, `defaultAlerts.gates.authnCertificateTimeouts`; authn 0.108.0 or later) tell of sign-ins that failed because the cluster's signer gave authn no client certificate in time. `sre-authn-certificates-not-issued` (High): sign-ins waited in vain and no authn pod got a single certificate in the last 9 minutes. `sre-authn-certificates-delayed` (Medium): the same while some pod did get certificates, so the signer works and is behind. The line's field `issued_last_minute` speaks of one pod only, so the counters of all pods decide between the two, and the two are never on together. Without authn's metrics nobody can tell the cases apart: then only the Medium one fires. They read timeouts from 7.5 to 1.5 minutes ago, because authn sends its counters every 30 seconds. A signer that stops under load raises the Medium one first and the High one up to 9 minutes later. "Nobody" also covers a signer that signs too late: authn waits about 40 seconds for people and 10 for programs, so in a quiet hour with programs only, a delay of 15 seconds is enough for the High one. Neither sees that the Kubernetes API server does not answer, or that a request is refused, denied or fails: authn then answers 500 and writes no such line. They read the namespace `defaultAlerts.authn.namespace` like the two alerts above. Tested by `tests/authn-certificate-alerts-docker.py` with made-up rows in authn's format.
 
 ## `sre-gateway-config-*`: a gateway that silently does without part of its configuration (0.1.114)
 
@@ -1392,7 +1429,8 @@ Separately, the SLO prerequisites no longer say snowplow and the frontend stamp 
 
 core-provider's composition controller writes the Info line `composition refused` once per pass that fails because the chart cannot be rendered with the composition's
 values. Its keys are `kind`, `apiVersion`, `namespace`, `name`, `reason`, `generation` and `traceId`; it carries no message. The alert (High, core, container logs) reads
-the exact `msg` and the `reason`, and nothing else of the text. **Without that line it is silent.**
+the exact `msg` and the `reason`, and nothing else of the text. **The line exists from core-provider 2.13.197 on. Before 2.13.197 the alert stays silent, and its silence does
+not mean that no composition was refused.**
 
 **Which reasons.** `TemplateRefused`, `ValuesSchemaViolation` and `InspectorRejected`: they stay until a person changes the values, the chart or the versions. Not `InspectorUnavailable`
 (chart-inspector gives no answer; the observe-failure alert and the alerts on its pod speak for it) and not `UnservedKind` (it passes when the CRD arrives). A reason that is added later is
@@ -1417,6 +1455,37 @@ events count in the observe-failure alert. An own copy under another name does n
 
 `tests/composition-refused-alert-docker.py` runs each reason, the short refusals, the clock of a refusal of 40 minutes, both alerts over the same rows, the runbook's query, and a counter-test for each term.
 `tests/default-alerts-customise.py` renders the observe-failure alert with this one on and off in each of these ways, with a counter-test.
+
+## A provider that cannot connect, and an object that cannot be observed (0.1.137)
+
+A Krateo controller does two things at every try that fails: it writes an error line, and it records a Kubernetes event. An event whose text stays the same is written again only about every 30 minutes, so a
+count of events says little about how long a fault lasts, and nothing when the text never changes. `sre-krateo-provider-connection-failure` and `sre-krateo-composition-observe-failure` therefore read the
+error lines, `msg` exactly `Cannot connect to provider` and `Cannot observe external resource`, where container logs are collected.
+
+**When it fires.** Per object (kind or controller, namespace, name, and the namespace of the pod that wrote the line): the newest line is at most 15 minutes old, another one lies 5 to 15 minutes before it, and the
+lines of the 15 minutes before the newest lie in at least 3 different minutes. A short fault with its quick retries does not fire. HyperDX looks once per 15 minutes, so the alert opens 5 to 20 minutes after
+the first line for a controller that tries about once a minute, later for a slower one.
+
+**Limits.** A controller that tries again less often than about every 7 minutes is not seen reliably, and one that waits 15 minutes or more is not seen at all. The rule does not look at tries in between that worked: three
+failures in different minutes, the first and the last at least 5 minutes apart, are enough. Conflicts (`the object has been modified`, 409) and canceled requests do not count, in the same forms as in
+`sre-krateo-composition-reconcile-error`: they go away with the next try. An object that fails with nothing but conflicts for a long time is therefore not reported by these alerts.
+
+**When it ends.** About 15 minutes after the last line: the object works again or was deleted, but also when the controller is stopped or asleep, or when its lines do not arrive. **OK is not proof of recovery**, so neither alert is
+marked as recovered by OK.
+
+**Where container logs are not collected** (`defaultAlerts.containerLogs` false) the same two alerts read the events `CannotConnectToProvider` (2 in 15 minutes) and `CannotObserveExternalResource` (3). They can go back to OK while the fault lasts, and
+their descriptions say so.
+
+**One fault, one alert.** controller-runtime writes a second line, `Reconciler error`, for the same failed try, and its error begins with `connect failed:`. `sre-krateo-composition-reconcile-error` leaves out that line and no other line of the pod, but only for a pod that wrote
+`Cannot connect to provider` in the last 20 minutes, and only while the connection alert reads the lines. So a connection that fails for less than 5 minutes opens neither. A refused composition stays with `sre-krateo-composition-refused`. A
+CompositionDefinition whose chart cannot be read is also reported by `sre-krateo-definition-not-ready`, with the reason, and a vendor API that answers with 5xx also by `sre-rest-controller-vendor-5xx`.
+Core-provider and the providers that connect to a system also write `Reconciler error` when an object cannot be observed, so for their objects `sre-krateo-composition-reconcile-error` can open beside
+`sre-krateo-composition-observe-failure`; a composition's own controller writes only the one line.
+
+**`sre-pod-oomkilled`** also counts the kubelet's event `SystemOOM`: the node ran out of memory and stopped a process that belongs to no container. Kubernetes writes no event when a container passes its own limit; one that keeps doing so
+is reported by `sre-pod-crashloop`, a single stop is not reported.
+
+`tests/error-line-alerts-docker.py` runs the conditions over the lines and events that real controllers wrote in an hour (`tests/fixtures/controller-error-lines.jsonl`), over slower rhythms and short faults, with a counter-test for each term.
 
 ## `sre-krateo-composition-release-lost` and `sre-krateo-composition-objects-shared` (0.1.136)
 

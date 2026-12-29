@@ -68,6 +68,7 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import line_source  # noqa: E402
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
@@ -76,7 +77,8 @@ CHART = "charts/krateo-observability"
 FAST = "sre-rest-controller-vendor-5xx"
 PERSISTENT = "sre-rest-controller-vendor-5xx-persistent"
 
-WHERE = ("ResourceAttributes['telemetry.source'] = '' AND JSONExtractString(Body, 'service') = "
+WHERE = ("ResourceAttributes['telemetry.source'] = '' AND " + line_source.tokens(pathlib.Path(__file__).resolve().parents[1])["%COLLECTED_LINE%"]
+         + " AND JSONExtractString(Body, 'service') = "
          "'rest-dynamic-controller' AND JSONExtractString(Body, 'msg') = 'Cannot observe external "
          "resource' AND match(JSONExtractString(Body, 'err'), 'status( code)?: 5[0-9][0-9]')")
 SPECS = {

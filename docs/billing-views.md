@@ -120,7 +120,7 @@ Until a merge runs there can be duplicates: read with `FINAL` or aggregate by `r
 ## The definer
 
 The views run `DEFINER = billing-mv-definer SQL SECURITY DEFINER`, so the inserting user's rights are not used:
-`otel_writer` and `gateway-writer` need nothing on `showback` or `cmp`, and cannot write or read those tables
+`otel_writer` (for the collectors; the charts' default login is still `otelcollector`) and `gateway-writer` need nothing on `showback` or `cmp`, and cannot write or read those tables
 (tested). `billing-mv-definer` has one grants item, one statement, exactly:
 
 ```
@@ -150,7 +150,7 @@ metric inserts ONLY, because it belongs to the inserting session and covers ever
 
 - `gateway-writer` (the host OTLP gateway, which writes the three metric tables and nothing else) runs under the
   profile `ingest`, `default` plus the setting.
-- `otel_writer` (the host collectors) stays on `default`: it also feeds the audit and trace views, and a broken
+- `otel_writer` (for the host collectors; the charts' default login is still `otelcollector`) stays on `default`: it also feeds the audit and trace views, and a broken
   audit or trace view MUST fail its insert so the collector retries, never a silent gap in the WORM trail. The
   collectors' **metrics** exporter alone carries the setting, as a dedicated exporter instance `clickhouse/metrics`
   whose `connection_params` is `materialized_views_ignore_errors: "1"` (the exporter adds `connection_params` to the DSN,

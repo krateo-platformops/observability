@@ -45,13 +45,15 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import line_source  # noqa: E402
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
 CHART = "charts/krateo-observability"
 NAME = "sre-alert-provider-stalled"
 SENTENCE = "External resource is up to date"
-WHERE = ("ResourceAttributes['telemetry.source'] = '' AND ServiceName = 'krateo-alert-provider' "
+WHERE = ("ResourceAttributes['telemetry.source'] = '' AND " + line_source.tokens(pathlib.Path(__file__).resolve().parents[1])["%COLLECTED_LINE%"]
+         + " AND ResourceAttributes['k8s.namespace.name'] = 'krateo-system' AND ServiceName = 'krateo-alert-provider' "
          "AND JSONExtractString(Body, 'msg') = 'External resource is up to date'")
 WANT = {"where": WHERE, "threshold": 5, "thresholdType": "below", "interval": "15m"}
 WINDOW = dt.timedelta(minutes=15)

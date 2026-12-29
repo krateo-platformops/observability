@@ -121,6 +121,7 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import line_source  # noqa: E402
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
@@ -160,8 +161,9 @@ from free_ports import free_port  # noqa: E402  (tests take their ports from one
 
 
 def ch(port, sql, data=None):
-    url = f"http://127.0.0.1:{port}/?" + urllib.parse.urlencode({"query": sql, "session_timezone": "UTC"})
-    req = urllib.request.Request(url, data=data.encode() if data is not None else None, method="POST")
+    # without data the statement goes in the body: ClickHouse refuses a field of the address longer than 128 KiB, and an INSERT with its rows can be longer
+    url = f"http://127.0.0.1:{port}/?" + urllib.parse.urlencode({"session_timezone": "UTC", **({"query": sql} if data is not None else {})})
+    req = urllib.request.Request(url, data=(sql if data is None else data).encode(), method="POST")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.read().decode()
@@ -245,7 +247,8 @@ def log_row(ts, body, service="snowplow", source=""):
     return {"Timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f"), "ServiceName": service,
             "SeverityText": "", "Body": body if isinstance(body, str) else json.dumps(body),
             "ResourceAttributes": {"telemetry.source": source, "k8s.deployment.name": service,
-                                   "k8s.namespace.name": NS, "service.name": service},
+                                   "k8s.namespace.name": NS, "service.name": service,
+                                   **({} if source else {"k8s.container.name": line_source.container(service)})},
             "LogAttributes": {}}
 
 
@@ -686,7 +689,8 @@ def main():
 
         # (h) composition observe failures: the new Alert, and the reconcile-error Alert without the arm
         OBS, REC = "sre-krateo-composition-observe-failure", "sre-krateo-composition-reconcile-error"
-        obs_spec, rec_spec = alerts.get(OBS), alerts.get(REC)
+        # the event form, which renders where container logs are not collected; the form that reads the error lines: tests/error-line-alerts-docker.py
+        obs_spec, rec_spec = render(root, "--set", "defaultAlerts.containerLogs=false").get(OBS), alerts.get(REC)
         check(obs_spec is not None and rec_spec is not None, f"(h) {OBS} and {REC} render in the default tier")
         if obs_spec is not None and rec_spec is not None:
             ow, rw = obs_spec["where"], rec_spec["where"]
@@ -851,7 +855,8 @@ def main():
               and cr_spec["threshold"] == 1 and cr_spec["thresholdType"] == "above" and cr_spec["interval"] == "15m",
               f"(j) {CR}: extended, containerLogs, above 1 in 15m (above is >=; 0 is refused by alert-provider as true for every window)")
         check(CR not in alerts, f"(j) {CR} is not in the default (core) render")
-        want_where = ("ServiceName = 'snowplow' AND ((JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) "
+        want_where = ("ServiceName = 'snowplow' AND ScopeName = '' AND ResourceAttributes['krateo.identity.unverified'] = '' AND Timestamp <= now() + INTERVAL 5 MINUTE AND "
+                      "((JSONType(Body, 'err') = 'Object' AND JSONExtractInt(Body, 'err', 'status') IN (401, 403) "
                       "AND JSONExtractString(Body, 'err', 'deny_by') = 'apiserver' AND JSONExtractString(Body, 'msg') != 'prewarm.engine.seed.expected_deny') "
                       "OR (JSONExtractString(Body, 'msg') = 'prewarm.seed_loopback_token_unavailable' AND (startsWith(JSONExtractString(Body, 'err'), 'authn returned 401: ') "
                       "OR startsWith(JSONExtractString(Body, 'err'), 'authn returned 403: ')))) AND JSONExtractString(Body, 'work_origin') != 'customer'")

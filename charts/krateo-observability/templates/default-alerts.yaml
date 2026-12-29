@@ -20,7 +20,7 @@
   cluster with nothing wrong, which is how the five alerts this set replaces survived since
   install. Entries carry a `tier` (core | extended); extended ones ship only when
   defaultAlerts.extended is set. Entries with `signal: containerLogs` ship only when
-  defaultAlerts.containerLogs is set (default true). An entry with `gate: sessionRelay` ships only when
+  defaultAlerts.containerLogs is set (default true); an entry with `fromContainerLogs` always ships, and reads container logs only then. An entry with `gate: sessionRelay` ships only when
   defaultAlerts.sessionRelay.enabled is set (default false). An entry with `gate: gates.<name>` ships only when defaultAlerts.gates.<name> is true (all default false).
 
   DEPENDENCY: the Alert CRD comes from alert-provider-crd, so these must apply AFTER it. If you
@@ -69,6 +69,7 @@
 {{- range .Values.defaultAlerts.extraAlerts | default list }}{{ $all = append $all . }}{{ $extraNames = append $extraNames .name }}{{ end }}
 {{- $shipped := list }}
 {{- $shippedNames := list }}
+{{- $connectLines := false }}
 {{- range $all }}
 {{- /* Gate `maintenanceSync` (0.1.121): an entry that reads krateo_maintenance_windows renders only where that table is made and filled: ClickHouse, the schema applier and
        maintenanceSync, the three conditions templates/maintenance-sync.yaml has. */}}
@@ -79,18 +80,52 @@
        defaultAlerts.containerLogs false it is not rendered rather than false-firing (below) or
        blind (above). An entry with no signal is unaffected. */}}
 {{- if and (or (ne (.gate | default "") "sessionRelay") $.Values.defaultAlerts.sessionRelay.enabled) (or (not (hasPrefix "gates." (.gate | default ""))) (index ($.Values.defaultAlerts.gates | default dict) (trimPrefix "gates." .gate))) (or (ne (.tier | default "core") "extended") $.Values.defaultAlerts.extended) (or (ne (.signal | default "") "containerLogs") $.Values.defaultAlerts.containerLogs) (or (ne (.gate | default "") "maintenanceSync") (and $.Values.maintenanceSync.enabled $.Values.schemaApplier.enabled $.Values.clickstack.clickhouse.enabled)) (or (ne (.gate | default "") "auditPage") (and $.Values.auditPage.enabled $.Values.schemaApplier.enabled $.Values.clickstack.clickhouse.enabled)) }}
-{{- $shipped = append $shipped . }}
+{{- /* fromContainerLogs (0.1.137): the container-log form of an entry that has another source without container logs. Where they are collected its fields replace the entry's own
+       and the entry is one with `signal: containerLogs` from here on (evidenceWhere, foreign workloads, the tokens); where they are not, the entry renders as it stands. */}}
+{{- $entry := . }}
+{{- if and .fromContainerLogs $.Values.defaultAlerts.containerLogs }}
+{{- $entry = mergeOverwrite (omit (deepCopy .) "fromContainerLogs") (deepCopy .fromContainerLogs) (dict "signal" "containerLogs") }}
+{{- end }}
+{{- $shipped = append $shipped $entry }}
 {{- $shippedNames = append $shippedNames .name }}
+{{- if and (eq .name "sre-krateo-provider-connection-failure") (eq ($entry.signal | default "") "containerLogs") }}{{ $connectLines = true }}{{ end }}
 {{- end }}
 {{- end }}
+{{- /* WHOSE LINES AN ALERT READS (0.1.137, docs/alerts.md). Each log alert names the program and the namespace whose lines it reads.
+       %COLLECTED_LINE%: a line the node collector read from a container's log file: no scope name, no mark of an unverified sender, not dated more than 5 minutes ahead.
+       The %OWN_...% terms name the container: it is fixed in the charts, while ServiceName is the release's name. authn's container follows its release name, so the label
+       of its chart counts too. %LOG_NAMESPACE% is the namespace in the path of the log file. An alert that looks for a text in any program's lines has none of them.
+       %API_ROW%: a row the cluster collector made from the Kubernetes API (an event, a CompositionDefinition): no scope name, and not a line of a log file. */}}
+{{- $lineTokens := dict
+  "%COLLECTED_LINE%" "ScopeName = '' AND ResourceAttributes['krateo.identity.unverified'] = '' AND Timestamp <= now() + INTERVAL 5 MINUTE"
+  "%API_ROW%" "ScopeName = '' AND LogAttributes['log.file.path'] = '' AND ResourceAttributes['krateo.identity.unverified'] = ''"
+  "%OWN_PROBE%" "ResourceAttributes['k8s.container.name'] IN ('probe', 'jwks')"
+  "%OWN_AUTHN%" "(match(ResourceAttributes['k8s.container.name'], '(^|-)authn(-|$)') OR startsWith(ResourceAttributes['helm.sh/chart'], 'authn-'))"
+  "%OWN_USAGE_WRITER%" "ResourceAttributes['k8s.container.name'] IN ('writer', 'ensure-view')"
+  "%OWN_COMPOSITION_CONTROLLER%" "match(ResourceAttributes['k8s.container.name'], '(^|-)controller$')"
+  "%LOG_NAMESPACE%" "extract(LogAttributes['log.file.path'], '^/var/log/pods/([^_/]+)_')" }}
 {{- /* %REFUSED_COMPOSITIONS_APART% (0.1.130), in the where of sre-krateo-composition-observe-failure: a composition with a `composition refused` line of the last 20 minutes
        is left out there, because sre-krateo-composition-refused speaks for it. Only when that alert renders ($shippedNames, whatever keeps it from rendering);
-       otherwise the token becomes nothing and the events count. The reasons are the ones of that alert's where. */}}
+       otherwise the token becomes nothing and they count. The reasons are the ones of that alert's where. Written for the event rows; the container-log form of the alert
+       has kind, namespace and name at the top of the line, so there the path into the event is taken out (below, $refusedHere). */}}
 {{- $refusedApart := "" }}
 {{- if has "sre-krateo-composition-refused" $shippedNames }}
-{{- $refusedApart = " AND (JSONExtractString(Body, 'object', 'involvedObject', 'kind'), JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), JSONExtractString(Body, 'object', 'involvedObject', 'name')) NOT IN (SELECT JSONExtractString(Body, 'kind'), JSONExtractString(Body, 'namespace'), JSONExtractString(Body, 'name') FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['composition', 'refused']) AND JSONExtractString(Body, 'msg') = 'composition refused' AND JSONExtractString(Body, 'reason') IN ('TemplateRefused', 'ValuesSchemaViolation', 'InspectorRejected') AND Timestamp >= now() - INTERVAL 20 MINUTE)" }}
+{{- $refusedApart = " AND (JSONExtractString(Body, 'object', 'involvedObject', 'kind'), JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), JSONExtractString(Body, 'object', 'involvedObject', 'name')) NOT IN (SELECT JSONExtractString(Body, 'kind'), JSONExtractString(Body, 'namespace'), JSONExtractString(Body, 'name') FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND %COLLECTED_LINE% AND %OWN_COMPOSITION_CONTROLLER% AND hasAllTokens(lower(Body), ['composition', 'refused']) AND JSONExtractString(Body, 'msg') = 'composition refused' AND JSONExtractString(Body, 'reason') IN ('TemplateRefused', 'ValuesSchemaViolation', 'InspectorRejected') AND Timestamp >= now() - INTERVAL 20 MINUTE)" }}
+{{- end }}
+{{- /* %CONNECT_FAILURES_APART% (0.1.137), in the where of sre-krateo-composition-reconcile-error: the "Reconciler error" line of a try whose connection failed is left out there, but only
+       when sre-krateo-provider-connection-failure renders AND reads the provider's own line, and only for a pod that wrote that line in the last 20 minutes: another
+       operator's error can begin with the same words. The error is taken from the JSON keys; a line in console format has no such keys and counts, because the connection alert does not read it. */}}
+{{- $connectApart := "" }}
+{{- if $connectLines }}
+{{- $connectApart = " AND NOT (startsWith(concat(JSONExtractString(Body, 'err'), JSONExtractString(Body, 'error')), 'connect failed:') AND LogAttributes['log.file.path'] IN (SELECT LogAttributes['log.file.path'] FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND %COLLECTED_LINE% AND hasAllTokens(lower(Body), ['cannot', 'connect', 'provider']) AND JSONExtractString(Body, 'msg') = 'Cannot connect to provider' AND Timestamp >= now() - INTERVAL 20 MINUTE))" }}
 {{- end }}
 {{- range $a := $shipped }}
+{{- $fromLines := eq (.signal | default "") "containerLogs" }}
+{{- $refusedHere := $refusedApart }}
+{{- if and $fromLines $refusedApart }}
+{{- /* the lines of both kinds come from the same controller, so the namespace of the log file is compared as well */}}
+{{- $refusedHere = $refusedApart | replace "'object', 'involvedObject', " "" | replace "JSONExtractString(Body, 'name'))" "JSONExtractString(Body, 'name'), %LOG_NAMESPACE%)" | replace "JSONExtractString(Body, 'name') FROM" "JSONExtractString(Body, 'name'), %LOG_NAMESPACE% FROM" }}
+{{- end }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -130,7 +165,8 @@ spec:
          core-provider 2.13.164 / provider-runtime v1.31.0, only when a spec change is pending; otherwise
          Ready keeps an earlier value, e.g. True Available). Exactly those two triples. */}}
   {{- $notPaused := "NOT arrayExists(c -> (JSONExtractString(c, 'type') = 'Synced' AND JSONExtractString(c, 'status') = 'False' AND JSONExtractString(c, 'reason') = 'ReconcilePaused') OR (JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') = 'Unknown' AND JSONExtractString(c, 'reason') = 'ReconcilePaused'), JSONExtractArrayRaw(Body, 'status', 'conditions'))" }}
-  {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused | replace "%REFUSED_COMPOSITIONS_APART%" $refusedApart | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | replace "%CERT_PROBE_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.certificateProbe | default dict).maxAgeHours | default 13))) | replace "%CERT_PROBE_NAMESPACE%" ((($.Values.defaultAlerts.certificateProbe | default dict).namespace | default $.Release.Namespace) | replace "'" "")  | replace "%CERT_PROBE_EXPECTED%" (ternary "1" "0" (($.Values.defaultAlerts.certificateProbe | default dict).expected | default false)) | replace "%PAGE_CHECK_RUNS%" "10" | replace "%PAGE_CHECK_AGE_SECONDS%" (printf "%d" (mul 10 (int $.Values.auditPage.refreshSeconds))) | replace "%PAGE_FIRST_FILL_SECONDS%" (printf "%d" (mul 60 (int $.Values.auditPage.firstFillMinutes))) | replace "%MAINTENANCE_OPEN_MAX_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.maintenanceWindows | default dict).openMaxHours | default 24))) | replace "%POSTGRES_BACKUP_CHECK_NAMESPACE%" (($.Values.defaultAlerts.postgresBackupCheck | default dict).namespace | default $.Release.Namespace) | replace "%AUTHN_NAMESPACE%" (($.Values.defaultAlerts.authn | default dict).namespace | default $.Release.Namespace) }}
+  {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused | replace "%REFUSED_COMPOSITIONS_APART%" $refusedHere | replace "%CONNECT_FAILURES_APART%" $connectApart | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | replace "%CERT_PROBE_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.certificateProbe | default dict).maxAgeHours | default 13))) | replace "%CERT_PROBE_NAMESPACE%" ((($.Values.defaultAlerts.certificateProbe | default dict).namespace | default $.Release.Namespace) | replace "'" "")  | replace "%CERT_PROBE_EXPECTED%" (ternary "1" "0" (($.Values.defaultAlerts.certificateProbe | default dict).expected | default false)) | replace "%PAGE_CHECK_RUNS%" "10" | replace "%PAGE_CHECK_AGE_SECONDS%" (printf "%d" (mul 10 (int $.Values.auditPage.refreshSeconds))) | replace "%PAGE_FIRST_FILL_SECONDS%" (printf "%d" (mul 60 (int $.Values.auditPage.firstFillMinutes))) | replace "%MAINTENANCE_OPEN_MAX_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.maintenanceWindows | default dict).openMaxHours | default 24))) | replace "%POSTGRES_BACKUP_CHECK_NAMESPACE%" (($.Values.defaultAlerts.postgresBackupCheck | default dict).namespace | default $.Release.Namespace) | replace "%ALERT_PROVIDER_NAMESPACE%" (($.Values.defaultAlerts.alertProvider | default dict).namespace | default $.Release.Namespace) | replace "%AUTHN_NAMESPACE%" (($.Values.defaultAlerts.authn | default dict).namespace | default $.Release.Namespace) }}
+  {{- range $token, $sql := $lineTokens }}{{ $where = $where | replace $token $sql }}{{ end }}
   {{- /* The foreign-workload clause (0.1.118), only on an alert that carries skipsForeignWorkloads and only when the list is not empty (an empty
          list changes nothing: the where and the description are the bytes of values.yaml). A row is left out only when it HAS a namespace and a
          name AND both match one entry; a row without either stays. Patterns are matched whole (^(?:...)$) with ClickHouse's match (RE2), and written
@@ -140,6 +176,20 @@ spec:
   {{- $fwList := $.Values.defaultAlerts.foreignWorkloads | default list }}
   {{- $fwClause := "" }}
   {{- $descLong := "" }}
+  {{- /* What the patterns are matched against: the object of the event, or, for an alert on container logs (0.1.137), the pod that wrote the line, by the path of its log file
+         (/var/log/pods/<namespace>_<pod>_<uid>/...), which the pod cannot choose. Neither a namespace nor a pod name can hold an underscore. */}}
+  {{- $fwNs := "JSONExtractString(Body, 'object', 'involvedObject', 'namespace')" }}
+  {{- $fwName := "JSONExtractString(Body, 'object', 'involvedObject', 'name')" }}
+  {{- $fwRows := "Events about an object" }}
+  {{- $fwThose := "Those objects belong" }}
+  {{- $fwExceptNote := " (an entry with exceptName keeps the events whose name matches it)" }}
+  {{- if $fromLines }}
+  {{- $fwNs = "extract(LogAttributes['log.file.path'], '^/var/log/pods/([^_/]+)_')" }}
+  {{- $fwName = "extract(LogAttributes['log.file.path'], '^/var/log/pods/[^_/]+_([^_/]+)_')" }}
+  {{- $fwRows = "Lines of a pod" }}
+  {{- $fwThose = "Those pods belong" }}
+  {{- $fwExceptNote = " (an entry with exceptName keeps the lines of a pod whose name matches it)" }}
+  {{- end }}
   {{- if and $fwList .skipsForeignWorkloads }}
   {{- /* Entries with the same name and the same exceptName share ONE term, whose namespace pattern is their patterns joined with "|" (0.1.133): (n1 or n2) and name
          and not except is the same condition as the entries one by one, in far fewer characters. A namespace pattern with an inline flag or a named group ("(?")
@@ -164,20 +214,20 @@ spec:
   {{- range $gk := $fwKeys }}
   {{- $g := index $fwGroups $gk }}
   {{- $fwExcept := "" }}
-  {{- if $g.exceptName }}{{ $fwExcept = printf " AND NOT match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')" ($g.exceptName | replace "\\" "\\\\" | replace "'" "\\'") }}{{ end }}
-  {{- $fwTerms = append $fwTerms (printf "(match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:%s)$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:%s)$')%s)" (join "|" $g.namespaces | replace "\\" "\\\\" | replace "'" "\\'") ($g.name | replace "\\" "\\\\" | replace "'" "\\'") $fwExcept) }}
+  {{- if $g.exceptName }}{{ $fwExcept = printf " AND NOT match(%s, '^(?:%s)$')" $fwName ($g.exceptName | replace "\\" "\\\\" | replace "'" "\\'") }}{{ end }}
+  {{- $fwTerms = append $fwTerms (printf "(match(%s, '^(?:%s)$') AND match(%s, '^(?:%s)$')%s)" $fwNs (join "|" $g.namespaces | replace "\\" "\\\\" | replace "'" "\\'") $fwName ($g.name | replace "\\" "\\\\" | replace "'" "\\'") $fwExcept) }}
   {{- end }}
   {{- /* skipsForeignWorkloadsWhere (optional, an SQL condition on the row) and skipsForeignWorkloadsNote (the words for the description, "that ...") narrow what is left out: only a row of a matching object that ALSO satisfies the condition. Without them the clause is the one above, byte for byte. */}}
   {{- $fwCond := "" }}
   {{- if .skipsForeignWorkloadsWhere }}{{ $fwCond = printf " AND (%s)" .skipsForeignWorkloadsWhere }}{{ end }}
-  {{- $fwClause = printf " AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND (%s)%s)" (join " OR " $fwTerms) $fwCond }}
+  {{- $fwClause = printf " AND NOT (%s != '' AND %s != '' AND (%s)%s)" $fwNs $fwName (join " OR " $fwTerms) $fwCond }}
   {{- $where = print $where $fwClause }}
   {{- if .skipsForeignWorkloadsWhere }}
   {{- $descLong = printf "%s Of the events about an object whose namespace and name both match one of these full-match patterns%s, the ones %s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") (join "; " $fwText) }}
   {{- $desc = printf "%s Of the events about an object whose namespace and name both match one of the %d entries of defaultAlerts.foreignWorkloads%s, the ones %s are left out. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (len $fwList) (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") }}
   {{- else }}
-  {{- $descLong = printf "%s Events about an object whose namespace and name both match one of these full-match patterns%s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (join "; " $fwText) }}
-  {{- $desc = printf "%s Events about an object whose namespace and name both match one of the %d entries of defaultAlerts.foreignWorkloads%s are left out. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (len $fwList) (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) }}
+  {{- $descLong = printf "%s %s whose namespace and name both match one of these full-match patterns%s are left out (defaultAlerts.foreignWorkloads): %s. %s to a customer platform that raises its own alerts, so silence here says nothing about them." $desc $fwRows (ternary $fwExceptNote "" $fwAnyExcept) (join "; " $fwText) $fwThose }}
+  {{- $desc = printf "%s %s whose namespace and name both match one of the %d entries of defaultAlerts.foreignWorkloads%s are left out. %s to a customer platform that raises its own alerts, so silence here says nothing about them." $desc $fwRows (len $fwList) (ternary $fwExceptNote "" $fwAnyExcept) $fwThose }}
   {{- end }}
   {{- end }}
   {{- /* THE LENGTH OF THE TEXTS (0.1.130). HyperDX takes a description, a blank line and a runbook of at most 4096 characters, and the Alert CRD a runbook of at most
@@ -187,7 +237,7 @@ spec:
          %FOREIGN_NOTE% stands behind the query, and becomes the sentence. Both become nothing when the list is empty. */}}
   {{- $runbook := .runbook | default "" }}
   {{- $rbExtra := ternary 2 0 (ne $runbook "") }}
-  {{- $fwQuery := $fwClause | replace "JSONExtractString(Body, 'object', 'involvedObject', 'namespace')" "namespace" | replace "JSONExtractString(Body, 'object', 'involvedObject', 'name')" "name" }}
+  {{- $fwQuery := $fwClause | replace $fwNs "namespace" | replace $fwName "name" }}
   {{- $rbQuery := $runbook | replace "%FOREIGN_LEFT_OUT%" $fwQuery | replace "%FOREIGN_NOTE%" "" }}
   {{- if and $descLong (le (add (len $descLong) $rbExtra (len $rbQuery)) 4096) }}{{ $desc = $descLong }}{{ end }}
   {{- if and $fwClause (contains "%FOREIGN_LEFT_OUT%" $runbook) (or (gt (len $rbQuery) 3072) (gt (add (len $desc) $rbExtra (len $rbQuery)) 4096) (regexMatch "(^|\\s)@[A-Za-z]" $fwQuery)) }}
