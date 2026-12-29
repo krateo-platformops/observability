@@ -27,6 +27,13 @@ All of it in the database `default`, by the schema Job and CronJob (`templates/c
 | `rv_page` | refreshable materialized view (`REFRESH EVERY auditPage.refreshSeconds SECOND APPEND`, definer `page_feed`): copies what is new, and heals a day that has differed in three checks in a row (a late record). |
 | `rv_check` | refreshable materialized view (same interval, definer `page_feed`): counts the rows per day of the last eight days in the source and in the table, leaving out records younger than two minutes, into `page_check`. |
 
+**Records that could not be sent.** A record with the action `audit.gap` says how many audit records a program could not send, since when and why. The view shows it (since 0.1.138) in
+`c_gap_count`, `c_gap_first`, `c_gap_last` (Unix time in nanoseconds, as text) and `c_gap_reason`; all four are empty for every other action. The table keeps the four values together, as a JSON list in
+`c_changed_fields`, which such a record never uses: read them from the view, not from the table. So the table keeps its columns, an existing table needs no change and `page_ddl` no
+further right, and an older version of the chart can still fill it. A gap record copied before 0.1.138 shows empty values until its day leaves the table; `krateo_audit` has them.
+Where the view still reads `krateo_audit` when the chart is updated (the first fill is not finished), it gets the four columns with the switch to the table, so a page must look whether they are there before it asks for
+them. After a way back to an older version, its view shows the JSON list as the changed fields of a gap record.
+
 The copy is a refresh, never part of an insert into `krateo_audit`: a broken table, a dropped target or a poison record can only make the page stale. An
 audit insert is not slowed, refused or written twice because of it.
 

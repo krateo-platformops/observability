@@ -209,6 +209,7 @@ USERS = {
                    "default.otel_traces_trace_id_ts": "SELECT, INSERT, CREATE TABLE",
                    "default.otel_traces_trace_id_ts_mv": "CREATE VIEW",
                    "default.krateo_audit": "CREATE TABLE",
+                   "default.krateo_audit_worm_mv": "SHOW TABLES",   # 0.1.138: the step report-collector-user-views reads its definition
                    "default.otel_metrics_gauge": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
                    "default.otel_metrics_sum": "SELECT, CREATE TABLE, ALTER MODIFY SETTING",
                    "showback.usage_records": "SELECT, INSERT, CREATE TABLE", "cmp.health_records": "SELECT, INSERT, CREATE TABLE",
@@ -225,7 +226,7 @@ USERS = {
                    "`billing-mv-definer`": "SET DEFINER"}),
     # The audit page's table (0.1.129, docs/audit-page-table.md, tests/audit-page-table-docker.py proves it): the two DEFINERs (page_feed: the refreshable
     # views, reads the audit table, writes the page's table and its check table; page_view: the page's view reads both) and the schema applier's second
-    # login, which creates and fills them. chart_ddl stays without any right on krateo_audit.
+    # login, which creates and fills them. chart_ddl may create krateo_audit and never reads it.
     "page_feed": ("CLICKHOUSE_USER_PAGE_FEED_SHA256", "clickhouse-page-feed-credentials", "default",
                   {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT, INSERT", "default.page_check": "SELECT, INSERT"}),
     "page_view": ("CLICKHOUSE_USER_PAGE_VIEW_SHA256", "clickhouse-page-view-credentials", "default",
@@ -465,7 +466,13 @@ def check_render(root, docs):
         check(pw not in chc_text and hashlib.sha256(pw.encode()).hexdigest() not in chc_text,
               f"Secret {sec}: neither password nor hash appears in the ClickHouseCluster CR")
 
-    # Nothing about default, app, otelcollector or the clients changes.
+    # 0.1.138: the collectors' user has otel_writer's rights, per table (ClickHouse is asked in check_published_refused)
+    check(users["otelcollector"].get("grants") == users["otel_writer"]["grants"] and users["otelcollector"].get("profile") == users["otel_writer"]["profile"] == "default",
+          "otelcollector: the one grants item and the profile are exactly otel_writer's")
+    objects = set(parse_grant(users["otelcollector"]["grants"][0]["query"]))
+    check(objects == {f"default.{t}" for t in OTEL_TABLES} | {"default.otel_traces_trace_id_ts_mv"},
+          f"otelcollector: rights on the collectors' tables and the trace-id view only, no wildcard ({sorted(objects)})")
+    # Nothing about default, app or the clients changes.
     check("startup_scripts" not in spec["settings"].get("extraConfig", {}),
           "extraConfig has no startup_scripts (ClickHouse runs them in one try/catch: one failure skipped the rest); the schema Job applies the DDL")
     cm = next(x for x in docs if x["kind"] == "ConfigMap" and x["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))
@@ -1400,11 +1407,44 @@ def check_published_refused(port, pws):
         check(ch(port, "SELECT currentUser()", user, pws[user]) == (True, user), f"[ch] {user}: its generated password works")
         check(ch(port, "SELECT currentUser()", user, "")[0] is False, f"[ch] {user}: the empty password is refused")
     check(ch(port, "SELECT currentUser()", "default", "") == (True, "default"), "[ch] default (OPEN on this server): the empty password works")
-    # app and otelcollector keep the grants they had: app reads default.* and shows everything, otelcollector inserts into default.*
+    # app keeps the grants it had: it reads default.* and shows everything. otelcollector (0.1.138) has rights per table.
     check(ch(port, "SELECT count() FROM default.otel_logs", "app", pws["app"])[0], "[ch] app reads default.otel_logs")
     check(ch(port, "INSERT INTO default.otel_logs (Timestamp, Body) VALUES (now(), 'x')", "app", pws["app"])[0] is False, "[ch] app cannot insert")
     check(ch(port, "INSERT INTO default.otel_logs (Timestamp, Body) VALUES (now(), 'x')", "otelcollector", pws["otelcollector"])[0],
           "[ch] otelcollector inserts into default.otel_logs")
+    refused = ch(port, "CREATE TABLE default.not_on_the_list (x UInt8) ENGINE = MergeTree ORDER BY x", "otelcollector", pws["otelcollector"])
+    check(refused == (False, "497"), f"[ch] otelcollector cannot create another table in default ({refused[1]})")
+    for g, allowed in ([(f"{p} ON default.{t}", True) for t in OTEL_TABLES for p in ("SELECT", "INSERT", "CREATE TABLE")]
+                       + [("CREATE VIEW ON default.otel_traces_trace_id_ts_mv", True), ("INSERT ON default.krateo_audit_worm", False),
+                          ("INSERT ON default.krateo_audit_seal", False), ("SELECT ON default.krateo_audit_worm", False),
+                          ("INSERT ON default.*", False), ("CREATE TABLE ON default.*", False), ("DROP TABLE ON default.otel_logs", False)]):
+        check(ch(port, f"CHECK GRANT {g}", "otelcollector", pws["otelcollector"]) == (True, "1" if allowed else "0"),
+              f"[ch] otelcollector: CHECK GRANT {g} = {int(allowed)}")
+
+
+def check_report_collector_views(port, ddl_pw):
+    """0.1.138: the step report-collector-user-views. A view that names otelcollector as its DEFINER ends the run red with the view's name and is left as
+    it is; a view without one is not reported. Runs on the schema as the Job made it, with the chart's own trace-id view, and puts the view back."""
+    view, step = "otel_traces_trace_id_ts_mv", "report-collector-user-views"
+    definition = lambda: ch(port, f"SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = '{view}'")[1]
+    seen_by_ddl = ch(port, f"SELECT count() FROM system.tables WHERE database = 'default' AND name = '{view}'", "chart_ddl", ddl_pw)
+    check(seen_by_ddl == (True, "1"), f"[ch] chart_ddl sees {view} in system.tables ({seen_by_ddl[1]})")
+    check(ch(port, "CHECK GRANT SHOW TABLES ON default.krateo_audit_worm_mv", "chart_ddl", ddl_pw) == (True, "1"),
+          "[ch] chart_ddl may read the definition of krateo_audit_worm_mv")
+    rc, log = apply_again()
+    check("DEFINER" not in definition() and rc == 0 and step not in log, f"[ch] {view} as the chart makes it names no definer: nothing is reported, exit {rc}")
+    ok, out = ch(port, f"ALTER TABLE default.{view} MODIFY SQL SECURITY DEFINER DEFINER = otelcollector")
+    named = definition()
+    check(ok and "DEFINER = otelcollector" in named, f"[ch] (control) the view now names otelcollector ({out})")
+    rc, log = apply_again()
+    last = [l for l in log.splitlines() if "last answer for step" in l and step in l]
+    check(rc == 1 and len(last) == 1 and f"view default.{view}" in last[0] and log.count("schema: FAILED step") == 1,
+          f"[ch] the run ends with 1 and names the view, and no other step fails (exit {rc}, {last})")
+    check(definition() == named, "[ch] the step changed nothing: the view is as it was")
+    ch(port, f"DROP VIEW default.{view} SYNC")
+    rc, log = apply_again()
+    check(rc == 0 and step not in log and "DEFINER" not in definition() and "CREATE MATERIALIZED VIEW" in definition(),
+          f"[ch] made again by the chart, the view names no definer and the run is green (exit {rc})")
 
 
 def check_audit_export_users(port, pws):
@@ -1668,6 +1708,7 @@ def check_clickhouse(euc, schema_data):
             return check(False, "ClickHouse answered")
         SCHEMA.update(data=schema_data, name=name, pw=pws["chart_ddl"], pw_page=pws.get("page_ddl"))
         SCHEMA["rc"] = apply_again()[0]  # the schema Job, as the first thing that runs against a new server
+        check_report_collector_views(port, pws["chart_ddl"])
         reset_collector_tables(port)
         check_usage_collector(port, name, pws["usage_collector"])
         check_chlog_writer(port, pws["chlog-writer"])

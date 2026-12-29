@@ -36,6 +36,7 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import line_source  # noqa: E402
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
@@ -76,8 +77,8 @@ def render(root):
     m = GATE.match(spec.get("where", ""))
     if m:
         # The runbook carries a ready-to-paste query over the same predicate as the where, so the two cannot drift apart.
-        check(f"FROM otel_logs WHERE {m.group('inner')} AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC" in rb,
-              f"{NAME}: the runbook query holds the where's own predicate")
+        check(f"FROM otel_logs WHERE {m.group('inner').replace(' AND ' + line_source.tokens(root)['%COLLECTED_LINE%'], '')} AND Timestamp >= now() - INTERVAL 1 DAY ORDER BY Timestamp DESC" in rb,
+              f"{NAME}: the runbook query holds the where's own predicate, but for the condition on whose line it is")
     check(bool(rb) and "{{" not in rb and not re.search(r"(^|\s)@[A-Za-z]", rb)
           and len(spec.get("description", "")) + 2 + len(rb) <= 4096, f"{NAME}: runbook is set and HyperDX-safe ({len(rb)} characters)")
     return spec

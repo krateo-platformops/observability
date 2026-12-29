@@ -129,6 +129,13 @@ jobs:
         with:
           version: v3.19.0
 
+      # An alert whose condition is a question about other rows says so (observability.krateo.io/records: context); one that picks its own rows does not.
+      - name: Every default alert whose shown rows are not the cause is marked
+        if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}
+        run: |
+          python3 hack/check-alert-records-mark.py --self-test
+          python3 hack/check-alert-records-mark.py
+
       # A configuration that is not valid YAML is refused by name.
       - name: A collector config that is not valid YAML is refused by name
         if: ${{ !cancelled() && steps.helm.conclusion == 'success' }}

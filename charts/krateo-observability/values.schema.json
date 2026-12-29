@@ -660,6 +660,14 @@
             "authnRunningLine": {
               "type": "boolean",
               "description": "Ship sre-authn-not-running and sre-authn-signing-key-changed, over the line 'authn is running' that authn writes once an hour. Turn it on once the installed authn writes the line: without it the first alert would fire for ever."
+            },
+            "authnCertificateTimeouts": {
+              "type": "boolean",
+              "description": "Ship sre-authn-certificates-not-issued and sre-authn-certificates-delayed, over authn's line 'certificate not issued in time' and its certificate counters. They need authn 0.108.0 or later; with an older one both are silent."
+            },
+            "nightlyReview": {
+              "type": "boolean",
+              "description": "Ship sre-nightly-review-partial and sre-nightly-review-not-running, over the last line of a nightly review. Turn it on after the first review has written that line, and only where a review runs every night: without one the second alert would fire for ever."
             }
           }
         },
@@ -671,6 +679,43 @@
               "type": "string",
               "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
               "description": "The namespace this platform's authn runs in; the two authn alerts read only its lines, so a customer platform's authn neither keeps them quiet nor raises them. Empty = the release's namespace."
+            }
+          }
+        },
+        "alertProvider": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "description": "The namespace krateo-alert-provider runs in; sre-alert-provider-stalled counts only its lines there. Empty = the release's namespace."
+            }
+          }
+        },
+        "nightlyReview": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+              "description": "The namespace the nightly review of this platform runs in; the two alerts read only its lines there. Empty = the release's namespace."
+            },
+            "expectedMissing": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              },
+              "description": "The sources this installation does not have, by the names in the review's last line (degraded=[...]). A review that is only without these does not raise sre-nightly-review-partial. Empty by default: every missing source is reported. Without the assistants' database login add kagent-sessions and agent-analysis, and take both out again when the login comes."
+            },
+            "maxAgeHours": {
+              "type": "integer",
+              "minimum": 27,
+              "maximum": 144,
+              "description": "How old the newest finished review may be, in hours, before sre-nightly-review-not-running fires. 27 is one night and three hours. At most 144: the store keeps logs for 7 days."
             }
           }
         },
@@ -850,7 +895,7 @@
         "schedule": {
           "type": "string",
           "minLength": 1,
-          "description": "Cron schedule of the sync."
+          "description": "Cron schedule of the sync. With \"*/N * * * *\" and N up to 10 (or every minute) sre-kubernetes-events-missing waits for the event of its Job; with any other schedule it counts any event and is in the extended tier."
         },
         "activeDeadlineSeconds": {
           "type": "integer",
@@ -1246,6 +1291,8 @@
             "gates.gatewayWarningsMetric",
             "gates.certificateAuthorities",
             "gates.authnRunningLine",
+            "gates.authnCertificateTimeouts",
+            "gates.nightlyReview",
             "maintenanceSync",
             "auditPage"
           ],
@@ -1338,7 +1385,7 @@
         },
         "skipsForeignWorkloads": {
           "type": "boolean",
-          "description": "The alert leaves out events about the objects defaultAlerts.foreignWorkloads lists. Only for an alert whose where reads the event's involvedObject."
+          "description": "The alert leaves out events about the objects defaultAlerts.foreignWorkloads lists. Only for an alert whose where reads the event's involvedObject. With signal: containerLogs: the lines of the pods it lists, by the path of the log file."
         },
         "skipsForeignWorkloadsWhere": {
           "type": "string",
@@ -1347,6 +1394,73 @@
         "skipsForeignWorkloadsNote": {
           "type": "string",
           "description": "With skipsForeignWorkloadsWhere: the words that follow 'the ones' in the description, saying which events are left out."
+        },
+        "fromMaintenanceSync": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "where"
+          ],
+          "description": "The form of an entry where the maintenance-window sync starts a Job at least every 10 minutes (ClickHouse, the schema applier and maintenanceSync on, maintenanceSync.schedule every N minutes with N up to 10): there these fields replace the entry's own. Elsewhere they are ignored and the entry renders as it stands. %SYNC_NAMESPACE% and %SYNC_CRONJOB% in them become the CronJob's namespace and name.",
+          "properties": {
+            "tier": {
+              "type": "string",
+              "enum": [
+                "core",
+                "extended"
+              ],
+              "description": "As the entry's own tier."
+            },
+            "where": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": {
+              "type": "string"
+            },
+            "runbook": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 3072
+            }
+          }
+        },
+        "fromContainerLogs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "where"
+          ],
+          "description": "The container-log form of an entry that has another source without container logs: while defaultAlerts.containerLogs is true these fields replace the entry's own, and the entry counts as signal: containerLogs. While it is false they are ignored and the entry renders as it stands.",
+          "properties": {
+            "where": {
+              "type": "string",
+              "minLength": 1
+            },
+            "threshold": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "As the entry's own threshold."
+            },
+            "description": {
+              "type": "string"
+            },
+            "runbook": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 3072
+            },
+            "skipsForeignWorkloads": {
+              "type": "boolean",
+              "description": "As the entry's own marker. In this form the patterns are matched against the namespace and the name of the pod that wrote the line, read from the path of its log file."
+            }
+          }
         }
       }
     }

@@ -25,6 +25,7 @@ on:
       - ".github/workflows/check-certificate-expiry-alert.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
       - "tests/ch_ready.py"
   push:
     branches: [main]
@@ -40,6 +41,7 @@ on:
       - "tests/fixtures/otel_logs.sql"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
       - "tests/ch_ready.py"
   workflow_dispatch:
   workflow_call:

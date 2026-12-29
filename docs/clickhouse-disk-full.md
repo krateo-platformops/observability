@@ -6,7 +6,7 @@ description: >-
   zero free space, because ttl_only_drop_parts drops whole parts only once every row in them has
   expired and the merge that would consolidate them needs free space to write its output. States
   which steps work with the shipped otelcollector credentials and which require a separate ops
-  principal first — otelcollector is granted only ON default.* and gets ACCESS_DENIED on both
+  principal first — otelcollector is granted only the collectors' tables and gets ACCESS_DENIED on both
   system.disks and system.parts, while system.tables succeeds, so a probe touching only
   system.tables reports healthy credentials that cannot see the disk or choose a partition to drop.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
@@ -28,11 +28,11 @@ for you to discover during the incident.
 The shipped `otel-clickhouse-credentials` principal is **`otelcollector`**, and its grants are:
 
 ```
-GRANT SHOW, SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW, CREATE DICTIONARY
-  ON default.*
+GRANT SELECT, INSERT, CREATE TABLE ON default.<each otel_* table>, default.krateo_audit
+GRANT CREATE VIEW ON default.otel_traces_trace_id_ts_mv
 ```
 
-Scoped to `default.*`. It therefore **cannot read the two system tables this incident needs**:
+Per table since krateo-observability **0.1.138** (before: `SHOW, SELECT, INSERT, CREATE` on `default.*`). It therefore **cannot read the two system tables this incident needs**:
 
 ```
 SELECT name, free_space, total_space FROM system.disks
@@ -45,7 +45,7 @@ SELECT name, engine FROM system.tables WHERE database='default'   <- CONTROL: th
   otel_logs   MergeTree
 ```
 
-The control matters: `system.tables` succeeds because the `SHOW` grant covers it. So a probe that
+The control matters: `system.tables` succeeds because a right on a table lets the user see that table in it. So a probe that
 only touches `system.tables` will tell you your credentials are fine, and they are not fine for the
 two tables that matter. **Do not infer system-table access from a successful `system.tables` query.**
 
@@ -218,7 +218,7 @@ WHERE Timestamp > now() - INTERVAL 1 HOUR
 GROUP BY ServiceName ORDER BY rows DESC LIMIT 10;
 ```
 
-That query runs with the **shipped** `otelcollector` credentials — it is in `default.*`.
+That query runs with the **shipped** `otelcollector` credentials: they may read `otel_logs`.
 
 One source to rule out explicitly: **your own diagnostics**. The filelog receiver scrapes pod logs,
 so query Jobs run in `krateo-system` write their own output back into `otel_logs`. If the top
@@ -231,5 +231,5 @@ delete Jobs when done.
   volume or a size-based retention policy — so a flood cannot reach zero free in the first place.
   This runbook is recovery, not prevention, and recovery is the weaker half.
 - **Widening `otelcollector`.** Do not add `system.*` grants to the collector principal to make
-  sections B and C work. It is the ingest path, it holds `INSERT ON default.*`, and broadening a
-  principal that can already write the audit tables is the wrong trade. Mint a separate ops user.
+  sections B and C work. It is the ingest path, it holds `INSERT` on the collectors' tables, and broadening a
+  principal that can already write the audit log is the wrong trade. Mint a separate ops user.

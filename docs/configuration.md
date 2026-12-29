@@ -208,7 +208,7 @@ top-level `global` propagates into clickstack and all its subcharts
   | `maintenance_sync` (maintenance-window sync, `0.1.109`) | `default` | SELECT, INSERT on `krateo_maintenance_windows`, the one table it writes (created by `chart_ddl`). Secret `clickhouse-maintenance-sync-credentials`. Adding it rolls ClickHouse once. `hyperdx` also reads that table, and `chart_ddl` may CREATE it |
   | `security_writer`, `security_reader`, `security_check` (`0.1.134`) | `default`, `audit_readonly`, `default` | the logins of the table for security logs: INSERT on it; SELECT on it; the definer of its check view (localhost only). See [security-log-table](security-log-table.md). Adding them rolls ClickHouse once |
   | `backup` (native BACKUP, `0.1.112`) | `backup`: readonly=0, 6 h (not raisable), 4 threads, 2 GiB, 8 at a time (2 in `0.1.112`) | BACKUP and SELECT on `showback.*` and on `krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and `krateo_audit_checkpoint` and, since `0.1.113`, `krateo_audit_export` and `krateo_audit_export_verify` (the records that decide which copy in the bucket is genuine; not `krateo_audit_signer_state`); READ and WRITE on S3; SELECT on `system.backups`. Secret `clickhouse-backup-credentials`. Valid before `showback` exists. **READ, WRITE ON S3 cannot be limited to a bucket**: this user may use the `s3()` functions on any URL. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Adding it rolls ClickHouse once. |
-  | `otel_writer` (the collectors) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
+  | `otel_writer`, and since `0.1.138` `otelcollector` with the same rights (for the collectors; the charts' default login is still `otelcollector`) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the five telemetry tables `mcp_reader` reads and on `krateo_audit`, on `krateo_maintenance_windows` (`0.1.109`) and on `system.data_skipping_indices` |
   | `slo_rollup` (krateo-slo-rollup, off by default) | `default` | SELECT on `otel_metrics_sum/histogram`; SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL on `krateo_slo_daily`; CREATE VIEW on `krateo_slo_daily_mv`; since `0.1.110` also SELECT on `krateo_maintenance_windows`, ALTER ADD COLUMN and ALTER MODIFY ORDER BY on `krateo_slo_daily` (the one in-place migration of krateo-slo-rollup 0.1.9) and DROP VIEW on `krateo_slo_daily_mv` |
   | `portal_rollup` (krateo-portal-rollup, `0.1.78`, off by default) | `default` | SELECT on `otel_logs`, `otel_metrics_gauge`, `otel_metrics_histogram`; SELECT, INSERT, CREATE TABLE, ALTER DELETE, ALTER MODIFY TTL on each of the five `krateo_portal_*` rollup tables (see [portal-rollups](portal-rollups.md)); SELECT, INSERT, CREATE TABLE on `krateo_portal_rollup_state`; CREATE VIEW on each `<table>_mv` |
@@ -254,12 +254,20 @@ top-level `global` propagates into clickstack and all its subcharts
   `sandboxVerdict.endpointSecret.namespace` set (`0.1.88`), only in that namespace, which must already exist (the chart does not create it;
   [sandbox-verdict.md](sandbox-verdict.md)). `sandbox-reader` stays in the release namespace.
   It is the only user of `GET /sandbox-verdict` ([sandbox-verdict.md](sandbox-verdict.md)), the `http_handlers` rule next to `/events`.
+- **The collectors' user has rights per table** (`0.1.138`): `otelcollector`, the login of the three collector charts, holds exactly
+  `otel_writer`'s statement (the row above) in place of upstream's one on `default.*`. ClickHouse reloads the users' file without a restart, and the
+  collectors keep their login and password. An installation that sets `users.otelcollector.grants` itself keeps its own list whole; one that lets this login
+  use other tables has to repeat the chart's statement with those tables added. The schema Job and CronJob look at the two views behind the collectors'
+  tables (`krateo_audit_worm_mv`, `otel_traces_trace_id_ts_mv`): neither names a `DEFINER`, and one that names `otelcollector` ends the run red
+  (step `report-collector-user-views`, which changes nothing). Then give the view another definer, a user with `SELECT` on the view's source and `INSERT`
+  on its target: `ALTER TABLE default.<view> MODIFY SQL SECURITY DEFINER DEFINER = <user>`. To look before an update, as a user that can see both views:
+  `SELECT name, extract(create_table_query, 'DEFINER = (\\S+)') AS owner FROM system.tables WHERE engine = 'MaterializedView'` (empty: no definer).
 - **`billing-mv-definer`, the billing views' definer** (`0.1.85`): profile `default`, ONE grant statement,
   `GRANT SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, INSERT ON showback.usage_records, INSERT ON cmp.health_records`.
   The three materialized views in [billing-views.md](billing-views.md) run as it. Secret `billing-mv-definer` (same keys as the others),
   read by `CLICKHOUSE_USER_BILLING_MV_DEFINER_SHA256` alone. `networks` limits it to `::1` and `127.0.0.1` (two `ip` items): it is only a
   DEFINER and never logs in. `gateway-writer` runs under the new profile `ingest`
-  (`default` plus `materialized_views_ignore_errors = 1`); `otel_writer` stays on `default` and the host collectors' metrics exporter sets the
+  (`default` plus `materialized_views_ignore_errors = 1`); `otel_writer` (for the collectors; the charts' default login is still `otelcollector`) stays on `default`, and the host collectors' metrics exporter sets the
   same value on its own connection (see [billing-views.md](billing-views.md)). The schema Job also creates the database `showback` and the two target tables
   `IF NOT EXISTS`, ahead of the views.
 - **`chlog-writer`, the tenant log shipper's user** (`0.1.63`): profile `default`, ONE grant statement,
@@ -327,6 +335,7 @@ one, the server starts anyway, and nothing runs them again before the next start
   SETTING` on the seven collector tables, `CREATE TABLE` on the two targets, `CREATE VIEW`, `ALTER VIEW MODIFY QUERY` and `ALTER MODIFY COMMENT`
   on the three views, `SET DEFINER` on `billing-mv-definer`, and (`0.1.109`) `CREATE TABLE` on `krateo_maintenance_windows`. ClickHouse also requires of whoever creates a view `SELECT` on its source tables
   and `SELECT` and `INSERT` on its target (checked on 26.10.3.7). No `DROP`, `TRUNCATE`, `ALTER DELETE`, grant option or access to `krateo_audit`.
+  Since `0.1.138` also `SHOW TABLES` on the view `krateo_audit_worm_mv`, to read its definition.
 - **Fresh install.** Nothing about the schema needs a server restart: the Job creates the collector tables, or finds the exporters', and creates
   the views in the same run when their sources exist (the CronJob picks up the rest). The collectors' exporters retry until a table exists.
 - **Values.** `schemaApplier.enabled` (bool, `true`; `false` renders neither object), `schemaApplier.cronjob.enabled` (bool, `true`),
@@ -356,7 +365,9 @@ The CronJob writes it in the first run of a UTC day; the last line of its other 
 `maintenanceSync` renders a CronJob that copies the declared `MaintenanceWindow` objects into `krateo_maintenance_windows` (made by the schema applier)
 for the maintenance-aware SLO statements and the dashboard's six maintenance tiles; the whole behaviour and the manual recompute are in
 [maintenance-windows.md](maintenance-windows.md). Values: `maintenanceSync.enabled` (bool, `true`), `.schedule` (`"*/5 * * * *"`),
-`.activeDeadlineSeconds` (`120`), `.kubeApi` (`https://kubernetes.default.svc`), `.resources`. **It creates cluster-scoped RBAC**, the chart's first: a
+`.activeDeadlineSeconds` (`120`), `.kubeApi` (`https://kubernetes.default.svc`), `.resources`. The CronJob is named `<release>-maintenance-sync` (0.1.138; before, the
+namespace stood in front, so an upgrade or a step back replaces the CronJob). Kubernetes takes at most 52 characters for a CronJob: a release name of more than 35 characters is refused at render. `sre-kubernetes-events-missing` waits for the
+event of its Job, see [alerts.md](alerts.md), "An event the platform makes by itself". **It creates cluster-scoped RBAC**, the chart's first: a
 ClusterRole and ClusterRoleBinding named `<namespace>-<release>-maintenance-sync` granting `list` on `maintenancewindows.observability.krateo.io` and
 nothing else, so the identity that installs the release needs `create` on `clusterroles` and `clusterrolebindings`. Where it may not, set
 `maintenanceSync.enabled: false`: no ServiceAccount, ClusterRole, binding, ConfigMap or CronJob renders and the six tiles are left out. The tiles are also
@@ -1108,7 +1119,7 @@ Tests: `tests/resource-names-kind.py` (workflow `check-export`) and `tests/expor
 The output of check and repair scripts is not stored with the pod logs. incident-provider runs every script in a pod of one namespace; a row of a pod there keeps its time, pod, container and stream, and its text is `text not stored`. The severity, the trace ids and every other log attribute are empty. Who needs the output reads it in the incident, with the rights that apply there.
 
 - `opentelemetry-collector.config.scriptOutput.namespaces` (default `[krateo-incident-checks]`) must name incident-provider's `checks.namespace`. Set both from one place. The render refuses an empty list, a name that isn't a namespace, `krateo-system`, `kube-*` and the release's own namespace.
-- A pod with exactly the name of a script pod in another namespace stores no text either. It reads `text not stored, namespace not configured`: search for that text when the namespaces of the two charts may differ.
+- A pod with exactly the name of a script pod in another namespace stores no text either. It reads `text not stored, namespace not configured`, and `sre-check-scripts-namespace-differs` fires (krateo-observability 0.1.138).
 - These rows carry the log attribute `krateo.not_stored`, with the value `script` or `namespace not configured`. Only the collector sets it: a record that arrives with it loses it.
 - The pods of a virtual cluster are recognised by the name vcluster gives them on this cluster. That name is cut at 63 characters, so the beginning of the namespace is enough; the tenant shipper reads vcluster's annotations and compares the whole name.
 - `scriptOutput.enabled: false` stores the output again.

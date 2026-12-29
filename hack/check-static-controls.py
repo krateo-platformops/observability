@@ -140,6 +140,12 @@ OLD_JOBS = {
         "hack/check-alert-own-text.py",
         "hack/check-alert-own-text.py --self-test",
     ],
+    "added with clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX": [
+        "tests/hyperdx-api-requests-render.py",
+    ],
+    "added with the maintenance sync's own name": [
+        "tests/maintenance-sync-render.py",
+    ],
 }
 
 # The least number of cases that a replaced job accepted from `helm unittest`; an entry's min_cases may be higher, never lower.

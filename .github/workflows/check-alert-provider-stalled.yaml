@@ -17,7 +17,17 @@ on:
       - "tests/audit-export-failing-docker.py"
       - "tests/audit-queue-alert-docker.py"
       - "tests/alerts-own-text-docker.py"
+      - "tests/runbook-queries-docker.py"
+      - "tests/billing-views-docker.py"
+      - "charts/krateo-audit-worm/**"
+      - "charts/krateo-store-backup/**"
+      - "charts/krateo-page-monitor/**"
       - "tests/authn-alerts-docker.py"
+      - "tests/authn-certificate-alerts-docker.py"
+      - "tests/authn-sign-in-errors-docker.py"
+      - "tests/assistant-crash-alert-docker.py"
+      - "tests/nightly-review-alerts-docker.py"
+      - "charts/otel-collector-daemonset/**"
       - "tests/definition-alerts-docker.py"
       - "tests/ch_ready.py"
       - "tests/hyperdx_lines.py"
@@ -29,6 +39,7 @@ on:
       - ".github/workflows/check-alert-provider-stalled.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
   push:
     branches: [main]
     paths:
@@ -38,7 +49,17 @@ on:
       - "tests/audit-export-failing-docker.py"
       - "tests/audit-queue-alert-docker.py"
       - "tests/alerts-own-text-docker.py"
+      - "tests/runbook-queries-docker.py"
+      - "tests/billing-views-docker.py"
+      - "charts/krateo-audit-worm/**"
+      - "charts/krateo-store-backup/**"
+      - "charts/krateo-page-monitor/**"
       - "tests/authn-alerts-docker.py"
+      - "tests/authn-certificate-alerts-docker.py"
+      - "tests/authn-sign-in-errors-docker.py"
+      - "tests/assistant-crash-alert-docker.py"
+      - "tests/nightly-review-alerts-docker.py"
+      - "charts/otel-collector-daemonset/**"
       - "tests/definition-alerts-docker.py"
       - "tests/ch_ready.py"
       - "tests/hyperdx_lines.py"
@@ -49,6 +70,7 @@ on:
       - "tests/fixtures/alert-provider-refusal-line-efcaf7b.go.txt"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -102,10 +124,28 @@ jobs:
       - name: sre-authn-not-running and sre-authn-signing-key-changed over authn's line
         if: ${{ !cancelled() }}
         run: python3 tests/authn-alerts-docker.py .
+      # The two alerts over the certificates authn waits for (off by default): the counters of all pods decide which one fires, and never both.
+      - name: sre-authn-certificates-not-issued and sre-authn-certificates-delayed over authn's line and counters
+        if: ${{ !cancelled() }}
+        run: python3 tests/authn-certificate-alerts-docker.py .
+      - name: sre-authn-sign-in-errors over authn's request counter
+        if: ${{ !cancelled() }}
+        run: python3 tests/authn-sign-in-errors-docker.py .
+      - name: sre-assistant-crashed over crash reports and restarts
+        if: ${{ !cancelled() }}
+        run: python3 tests/assistant-crash-alert-docker.py .
+      # The two alerts over the last line of a nightly review (off by default): printed lines go through the node collector into the store, then the rules.
+      - name: sre-nightly-review-partial and sre-nightly-review-not-running over the last line of a review
+        if: ${{ !cancelled() }}
+        run: python3 tests/nightly-review-alerts-docker.py .
       # HyperDX, ClickHouse, alert-provider and an agent write an alert's query or text into their own logs: no rendered log alert may open on such a line.
       - name: No log alert opens on a line that quotes its own query
         if: ${{ !cancelled() }}
         run: python3 tests/alerts-own-text-docker.py .
+      # A person copies the queries out of an alert's description and runbook: every one of them has to run on the pinned server with the chart's own tables.
+      - name: The queries in the runbooks run on ClickHouse 26.10
+        if: ${{ !cancelled() }}
+        run: python3 tests/runbook-queries-docker.py .
       # The look-back log alerts read a day of otel_logs every 15 minutes: with the text index (hasAllTokens in front of the JSON
       # condition) they must read less than 5 percent of the bytes, and give the same answer. The table is the real DDL, 2 million rows here.
       - name: The look-back log alerts' cost with and without the text index
