@@ -43,6 +43,10 @@ checks:
   title: extraAlerts, disabled and their refusals
   was: check-container-logs-gate.yaml/gate
   cmd: ["python3", "tests/default-alerts-customise.py", "."]
+- id: maintenance-sync-render
+  title: The name of the maintenance-window sync's CronJob and the alert that waits for its Job's event
+  was: check-container-logs-gate.yaml/gate
+  cmd: ["python3", "tests/maintenance-sync-render.py", "."]
 - id: volume-alerts-render
   title: The volume alerts the default install renders
   was: check-container-logs-gate.yaml/gate

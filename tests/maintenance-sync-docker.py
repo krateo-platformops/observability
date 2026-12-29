@@ -98,7 +98,7 @@ def main():
     # ---- 1. render
     docs = helm()
     kinds = {(d["kind"], d["metadata"]["name"]) for d in docs}
-    name = "krateo-system-obs-maintenance-sync"   # <namespace>-<release>-maintenance-sync: two releases cannot collide
+    name = "krateo-system-obs-maintenance-sync"   # <namespace>-<release>-maintenance-sync: two releases cannot collide. The CronJob is <release>-maintenance-sync
     cr = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == name)
     check(cr["rules"] == [{"apiGroups": ["observability.krateo.io"], "resources": ["maintenancewindows"], "verbs": ["list"]}],
           f"the ClusterRole is `list` on maintenancewindows.observability.krateo.io and nothing else ({cr['rules']})")
@@ -110,7 +110,7 @@ def main():
     check(r2.returncode == 0 and ("ClusterRole", "other-ns-second-maintenance-sync") in other and ("ClusterRole", name) not in other
           and ("ClusterRoleBinding", "other-ns-second-maintenance-sync") in other,
           "the cluster-scoped names carry the namespace and the release name: a second release in the same cluster does not collide")
-    cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] == name)
+    cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] == "obs-maintenance-sync")
     pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
     ctr = pod["containers"][0]
     schema_job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].startswith("krateo-observability-clickhouse-schema-"))

@@ -40,6 +40,9 @@ tests:
       value: CronJob
     asserts:
       - equal:
+          path: metadata.name
+          value: krateo-observability-maintenance-sync
+      - equal:
           path: spec.schedule
           value: "*/5 * * * *"
       - equal:

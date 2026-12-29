@@ -84,8 +84,9 @@ def check(ok, msg):
     return ok
 
 
-# templates/maintenance-sync.yaml names its ServiceAccount, ClusterRole, ClusterRoleBinding, ConfigMap and CronJob <namespace>-<release>-maintenance-sync.
-MAINT_SYNC = "krateo-system-krateo-observability-maintenance-sync"
+# templates/maintenance-sync.yaml names its ServiceAccount, ClusterRole, ClusterRoleBinding and ConfigMap <namespace>-<release>-maintenance-sync, and its CronJob
+# <release>-maintenance-sync.
+MAINT_SYNC, MAINT_SYNC_CRON = "krateo-system-krateo-observability-maintenance-sync", "krateo-observability-maintenance-sync"
 
 
 def helm_template(*args, expect_fail=False):
@@ -254,10 +255,10 @@ def check_render(root, docs, default):
     # The chart's own schema CronJob (0.1.99) is the one CronJob allowed; any other, HyperDX's check-alerts one included, fails this.
     # The maintenance-window sync (0.1.109, templates/maintenance-sync.yaml) is the chart's other CronJob; it is named exactly (and carries the
     # label app.kubernetes.io/component=maintenance-sync), so a HyperDX check-alerts CronJob still fails this.
-    allowed_cron = {"krateo-observability-clickhouse-schema", MAINT_SYNC}
+    allowed_cron = {"krateo-observability-clickhouse-schema", MAINT_SYNC_CRON}
     check(not [d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] not in allowed_cron],
           "no check-alerts CronJob renders (hyperdx.tasks stays off); only the chart's schema and maintenance-sync CronJobs exist")
-    sync_cron = [d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] == MAINT_SYNC]
+    sync_cron = [d for d in docs if d["kind"] == "CronJob" and d["metadata"]["name"] == MAINT_SYNC_CRON]
     check(len(sync_cron) == 1 and sync_cron[0]["metadata"]["labels"].get("app.kubernetes.io/component") == "maintenance-sync",
           "the maintenance-sync CronJob is the chart's own (exact name, component label)")
     # HyperDX's dashboard provisioner is on since 0.1.67, in ONE form (clickstack 3.8.0 can leave the release

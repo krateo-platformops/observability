@@ -71,7 +71,8 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     values = yaml.safe_load((root / CHART / "values.yaml").read_text())
     da = values["defaultAlerts"]
-    core = [a["name"] for a in da["alerts"] if a.get("tier", "core") != "extended" and a.get("gate", "maintenanceSync") in ("maintenanceSync", "auditPage")]  # a gated entry waits for its off-by-default switch; these two are on by default
+    tier = lambda a: (a.get("fromMaintenanceSync") or {}).get("tier") or a.get("tier", "core")   # the sync is on by default, so an entry's form for it is what renders
+    core = [a["name"] for a in da["alerts"] if tier(a) != "extended" and a.get("gate", "maintenanceSync") in ("maintenanceSync", "auditPage")]  # a gated entry waits for its off-by-default switch; these two are on by default
     paused = next(a["name"] for a in da["alerts"]
                   if "%NOT_PAUSED%" in (a.get("where") or "") and a.get("tier", "core") != "extended")
     victim = core[0]
@@ -104,7 +105,7 @@ def main():
     check(victim not in got and set(got) == set(base) - {victim}, f"{victim} disappears and no other alert does")
     got = alerts(root, *js("disabled", [victim]), *js("extraAlerts", [extra("x-plain")]))
     check(set(got) == (set(base) - {victim}) | {"x-plain"}, "disabled and extraAlerts combine")
-    ext_default = next((a["name"] for a in da["alerts"] if a.get("tier") == "extended"), None)
+    ext_default = next((a["name"] for a in da["alerts"] if tier(a) == "extended"), None)
     if ext_default:
         check(ext_default not in alerts(root, *js("disabled", [ext_default]), "--set", "defaultAlerts.extended=true"), "an extended-tier default can be disabled")
     check(set(alerts(root, *js("disabled", [paused]))) == set(base) - {paused}, f"{paused} (a %NOT_PAUSED% default) can be disabled")
@@ -130,7 +131,7 @@ def main():
 
     print("\n== 6. severity")
     levels = ("Critical", "High", "Medium", "Low")
-    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true")
+    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true", "--set", "defaultAlerts.gates.nightlyReview=true")
     check(len(every) == len(da["alerts"]), f"every defaultAlerts.alerts entry renders with extended, sessionRelay and the gates on ({len(every)})")
     bad = sorted(n for n, d in every.items() if d["spec"].get("severity") not in levels)
     check(not bad, f"every default alert renders a spec.severity of Critical, High, Medium or Low (bad: {bad})")
@@ -154,9 +155,12 @@ def main():
     # Since 0.1.120 seven of them also carry the mark that their OK means recovered (hack/check-ok-means-recovered.py decides which).
     mark = "observability.krateo.io/ok-means-recovered"
     marked = {a["name"] for a in da["alerts"] if (a.get("metadataAnnotations") or {}).get(mark) == "true"}
-    want = {n: {key: "false", **({mark: "true"} if n in marked else {})} for n in every}
+    # Since 0.1.138 many say that the rows shown with them are not the cause (hack/check-alert-records-mark.py decides which).
+    records = "observability.krateo.io/records"
+    context = {a["name"] for a in da["alerts"] if (a.get("metadataAnnotations") or {}).get(records) == "context"}
+    want = {n: {key: "false", **({mark: "true"} if n in marked else {}), **({records: "context"} if n in context else {})} for n in every}
     check(all(d["metadata"].get("annotations") == want[n] for n, d in every.items()),
-          f"every shipped alert ({len(every)}) carries {key}: \"false\", {len(marked)} of them also {mark}, and nothing else")
+          f"every shipped alert ({len(every)}) carries {key}: \"false\", {len(marked & set(every))} of them also {mark}, {len(context & set(every))} also {records}, and nothing else")
     check(0 < len(marked) < len(every), f"some alerts carry the mark and some don't ({len(marked)} of {len(every)})")
     got = alerts(root, *js("extraAlerts", [extra("x-plain"), extra("x-own", metadataAnnotations={"a/b": "c"}),
                                            extra("x-about", metadataAnnotations={key: "true"})]))

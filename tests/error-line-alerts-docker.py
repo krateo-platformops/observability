@@ -89,6 +89,18 @@ def event(seconds_ago, reason, kind, name, namespace=None, message="x"):
     return r
 
 
+def node_event(seconds_ago, reason, message, node="ev-control-plane"):
+    """An event about a node with every field the kubelet's events carry: taken from the event "Starting" of a kind node's
+    kubelet, in the form of the core/v1 API that the collector watches. Reason, message and times are the test's own."""
+    at = stamp(seconds_ago).strftime("%Y-%m-%dT%H:%M:%SZ")
+    obj = {"apiVersion": "v1", "kind": "Event", "count": 1, "firstTimestamp": at, "lastTimestamp": at, "eventTime": None, "involvedObject": {"apiVersion": "v1", "kind": "Node", "name": node},
+           "metadata": {"name": f"{node}.18f4f96bf9c27d5a", "namespace": "default", "creationTimestamp": at, "resourceVersion": "232", "uid": "5f20fa03-c172-4f6c-a509-7ae2b745d2a5"},
+           "reason": reason, "message": message, "reportingComponent": "kubelet", "reportingInstance": node, "source": {"component": "kubelet", "host": node}, "type": "Warning"}
+    r = da.log_row(stamp(seconds_ago), {"type": "ADDED", "object": obj}, "", "k8s-events")
+    r["ResourceAttributes"] = {"telemetry.source": "k8s-events"}
+    return r
+
+
 def named(base, name=None, namespace=None, kind=None):
     """The real line of a composition or a Repo, about another object."""
     b = copy.deepcopy(REAL[base]["line"])
@@ -257,6 +269,9 @@ def main():
         print("== 5. a node that runs out of memory")
         kubelet = event(60, "SystemOOM", "Node", "node-1", message="System OOM encountered, victim process: java, pid: 4242")
         fires("the kubelet's event", [kubelet], OOM, True)
+        whole = node_event(60, "SystemOOM", "System OOM encountered, victim process: java, pid: 4242")
+        fires("the kubelet's event with every field it carries", [whole], OOM, True)
+        fires("another event of the kubelet about its node", [node_event(60, "NodeHasSufficientMemory", "Node ev-control-plane status is now: NodeHasSufficientMemory")], OOM, False)
         fires("node-problem-detector's event", [event(60, "OOMKilling", "Node", "node-1", message="Memory cgroup out of memory: Killed process 1 (app)")], OOM, True)
         fires("a container that restarts", [event(60, "BackOff", "Pod", "p", "team-a", "Back-off restarting failed container app in pod p")], OOM, False)
         fires("counter-test: with OOMKilling alone the kubelet's event is not seen", [kubelet], OOM, False, where=alerts[OOM]["where"].replace("'OOMKilling', 'SystemOOM'", "'OOMKilling'"))
@@ -273,6 +288,10 @@ def main():
                 load(rows)
                 out = [json.loads(x) for x in da.ch(db.port, q.group(1) + " FORMAT JSONEachRow").splitlines()]
                 da.check({(r["kind"], r["namespace"], r["name"]) for r in out} == want and all(r["pod"].startswith("krateo-system_") and r["pod"].count("_") == 2 for r in out), f"{name}: the query names {out}")
+        q = re.search(r"(SELECT .*? LIMIT 100)\. ", alerts[OOM]["runbook"])
+        load([whole])
+        out = [json.loads(x) for x in da.ch(db.port, q.group(1) + " FORMAT JSONEachRow").splitlines()] if q else []
+        da.check([(r["node"], r["reason"]) for r in out] == [("ev-control-plane", "SystemOOM")], f"{OOM}: the query names the node: {out}")
         q = re.search(r"(SELECT .*? LIMIT 100)\. ", no_logs[CONNECT]["runbook"])
         load(real_events("ev-connect", 600))
         out = da.ch(db.port, q.group(1) + " FORMAT TSV").split("\t") if q else []

@@ -128,6 +128,7 @@ DDL = "tests/fixtures/otel_logs.sql"
 SCHEMA = "charts/krateo-observability/files/clickhouse-schema.yaml"
 MAINT = "sre-maintenance-window-open-too-long"
 CHART = "charts/krateo-observability"
+EVENTS = "sre-kubernetes-events-missing"
 NOT_READY = "sre-krateo-definition-not-ready"
 STUCK = "sre-krateo-definition-stuck-converging"
 TOO_LONG = "sre-krateo-definition-converging-too-long"
@@ -282,7 +283,7 @@ class DB:
             raise SystemExit("ClickHouse never answered")
         ch(self.port, self.ddl)
         # a log alert's where may read another table (the collector loss alerts read otel_metrics_sum, the queue alert otel_metrics_gauge): empty ones, so they count 0
-        ch(self.port, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), "
+        ch(self.port, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ScopeName String, ServiceName LowCardinality(String), "
                       "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) "
                       "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
         # the queue alert reads the gauge table the same way
@@ -654,8 +655,10 @@ def main():
         # The control: the same rows tagged as events are counted by the events alerts, so the leak
         # case above would have shown a leak had the rows carried 'k8s-events'.
         db.load([dict(r, ResourceAttributes={**r["ResourceAttributes"], "telemetry.source": "k8s-events"}) for r in rows])
-        leaked = sorted(n for n, s in others.items() if db.count(s["where"], windowed=False) > 0)
-        check("sre-kubernetes-events-missing" in others and "sre-kubernetes-events-missing" in leaked,
+        # sre-kubernetes-events-missing counts any event only where the maintenance-window sync does not run: that form is the one that can show it.
+        any_event = {EVENTS: render(root, "--set", "defaultAlerts.extended=true", "--set", "maintenanceSync.enabled=false")[EVENTS]}
+        leaked = sorted(n for n, s in {**others, **any_event}.items() if db.count(s["where"], windowed=False) > 0)
+        check(EVENTS in others and EVENTS in leaked,
               f"control: the same rows tagged 'k8s-events' are counted by {leaked}")
         db.load(rows)
 
