@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ch("DROP TABLE IF EXISTS krateo_audit_worm_mv SYNC")   # the copy is written by hand below, with the ingestion time of the scenario's choosing
 
     def seal(end="now64(9) - INTERVAL 5 SECOND", start="now64(9) - INTERVAL 40 DAY", seq=1):
-        ch(f"INSERT INTO krateo_audit_seal SELECT {seq}, {start}, {end}, 0, '', '', '', now64(9)")
+        ch(f"INSERT INTO krateo_audit_seal (seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, seal_hash, sealed_at) SELECT {seq}, {start}, {end}, 0, '', '', '', now64(9)")
 
     def put(tag, ts, n=3, copy=True, source=True, ingest="now64(9) - INTERVAL 30 DAY"):
         """n rows named tag-0..tag-(n-1), their time `ts` (a SQL expression, plus a minute for each), in the source and (hashed as the chart does) in the copy.

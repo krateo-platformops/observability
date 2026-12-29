@@ -1,0 +1,43 @@
+suite: the seal container is told the period, the time budget and the pinned seal, with and without checkpoints
+templates:
+  - templates/cronjob-seal.yaml
+tests:
+  - it: by default the second form is not started
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "SEAL_PERIOD_DAYS")].value
+          value: "0"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "START_BUDGET")].value
+          value: "60"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "VERIFY_PIN_SEQ")].value
+          value: "0"
+  - it: a period and a pin reach it, the number never in scientific notation
+    set:
+      seal.periodDays: 739
+      verify.pin.seq: 12345678
+      verify.pin.sealHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "SEAL_PERIOD_DAYS")].value
+          value: "739"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "VERIFY_PIN_SEQ")].value
+          value: "12345678"
+  - it: with checkpoints the seal step gets them
+    set:
+      seal.periodDays: 739
+      checkpoint.enabled: true
+      checkpoint.signer.transit.address: https://key-service.example:8200
+      checkpoint.signer.transit.keyName: audit-checkpoint
+      checkpoint.signer.transit.auth.sealRole: seal
+      checkpoint.signer.transit.auth.verifyRole: verify
+      checkpoint.signer.transit.auth.audience: audit-worm
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].name
+          value: seal
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[1].env[?(@.name == "SEAL_PERIOD_DAYS")].value
+          value: "739"

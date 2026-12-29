@@ -283,7 +283,7 @@ mini() {
     we="toDateTime64('2026-01-01 00:00:0$((2 * k))', 9)"
     seg=$(CH -q "SELECT lower(hex(SHA256(arrayStringConcat(arraySort(groupArray(row_hash)), '')))) FROM krateo_audit_worm WHERE ingested_at > $ws AND ingested_at <= $we")
     seal=$(CH -q "SELECT lower(hex(SHA256(concat('$seg', '$prev'))))")
-    CH -q "INSERT INTO krateo_audit_seal VALUES ($k, $ws, $we, 2, '$seg', '$prev', '$seal', now64(9))"
+    CH -q "INSERT INTO krateo_audit_seal (seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, seal_hash, sealed_at) VALUES ($k, $ws, $we, 2, '$seg', '$prev', '$seal', now64(9))"
     prev=$seal
   done
 }

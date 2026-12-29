@@ -134,6 +134,9 @@ jobs:
         run: charts/krateo-audit-worm/tests/verify-docker.sh
         env:
           SERVER_TZ: Europe/Rome
+      - name: Every status line is valid
+        if: ${{ !cancelled() }}
+        run: python3 charts/krateo-audit-worm/tests/status-lines-docker.py
       # Both scripts as the users they log in as, against the server version krateo-observability pins.
       - name: Run both scripts as audit_sealer and audit_verifier
         if: ${{ !cancelled() }}

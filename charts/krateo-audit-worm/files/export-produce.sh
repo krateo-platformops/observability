@@ -347,7 +347,28 @@ export_day() { # DAY
   fi
   _first=0
   [ "$DAY" = "$FIRST_DAY" ] && _first=1
-  CHQ -q "SELECT seal_seq, toUnixTimestamp64Nano(window_start), toUnixTimestamp64Nano(window_end), row_count, segment_hash, prev_seal_hash, seal_hash, toUnixTimestamp64Nano(sealed_at)
+  # Seals of both forms (see the chart's scripts). A table without the four more columns holds the first form. EARLIER_DIGEST is part of the hash of the first second-form seal.
+  _cols=$(CHQ -q "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = '$SEAL_TABLE' AND name IN ('seal_form', 'newest_ns', 'period_days', 'earlier')") || chdie clickhouse_query_failed
+  _zero=$(CHQ -q "SELECT count() FROM $SEAL_TABLE WHERE seal_seq = 0") || chdie clickhouse_query_failed
+  [ "$_zero" = 0 ] || die chain_broken "a seal has the number 0, or the question was not answered: '$_zero'"
+  EARLIER_DIGEST=-; FIRST2=0
+  case "$_cols" in
+    0) _forms="1, 0, 0" ;;
+    4)
+      _forms="seal_form, newest_ns, period_days"
+      FIRST2=$(CHQ -q "SELECT minIf(seal_seq, seal_form = 2 AND seal_seq >= 1) FROM $SEAL_TABLE") || chdie clickhouse_query_failed
+      isnum "$FIRST2" || die clickhouse_unexpected_answer "the first seal of the second form"
+      if [ "$FIRST2" -gt 1 ]; then
+        EARLIER_DIGEST=$(CHQ -q "SELECT lower(hex(SHA256(arrayStringConcat(arrayMap(r -> concat(toString(r.1), '|', toString(r.2), '|', toString(r.3), '|', toString(r.4), '|', toString(r.5)),
+            arraySort(groupArray((s.seal_seq, toUnixTimestamp64Nano(s.window_start), toUnixTimestamp64Nano(s.window_end), f.c, f.n)))), '\n'))))
+          FROM (SELECT seal_seq, window_start, window_end FROM $SEAL_TABLE WHERE seal_seq >= 1 AND seal_seq < $FIRST2) AS s
+          LEFT JOIN (SELECT toUInt64(i) AS seal_seq, e.1 AS c, e.2 AS n FROM (SELECT earlier FROM $SEAL_TABLE WHERE seal_seq = $FIRST2 LIMIT 1)
+                     ARRAY JOIN earlier AS e, arrayEnumerate(earlier) AS i) AS f ON s.seal_seq = f.seal_seq") || chdie clickhouse_query_failed
+        ishex "$EARLIER_DIGEST" || die clickhouse_unexpected_answer "the digest of the first form's figures"
+      fi ;;
+    *) die chain_broken "the seal table has $_cols of the four columns of the second form" ;;
+  esac
+  CHQ -q "SELECT seal_seq, toUnixTimestamp64Nano(window_start), toUnixTimestamp64Nano(window_end), row_count, segment_hash, prev_seal_hash, seal_hash, toUnixTimestamp64Nano(sealed_at), $_forms
           FROM $SEAL_TABLE WHERE toUnixTimestamp64Nano(window_start) < $DAY_END AND ($_first = 1 OR toUnixTimestamp64Nano(window_start) >= $DAY_START) ORDER BY seal_seq FORMAT TSV" >"$W/seals.tsv" || chdie clickhouse_query_failed
 
   # covers_until: the end of the UTC day that holds the last window of the day's files (never before the day's own end). A window that starts in
@@ -375,8 +396,8 @@ export_day() { # DAY
     isnum "$COVER_SEQ" && ishex "$CHAIN_IN" || die chain_broken "the seal that spans $DAY is malformed"
     if [ -n "$PREV_OUT" ] && [ "$CHAIN_IN" != "$PREV_OUT" ]; then die chain_link_broken "$DAY does not continue the chain_out recorded for the day before"; fi
   else
-    while IFS="$TAB" read -r SEQ WS WE RC SEG PRV SH SA; do
-      isnum "$SEQ" && isint "$WS" && isint "$WE" && isnum "$RC" && ishex "$SEG" && ishex "$PRV" && ishex "$SH" && isnum "$SA" || die chain_broken "a seal of $DAY is malformed"
+    while IFS="$TAB" read -r SEQ WS WE RC SEG PRV SH SA FO NW PD; do
+      isnum "$SEQ" && isint "$WS" && isint "$WE" && isnum "$RC" && ishex "$SEG" && ishex "$PRV" && ishex "$SH" && isnum "$SA" && isnum "$FO" && isint "$NW" && isnum "$PD" || die chain_broken "a seal of $DAY is malformed"
       if [ "$NSEALS" = 0 ]; then
         FIRST_SEQ=$SEQ; CHAIN_IN=$PRV
         if [ "$SEQ" = 1 ]; then
@@ -430,10 +451,21 @@ export_day() { # DAY
       else
         [ "$SEG" = "$EMPTY_SHA" ] || die chain_broken "seal $SEQ: no rows, and its segment_hash is not the hash of nothing"
       fi
-      _sh=$(printf '%s%s' "$SEG" "$PRV" | sha256sum | cut -c1-64)
-      [ "$_sh" = "$SH" ] || die chain_broken "seal $SEQ: seal_hash is not sha256(segment_hash || prev_seal_hash)"
-      printf '{"seal_seq":%s,"window_start_ns":"%s","window_end_ns":"%s","row_count":%s,"segment_hash":"%s","prev_seal_hash":"%s","seal_hash":"%s","sealed_at_ns":"%s"}\n' \
-        "$SEQ" "$WS" "$WE" "$RC" "$SEG" "$PRV" "$SH" "$SA" >>"$W/seals.jsonl"
+      _more=""
+      if [ "$FO" = 2 ]; then
+        _ed=""
+        if [ "$SEQ" = "$FIRST2" ] && [ "$SEQ" -gt 1 ]; then _ed=$EARLIER_DIGEST; fi
+        _sh=$(printf 'krateo-audit-seal/2|%s|%s|%s|%s|%s|%s|%s|%s|%s' "$SEQ" "$WS" "$WE" "$RC" "$NW" "$PD" "$SEG" "$PRV" "$_ed" | sha256sum | cut -c1-64)
+        [ "$_sh" = "$SH" ] || die chain_broken "seal $SEQ: seal_hash is not the hash of its fields (second form)"
+        _more=$(printf ',"form":2,"newest_ns":"%s","period_days":%s,"earlier_digest":"%s"' "$NW" "$PD" "$_ed")
+      else
+        [ "$FO" = 1 ] || die chain_broken "seal $SEQ: unknown form $FO"
+        [ "$FIRST2" = 0 ] || [ "$SEQ" -lt "$FIRST2" ] || die chain_broken "seal $SEQ is of the first form and follows seal $FIRST2 of the second"
+        _sh=$(printf '%s%s' "$SEG" "$PRV" | sha256sum | cut -c1-64)
+        [ "$_sh" = "$SH" ] || die chain_broken "seal $SEQ: seal_hash is not sha256(segment_hash || prev_seal_hash)"
+      fi
+      printf '{"seal_seq":%s,"window_start_ns":"%s","window_end_ns":"%s","row_count":%s,"segment_hash":"%s","prev_seal_hash":"%s","seal_hash":"%s","sealed_at_ns":"%s"%s}\n' \
+        "$SEQ" "$WS" "$WE" "$RC" "$SEG" "$PRV" "$SH" "$SA" "$_more" >>"$W/seals.jsonl"
       NSEALS=$((NSEALS + 1)); ROWS_TOTAL=$((ROWS_TOTAL + RC)); LAST_SEQ=$SEQ; CHAIN_OUT=$SH
       [ -n "$FIRST_WS" ] || FIRST_WS=$WS
       LAST_WE=$WE

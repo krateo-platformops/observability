@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory() as tmp:
             ch(f"INSERT INTO krateo_audit SELECT toDateTime64(toUnixTimestamp(toStartOfDay(now())) - {3 * 86400 + span} + (number * 2654435761) % {span}, 9), lower(hex(rand64())), lower(hex(rand64())), 'INFO', 'svc', "
                f"concat('row-', toString(number), repeat('x', 300)), map('a', '1', 'b', toString(number % 97)), map('c', '2') FROM numbers({n})")
             ch(f"INSERT INTO krateo_audit_worm SELECT now64(9) - INTERVAL 60 DAY, Timestamp, TraceId, SpanId, SeverityText, ServiceName, Body, ResourceAttributes, LogAttributes, {ROWHASH} FROM krateo_audit")
-            ch("INSERT INTO krateo_audit_seal SELECT 1, now64(9) - INTERVAL 70 DAY, now64(9) - INTERVAL 5 SECOND, 0, '', '', '', now64(9)")
+            ch("INSERT INTO krateo_audit_seal (seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, seal_hash, sealed_at) SELECT 1, now64(9) - INTERVAL 70 DAY, now64(9) - INTERVAL 5 SECOND, 0, '', '', '', now64(9)")
             say(f"\n== {n} rows over {DAYS} days (built in {time.time() - t0:.0f} s) ==")
             size = ch("SELECT round(avg(length(Body) + length(toString(ResourceAttributes)) + length(toString(LogAttributes)) + 64)) FROM krateo_audit")
             say(f"bytes a row, content: {size}; rows a day: {n // DAYS}")

@@ -40,7 +40,7 @@ tests:
           content: {name: work, mountPath: /work}
       - contains:
           path: spec.jobTemplate.spec.template.spec.volumes
-          content: {name: work, emptyDir: {medium: Memory, sizeLimit: 4Mi}}
+          content: {name: work, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true

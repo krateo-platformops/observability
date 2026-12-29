@@ -75,6 +75,14 @@ lower(hex(SHA256(concat(toString(Timestamp), '|', TraceId, '|', SpanId, '|', toS
 {{- end -}}
 
 {{/*
+The hash of a seal of the second form, from its fields in this order. One definition: the sealer and the verifier render it. Every argument is a SQL expression: seq, start and end
+(nanoseconds), count, newest (nanoseconds, 0 with no rows), period (days), segment, prev, and earlier: a digest in the first seal of the second form, '' in every other one.
+*/}}
+{{- define "krateo-audit-worm.sealHash2" -}}
+lower(hex(SHA256(concat('krateo-audit-seal/2', '|', toString({{ .seq }}), '|', toString({{ .start }}), '|', toString({{ .end }}), '|', toString({{ .count }}), '|', toString({{ .newest }}), '|', toString({{ .period }}), '|', {{ .segment }}, '|', {{ .prev }}, '|', {{ .earlier }}))))
+{{- end -}}
+
+{{/*
 The export's render-time checks. A closed, typed schema cannot say "required when enabled" (no if/then), so the render does: a missing
 endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails every night. Called once, from the export CronJob.
 */}}
@@ -268,4 +276,17 @@ endpoint, bucket, prefix or key Secret is a failed render, not a Job that fails 
 - name: BAO_TLS_SERVER_NAME
   value: {{ $t.tls.serverName | quote }}
 {{- end }}
+{{- end -}}
+
+{{/*
+The seal container's settings for the second form of a seal: the number of days (0 = off), the seconds the check before the first one may take (a fifth of the Job's deadline),
+and the number in verify.pin.
+*/}}
+{{- define "krateo-audit-worm.secondFormEnv" -}}
+- name: SEAL_PERIOD_DAYS
+  value: {{ .Values.seal.periodDays | int64 | quote }}
+- name: START_BUDGET
+  value: {{ div (int64 .Values.activeDeadlineSeconds) 5 | quote }}
+- name: VERIFY_PIN_SEQ
+  value: {{ .Values.verify.pin.seq | int64 | quote }}
 {{- end -}}

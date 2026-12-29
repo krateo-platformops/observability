@@ -146,6 +146,9 @@ seal:
   # The longest ONE ClickHouse query of the seal job may run (the server stops it; the client waits ten seconds more for the answer). The chart refuses a value whose
   # double is not below activeDeadlineSeconds: the job needs the time to say what happened. Needs a login that may set max_execution_time (readonly 2, as the platform's profiles are).
   queryTimeoutSeconds: 120
+  # NOT FOR USE YET: leave it 0. The seal table can take four more columns; with a number of days here the sealer fills them in new seals. Once it has, an older release of this
+  # chart cannot read the chain any more.
+  periodDays: 0
 
 # Verification: recompute the chain and emit an OTel-shaped JSON line to stdout
 # every run (status ok|tampered|unprotected|unsealed|stale). The line is collected
@@ -188,6 +191,10 @@ verify:
   # (a clock set forward does not open it); a window removed earlier is still front_missing. Must be the retention your own expiry uses (see krateo-audit-worm's retention).
   expiry:
     retentionDays: 0
+  # NOT FOR USE YET: leave both as they are. Number and hash of a seal that the verifier compares the chain with.
+  pin:
+    seq: 0
+    sealHash: ""
   full:
     # UTC, away from the backups (03:00) and from the sealer's minutes (0, 15, 30, 45).
     schedule: "37 4 * * *"

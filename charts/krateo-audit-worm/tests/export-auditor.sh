@@ -39,6 +39,35 @@ variant() {
   local out rc; out=$(bash "$V" "${dirs[@]}" 2>&1); rc=$?
   if [ "$rc" = 1 ] && grep -q "^$class " <<<"$out"; then pass "$name: refused as $class"; else fail "$name: rc=$rc, wanted class $class; got: $(tail -3 <<<"$out" | tr '\n' ' ')"; fi
 }
+# the second form of a seal: a chain that changes to it at the start of a day (seal 5, Dec 2), in the middle of one (seal 6), and one that has it from seal 1
+for N in 1 5 6; do
+  mkdir "$W/second$N"; SECOND_FROM=$N python3 "$HERE/gen-day.py" "$W/second$N" >/dev/null
+  OUT=$(bash "$V" "${DAYS[@]/#/$W/second$N/}" 2>&1); RC=$?
+  if [ "$RC" = 0 ] && [[ "$(tail -1 <<<"$OUT")" == ok:* ]] && [[ "$OUT" == *"are not compared with the rows here"* ]]; then pass "second form from seal $N: ok, and says what is not compared"; else fail "second form from seal $N: rc=$RC $OUT"; fi
+done
+OUT=$(bash "$V" "$W/second5/2026-12-03" 2>&1); RC=$?
+if [ "$RC" = 0 ]; then pass "a later day alone, second form without a digest: ok, its first seal is not the first of the form"; else fail "a later day alone, second form: rc=$RC $OUT"; fi
+OUT=$(bash "$V" "$W/second5/2026-12-02" 2>&1); RC=$?
+if [ "$RC" = 0 ]; then pass "the day of the change alone: ok"; else fail "the day of the change alone: rc=$RC $OUT"; fi
+mkdir "$W/off"; SECOND_FROM=5 SECOND_BAD=newest_off:6 python3 "$HERE/gen-day.py" "$W/off" >/dev/null
+OUT=$(bash "$V" "${DAYS[@]/#/$W/off/}" 2>&1); RC=$?
+if [ "$RC" = 0 ]; then pass "CONTROL a chain made with newest_off: the expected answer"; else fail "CONTROL newest row: rc=$RC $OUT"; fi
+
+# second_bad NAME TEXT SECOND_FROM SECOND_BAD: a whole chain with one changed seal; refused as `seal`, with TEXT
+second_bad() {
+  local T="$W/sb" out rc; rm -rf "$T"; mkdir "$T"
+  SECOND_FROM=$3 SECOND_BAD=$4 python3 "$HERE/gen-day.py" "$T" >/dev/null || { fail "$1: the days were not made"; return; }
+  out=$(bash "$V" "${DAYS[@]/#/$T/}" 2>&1); rc=$?
+  if [ "$rc" = 1 ] && grep "^seal " <<<"$out" | grep -qF "$2"; then pass "$1: refused"; else fail "$1: rc=$rc, wanted '$2'; got: $(tail -3 <<<"$out" | tr '\n' ' ')"; fi
+}
+second_bad "a first-form seal after the second form, same day" "seal 7: a seal of the first form after one of the second" 5 first_again:7
+second_bad "a first-form seal after the second form, on a later day" "seal 8: a seal of the first form after one of the second" 5 first_again:8
+second_bad "a second digest, same day" "seal 7: a digest of earlier seals" 5 digest_again:7
+second_bad "a second digest, on a later day" "seal 8: a digest of earlier seals" 5 digest_again:8
+second_bad "a digest in seal 1" "seal 1: a digest of earlier seals" 1 digest_again:1
+second_bad "the change without a digest, same day" "seal 6: the first seal of the second form, without a digest" 6 no_digest:6
+second_bad "the change without a digest, the seal before it on the day before" "seal 5: the first seal of the second form, without a digest" 5 no_digest:5
+
 variant "a row's pre-image edited (files re-listed, so only the row check can see it)" row \
   "python3 - <<'PY'
 import gzip,io,json,hashlib
