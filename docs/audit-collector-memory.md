@@ -24,7 +24,8 @@ The audit pod gets a memory limit of 1 GiB (the request is 128 Mi), `GOMEMLIMIT`
 
 **What a sender sees.** When the memory limiter or a full queue refuses, the collector answers 503 (HTTP) or a refusal status (gRPC). That is no guarantee:
 every request is read and unpacked before it can be refused, so enough large requests at the same moment can still end the pod (out of memory), and
-Kubernetes starts it again. A sender must repeat a refused request, and one that got no answer. Accepted records survive the crash of a pod or a node; they do not survive the loss of the volume. In the tests below every accepted record was stored.
+Kubernetes starts it again. A sender must repeat a refused request, and one that got no answer. With the queue on disk, accepted records
+survive the end of a pod or a node, as long as the volume is there. With the queue in memory they do not survive the end of the pod. In the tests below every accepted record was stored.
 
 Why: with the queue on disk and 512 Mi, 20 requests of 7.5 MB arriving at the same moment killed the pod (out of memory, exit 137) in 4 of 5 rounds. The collector reads
 each request into memory before it can refuse it, and the limiter only looked once a second.
