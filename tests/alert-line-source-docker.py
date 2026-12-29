@@ -34,7 +34,7 @@ da = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(da)
 
 NS = da.NS
-GATES = ("postgresBackupCheck", "certificateAuthorities", "authnRunningLine", "authnCertificateTimeouts")
+GATES = ("postgresBackupCheck", "certificateAuthorities", "authnRunningLine", "authnCertificateTimeouts", "nightlyReview")
 ALL = [x for g in GATES for x in ("--set", f"defaultAlerts.gates.{g}=true")] + ["--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.extended=true"]
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 HOUR, DAY = 60, 24 * 60
@@ -106,6 +106,24 @@ def usage(minutes, msg):
     return line(minutes, "krateo-llm-usage-writer", {"level": "error", "msg": msg, "component": "krateo-llm-usage-writer", "part": "current", "window_start": "2026-12-21T10:00:00Z"})
 
 
+def review(minutes, state="Completed", sources="[]"):
+    return line(minutes, "nightly-review", {"level": "INFO", "msg": f"[run] {state}: 0 proposed, 1 deduped, 0 already decided, 0 superseded, 0 unresolved target(s), degraded={sources}"})
+
+
+def crash(minutes):
+    """A crash report of an assistant as the node collector stores it (otel-collector-daemonset 0.1.73): the text is gone, the row names the words the alerts look for."""
+    r = line(minutes, "kagent", 'text not stored, not a JSON line; it contains "panic: "', ns="agents")
+    r["LogAttributes"]["krateo.not_stored"] = "not a JSON line"
+    return r
+
+
+def script(minutes, pod="check-0a1b2c3d4e5f-verify-1766800000", ns="other-checks", why="namespace not configured", path=True):
+    """A line of a check script as the node collector stores it (otel-collector-daemonset 0.1.72): the text is gone, the mark says why. A tenant shipper's row has no path."""
+    r = line(minutes, "check", "text not stored, namespace not configured", ns=ns, **{"k8s.pod.name": pod})
+    r["LogAttributes"] = {"log.iostream": "stdout", "krateo.not_stored": why, **(r["LogAttributes"] if path else {})}
+    return r
+
+
 def stalled(**kw):
     return every(14.5, 0.5, 2, lambda m: line(m, "krateo-alert-provider", {"level": "INFO", "msg": "External resource is up to date"}, **kw))
 
@@ -133,12 +151,17 @@ LINES = {
     "sre-gateway-config-skipped": (RAISE, lambda: [line(5, "agentgateway", {"level": "warn", "msg": "ADS: CONFIG WARNING", "message": [{"key": "policy/made-up", "warn": "made up"}]})], None),
     "sre-snowplow-object-not-refreshed": (RAISE, lambda: [line(5, "snowplow", {"level": "WARN", "msg": "cache.store.repair_unsupported"})], None),
     "sre-incident-checks-unknown": (RAISE, lambda: [line(5, "incident-provider", {"level": "info", "msg": "made up", "reason": "ChecksUnknown"})], None),
+    "sre-assistant-crashed": (RAISE, lambda: [crash(5)], None),
+    "sre-check-scripts-namespace-differs": (RAISE, lambda: [script(5)], None),
     "sre-alert-refused": (RAISE, lambda: [line(5, "krateo-alert-provider", {"level": "INFO", "msg": "[reconciler] Alert krateo-system/made-up refused: made up"})], None),
     "sre-audit-export-failing": (RAISE, lambda: [line(10, "snowplow", {"level": "ERROR", "msg": "audit records are not reaching the OTLP endpoint"})], None),
     "sre-audit-queue-not-sent": (RAISE, lambda: [line(10, "snowplow", {"level": "WARN", "msg": "audit queue: records could not be sent before shutdown"})], None),
     "sre-authn-not-running": (QUIET, lambda: [authn(10)], None),
     "sre-authn-signing-key-changed": (RAISE, lambda: [authn(m, "b" * 16) for m in (5, 65)], lambda: [authn(m) for m in range(125, 6 * DAY, HOUR)]),
+    "sre-authn-certificates-not-issued": (RAISE, lambda: [line(3, "authn", {"level": "warn", "service": "authn", "message": "certificate not issued in time"})], None),
     "sre-authn-certificates-delayed": (RAISE, lambda: [line(3, "authn", {"level": "warn", "service": "authn", "message": "certificate not issued in time"})], None),
+    "sre-nightly-review-partial": (RAISE, lambda: [review(60, "PartiallyCompleted", "['kubernetes']")], None),
+    "sre-nightly-review-not-running": (QUIET, lambda: [review(60)], lambda: [line(30 * HOUR, "svc", {"level": "info", "msg": "listening"})]),
     "sre-llm-usage-not-accepted": (RAISE, lambda: every(35.5, 0.5, 5, lambda m: usage(m, "usage not accepted")), None),
     "sre-llm-usage-record-refused": (RAISE, lambda: [usage(5, "usage record refused")], None),
     "sre-session-relay-permissions-unhealthy": (RAISE, lambda: [line(m, "krateo-llm-relay", {"level": "ERROR", "event": "relay.permissions.unhealthy", "reason": "too_old", "msg": "relay permissions"}) for m in (6, 1)], None),
@@ -168,7 +191,7 @@ def main():
     tokens = line_source.tokens(root)
     collected = " AND " + tokens["%COLLECTED_LINE%"]
     values = yaml.safe_load((root / da.CHART / "values.yaml").read_text())["defaultAlerts"]["alerts"]
-    texts = {a["name"]: a.get("where", "") + (a.get("fromContainerLogs") or {}).get("where", "") for a in values}
+    texts = {a["name"]: a.get("where", "") + "".join((a.get(form) or {}).get("where", "") for form in ("fromContainerLogs", "fromMaintenanceSync")) for a in values}
     named = {n for n, w in texts.items() if "%COLLECTED_LINE%" in w}
     da.check(named == set(LINES), f"every alert on one program's line has its rows here ({sorted(named ^ set(LINES))})")
     rest = {n for n, w in texts.items() if FILELOG in w} - named
@@ -205,7 +228,15 @@ def main():
                 raise SystemExit(f"FAIL {name}: the where does not hold {condition}")
             return w
 
+        def issued(rows):
+            """authn's counter of issued certificates: with these two readings some pod got one, and only then the Medium certificate alert speaks."""
+            da.ch(db.port, "TRUNCATE TABLE otel_metrics_sum")
+            if rows:
+                da.ch(db.port, "INSERT INTO otel_metrics_sum (ResourceAttributes, ServiceName, Attributes, StartTimeUnix, TimeUnix, MetricName, Value) VALUES " + ",".join(
+                    f"(map('k8s.namespace.name', '{NS}'), 'authn', map('listener', 'public'), now() - 86400, now() - {60 * age}, 'authn.certificate.issued', {value})" for age, value in rows))
+
         for name, (what, own, others) in LINES.items():
+            issued([(20, 5), (3, 6)] if name == "sre-authn-certificates-delayed" else [])
             works = what == RAISE
             fixed = others() if others else []
             expect(name, "no line of the program", fixed, not works)
@@ -219,6 +250,20 @@ def main():
                     rows = changed(own(), **{"k8s.container.name": "web"}) + fixed
                     expect(name, "the same lines from another container", rows, not works)
                     expect(name, "control: the same, without the container", rows, works, without(name, " AND " + sql))
+
+        issued([])
+
+        # the check scripts' namespace
+        name = "sre-check-scripts-namespace-differs"
+        expect(name, "a script in the right namespace", [script(5, why="script")], False)
+        expect(name, "control: with the other mark in the condition that one fires", [script(5, why="script")], True, alerts[name]["where"].replace("'namespace not configured'", "'script'"))
+        expect(name, "a tenant shipper's row, without the path of a log file", [script(5, path=False)], True)
+        expect(name, "a line of any program that quotes the text", [line(5, "svc", {"msg": "text not stored, namespace not configured"})], False)
+        rows = [script(m, pod) for m, pod in ((5, "apply-" + "0a1b2c3d" * 4), (6, "apply-" + "0a1b2c3d" * 4), (7, "check-0a-verify-1"))] + [script(9, "check-0b-verify-1", ns="tenant-a"), script(9, why="script", ns="right")]
+        db.load(ordinary() + rows)
+        q = re.search(r"(SELECT .*? LIMIT 100) \.", alerts[name]["runbook"])
+        got = [json.loads(x) for x in da.ch(db.port, q[1] + " FORMAT JSONEachRow").splitlines()] if q else []
+        da.check([(r["namespace"], int(r["pods"]), int(r["lines"])) for r in got] == [("other-checks", 2, 3), ("tenant-a", 1, 1)], f"{name}: the runbook's query counts pods and lines for each namespace: {got}")
 
         # events and objects
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)

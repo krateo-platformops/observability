@@ -205,7 +205,7 @@ def check_render(root, docs):
     # The collector tables (otel_*, krateo_audit, the trace-id lookup table and its view, their window and column steps) come from the same Job
     # since 0.1.122; tests/otel-dedup-window-docker.py holds their DDL. This test is about the billing and health objects.
     COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_",
-                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-", "expiry-cmp.health_records")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
+                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-", "report-collector-user-views", "expiry-cmp.health_records")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
     q = [s for s in scripts if not re.sub(r"^\d+-", "", s["name"]).startswith(COLLECTOR) and "non_replicated_deduplication_window" not in s["query"]
          and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"] and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
@@ -541,6 +541,7 @@ def run_checks(srv, sv, scripts, cm):
             f"GRANT CREATE DATABASE ON llm_usage.* {U}",
             f"GRANT SELECT, INSERT, CREATE TABLE ON cmp.health_records {U}", f"GRANT SELECT, INSERT, CREATE TABLE ON showback.usage_records {U}",
             f"GRANT CREATE TABLE ON default.krateo_maintenance_windows {U}", f"GRANT CREATE TABLE ON default.krateo_audit {U}",
+            f"GRANT SHOW TABLES ON default.krateo_audit_worm_mv {U}",   # (0.1.138) the step report-collector-user-views
             f"GRANT SELECT, INSERT, CREATE TABLE ON default.otel_traces_trace_id_ts {U}",
             f"GRANT CREATE VIEW ON default.otel_traces_trace_id_ts_mv {U}",
             f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_traces {U}",

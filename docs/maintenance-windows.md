@@ -278,7 +278,8 @@ Add the buckets of the rows counted (`yes`) element by element (never rows with 
 ## Operating it
 
 - **Is the sync alive?** `SELECT max(synced_at) FROM krateo_maintenance_windows` only moves when something changed. Look at the CronJob
-  `krateo-observability-maintenance-sync`: its last Job succeeded, and its log says `in sync`, `synced` or `not served`.
+  `<release>-maintenance-sync` (before 0.1.138 `<namespace>-<release>-maintenance-sync`): its last Job succeeded, and its log says `in sync`, `synced` or `not served`.
+- **Do not suspend the CronJob to switch the sync off**: `sre-kubernetes-events-missing` waits for the event of its Job (0.1.138) and fires after 30 minutes. Set `maintenanceSync.enabled=false`.
 - **A window does not exclude.** Check, in order: the object exists (`kubectl get maintenancewindows`); the latest row of its uid is not deleted
   and has the end you expect (read 1); the points you expect to be excluded lie in `[start, end + settle)`; the sync ran after you changed it.
 - **A pass fails** with `the list failed`: the job's ServiceAccount cannot list the kind, or the API refused or answered something else. Nothing was
@@ -322,7 +323,7 @@ incident of an Alert whose firing a window explains. This chart decides, for eac
 ### What it never does
 
 - It never holds back an alert whose `spec.maintenancePolicy` is `Ignore`: such an alert is judged as if no window existed, and its firing opens its
-  incident at once. Of the 94 default alerts, 40 set `Ignore`. They are the ones planned downtime cannot cause and that would hurt if missed:
+  incident at once. Of the 99 default alerts, 40 set `Ignore`. They are the ones planned downtime cannot cause and that would hurt if missed:
   tampering and leaked secrets (a JWT or a credential in telemetry or traces), refused or abused access and rights, lost audit, collector and billing records (a loss inside a window is still a loss), certificates (about to expire, a wrong
   name or chain), an Alert that was refused, a full or filling volume and the telemetry store's disk, a backup that is not good, objects left behind by a composition whose Helm release was gone, an object snowplow could not refresh by itself, a gateway
   configuration that was refused, a changed sign-in key, and the session relay's credit state and permissions. The table, one reason each, is `hack/maintenance-policy.yaml`;

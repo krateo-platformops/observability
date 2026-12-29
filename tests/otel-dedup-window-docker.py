@@ -329,8 +329,12 @@ def main():
           and scripts.index(add_col[0]) == scripts.index(logs_create) + 1, "render: ONE ADD COLUMN step, guarded by system.columns, right after the otel_logs CREATE")
     check(sum("TimestampTime" in s["query"] for s in creates) == 1 and logs_create["query"].count("TimestampTime") == 1, "render: TimestampTime is in the otel_logs CREATE only, once")
     check(not any("krateo_" in s["query"] for s in window_q), "render: no dedup step names a krateo_* table")
-    check(scripts[0]["query"].strip() == "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic" and scripts[-1]["query"].strip() == "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic",
-          "render: cmp first, llm_usage last")
+    last = [re.sub(r"^\d+-", "", s["name"]) for s in scripts[-2:]]
+    check(scripts[0]["query"].strip() == "CREATE DATABASE IF NOT EXISTS cmp ENGINE = Atomic" and last == ["database-llm_usage", "report-collector-user-views"]
+          and scripts[-2]["query"].strip() == "CREATE DATABASE IF NOT EXISTS llm_usage ENGINE = Atomic",
+          f"render: cmp first; the last two steps are llm_usage and the report on the collectors' views, in this order ({last})")
+    check(scripts[-1]["name"] + ".report" in startup["cm"] and scripts[-1]["query"].lstrip().startswith("SELECT ") and ";" not in scripts[-1]["query"],
+          "render: the last step is a report, one SELECT that changes nothing")
     first_view = min(i for i, s in enumerate(scripts) if "MATERIALIZED VIEW" in s["query"] and "otel_traces_trace_id_ts_mv" not in s["query"])  # the billing views; the trace-id view is a collector table
     check(max(scripts.index(s) for s in window_q) < first_view, "render: every dedup step comes before the billing views, whose guards need the metric tables")
     _, startup_x = render("--set", "global.otelDedup.window=12345")

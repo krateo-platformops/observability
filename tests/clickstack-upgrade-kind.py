@@ -198,6 +198,11 @@ After the upgrade it checks:
                     (`@from_env`, each ONE grants item that is exactly the fixture's statement; security_check localhost only) are added, and the ONE grants
                     item of hyperdx, and of backup, page_ddl and chart_ddl where the old release has them, gains its suffix; nothing else changes. The new
                     variables roll ClickHouse once. Name it FIRST: its suffixes are the outermost;
+      collector-user-grants
+                    ClickHouse (0.1.138, from any release): otelcollector's ONE grants item, upstream's statement on default.*, becomes exactly the fixture's
+                    (otel_writer's rights, per table), and chart_ddl's, where the old release has that user, gains SHOW TABLES on
+                    krateo_audit_worm_mv at its end; nothing else changes. It adds no variable and users.d is reloaded live, so it rides another named
+                    change's restart. Name it FIRST: its chart_ddl suffix is the outermost;
       backup-user   ClickHouse (0.1.112, from any release): the env variable CLICKHOUSE_USER_BACKUP_SHA256 (Secret clickhouse-backup-credentials), the
                      user backup (`@from_env`, profile backup, ONE grants item that is exactly the statement tests/fixtures/clickhouse-users-grants.json
                      holds for it) and the settings profile backup (6 h, 2 GiB, 4 threads, 8 queries) are added; nothing else changes. The new
@@ -2049,6 +2054,32 @@ def _strip_security_log_table(old, new):
     return problems
 
 
+OTELCOLLECTOR_UPSTREAM = "GRANT SELECT,INSERT,CREATE,SHOW ON default.*"
+COLLECTOR_VIEWS_SUFFIX = ", SHOW TABLES ON default.krateo_audit_worm_mv"
+
+
+def _strip_collector_user_grants(old, new):
+    """0.1.138 (from any release). otelcollector's ONE grants item, upstream's statement, becomes exactly the fixture's; chart_ddl's, where the old release
+    has that user, gains SHOW TABLES on krateo_audit_worm_mv at its end (where it does not, schema-job compares the whole statement with the
+    fixture). Nothing else of either user changes. No env variable changes and users.d is reloaded live, so ClickHouse is not rolled by it.
+    Name this change FIRST: its suffix is the outermost."""
+    problems = []
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = users(old).get("otelcollector"), users(new).get("otelcollector")
+    if o is None or n is None:
+        return [f"user otelcollector missing (old {o is not None}, new {n is not None})"]
+    want = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["otelcollector"]
+    if o.get("grants") != [{"query": OTELCOLLECTOR_UPSTREAM}]:
+        problems.append(f"the old otelcollector.grants is {json.dumps(o.get('grants'))[:300]}, want one item: {OTELCOLLECTOR_UPSTREAM}")
+    if n.get("grants") != want:
+        problems.append(f"otelcollector.grants is {json.dumps(n.get('grants'))[:300]}, want the fixture's: {json.dumps(want)[:300]}")
+    if not problems:
+        n["grants"] = [{"query": OTELCOLLECTOR_UPSTREAM}]   # its password is published-passwords' to compare; the final comparison holds the rest
+    if "chart_ddl" in users(old):
+        problems += _strip_end_suffix_grants(old, new, {"chart_ddl": COLLECTOR_VIEWS_SUFFIX})
+    return problems
+
+
 SLO_SNOWPLOW_SUFFIX = ", SELECT ON default.krateo_maintenance_windows"
 SLO_ROLLUP_OLD = ("GRANT SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL ON "
                   "default.krateo_slo_daily, CREATE VIEW ON default.krateo_slo_daily_mv")
@@ -2250,6 +2281,7 @@ CHANGES = {
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "audit-page-table": ("clickhouse", _strip_audit_page_table),
     "security-log-table": ("clickhouse", _strip_security_log_table),
+    "collector-user-grants": ("clickhouse", _strip_collector_user_grants),
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
     "collector-tables": ("clickhouse", _strip_collector_tables),
@@ -2651,6 +2683,21 @@ def self_test():
         for user, suffix in SECURITY_SUFFIXES.items():
             if grants and user in apt_users(n):
                 apt_users(n)[user]["grants"][0]["query"] += suffix
+        fn(n)
+        return n
+
+    CUG = ["collector-user-grants"]
+    cug_old = copy.deepcopy(sec_old)   # a release with chart_ddl
+    apt_users(cug_old)["otelcollector"] = {"password": {"@from_env": PP_OTEL_ENV}, "profile": "default", "grants": [{"query": OTELCOLLECTOR_UPSTREAM}]}
+    cug_noddl = copy.deepcopy(cug_old)
+    apt_users(cug_noddl).pop("chart_ddl")
+
+    def with_cug(fn=lambda n: None, base=None, ddl=True, otel=True):
+        n = copy.deepcopy(base or cug_old)
+        if otel:
+            apt_users(n)["otelcollector"]["grants"] = copy.deepcopy(apt_fixture["otelcollector"])
+        if ddl and "chart_ddl" in apt_users(n):
+            apt_users(n)["chart_ddl"]["grants"][0]["query"] += COLLECTOR_VIEWS_SUFFIX
         fn(n)
         return n
 
@@ -3310,6 +3357,21 @@ def self_test():
         ("security-log-table: page_ddl gains DROP TABLE", "clickhouse", sec_old, with_sec(fn=sec_more("page_ddl", ", DROP TABLE ON default.krateo_audit_page_data")), SEC, False),
         ("security-log-table: another user as well", "clickhouse", sec_old, with_sec(fn=lambda n: apt_users(n).update({"evil": {}})), SEC, False),
         ("security-log-table: an unrelated field changed", "clickhouse", sec_old, with_sec(fn=lambda n: n.update({"replicas": 2})), SEC, False),
+        ("collector-user-grants: exactly its changes", "clickhouse", cug_old, with_cug(), CUG, True),
+        ("collector-user-grants: from a release without chart_ddl", "clickhouse", cug_noddl, with_cug(base=cug_noddl), CUG, True),
+        ("collector-user-grants: beside security-log-table, named first", "clickhouse", cug_old, with_cug(base=with_sec(base=cug_old)), CUG + SEC, True),
+        ("collector-user-grants: beside security-log-table, named after it", "clickhouse", cug_old, with_cug(base=with_sec(base=cug_old)), SEC + CUG, False),
+        ("collector-user-grants: changed, not named", "clickhouse", cug_old, with_cug(), [], False),
+        ("collector-user-grants: named, no change", "clickhouse", cug_old, cug_old, CUG, False),
+        ("collector-user-grants: the old spec already has the statement", "clickhouse", with_cug(), with_cug(), CUG, False),
+        ("collector-user-grants: otelcollector keeps upstream's statement", "clickhouse", cug_old, with_cug(otel=False), CUG, False),
+        ("collector-user-grants: chart_ddl is not widened", "clickhouse", cug_old, with_cug(ddl=False), CUG, False),
+        ("collector-user-grants: otelcollector may also insert elsewhere", "clickhouse", cug_old, with_cug(fn=sec_more("otelcollector", ", INSERT ON default.krateo_slo_daily")), CUG, False),
+        ("collector-user-grants: a second grants item", "clickhouse", cug_old, with_cug(fn=lambda n: apt_users(n)["otelcollector"]["grants"].append({"query": "GRANT SELECT ON default.*"})), CUG, False),
+        ("collector-user-grants: otelcollector in another profile", "clickhouse", cug_old, with_cug(fn=lambda n: apt_users(n)["otelcollector"].update({"profile": "ingest"})), CUG, False),
+        ("collector-user-grants: chart_ddl gains SELECT as well", "clickhouse", cug_old, with_cug(fn=sec_more("chart_ddl", ", SELECT ON default.krateo_audit")), CUG, False),
+        ("collector-user-grants: another user as well", "clickhouse", cug_old, with_cug(fn=lambda n: apt_users(n).update({"evil": {}})), CUG, False),
+        ("collector-user-grants: an unrelated field changed", "clickhouse", cug_old, with_cug(fn=lambda n: n.update({"replicas": 2})), CUG, False),
         ("keeper-like: none named, identical", "keeper", {"replicas": 1}, {"replicas": 1}, SL + MM, True),
         ("keeper-like: none named, changed", "keeper", {"replicas": 1}, {"replicas": 3}, SL + MM, False),
         ("clickhouse with only mongo-memory named: a logger change is beyond it", "clickhouse", ch_old, ch_new(user=False), MM, False),
@@ -3845,12 +3907,13 @@ def main():
         t_applied = time.time()
         reload_seen = []
         if a.expect_no_roll:
-            # How long does ClickHouse take to load the new users.d after the CR changed? Read by SHOW GRANTS FOR chart_ddl (the right the
-            # class adds is the table krateo_audit), every 3 s, from the moment helm returned until the right shows or 10 minutes pass.
+            # How long does ClickHouse take to load the new users.d after the CR changed? Read by SHOW GRANTS FOR otelcollector (the wildcard
+            # on default is gone), every 3 s, from the moment helm returned until it shows or 10 minutes pass.
             def _poll_reload():
                 while time.time() - t_applied < 600 and not reload_seen:
                     try:
-                        if "krateo_audit" in ch(kube, "SHOW GRANTS FOR chart_ddl"):
+                        shown = ch(kube, "SHOW GRANTS FOR otelcollector")
+                        if "default.otel_logs" in shown and "default.*" not in shown:
                             reload_seen.append(time.time() - t_applied)
                             return
                     except Exception:
@@ -3884,7 +3947,7 @@ def main():
             "get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]), timeout=900, every=10)
         if a.expect_no_roll:
             print(f"     ClickHouse disrupted: {tracker.disruptions('clickhouse')} time(s) (UID changes plus restartCount increments); sequence: {tracker.report('clickhouse')}")
-            print("     users.d reload: chart_ddl's new right showed " + (f"{reload_seen[0]:.0f} s after helm upgrade returned" if reload_seen else "NOT within 10 minutes (or the poll never succeeded)"))
+            print("     users.d reload: otelcollector's new rights showed " + (f"{reload_seen[0]:.0f} s after helm upgrade returned" if reload_seen else "NOT within 10 minutes (or the poll never succeeded)"))
             for j in kube.json("get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"]:
                 st = j.get("status") or {}
                 print(f"     schema Job {j['metadata']['name']}: succeeded {st.get('succeeded', 0)}, failed pods {st.get('failed', 0)}, started {st.get('startTime')}, completed {st.get('completionTime')}")

@@ -822,7 +822,15 @@ type: application
 # 0.1.137 (also): the alerts on Kubernetes events and on CompositionDefinitions count only rows that the cluster collector made from the Kubernetes API (no scope name, not a line of a log file). Everything else in them is unchanged.
 # 0.1.137 (also): sre-krateo-provider-connection-failure and sre-krateo-composition-observe-failure read the controllers' error lines where container logs are collected (new field fromContainerLogs of an alert entry), and the events where they are not; sre-krateo-composition-reconcile-error leaves out the second line of a failed connection; sre-pod-oomkilled also counts the kubelet's event SystemOOM.
 # 0.1.137 (also): query 1 in the runbooks of sre-collector-losing-data, sre-collector-audit-records-lost, sre-audit-queue-not-sent and sre-audit-page-check-stopped runs on ClickHouse 26.10.
-version: 0.1.137
+# 0.1.138: two alerts about the nightly review, off by default (defaultAlerts.gates.nightlyReview, settings in defaultAlerts.nightlyReview). sre-nightly-review-partial (Medium): the newest review had to do without a source that defaultAlerts.nightlyReview.expectedMissing does not name (empty by default). sre-nightly-review-not-running (Medium): no review has finished for 27 hours. 73 default Alerts, as before.
+# 0.1.138 (also): sre-check-scripts-namespace-differs (Medium, core): the output of a check script was not stored, because its namespace is not in the node collector's scriptOutput.namespaces. It needs otel-collector-daemonset 0.1.72 or later. One default Alert more.
+# 0.1.138 (also): sre-authn-certificates-not-issued (High) also fires when authn's metrics are missing, and sre-authn-certificates-delayed (Medium) only when a certificate was issued; both also read rows without a namespace, and the counter of the timeouts as well as the line. Off by default, as before.
+# 0.1.138 (also): the description of sre-audit-queue-not-sent names the queue whose counter and line it reads.
+# 0.1.138 (also): sre-authn-sign-in-errors (Medium, core): authn answered at least 5 requests to one sign-in address with 500 in 15 minutes and none with 200. It needs authn 0.110.0 or later, whose metrics name authn's own addresses; with an older one it is silent. One default Alert more.
+# 0.1.138 (also): sre-assistant-crashed (High, core): a container named kagent was restarted, or wrote a crash report (the crash report needs otel-collector-daemonset 0.1.73 or later; restarts are counted without it). sre-app-panic and sre-app-out-of-memory leave the rows marked by that version out, so one crash does not set off this one and them. One default Alert more.
+# 0.1.138 (also): the view krateo_audit_page has four columns more, for records of audit records that could not be sent (action audit.gap): c_gap_count, c_gap_first, c_gap_last, c_gap_reason. The table behind it keeps its columns; the schema Job changes rv_page and the view in place.
+# 0.1.138 (also): 37 default Alerts carry the annotation observability.krateo.io/records: context: their condition asks about other rows, so the rows shown with them are not the cause. The runbooks of seven certificate alerts say that an incident may cover more than one certificate.
+version: 0.1.138
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

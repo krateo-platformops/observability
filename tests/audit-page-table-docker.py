@@ -15,6 +15,7 @@ What it holds:
          source row for row (EXCEPT both ways) with duplicates kept (identical keyless records have distinct row numbers);
        - after three clean checks the next apply switches the view to the table (read auto); until then it reads krateo_audit;
        - a new record reaches the page within a few refresh intervals; a late record (three days old) is healed by the refresh; nothing is copied twice;
+       - a gap record (action audit.gap) shows its number, period and reason from both fills, the refresh and krateo_audit; a version without those columns and back;
        - a run against a complete schema issues no DDL; read source puts the view back and read auto switches again;
        - rights: the portal's login reads the view and page_check and not the table; page_ddl cannot DROP a table (but the page's three views), TRUNCATE, ALTER DELETE or read other tables;
          chart_ddl cannot read krateo_audit; the two definers read and write exactly what they were given;
@@ -140,7 +141,8 @@ def check_render(B, root, docs, docs_off, docs_src):
     rp = by["report-page-doubled"]
     check(rp["only"] == "cronjob" and rp["report"] and "t > s" in rp["guard"] and "t > s" in rp["query"] and "INSERT" not in rp["query"].upper() and "ALTER" not in rp["query"].upper(),
           "the report step: CronJob only, changes nothing, lists the days whose table holds MORE rows than the audit log (guard and statement)")
-    check(all(s["only"] is None and s["report"] is None for s in sts if s["name"] != "report-page-doubled"), "no other step is CronJob-only or a report")
+    check(all(s["only"] is None and s["report"] is None for s in sts if s["name"] not in ("report-page-doubled", "report-collector-user-views")),
+          "no other step is CronJob-only or a report (report-collector-user-views is tests/clickhouse-users-docker.py's)")
     check("system.tables" in by["table-krateo_audit_page_data"]["guard"] and "= 0" in by["table-krateo_audit_page_data"]["guard"],
           "the table is created only when it does not exist (and krateo_audit does)")
     check("rv_page') = 0" in by["backfill-recent"]["guard"], "the first fill of the newest days runs only while rv_page does not exist (one writer)")
@@ -241,6 +243,46 @@ def row_json(ts, action, user, dup=0):
     return json.dumps({"Timestamp": ts, "ScopeName": "github.com/krateo-platformops/snowplow/audit", "TraceId": f"t{abs(hash((ts, action, user))) % 10**8:08d}" if not dup else "",
                        "LogAttributes": {"krateo.action": action, "user.name": user, "k8s.namespace.name": "ns-" + user[-1], "http.request.method": "GET",
                                          "krateo.audit.verb": "get"}})
+
+
+GAP = ("c_gap_count", "c_gap_first", "c_gap_last", "c_gap_reason")
+
+
+def gap_json(ts, count, reason):
+    """The record of audit records that could not be sent (the audit library's action audit.gap, v0.34.0). Its action is all the page needs beside the four values."""
+    return json.dumps({"Timestamp": ts, "ScopeName": "github.com/krateo-platformops/snowplow/audit", "TraceId": "",
+                       "LogAttributes": {"krateo.action": "audit.gap", "krateo.audit.outcome": "failure", "krateo.audit.gap.count": str(count), "krateo.audit.gap.first_unix_nano": f"1766800000{count:09d}",
+                                         "krateo.audit.gap.last_unix_nano": f"1766800060{count:09d}", "krateo.audit.gap.reason": reason}})
+
+
+def gaps(srv):
+    """The gap records as the page's view shows them: {count or "": (first, last, reason, changed fields)}, and how many rows."""
+    out = srv.s(f"SELECT {', '.join(GAP)}, c_changed_fields FROM default.krateo_audit_page WHERE c_action = 'audit.gap' ORDER BY Timestamp FORMAT JSONCompactEachRow")
+    rows = [json.loads(x) for x in out.splitlines()] if out.startswith("[") else []
+    return {r[0]: tuple(r[1:]) for r in rows}, len(rows)
+
+
+def gap(count, reason):
+    return {str(count): (f"1766800000{count:09d}", f"1766800060{count:09d}", reason, "")}
+
+
+def before_gaps(cm):
+    """The schema ConfigMap of a chart version without the four gap columns: the fills and rv_page copy the changed fields as they are, the page's view has no such column."""
+    plain = "LogAttributes['krateo.audit.changed_fields']"
+    d, hit = dict(cm["data"]), {"copy": 0, "view": 0}
+    for k, v in d.items():
+        w, a = re.subn(r"if\(LogAttributes\['krateo\.action'\] = 'audit\.gap', toJSONString\(\[[^\]]*(?:\][^\]]*){4}\]\), " + re.escape(plain) + r"\)", lambda _: plain, v)
+        w, b = re.subn(r"if\(t\.c_action = 'audit\.gap', (?:'', t\.c_changed_fields\) AS c_changed_fields|JSONExtractString\(t\.c_changed_fields, \d\), ''\) AS c_gap_\w+, )", lambda m: "" if "JSON" in m[0] else "c_changed_fields", w)
+        hit["copy"] += a
+        hit["view"] += b
+        d[k] = w
+    for step in ("-view-rv_page-", "-view-krateo_audit_page-table"):   # these two carry a marker of their definition
+        old = re.search(r"chart-ddl:[0-9a-f]{16}", " ".join(d[k] for k in d if step in k and k.endswith(".sql") and not k.endswith(".guard.sql"))).group(0)
+        for k in d:
+            if step in k:
+                d[k] = d[k].replace(old, "chart-ddl:" + hashlib.sha256(old.encode()).hexdigest()[:16])
+    check(hit["copy"] >= 4 and hit["view"] == 5 and "audit.gap" not in "".join(v for k, v in d.items() if "backfill" in k or "rv_page" in k or "page-table" in k), f"the test makes the older version's statements ({hit})")
+    return dict(cm, data=d)
 
 
 def tsfmt(t):
@@ -1151,6 +1193,9 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
         if os.environ.get("AUDIT_PAGE_CONCURRENT"):
             concurrent_fill(srv, cm, int(os.environ["AUDIT_PAGE_CONCURRENT"]))
             return
+        starts = day_starts(now)   # one gap record in a day of the recent fill, one in a day of the older one; and changed fields of an ordinary record
+        plant(srv, [gap_json(tsfmt(starts[1] + dt.timedelta(seconds=300)), 7, "queue_full"), gap_json(tsfmt(starts[11] + dt.timedelta(seconds=300)), 12, 'made "up", a|b'),
+                    json.dumps({"Timestamp": tsfmt(starts[1] + dt.timedelta(seconds=301)), "ScopeName": "x", "LogAttributes": {"krateo.action": "fields", "krateo.audit.changed_fields": '["spec.a"]'}})])
         for s_ in ("DROP VIEW default.rv_page", "DROP VIEW default.rv_check", "DROP VIEW default.krateo_audit_page", "DROP TABLE default.krateo_audit_page_data SYNC",
                    "DROP TABLE default.page_check SYNC"):
             srv.s(s_)
@@ -1187,6 +1232,15 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
         ok, msg = equal_to_source(srv)
         a = n(srv, "SELECT count() FROM default.krateo_audit_page WHERE Timestamp < now() - INTERVAL 2 MINUTE")
         check(ok and a == n(srv, "SELECT count() FROM default.krateo_audit WHERE Timestamp < now() - INTERVAL 2 MINUTE"), f"the view gives the source's count ({a}); {msg}")
+        # --- the four values of a gap record, from both fills and from the refresh; the same from krateo_audit (below, read source)
+        filled = {**gap(7, "queue_full"), **gap(12, 'made "up", a|b')}
+        check(gaps(srv) == (filled, 2), f"the view shows the gap records of both fills: number, first, last, reason ({gaps(srv)})")
+        fields = lambda: n(srv, "SELECT c_changed_fields, c_gap_count, c_gap_first, c_gap_last, c_gap_reason FROM default.krateo_audit_page WHERE c_action = 'fields' FORMAT JSONCompactEachRow")
+        check(json.loads(fields() or "[]") == ['["spec.a"]', "", "", "", ""], f"an ordinary record keeps its changed fields and has no gap value ({fields()})")
+        plant(srv, [gap_json(tsfmt(dt.datetime.utcnow()), 3, "shutdown")])
+        seen = {**filled, **gap(3, "shutdown")}
+        got = wait_until(lambda: gaps(srv) == (seen, 3), 4 * EVERY + 10)
+        check(got is not None, f"and the one the refresh brings ({got} s, {gaps(srv)})")
         # --- a new record, a late record
         plant(srv, [row_json(tsfmt(dt.datetime.utcnow()), "fresh", "userz")])
         got = wait_until(lambda: n(srv, "SELECT count() FROM default.krateo_audit_page WHERE c_action = 'fresh'") == "1", 4 * EVERY + 10)
@@ -1205,9 +1259,32 @@ def run_server(B, root, chc, cm, cm_src, cm_chg, alerts, where_fill1, where_fill
         rc, log = srv.apply()
         check(rc == 0 and view_reads(srv) == "source", f"read source: the view reads krateo_audit again (rc {rc}, reads {view_reads(srv)})")
         check(n(srv, "SELECT count() FROM default.krateo_audit_page WHERE c_action IN ('late', 'fresh')") == "21", "the page still answers, the same")
+        check(gaps(srv) == (seen, 3), f"the gap records read the same from krateo_audit ({gaps(srv)})")
         srv.load_schema(cm)
         rc, log = srv.apply()
         check(rc == 0 and view_reads(srv) == "table", f"read auto again: the view reads the table (rc {rc}, reads {view_reads(srv)})")
+        # --- back to a version without the gap columns, and forward again: the table is the same, so the older version's fill still fits
+        old_day = starts[11].strftime("%Y-%m-%d")
+        srv.load_schema(before_gaps(cm))
+        srv.s(f"ALTER TABLE default.krateo_audit_page_data DROP PARTITION '{old_day}'")
+        t_ = mark(srv)
+        rc, log = srv.apply()
+        ok, msg = equal_to_source(srv)
+        check(rc == 0 and ok, f"the older version: its fill brings the day {old_day} back, the table equals the source (rc {rc}, {msg})")
+        columns = lambda: n(srv, "SELECT count() FROM system.columns WHERE database = 'default' AND table = 'krateo_audit_page' AND startsWith(name, 'c_gap_')")
+        check(columns() == "0" and view_reads(srv) == "table", f"its view has no gap column and reads the table ({columns()}, {view_reads(srv)}, {ddl_what(srv, t_)})")
+        plant(srv, [gap_json(tsfmt(dt.datetime.utcnow()), 5, "refused")])
+        got = wait_until(lambda: n(srv, "SELECT count() FROM default.krateo_audit_page WHERE c_action = 'audit.gap'") == "4", 4 * EVERY + 10)
+        check(got is not None, f"its refresh goes on ({got} s)")
+        srv.load_schema(cm)
+        rc, log = srv.apply()
+        check(rc == 0 and columns() == "4" and view_reads(srv) == "table", f"the upgrade gives the view its four columns, on the table that is there (rc {rc}, {columns()})")
+        plant(srv, [gap_json(tsfmt(dt.datetime.utcnow()), 9, "too_large")])
+        want = ({**gap(7, "queue_full"), **gap(3, "shutdown"), **gap(9, "too_large"), "": ("", "", "", "")}, 5)
+        got = wait_until(lambda: gaps(srv) == want, 4 * EVERY + 10)
+        check(got is not None, f"a gap record from after the upgrade has its values; the two the older version copied have none and are there once ({got} s, {gaps(srv)})")
+        if os.environ.get("AUDIT_PAGE_STOP_AFTER") == "gaps":   # the fills, the switch and the gap records only
+            return
         # --- a changed definition of the two refreshable views, on this database (on a Replicated one with AUDIT_PAGE_REPLICATED=1): the first chart
         #     change after the first release needs MODIFY QUERY and MODIFY REFRESH on views that already run. Forward, then back; the feed never stops.
         for label, cm_x, every in (("longer interval", cm_chg, EVERY + 5), ("the original interval", cm, EVERY)):

@@ -6,7 +6,8 @@ in time" (the text in the field "message", at most one line per 10 seconds and p
 counts the ones that came. Both counters are cumulative, have the attribute listener, start at 0 and are sent every 30 seconds. The rows are made up in that format, but for part 5.
 
 1. Render. Off by default; the gate adds the two and nothing else; the texts fit HyperDX; the namespace is a value.
-2. Which one fires: nobody gets a certificate = High; some pod does = Medium; no counters = Medium; no timeout, no line, an older authn = none. Never both.
+2. Which one fires where somebody waits in vain (the line, or the counter of the timeouts): nobody gets a certificate, or no counters at all = High; some pod does = Medium.
+   No timeout, no line, an older authn = none. Never both. Pods whose rows have no namespace count as this platform's. The conditions of 0.1.137 (tests/fixtures) must fail three of these cases.
 3. A pod that starts anew, a pod that is gone, another namespace, a count from long ago, a timeout that is too fresh, a line that quotes the text.
 4. Minute by minute: the signer stops, and works again.
 5. What a real authn 0.108.0 sent and wrote while the signer was stopped (tests/fixtures/authn-certificate-rows.json), and two pods whose names are missing.
@@ -25,6 +26,7 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # the tests folder is not on the path under `python3 -I`
 import hyperdx_lines  # noqa: E402
+import line_source  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("defalerts", HERE / "definition-alerts-docker.py")
 da = importlib.util.module_from_spec(spec)
@@ -63,9 +65,9 @@ def main():
         check(not any(k in a for k in ("groupBy", "metricRef", "aggregation", "ratio")), f"{n}: a log alert, so it opens an incident")
         check(len(a["runbook"]) <= 3072 and len(a["description"]) + 2 + len(a["runbook"]) <= 4096 and "{{" not in a["description"] + a["runbook"] + a["where"], f"{n}: texts HyperDX takes")
         check("it is silent" in a["description"] and "OK is not proof" in a["description"], f"{n}: the description says when it is silent and that OK is not proof")
-        check("%AUTHN" not in a["where"] and f"= '{da.NS}'" in a["where"], f"{n}: reads the release's namespace when none is set")
+        check("%AUTHN" not in a["where"] and f"IN ('{da.NS}', '')" in a["where"], f"{n}: reads the release's namespace when none is set")
     other = da.render(root, *GATE, "--set", "defaultAlerts.authn.namespace=sign-in")
-    check(all("= 'sign-in'" in other[n]["where"] and f"'{da.NS}'" not in other[n]["where"] for n in (NONE, SOME)), "defaultAlerts.authn.namespace is the namespace both read")
+    check(all("IN ('sign-in', '')" in other[n]["where"] and f"'{da.NS}'" not in other[n]["where"] for n in (NONE, SOME)), "defaultAlerts.authn.namespace is the namespace both read")
 
     with da.DB(root) as db:
         def load(readings, lines):
@@ -99,6 +101,8 @@ def main():
         def case(label, readings, lines, want, where=None):
             load(readings, lines)
             got = state(where)
+            if where is None:
+                check(got != (True, True), f"{label}: never both")
             check(got == want, f"{label}: High {'on' if want[0] else 'off'}, Medium {'on' if want[1] else 'off'} (got {got})")
 
         high, medium, quiet = (True, False), (False, True), (False, False)
@@ -113,7 +117,7 @@ def main():
         case("a line that reports what was held back, count 7", pod(issued=[2], late=[3] * 7), [line(3, count=7, issued=1)], medium)
         case("certificates and no timeout", pod(issued=[1, 2, 3, 4]), [], quiet)
         case("nobody signs in", pod(), [], quiet)
-        case("no counters, lines", [], [line(3), line(4)], medium)
+        case("no counters, lines", [], [line(3), line(4)], high)
         case("an older authn: no counters, no line", [], [], quiet)
         case("counters that count from 0 in a pod that started 6 minutes ago", fresh, [line(3)], high)
         case("a pod that started 6 minutes ago got its first certificate", pod(late=[3], since=DAY) + pod("authn-2", issued=[4], since=6), [line(3)], medium)
@@ -130,6 +134,35 @@ def main():
                  (4, json.dumps({"level": "info", "service": "autopilot", "message": "seen: " + line(4)[1]}), "autopilot", da.NS, "ap-1")]
         case("lines that quote the text", [], quote, quiet)
         case("another program's line with the same text", [], [line(3, service="other")], quiet)
+
+        # rows without a namespace, and platforms whose metrics are missing (0.1.138)
+        nameless = pod("", late=[3, 4], ns="")
+        idle, rush_lines = pod("authn-2"), [line(3), line(4, "authn-2")]
+        case("a pod without names waits, a named one gets certificates", nameless + pod("authn-2", issued=[2, 6]), [line(3), line(4)], medium)
+        case("a named pod waits, one without names gets certificates", dead + pod("", issued=[2, 6], ns=""), [line(3), line(4)], medium)
+        case("a pod without names waits in vain, an idle named one beside it", nameless, [], high)
+        case("the same with the idle one", nameless + idle, [line(3)], high)
+        case("an ordinary rush, metrics there", pod(issued=[1, 2, 5], late=[3]) + pod("authn-2", issued=[2], late=[4]), rush_lines, medium)
+        case("an ordinary rush, no metrics", [], rush_lines, high)
+        case("nobody waits, no metrics", [], [], quiet)
+        case("nobody waits, rows without names", pod("", issued=[2, 3], ns=""), [], quiet)
+        case("no pod has names, no certificate", nameless + pod("", late=[5], ns="", since=DAY - 5), [line(3)], high)
+        case("no pod has names, certificates come", nameless + pod("", issued=[2, 6], ns="", since=DAY - 5), [line(3)], medium)
+        case("the counter alone, no line, a named pod", dead, [], high)
+        case("the counter alone, no line, a named pod, certificates come", two, [], medium)
+        case("the counter alone, no line, no names, certificates come", nameless + pod("", issued=[2, 6], ns="", since=DAY - 5), [], medium)
+        case("a line without a namespace", [], [line(3, ns="")], high)
+        fixture = json.loads((HERE / "fixtures" / "authn-certificate-wheres-0.1.137.json").read_text())
+        before = {}
+        for n, w in fixture.items():
+            for token, sql in line_source.tokens(root).items():
+                w = w.replace(token, sql)
+            before[n] = w.replace("%AUTHN_NAMESPACE%", da.NS)
+        check(set(before) == {NONE, SOME} and not any(re.search(r"%[A-Z_]+%", w) for w in before.values()), "the conditions of 0.1.137 are complete")
+        case("0.1.137's conditions: no metrics at all gives the Medium one", [], [line(3), line(4)], medium, before)
+        case("0.1.137's conditions: the pod without names and the idle one give nothing", nameless + idle, [], quiet, before)
+        case("0.1.137's conditions: with the line as well, still not the High one", nameless + idle, [line(3)], quiet, before)
+        case("0.1.137's conditions: a rush without metrics gives the Medium one", [], rush_lines, medium, before)
 
         # the signer stops m minutes ago; two people a minute try to sign in, before that they got their certificates
         seen = []
@@ -188,11 +221,13 @@ def main():
             return {n: on[n]["where"].replace(a, b)}
         reads = [(3, line(3)[1], "authn", da.NS, "authn-1")]
         case("counter-test: with the count since the start as the rise the High one never fires", dead, reads, quiet, swapped(NONE, "maxIf(Value, TimeUnix <= now() - INTERVAL 540 SECOND)", "0"))
-        case("counter-test: without the counters' presence a platform without metrics is quiet", [], reads, quiet, swapped(SOME, "TimeUnix > now() - INTERVAL 540 SECOND) = 0 OR", "TimeUnix > now() - INTERVAL 540 SECOND) = 1 OR"))
-        case("counter-test: read from msg, authn's line is not seen", rush, reads, quiet, swapped(SOME, "JSONExtractString(Body, 'message')", "JSONExtractString(Body, 'msg')"))
-        case("counter-test: a pod that started 6 minutes ago must count from 0", pod("authn-1", late=[5.9], since=6), reads, quiet,
+        ours = f"IN ('{da.NS}', '')"
+        case("counter-test: with named rows only, a pod without names that gets certificates is not seen", pod("", issued=[2, 6], ns="") + dead, reads, (True, True), swapped(NONE, ours, f"= '{da.NS}'"))
+        case("counter-test: without the counter, a platform whose line does not arrive is quiet", dead, [], quiet, swapped(NONE, "'authn.certificate.wait.timed_out'", "'made.up'"))
+        case("counter-test: read from msg, authn's line is not seen", [], reads, quiet, swapped(NONE, "JSONExtractString(Body, 'message')", "JSONExtractString(Body, 'msg')"))
+        case("counter-test: a pod that started 6 minutes ago must count from 0", pod("authn-1", late=[5.9], since=6), [], quiet,
              swapped(NONE, "if(StartTimeUnix > now() - INTERVAL 450 SECOND, 0, ", "if(StartTimeUnix > now() - INTERVAL 1 SECOND, 0, "))
-        case("counter-test: the namespace decides whose certificates count", dead + pod("authn-x", issued=[1, 2, 3], ns="tenant-a"), reads, quiet, swapped(NONE, f"ResourceAttributes['k8s.namespace.name'] = '{da.NS}'", "1"))
+        case("counter-test: the namespace decides whose certificates count", dead + pod("authn-x", issued=[1, 2, 3], ns="tenant-a"), reads, quiet, swapped(NONE, f"ResourceAttributes['k8s.namespace.name'] {ours}", "1"))
     print(f"{'FAILED' if da.FAILS else 'OK'}: {da.FAILS} failed check(s)")
     sys.exit(1 if da.FAILS else 0)
 

@@ -24,6 +24,10 @@ on:
       - "charts/krateo-page-monitor/**"
       - "tests/authn-alerts-docker.py"
       - "tests/authn-certificate-alerts-docker.py"
+      - "tests/authn-sign-in-errors-docker.py"
+      - "tests/assistant-crash-alert-docker.py"
+      - "tests/nightly-review-alerts-docker.py"
+      - "charts/otel-collector-daemonset/**"
       - "tests/definition-alerts-docker.py"
       - "tests/ch_ready.py"
       - "tests/hyperdx_lines.py"
@@ -52,6 +56,10 @@ on:
       - "charts/krateo-page-monitor/**"
       - "tests/authn-alerts-docker.py"
       - "tests/authn-certificate-alerts-docker.py"
+      - "tests/authn-sign-in-errors-docker.py"
+      - "tests/assistant-crash-alert-docker.py"
+      - "tests/nightly-review-alerts-docker.py"
+      - "charts/otel-collector-daemonset/**"
       - "tests/definition-alerts-docker.py"
       - "tests/ch_ready.py"
       - "tests/hyperdx_lines.py"
@@ -120,6 +128,16 @@ jobs:
       - name: sre-authn-certificates-not-issued and sre-authn-certificates-delayed over authn's line and counters
         if: ${{ !cancelled() }}
         run: python3 tests/authn-certificate-alerts-docker.py .
+      - name: sre-authn-sign-in-errors over authn's request counter
+        if: ${{ !cancelled() }}
+        run: python3 tests/authn-sign-in-errors-docker.py .
+      - name: sre-assistant-crashed over crash reports and restarts
+        if: ${{ !cancelled() }}
+        run: python3 tests/assistant-crash-alert-docker.py .
+      # The two alerts over the last line of a nightly review (off by default): printed lines go through the node collector into the store, then the rules.
+      - name: sre-nightly-review-partial and sre-nightly-review-not-running over the last line of a review
+        if: ${{ !cancelled() }}
+        run: python3 tests/nightly-review-alerts-docker.py .
       # HyperDX, ClickHouse, alert-provider and an agent write an alert's query or text into their own logs: no rendered log alert may open on such a line.
       - name: No log alert opens on a line that quotes its own query
         if: ${{ !cancelled() }}

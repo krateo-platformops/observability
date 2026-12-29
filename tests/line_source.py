@@ -5,7 +5,7 @@ import re
 
 TEMPLATE = "charts/krateo-observability/templates/default-alerts.yaml"
 # the container that writes the line, where it is not called like its Deployment (the charts' own names)
-CONTAINER = {"krateo-certificate-probe": "probe", "krateo-llm-usage-writer": "writer", "krateo-alert-provider": "handler"}
+CONTAINER = {"krateo-certificate-probe": "probe", "krateo-llm-usage-writer": "writer", "krateo-alert-provider": "handler", "nightly-review": "review"}
 
 
 def tokens(root):

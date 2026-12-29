@@ -29,6 +29,7 @@ sre-krateo-composition-objects-shared: 'OK also comes when the composition''s co
 sre-krateo-provider-connection-failure: 'OK also comes when the controller is at rest or stopped or its lines do not arrive, or when the object is deleted, not only when it works again; where container logs are not collected it reads events, which thin out while the fault stands'
 sre-rest-controller-vendor-5xx: not measured yet, treated as a one-off event
 sre-rest-controller-vendor-5xx-persistent: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
+sre-assistant-crashed: 'OK comes an hour after the last crash, whether or not its cause is gone'
 sre-app-panic: 'a one-off log row: OK says only that no new row came'
 sre-app-out-of-memory: 'a one-off log row: OK says only that no new row came'
 sre-certificate-expiry-warning: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
@@ -50,7 +51,7 @@ sre-llm-usage-not-accepted: 'OK also comes when the writer stops or has nothing 
 sre-llm-usage-record-refused: 'OK means that no such line came for 24 hours; a record older than 32 hours is not sent again and stays out'
 sre-audit-queue-not-sent: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-authn-not-running: 'OK also comes when the other container logs of the namespace stop arriving (the alert then cannot judge), not only when authn writes its line again'
-sre-authn-certificates-not-issued: 'OK also comes when nobody tries to sign in, or when the counters stop arriving; a person closes it'
+sre-authn-certificates-not-issued: 'OK also comes when nobody tries to sign in, or when neither the line nor the counters arrive; a person closes it'
 sre-authn-certificates-delayed: 'OK also comes when nobody tries to sign in; a person closes it'
 sre-authn-signing-key-changed: 'OK comes 24 hours after the change by itself; it does not say that the change was explained'
 sre-collector-losing-data: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
@@ -61,6 +62,7 @@ sre-jwt-in-telemetry: 'a leak happened: OK is no recovery, a person must close i
 sre-jwt-in-traces: 'a leak happened: OK is no recovery, a person must close it'
 sre-credential-header-in-traces: 'a leak happened: OK is no recovery, a person must close it'
 sre-widget-request-loop: 'a one-off log row: OK says only that no new row came'
+sre-check-scripts-namespace-differs: 'OK also comes when no script runs, not only when the two settings agree'
 sre-incident-checks-unknown: 'a one-off log row: OK says only that no new row came'
 sre-alert-refused: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
 sre-audit-export-failing: 'a probe or log alert read from container logs with no evidenceWhere: another node''s logs still arrive when this stream has stopped, so absence is not proof of health'
@@ -89,3 +91,6 @@ sre-snowplow-register-filling: "OK also comes when the pod's readings stop, not 
 sre-snowplow-register-full: "OK also comes when the pod's readings stop, and a restart without a higher limit fills the register again; a person closes it"
 sre-snowplow-object-not-refreshed: "a one-off line: OK says only that no new one came, not that the objects are current; a person closes it"
 sre-snowplow-api-server-unreachable: "OK also comes when the pod's readings stop; a person closes it"
+sre-authn-sign-in-errors: 'OK also comes when nobody tries to sign in, or when the counter stops arriving; a person closes it'
+sre-nightly-review-partial: 'OK also comes when the newest review grows too old, not only when a review had all its sources'
+sre-nightly-review-not-running: 'OK also comes when the older container logs leave the store, and after a review started by hand, not only when the nightly one runs again'

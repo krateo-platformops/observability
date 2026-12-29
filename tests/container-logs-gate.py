@@ -32,8 +32,8 @@ import line_source  # noqa: E402
 CHART = "charts/krateo-observability"
 CONTAINER_LOG = {
     "sre-alert-provider-stalled", "sre-krateo-composition-reconcile-error", "sre-krateo-composition-refused", "sre-rest-controller-vendor-5xx",
-    "sre-rest-controller-vendor-5xx-persistent", "sre-app-panic", "sre-app-out-of-memory",
-    "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-rbac-denied-burst", "sre-upstream-timeouts",
+    "sre-rest-controller-vendor-5xx-persistent", "sre-app-panic", "sre-app-out-of-memory", "sre-assistant-crashed",
+    "sre-certificate-expiry-warning", "sre-incident-checks-unknown", "sre-check-scripts-namespace-differs", "sre-rbac-denied-burst", "sre-upstream-timeouts",
     "sre-snowplow-credential-refused", "sre-gateway-config-rejected", "sre-gateway-config-skipped", "sre-alert-refused",
     "sre-audit-export-failing", "sre-audit-queue-not-sent", "sre-collector-audit-records-lost", "sre-collector-losing-data",
     "sre-certificate-expires-soon", "sre-certificate-expires-very-soon", "sre-certificate-wrong-name-or-chain",
@@ -47,7 +47,8 @@ CONTAINER_LOG = {
     "sre-llm-usage-not-accepted", "sre-llm-usage-record-refused",
     "sre-certificate-authority-expires-soon", "sre-certificate-authority-expires-very-soon", "sre-certificate-authority-not-readable",
     "sre-authn-not-running", "sre-authn-signing-key-changed",
-    "sre-authn-certificates-not-issued", "sre-authn-certificates-delayed",
+    "sre-authn-certificates-not-issued", "sre-authn-certificates-delayed", "sre-authn-sign-in-errors",
+    "sre-nightly-review-partial", "sre-nightly-review-not-running",
     "sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-audit-page-check-stopped",
 }
 # Rules with two sources: container logs where they are collected (fromContainerLogs), events where they are not. They render in both cases.
@@ -109,7 +110,8 @@ def main():
     on_by_default = {g for g in ("maintenanceSync", "auditPage") if values[g]["enabled"]}
     waiting = {a["name"] for a in alerts if a.get("gate") and a["gate"] not in on_by_default}
     alerts = [a for a in alerts if a["name"] not in waiting]
-    core = {a["name"] for a in alerts if a.get("tier", "core") != "extended"}
+    # the form an entry has where the maintenance-window sync runs (fromMaintenanceSync) is the one that renders by default, with its tier
+    core = {a["name"] for a in alerts if ((a.get("fromMaintenanceSync") or {}).get("tier") or a.get("tier", "core")) != "extended"}
     every = {a["name"] for a in alerts}
     for label, extra, universe in (("core", [], core), ("extended", ["--set", "defaultAlerts.extended=true"], every)):
         on, m_on = render(root, *extra)
