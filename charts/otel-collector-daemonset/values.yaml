@@ -77,10 +77,17 @@ auditCollector:
   resources:
     limits:
       cpu: 500m
-      memory: 512Mi
+      memory: 1Gi
     requests:
       cpu: 50m
       memory: 128Mi
+  # MEMORY with the queue in memory (the default). With the queue on disk, queue.disk.memory below takes its place. docs/audit-collector-memory.md.
+  #   goMemLimit            GOMEMLIMIT of the process: the Go runtime collects harder before it reaches the container's limit. It must be below
+  #                         resources.limits.memory, or the render refuses. Empty: no GOMEMLIMIT. Without a memory limit it is not set.
+  #   limiterCheckInterval  how often the memory limiter reads the memory.
+  memory:
+    goMemLimit: 800MiB
+    limiterCheckInterval: 100ms
   # THE QUEUE ON DISK (0.1.65, off by default; off, the render is 0.1.64's, a Deployment). On: a StatefulSet with one volume per copy, and every
   # ClickHouse exporter of this pod keeps its sending queue in a file on it. A record that was accepted is still there after the pod is replaced,
   # killed or moved. Not after the loss of the VOLUME (a node's disk, a zone): there is no second copy, and the records on a volume that cannot be
@@ -111,9 +118,9 @@ auditCollector:
       # fsync after every write: an accepted record survives a node crash, not only the end of the process. Costs time per request.
       fsync: true
       # MEMORY while the queue is on disk (sized for 20 requests of 7.5 MB at the same moment; measured, docs/audit-collector-memory.md).
-      # Only applies when `enabled` is true; off, everything above (auditCollector.resources) stays as it is.
+      # Only applies when `enabled` is true; off, auditCollector.resources and auditCollector.memory apply.
       #   limit                 the container's memory LIMIT (the request stays what auditCollector.resources says).
-      #   goMemLimit            GOMEMLIMIT of the process: the Go runtime collects harder before it reaches the limit. Below `limit`.
+      #   goMemLimit            GOMEMLIMIT of the process: the Go runtime collects harder before it reaches the limit. Below `limit`, or the render refuses.
       #   limiterCheckInterval  how often the memory limiter reads the memory.
       memory:
         limit: 1Gi

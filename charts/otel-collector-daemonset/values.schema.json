@@ -807,6 +807,15 @@
           "type": "object",
           "additionalProperties": true
         },
+        "memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "GOMEMLIMIT and the memory limiter's check interval while the queue is in memory. The container's limit is resources.limits.memory.",
+          "properties": {
+            "goMemLimit": {"type": "string", "pattern": "^$|^[1-9][0-9]*(MiB|GiB)$", "description": "Below resources.limits.memory. Empty: no GOMEMLIMIT."},
+            "limiterCheckInterval": {"type": "string", "pattern": "^[1-9][0-9]*(ms|s)$"}
+          }
+        },
         "queue": {
           "type": "object",
           "additionalProperties": false,

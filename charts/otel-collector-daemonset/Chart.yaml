@@ -460,7 +460,8 @@ type: application
 # 0.1.73 (also): networkPolicy.enabled (default false) admits connections to 4317 and 4318 only from the collectors' own namespace and networkPolicy.namespaces. A program whose namespace is not in the list cannot deliver to this collector, audit records included. tests/otlp-network-policy-render.py, tests/otlp-network-policy-kind.py.
 # 0.1.73 (also): every path of a rendered transform statement carries its context (log.attributes, resource.attributes, ...), the form the collector itself gives it, so that it has nothing
 # to rewrite at its start. A statement added in values can be written either way; conditions stay as written.
-# 0.1.73 (all): the pods restart on the roll (new config). Four new values, none renamed or removed. Rows stored before stay as they are. Way back: the previous chart version, after taking the new values out of yours.
+# 0.1.73 (also): the audit collector's memory limits (auditCollector.enabled, queue in memory): limit 1Gi, GOMEMLIMIT 800MiB (auditCollector.memory.goMemLimit) and a memory limiter every 100 ms (auditCollector.memory.limiterCheckInterval), as with the queue on disk. The memory request stays. A GOMEMLIMIT that is not below the limit is refused. tests/audit-disk-queue-render.py, docs/audit-collector-memory.md.
+# 0.1.73 (all): the pods restart on the roll (new config). Five new values (auditCollector.memory is one), none renamed or removed; auditCollector.resources.limits.memory has a new default. Rows stored before stay as they are. Way back: the previous chart version, after taking the new values out of yours.
 version: 0.1.73
 appVersion: "0.167.0"
 dependencies:

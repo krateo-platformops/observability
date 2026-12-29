@@ -1,8 +1,8 @@
 ---
 type: Configuration
-title: observability — the audit collector's memory with the queue on disk
+title: observability — the audit collector's memory
 description: >-
-  What the audit collector (otel-collector-daemonset, auditCollector) gets when its queue is kept on a volume: a 1 GiB memory limit, a Go memory
+  What the audit collector (otel-collector-daemonset, auditCollector) gets, with its queue in memory or on a volume: a 1 GiB memory limit, a Go memory
   limit of 800 MiB and a memory limiter that looks every 100 ms. What was measured, what it means for senders, and how little margin a burst of
   very large requests leaves.
 resource: oci://ghcr.io/krateo-platformops/charts/otel-collector-daemonset
@@ -10,11 +10,17 @@ tags: [audit, collector, queue, memory, otlp]
 timestamp: 2026-12-24T00:00:00Z
 ---
 
-# The audit collector's memory with the queue on disk
+# The audit collector's memory
 
-With `auditCollector.queue.disk.enabled` on, the audit pod gets a memory limit of 1 GiB (the request stays 128 Mi), `GOMEMLIMIT` of 800 MiB, and a
-memory limiter that checks every 100 ms instead of every second. These are the values under `auditCollector.queue.disk.memory`
-(`limit`, `goMemLimit`, `limiterCheckInterval`). With the queue off nothing changes: 512 Mi, no `GOMEMLIMIT`, a limiter that checks every second.
+The audit pod gets a memory limit of 1 GiB (the request is 128 Mi), `GOMEMLIMIT` of 800 MiB, and a memory limiter that checks every 100 ms.
+
+| Queue | Limit | `GOMEMLIMIT` | Limiter's interval |
+|---|---|---|---|
+| in memory (the default; from 0.1.73) | `auditCollector.resources.limits.memory` | `auditCollector.memory.goMemLimit` | `auditCollector.memory.limiterCheckInterval` |
+| on disk (`auditCollector.queue.disk.enabled`) | `auditCollector.queue.disk.memory.limit` | `auditCollector.queue.disk.memory.goMemLimit` | `auditCollector.queue.disk.memory.limiterCheckInterval` |
+
+`GOMEMLIMIT` must be below the limit: the render refuses it otherwise. Change both together. If a namespace has a quota on memory limits, it needs room for
+1 GiB for each copy, and for one copy more during an update. The scheduler plans with the request, so a burst can use memory that the node has promised to nobody.
 
 **What a sender sees.** Above what the pod can hold, the collector answers 503 (HTTP) or a refusal status (gRPC) instead of dying. A sender must repeat a
 refused request. Accepted records survive the crash of a pod or a node; they do not survive the loss of the volume. In these tests every accepted record was stored.
@@ -22,10 +28,11 @@ refused request. Accepted records survive the crash of a pod or a node; they do 
 Why: with the queue on disk and 512 Mi, 20 requests of 7.5 MB arriving at the same moment killed the pod (out of memory, exit 137) in 4 of 5 rounds. With the queue in memory and 512 Mi it did not die. The collector reads
 each request into memory before it can refuse it, and the limiter only looked once a second.
 
-## What was measured
+## What was measured, with the queue on disk
 
 Each case on a fresh collector, a real ClickHouse, a real collector image, the chart's own rendered configuration (the limit, `GOMEMLIMIT` and the
-limiter come from the render, not from the test).
+limiter come from the render, not from the test), reduced to the audit pipeline. Each large request held one large record. A request with thousands of small
+records needs more memory for the same number of bytes, because every record and attribute has a structure of its own.
 
 | Case | Rounds | Result | Peak memory |
 |---|---|---|---|

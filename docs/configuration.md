@@ -748,6 +748,8 @@ Wraps the same upstream chart in `daemonset` mode, stock
   Send each record to one of the two, never both. **Still lost:** what a crashed copy holds, and what is
   refused until its endpoint is removed. Not tested: a node failure, ClickHouse being away, or a
   cluster's NetworkPolicies, which must allow the senders and the copies' way to ClickHouse.
+  Memory: a limit of 1 GiB per copy, `memory.goMemLimit` and `memory.limiterCheckInterval`, see
+  [audit-collector-memory](audit-collector-memory.md).
 - `config.receivers`: `filelog` with a container parser + multiline recombine (a step of its own for the gateway proxy's container, 0.1.73);
   `hostmetrics`/`kubeletstats` at 60s (kubeletstats adds pod/container cpu+memory
   limit/request utilization and uptime metrics).
