@@ -55,10 +55,11 @@ if [ "$RC" = 0 ]; then pass "CONTROL a chain made with newest_off: the expected 
 
 # second_bad NAME TEXT SECOND_FROM SECOND_BAD: a whole chain with one changed seal; refused as `seal`, with TEXT
 second_bad() {
-  local T="$W/sb" out rc; rm -rf "$T"; mkdir "$T"
+  local T="$W/sb" out rc found; rm -rf "$T"; mkdir "$T"
   SECOND_FROM=$3 SECOND_BAD=$4 python3 "$HERE/gen-day.py" "$T" >/dev/null || { fail "$1: the days were not made"; return; }
   out=$(bash "$V" "${DAYS[@]/#/$T/}" 2>&1); rc=$?
-  if [ "$rc" = 1 ] && grep "^seal " <<<"$out" | grep -qF "$2"; then pass "$1: refused"; else fail "$1: rc=$rc, wanted '$2'; got: $(tail -3 <<<"$out" | tr '\n' ' ')"; fi
+  found=$(grep "^seal " <<<"$out")
+  if [ "$rc" = 1 ] && grep -qF "$2" <<<"$found"; then pass "$1: refused"; else fail "$1: rc=$rc, wanted '$2'; got: $(tail -3 <<<"$out" | tr '\n' ' ')"; fi
 }
 second_bad "a first-form seal after the second form, same day" "seal 7: a seal of the first form after one of the second" 5 first_again:7
 second_bad "a first-form seal after the second form, on a later day" "seal 8: a seal of the first form after one of the second" 5 first_again:8
