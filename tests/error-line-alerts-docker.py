@@ -291,7 +291,8 @@ def main():
             short, two = real(base, 120, end=5), at_once(base, 420) + at_once(base, 60)
             fires("counter-test: without the 5 minutes and the 3 minutes a short fault fires", short, name, True, where=changed(name, ("INTERVAL 300 SECOND", "INTERVAL 0 SECOND"), (">= 3)", ">= 1)")))
             fires("counter-test: without the 3 different minutes two short faults fire", two, name, True, where=changed(name, (">= 3)", ">= 1)")))
-            fires("counter-test: with 10 different minutes the rhythm of 3 minutes is never seen", rhythm(base, 2400, 3), name, False, where=changed(name, (">= 3)", ">= 10)")))
+            # at most 6 groups of tries in 15 minutes, and a group can lie in two minutes: 12 at the most, whatever the second of the minute
+            fires("counter-test: with 13 different minutes the rhythm of 3 minutes is never seen", rhythm(base, 2400, 3), name, False, where=changed(name, (">= 3)", ">= 13)")))
             fires("counter-test: with another message the fault is not seen", real(base, 1200), name, False, where=changed(name, ("= 'Cannot ", "= 'Could not ")))
             term = re.search(r" AND NOT match\(concat\(.*?'\(\?i\).*?'\)", alerts[name]["where"])
             da.check(term is not None, f"{name}: the where holds the term on conflicts")
