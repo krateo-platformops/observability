@@ -95,7 +95,7 @@ def run(image, cfg, files, otlp_bodies, wait_files, mounts=(), after=None):
             last = cur
             if stable >= 3:
                 break
-        res = {n: (work / "out" / n).read_text().splitlines() if (work / "out" / n).exists() else [] for n in wait_files}
+        res = {n: (work / "out" / n).read_text().rpartition("\n")[0].splitlines() if (work / "out" / n).exists() else [] for n in wait_files}  # whole lines only: the collector may be writing the last one
         if not any(res.values()):
             print(sh("docker", "logs", name, check=False).stderr[-3000:])
         return res

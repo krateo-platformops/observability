@@ -24,7 +24,7 @@
 {{- end }}
 {{- end }}
 {{- $look := get (dict "1h" 3600 "6h" 21600 "12h" 43200 "1d" 86400 "2d" 172800) $e.alerting.failedWindow | int }}
-{{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export'" (include "krateo-audit-worm.name" . | replace "'" "''") }}
+{{- $line := printf "%s AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export'" (include "krateo-audit-worm.ownLines" .) }}
 {{- $healthy := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') IN ('success', 'idle', 'waiting')" $line }}
 {{- $failed := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') = 'failed'" $line }}
 {{- $exported := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') = 'success' AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.days_exported')) > 0" $line }}
@@ -102,7 +102,7 @@ spec:
   description: {{ printf "A day of the audit export has been without a signature for more than %d seconds (see krateo.audit.export.signing in the run line: down, or refused when the pinned key is not the one that signed). The day is exported; the next run signs it once the key service can." (int $e.signing.alertAfterSeconds) | quote }}
 {{- end }}
 {{- if $e.verify.enabled }}
-{{- $vline := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export.verify'" (include "krateo-audit-worm.name" . | replace "'" "''") }}
+{{- $vline := printf "%s AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.export.verify'" (include "krateo-audit-worm.ownLines" .) }}
 {{- $vok := printf "%s AND JSONExtractString(Body, 'attributes', 'krateo.audit.export.result') IN ('success', 'idle', 'waiting')" $vline }}
 {{- /* NEW findings only (a changed result, or a foreign version the last look did not see): a locked squatter's version cannot be removed and would ring for up to the whole retention, and a second one must still be noticed. The line always carries the full count (.findings, .foreign_versions). */ -}}
 {{- $vfind := printf "%s AND toUInt32OrZero(JSONExtractString(Body, 'attributes', 'krateo.audit.export.verify.new_findings')) > 0" $vline }}

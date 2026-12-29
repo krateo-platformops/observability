@@ -194,6 +194,76 @@ GROUPS_BAD = ["not json", '["a",', "[1, 2]", '{"a": 1}', '"str"', '["a",]', '["a
               "['a']", '["a" "b"]', '["a\tb"]']  # the last holds a raw TAB: not JSON
 
 
+# (id, protocol, the attributes set on a good line, expected outcome): the gateway's own error fields. The text of an error is made up and searched for in the whole output.
+ERROR_WORD = "madeuperrortext"
+FINISH = "gen_ai.response.finish_reasons"
+
+
+def model_call_rows():
+    """(id, OTLP request, expected outcome) from the two rows a real gateway v1.8.1 sent for a model call (made-up values): one that ended with "stop" and
+    one with "error". Each is sent as it is, and once more in the form the gateway's chart gives it: the path is cut and stands in quotes in the
+    body. That second form is made here, after a row of the same gateway. Only `user_agent`, the test's mark, is added."""
+    lines = (pathlib.Path(__file__).resolve().parent / "fixtures" / "agentgateway-1.8.1-model-calls.otlp.jsonl").read_text().splitlines()
+    out = []
+    for word, want, line in zip(("good", "error"), ("success", "failure"), lines, strict=True):
+        for form in ("plain", "quoted"):
+            req = json.loads(line)
+            lr = req["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+            reasons = [v["stringValue"] for v in attrs_of(lr)[FINISH]["values"]]
+            assert reasons == ["stop" if word == "good" else "error"] and lr["body"] == {"stringValue": "POST /typed/v1/responses 200"}, lr
+            if form == "quoted":
+                lr["body"] = {"stringValue": 'POST "/typed...TRUNCATED" 200'}
+                set_attr(lr, "url.path", "/typed...TRUNCATED")
+            tid = f"row-{word}-{form}"
+            set_attr(lr, "user_agent", f"facts-test/outcome-{tid}")
+            out.append((tid, req, want))
+    return out
+
+
+OUTCOMES = [
+    ("good-a2a", "a2a", {}, "success"),
+    ("good-llm", "llm", {}, "success"),
+    ("good-mcp", "mcp", {}, "success"),
+    ("retried", "llm", {"retry.attempt": 1}, "success"),
+    ("error-a2a", "a2a", {"error": f"response body failed: {ERROR_WORD}"}, "failure"),
+    ("error-llm", "llm", {"error": f"{ERROR_WORD} from connection"}, "failure"),
+    ("error-empty", "llm", {"error": ""}, "success"),
+    ("error-no-status", "llm", {"error": f"client disconnected {ERROR_WORD}", "reason": "DownstreamDisconnect", "http.status": None}, "failure"),
+    ("mcp-code-number", "mcp", {"mcp.error.code": -32603, "mcp.error.message": ERROR_WORD}, "failure"),
+    ("mcp-code-text", "mcp", {"mcp.error.code": "-32602", "mcp.error.message": ERROR_WORD}, "failure"),
+    ("refused-with-error", "a2a", {"error": f"refused {ERROR_WORD}", "reason": "Authorization", "http.status": 403}, "denied"),
+    ("refused-with-code", "mcp", {"mcp.error.code": -32603, "reason": "Authorization", "http.status": 403}, "denied"),
+    ("upstream-503", "llm", {"reason": "Upstream", "http.status": 503}, "failure"),
+    # every finish reason must be exactly "error"
+    ("finish-error", "llm", {FINISH: '["error"]'}, "failure"),
+    ("finish-error-spaces", "llm", {FINISH: ' [ "error" ] '}, "failure"),
+    ("finish-error-list", "llm", {FINISH: ["error"]}, "failure"),
+    ("finish-error-twice", "llm", {FINISH: '["error","error"]'}, "failure"),
+    ("finish-refused", "llm", {FINISH: '["error"]', "reason": "Guardrail", "http.status": 403}, "denied"),
+    ("finish-stop", "llm", {FINISH: '["stop"]'}, "success"),
+    ("finish-stop-list", "llm", {FINISH: ["stop"]}, "success"),
+    ("finish-mixed-first", "llm", {FINISH: '["error","stop"]'}, "success"),
+    ("finish-mixed-last", "llm", {FINISH: '["stop","error"]'}, "success"),
+    ("finish-other-word", "llm", {FINISH: '["error_free"]'}, "success"),
+    ("finish-word-inside", "llm", {FINISH: '["an error"]'}, "success"),
+    ("finish-capital", "llm", {FINISH: '["Error"]'}, "success"),
+    ("finish-no-list", "llm", {FINISH: "error"}, "success"),
+    ("finish-empty-list", "llm", {FINISH: "[]"}, "success"),
+    ("finish-broken", "llm", {FINISH: '["error"'}, "success"),
+]
+
+
+def outcomes_of(out):
+    """{case id: outcome} of the OUTCOMES cases among the records read back."""
+    got = {}
+    for _, _, lr in out:
+        a = attrs_of(lr)
+        ua = a.get("user_agent.original") or ""
+        if ua.startswith("facts-test/outcome-"):
+            got[ua[len("facts-test/outcome-"):]] = a.get("krateo.audit.outcome")
+    return got
+
+
 def build_cases(base):
     cases = []
 
@@ -308,6 +378,15 @@ def build_cases(base):
         if grp == "":
             lr["attributes"] = [x for x in lr["attributes"] if x["key"] != "groups"] + [{"key": "groups", "value": {"stringValue": ""}}]
 
+    for tid, proto, attrs, _ in OUTCOMES:
+        lr = add(f"outcome-{tid}", {"a2a": a2a, "llm": llm, "mcp": tc}[proto], "projected")
+        for key, value in attrs.items():
+            lr["attributes"] = [x for x in lr["attributes"] if x["key"] != key]
+            if isinstance(value, list):
+                set_attr(lr, key, value)
+            elif value is not None:
+                lr["attributes"].append({"key": key, "value": {"stringValue": value} if isinstance(value, str) else {"intValue": str(value)}})
+        set_attr(lr, "user_agent", f"facts-test/outcome-{tid}")
     return cases
 
 
@@ -420,6 +499,41 @@ def main():
     got = run(image, mut, peer_cases, binary, verifier=mutant_verify)
     check(len(got) == 2 and all(g == ["198.51.100.0/24"] for g in got),
           f"mutation: without the preference the last entry is the visitor's src.addr, so the peer checks above would be red: the visitor's network, not the peer ({got})")
+    # MUTATIONS of the outcome: each rule on the gateway's error fields removed or widened. Exactly the named cases must then differ from OUTCOMES.
+    # The rows of a real gateway v1.8.1 run with them.
+    rows = model_call_rows()
+    want = {tid: o for tid, _, _, o in OUTCOMES} | {tid: o for tid, _, o in rows}
+    outcome_cases = [c for c in cases if c[0].startswith("outcome-")] + [(tid, req, "projected") for tid, req, _ in rows]
+
+    def outcomes_verify(work, *_):
+        return outcomes_of(read_out(work / "out" / "audit.jsonl"))
+    LABEL = "rows of a gateway v1.8.1"
+    got = run(image, cfg, [c for c in outcome_cases if c[0] in {tid for tid, _, _ in rows}], binary, verifier=outcomes_verify)
+    for tid, _, o in rows:
+        check(got.get(tid) == o, f"outcome of {tid}: {got.get(tid)}, want {o}")
+    ERR, CODE, ONLY = 'attributes["error"] != nil and attributes["error"] != ""', 'attributes["mcp.error.code"] != nil', 'attributes["krateo.audit.outcome"] == "success" and '
+    EVERY = r'''"^\\s*\\[\\s*\\x22error\\x22(?:\\s*,\\s*\\x22error\\x22)*\\s*\\]\\s*$"'''
+    for label, a, b, times, differ in (
+            ("`error` is not read", ERR, "false", 1, {"error-a2a", "error-llm"}),
+            ("an empty `error` counts", ERR, 'attributes["error"] != nil', 1, {"error-empty"}),
+            ("`mcp.error.code` is not read", CODE, "false", 1, {"mcp-code-number", "mcp-code-text"}),
+            ("the finish reasons are not read", 'cache["finish"] != nil', "false", 1, {t for t in want if t.startswith(("finish-error", "row-error"))}),
+            ("a real list is not read", 'cache["finish"], String(attributes["gen_ai.response.finish_reasons"])', 'cache["finish"], "[]"', 1,
+             {"finish-error-list", "row-error-plain", "row-error-quoted"}),
+            ("one entry is enough", EVERY, '"\\\\x22error\\\\x22"', 1, {"finish-mixed-first", "finish-mixed-last", "finish-broken"}),
+            ("the word anywhere is enough", EVERY, '"error"', 1,
+             {"finish-mixed-first", "finish-mixed-last", "finish-broken", "finish-other-word", "finish-word-inside", "finish-no-list"}),
+            ("a refusal can become a failure", ONLY, "", 3, {"refused-with-error", "refused-with-code", "finish-refused"})):
+        mut = copy.deepcopy(cfg)
+        stmts = mut["processors"]["transform/gateway-audit"]["log_statements"][0]["statements"]
+        hit = [i for i, x in enumerate(stmts) if a in x]
+        LABEL = f"mutation: {label}"
+        check(len(hit) == times, f"the text stands in {len(hit)} statement(s), want {times}")
+        for i in hit:
+            stmts[i] = stmts[i].replace(a, b)
+        got = run(image, mut, outcome_cases, binary, verifier=outcomes_verify)
+        off = {t for t in want if got.get(t) != want[t]}
+        check(len(got) == len(want) and off == differ, f"exactly {sorted(differ)} change ({ {t: got.get(t) for t in sorted(off)} })")
     print(f"\n{len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 
@@ -428,7 +542,7 @@ def read_out(path):
     recs = []
     if not path.exists():
         return recs
-    for line in path.read_text().splitlines():
+    for line in path.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
         if not line.strip():
             continue
         for rl in json.loads(line).get("resourceLogs", []):
@@ -478,10 +592,15 @@ def verify(work, cases, binary, logs):
                         "source_xff", "user_agent", "route", "tool", "agent", "tokens_in", "mcp.session.id", "jwt.sub", "t",
                         "krateo.gateway_audit.class", "guardrail_detail", "http.method", "http.status", "protocol", "reason",
                         "src.addr", "http.host", "http.path", "http.version", "client.address", "server.port", "url.path",
-                        "url.query", "url.scheme", "network.protocol.version", "raw_peer_address", "verified_client_address", "source_xff_omitted"}
+                        "url.query", "url.scheme", "network.protocol.version", "raw_peer_address", "verified_client_address", "source_xff_omitted",
+                        "error", "mcp.error.code", "mcp.error.message", "retry.attempt", FINISH}
     check(not leaked, f"closed set: no access-log key survives the projection ({sorted(leaked)})")
     blob = json.dumps([lr for _, _, lr in out])
     check("eyJ" not in blob, "no JWT-shaped value in any projected record")
+    check(ERROR_WORD not in blob, "no text of an error in any projected record")
+    got = outcomes_of(out)
+    for tid, _, attrs, want in OUTCOMES:
+        check(got.get(tid) == want, f"outcome of {tid}: {got.get(tid)}, want {want}")
 
     # 2. per-case mappings, by content
     def recs(pred):
@@ -507,7 +626,7 @@ def verify(work, cases, binary, logs):
                  and not str(a.get("user_agent.original", "")).startswith(("facts-test/g-", "facts-test/gtext-", "facts-test/gjson-", "facts-test/gotlp-")))  # not the groups cases
     check(bool(plain) and all(a.get("krateo.audit.actor_class") == "human" and a.get("user.roles") for a in plain),
           "plain token: user.name = subject, class human, roles from team")
-    den = recs(lambda a: a.get("krateo.audit.outcome") == "denied")
+    den = recs(lambda a: a.get("krateo.audit.outcome") == "denied" and not (a.get("user_agent.original") or "").startswith("facts-test/outcome-"))
     check(len(den) == 3 and all("http.response.status_code" not in a for a in den),
           "gateway refusals (Authorization, RateLimit, JwtAuth) -> outcome denied, no backend status code")
     fail = recs(lambda a: a.get("krateo.audit.outcome") == "failure")
@@ -627,7 +746,7 @@ def verify(work, cases, binary, logs):
     met = (work / "out" / "metrics.jsonl")
     counts = {}
     if met.exists():
-        for line in met.read_text().splitlines():
+        for line in met.read_text().rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
             for rm in json.loads(line).get("resourceMetrics", []):
                 for sm in rm.get("scopeMetrics", []):
                     for m in sm.get("metrics", []):

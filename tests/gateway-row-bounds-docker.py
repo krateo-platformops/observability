@@ -223,7 +223,7 @@ LAST_OTHER = {}
 def read_logs(path):
     out = []
     if path.exists():
-        for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
+        for line in path.read_bytes().decode("utf-8", errors="replace").rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
             if line.strip():
                 for rl in json.loads(line).get("resourceLogs", []):
                     for sl in rl.get("scopeLogs", []):
@@ -236,7 +236,7 @@ def read_series(path):
     delta (the count connector exports the counts of each batch), the highest one seen when it is cumulative."""
     series = {}
     if path.exists():
-        for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
+        for line in path.read_bytes().decode("utf-8", errors="replace").rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
             if not line.strip():
                 continue
             for rm in json.loads(line).get("resourceMetrics", []):

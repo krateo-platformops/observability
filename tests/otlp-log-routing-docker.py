@@ -364,7 +364,15 @@ import secrets  # noqa: E402
 CRED_NAMES = ["access_token", "refresh_token", "id_token", "token", "api_key", "apikey", "api-key", "client_secret", "secret",
               "password", "passwd", "sig", "signature", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "X-Goog-Signature",
               # sign-in codes (0.1.57): the browser's OIDC or SAML return lands in an access log as /cb?code=...&state=...
-              "code_verifier", "SAMLResponse", "assertion", "client_assertion", "code"]
+              "code_verifier", "SAMLResponse", "assertion", "client_assertion", "session_state", "session_code", "id_token_hint", "code"]   # `state` has statements of its own: only beside code= or session_state=
+WORDS = ["code"]   # an ordinary word: masked after a separator only, and at the start of url.query
+
+
+def sign_in_line(state, session, code, screen, amp="&", quote='"'):
+    """A web server's access line ("combined" form) for the return of a sign-in, with the four values given."""
+    return (f'203.0.113.7 - - [26/Dec/2026:17:55:25 +0000] {quote}GET /sso/providers/main/redirect_uri?state={state}{amp}session_state={session}{amp}'
+            f'iss=https%3A%2F%2Flogin.example.test%2Frealms%2Fmain{amp}code={code} HTTP/1.1{quote} 302 644 '
+            f'{quote}https://login.example.test/realms/main/login-actions/authenticate?session_code={screen}{amp}execution=x{amp}client_id=y{amp}tab_id=z{quote} {quote}Mozilla/5.0{quote}')
 SHA = "sha256:" + "ab12" * 16
 
 
@@ -405,7 +413,7 @@ def mask_cases(S):
     add("both", f"https://u:{S}@h/p?token={S}", "mask", f"https://{R}@h/p?token={R}")
     # SIGN-IN CODES. The agent gateway writes one console line per request with the whole path, so the browser's OIDC return lands in otel_logs. The
     # line is modelled on the keys of the real access-log fixture (tests/fixtures/gateway-access-log.otlp.jsonl: gateway, listener, src.addr, http.*,
-    # duration), written as key=value text: no captured console line exists in the repository. `state` is not a credential and stays.
+    # duration), written as key=value text: no captured console line exists in the repository.
     # THE AGENT GATEWAY'S OWN ROWS lose the whole query (a list of names keeps missing one), the path stays. The console line's keys are those of the real
     # access-log fixture (tests/fixtures/gateway-access-log.otlp.jsonl: gateway, listener, src.addr, http.*, duration), written as key=value text: no captured
     # console line exists in the repository. A line is the gateway's by its keys (http.path= with http.status=, or url.query= with http.response.status_code=).
@@ -471,6 +479,29 @@ def mask_cases(S):
     add("saml-post", f"POST /acs?RelayState=r&SAMLResponse={S} HTTP/1.1", "mask", f"POST /acs?RelayState=r&SAMLResponse={R} HTTP/1.1")
     add("pkce", f"POST /token?grant_type=authorization_code&code_verifier={S}&redirect_uri=x", "mask",
         f"POST /token?grant_type=authorization_code&code_verifier={R}&redirect_uri=x")
+    # A WEB SERVER'S ACCESS LINE of a sign-in: as the whole body, inside a JSON body (& as it is, and as \\u0026), and in attributes of a row that is not the
+    # gateway's. Path, status, size and time stay word for word.
+    four = [f"{S}{k}" for k in "abcd"]
+    add("signin-line", sign_in_line(*four), "mask", sign_in_line(R, R, R, R))
+    for i, amp in (("signin-json", "&"), ("signin-json-amp", "\\u0026")):
+        wrapped = lambda v: '{"stream":"stdout","log":"' + sign_in_line(*v, amp=amp, quote='\\"') + '\\n"}'
+        add(i, wrapped(four), "mask", wrapped([R] * 4))
+    add("signin-logout", f"GET /logout?id_token_hint={S}&post_logout_redirect_uri=https%3A%2F%2Fa.example HTTP/1.1 302", "mask",
+        f"GET /logout?id_token_hint={R}&post_logout_redirect_uri=https%3A%2F%2Fa.example HTTP/1.1 302")
+    add("attr-signin", "ok", "mask", "ok",
+        {"http.path": f"/sso/redirect_uri?state={S}&session_state={S}&code={S}", "url.query": f"state={S}&session_state={S}&page=2", "first": f"session_state={S}",
+         "hint": f"id_token_hint={S}", "phase": "state=ok", "note": "job state=ok"})
+    add("n-state", "state=ok, job state=ok; state=done and GET /items?limit=20&page=2 and /x?mystate=1&estate=2&state_name=y&states=3", "clean", None,
+        {"phase": "state=ok", "http.path": "/items?limit=20&page=2", "url.query": "limit=20&page=2", "q": "mystate=1&estate=2&states=3"})
+    # `state` alone is an ordinary filter and stays; beside code= or session_state= in the same text it goes, on either side and more than once
+    add("n-state-open", "GET /items?state=open&page=2 HTTP/1.1 200, exit code=1, zipcode=20100&code_name=x", "clean", None,
+        {"http.path": "/items?state=open&page=2", "url.query": "state=open&page=2", "url.full": "https://h/items?page=2&state=open", "note": "exit code=1"})
+    add("state-code", f"GET /cb?state={S}&code={S} HTTP/1.1", "mask", f"GET /cb?state={R}&code={R} HTTP/1.1")
+    add("code-state", f"GET /cb?CODE={S}&x=1;STATE={S} HTTP/1.1 then /cb?state={S}", "mask", f"GET /cb?CODE={R}&x=1;STATE={R} HTTP/1.1 then /cb?state={R}")
+    add("state-session", f"GET /cb?a=1&state={S}&session_state={S}", "mask", f"GET /cb?a=1&state={R}&session_state={R}")
+    add("attr-state", "ok", "mask", "ok",
+        {"http.path": f"/cb?state={S}&code={S}&page=2", "http.target": f"/cb?session_state={S}&page=2&state={S}", "url.query": f"state={S}&code={S}", "both": f"/a?state={S}&code={S}&state={S}",
+         "other": "/items?state=open&page=2"})
     add("attr-code", "ok", "mask", "ok",
         {"http.path": f"/cb?code={S}&state=x", "url.query": f"code={S}&state=x", "saml": f"SAMLResponse={S}&RelayState=r",
          "exit": "code=1", "note": "status code=200", "q2": "zipcode=20100&code_name=x"})
@@ -524,16 +555,58 @@ def url_statements(relay):
     for key in ("log_statements", "trace_statements"):
         for block in tr.get(key) or []:
             for st in block["statements"]:
+                if "(?i:state)" in st:   # state_statements
+                    continue
                 m = re.match(r'replace(?:_all)?_patterns?\(([^,]+), (?:"value", )?"((?:[^"\\]|\\.)*)", "\$\$1\$\$2=<REDACTED>"\)(?: where (.*))?$', st)
                 if not m:
                     continue
                 guards = [ottl_unquote(g) for g in re.findall(r'IsMatch\([^,]+, "((?:[^"\\]|\\.)*)"\)', m.group(3) or "")]
                 if m.group(3) == 'attributes["url.query"] != nil':
                     assert m.group(1) == 'attributes["url.query"]', m.group(1)
-                elif m.group(3):
-                    assert re.fullmatch(r'IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\)(?: or IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\))*', m.group(3)), f"unexpected where clause: {m.group(3)}"
+                elif m.group(3) and not check(bool(re.fullmatch(r'IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\)(?: or IsMatch\([^,]+, "(?:[^"\\]|\\.)*"\))*', m.group(3))), f"the where clause of a masking statement on {m.group(1)} is a plain guard: {m.group(3)}"):
+                    continue
                 out.append((block["context"], m.group(1), re.compile(ottl_unquote(m.group(2))), [re.compile(g) for g in guards]))
     return out
+
+
+SEP_RE = r"(\?|&|;|\\u0026)"
+SIGN_RE = SEP_RE + r"(?i:code|session_state)="
+
+
+def test_state_statements(relay):
+    """`state` is masked only beside code= or session_state= in the same text. Read from the rendered config, with Python's re: which statements there are, that
+    every one of them carries the condition, and what the pair for attribute values does on each side of a sign-in parameter."""
+    print("--- `state` only beside a sign-in parameter")
+    S, R = secrets.token_hex(12), "<REDACTED>"
+    want = {"log": ["body.string", "attributes", "attributes", 'attributes["url.query"]'], "span": ["attributes", "attributes", 'attributes["url.query"]', "status.message"],
+            "spanevent": ["attributes", "attributes", 'attributes["url.query"]']}
+    tr = relay["processors"]["transform"]
+    for ctx, targets in want.items():
+        got = [st for key in ("log_statements", "trace_statements") for b in tr.get(key) or [] if b["context"] == ctx for st in b["statements"] if "(?i:state)" in st]
+        parsed = [re.match(r'replace(?:_all)?_patterns?\(([^,]+), (?:"value", )?"((?:[^"\\]|\\.)*)", "([^"]*)"\)(?: where (.*))?$', st) for st in got]
+        if not check(all(parsed) and sorted(m.group(1) for m in parsed) == sorted(targets), f"{ctx}: the statements for `state` are the {len(targets)} expected ones ({[m and m.group(1) for m in parsed]})"):
+            continue
+        pair = []
+        for m in parsed:
+            target, pat, repl, where = m.group(1), re.compile(ottl_unquote(m.group(2))), re.sub(r"\$\$(\d)", r"\\\1", m.group(3)), m.group(4) or ""
+            if target == "attributes":
+                pair.append((pat, repl))
+                continue
+            conds = [ottl_unquote(g) for g in re.findall(r'IsMatch\([^,]+, "((?:[^"\\]|\\.)*)"\)', where)]
+            last = SIGN_RE if "url.query" not in target else SIGN_RE.replace("(", "(^|", 1)
+            check(bool(conds) and conds[-1] == last and f" and IsMatch({target}, " in where and " or " not in where.rsplit(" and ", 1)[1], f"{ctx} {target}: the condition on the same text stands in the statement")
+        def sweep(text):
+            for pat, repl in pair:
+                text = pat.sub(repl, text)
+            return text
+        table = {f"/cb?state={S}&code={S}": f"/cb?state={R}&code={S}", f"/cb?code={S}&state={S}&b=2": f"/cb?code={S}&state={R}&b=2", f"/cb?session_state={S}&state={S}": f"/cb?session_state={S}&state={R}",
+                 f"/cb?state={S}&session_state={S}&code={S}": f"/cb?state={R}&session_state={S}&code={S}", f"/a?state={S}&code={S}&state={S}": f"/a?state={R}&code={S}&state={R}",
+                 f'{{"u":"/cb?a=1\\u0026state={S}\\u0026code={S}"}}': f'{{"u":"/cb?a=1\\u0026state={R}\\u0026code={S}"}}',
+                 "/items?state=open&page=2": "/items?state=open&page=2", "state=ok; code=0": "state=ok; code=0", "/x?state=open&zipcode=1&code_name=2": "/x?state=open&zipcode=1&code_name=2",
+                 f"/a?state={S}&state={S}&code={S}": f"/a?state={R}&state={S}&code={S}",
+                 f"/a?code={S}&state={S}&state={S}": f"/a?code={S}&state={R}&state={S}"}   # the last two are the documented limit
+        wrong = [(k, sweep(k)) for k, v in table.items() if sweep(k) != v]
+        check(not wrong, f"{ctx} attribute values: {len(table)} texts, `state` goes on either side of a sign-in parameter and stays without one" + (f" (WRONG: {wrong[:2]})" if wrong else ""))
 
 
 def test_guard_coverage(relay):
@@ -542,6 +615,7 @@ def test_guard_coverage(relay):
     config (the same expressions in RE2): every separator form covered passes BOTH the guard and the pattern, for every credential name and its upper
     case; no body the pattern matches fails the guard (all the masking cases' bodies, and every form crossed with prefixes and suffixes); and the forms
     the patterns do NOT cover are the ones documented."""
+    test_state_statements(relay)
     print("--- the where guard never skips a body the pattern masks")
     S = secrets.token_hex(12)
     stmts = url_statements(relay)
@@ -558,7 +632,7 @@ def test_guard_coverage(relay):
         return re.search(r"\(\?i:([^)]*)\)", pat.pattern).group(1).split("|")
     for ctx, tgt, pat, guards in stmts:
         if pat.pattern.startswith("(^)"):  # `^code=` over url.query alone: its own test below
-            check(tgt == 'attributes["url.query"]' and carried(pat) == ["code"], f"{ctx} {tgt}: the start-of-value form is for `code` and url.query only")
+            check(tgt == 'attributes["url.query"]' and carried(pat) == WORDS, f"{ctx} {tgt}: the start-of-value form is for `code` and url.query only")
             continue
         for fname, tmpl in forms.items():
             for n in carried(pat):
@@ -577,14 +651,16 @@ def test_guard_coverage(relay):
     sweeps = [(c, t, p) for c, t, p, g in stmts if not g and t == "attributes" and not p.pattern.startswith("(^)")]
     for ctx, tgt, pat in sweeps:
         names = carried(pat)
-        check(sorted(names) in (sorted(CRED_NAMES), ["code"]) or sorted(names + ["code"]) == sorted(CRED_NAMES),
+        check(names == WORDS or sorted(names + WORDS) == sorted(CRED_NAMES),
               f"{ctx} attribute sweep: {len(names)} name(s), `code` only in the separator-only sweep ({names[:3]}...)")
-        check(("code" in names) == (not pat.pattern.startswith("(^|")), f"{ctx} attribute sweep: `code` is in the sweep that has no start-of-value form, and only there")
+        check((names == WORDS) == (not pat.pattern.startswith("(^|")), f"{ctx} attribute sweep: `code` is in the sweep that has no start-of-value form, and only there")
+        if names == WORDS:
+            check(not any(pat.search(x) for x in ("code=1", "exit code=1", "/x?zipcode=1&codec=2")), f"{ctx} attribute sweep: `code=1` as a value or in a text is not matched")
     # `^code=` over url.query only: matches a value that IS a query starting with code, and nothing a sweep over every attribute would have to
     for ctx, tgt, pat, guards in stmts:
         if pat.pattern.startswith("(^)"):
-            check(bool(pat.search(f"code={S}&state=x")) and not pat.search("exit code=1") and not pat.search("state=x&code=1") and not pat.search("codec=1")
-                  and not pat.search("code_name=x"), f"{ctx} {tgt}: starts at the value's start, whole name `code`")
+            check(bool(pat.search(f"code={S}&a=x")) and not pat.search("exit code=1") and not pat.search("a=x&code=1") and not pat.search("codec=1")
+                  and not pat.search("code_name=x") , f"{ctx} {tgt}: starts at the value's start, whole name `code`")
     # Property: wherever the pattern matches, the guard matches. Over the masking cases' own bodies and a cross product of forms with context.
     bodies = [body for i, body, attrs, kind, want in mask_cases(S) if kind in ("mask", "gap", "clean", "jwt")]
     ctxs = ["", "Get \"", "(see ", "{\"url\":\"", "x\ny ", "[", "<a href=\""]
@@ -728,6 +804,15 @@ def test_url_masking(root):
             req = {"resourceSpans": [{"resource": {"attributes": [kv("service.name", "masktest")]}, "scopeSpans": [{"scope": {"name": "masktest"}, "spans": [span]}]}]}
             urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/traces", data=json.dumps(req).encode(),
                                    headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
+            # a client's span for the return of a sign-in: url.full, a url.query that begins with `state`, the status message and an event
+            full = f"https://app.example.test/sso/redirect_uri?state={S}&session_state={S}&page=2"
+            sreq = {"resourceSpans": [{"resource": {"attributes": [kv("service.name", "masktest")]}, "scopeSpans": [{"scope": {"name": "masktest"}, "spans": [
+                {"traceId": uuid.uuid4().hex, "spanId": uuid.uuid4().hex[:16], "name": "GET signin", "kind": 3, "startTimeUnixNano": now_ns(), "endTimeUnixNano": now_ns(),
+                 "attributes": [kv("url.full", full), kv("url.query", f"state={S}&session_state={S}&page=2"), kv("phase", "state=ok"), kv("http.url", "https://h.example/items?state=open&page=2")],
+                 "status": {"code": 2, "message": f'Get "{full}": EOF'},
+                 "events": [{"timeUnixNano": now_ns(), "name": "exception", "attributes": [kv("exception.message", f"POST /authenticate?session_code={S}&tab_id=z")]}]}]}]}]}
+            urllib.request.urlopen(urllib.request.Request(f"http://{ip}/v1/traces", data=json.dumps(sreq).encode(),
+                                   headers={"content-type": "application/json"}, method="POST"), timeout=20).read()
             # the agent gateway's SERVER spans: the whole query goes (kind 2 = server, 3 = client)
             gws = [("gws-v15", 2, {"http.path": f"/cb?code={S}&state=x", "gateway": "default/default", "http.referer": f"https://a.example/x?y={S}", "http.status": "302"}),
                    ("gws-v16", 2, {"url.path": "/cb", "url.query": f"code={S}&state=x&id_token_hint=opaque{S}", "gateway": "default/default",
@@ -795,9 +880,25 @@ def test_url_masking(root):
             sa = json.loads(spans["after"][0])
             check(sa.get("url.full") == "https://<REDACTED>@api.example.com/v1/x?access_token=<REDACTED>&a=1" and sa.get("url.query") == "code=<REDACTED>&sig=<REDACTED>&b=2"
                   and sa.get("http.url") == "https://api.example.com/p?key=v&codec=1" and sa.get("peer") == "alice@example.com", f"spans: masked values exact, others kept ({sa})")
-            check(sa.get("http.target") == "/cb?code=<REDACTED>&state=x" and sa.get("saml") == "SAMLResponse=<REDACTED>&RelayState=r"
+            check(sa.get("http.target") == "/cb?code=<REDACTED>&state=<REDACTED>" and sa.get("saml") == "SAMLResponse=<REDACTED>&RelayState=r"
                   and sa.get("exit") == "code=1" and sa.get("zip") == "zipcode=20100&code_name=x",
-                  f"spans: the sign-in code in a path and in url.query, a SAMLResponse, are masked; `state` stays; `code=1` as a whole value and zipcode/code_name are untouched ({sa})")
+                  f"spans: the sign-in code in a path and in url.query, the `state` beside it and a SAMLResponse are masked; `code=1` as a whole value and zipcode/code_name are untouched ({sa})")
+        sign = {}
+        for tag, suffix in (("after", ""), ("before", "_before")):
+            for _ in range(60):
+                out = ch_query(ch, f"SELECT toJSONString(SpanAttributes), StatusMessage, toJSONString(Events.Attributes) FROM default.otel_traces{suffix} WHERE SpanName = 'GET signin' FORMAT TSVRaw")
+                if out.strip():
+                    break
+                time.sleep(1)
+            sign[tag] = out.strip().split("\t")
+        if check(all(len(v) == 3 for v in sign.values()), "the span of a sign-in arrived on both collectors"):
+            R = "<REDACTED>"
+            at, msg, ev = json.loads(sign["after"][0]), sign["after"][1], sign["after"][2]
+            want = f"https://app.example.test/sso/redirect_uri?state={R}&session_state={R}&page=2"
+            check(at == {"url.full": want, "url.query": f"state={R}&session_state={R}&page=2", "phase": "state=ok", "http.url": "https://h.example/items?state=open&page=2"}
+                  and msg == f'Get "{want}": EOF' and f"/authenticate?session_code={R}&tab_id=z" in ev and S not in "".join(sign["after"]),
+                  f"span of a sign-in: its parameters are masked in the attributes, the status message and the event, the rest stays ({sign['after']})")
+            check(all(S in x for x in sign["before"]), "span of a sign-in: all three places hold the values without the statements (the control)")
         # the gateway's server spans
         gsp = {}
         for tag, suffix in (("after", ""), ("before", "_before")):
@@ -843,10 +944,18 @@ def test_url_masking(root):
         check(gh.get("http.path") == "/logout?<REDACTED>" and gj.get("http.path") == "/events?<REDACTED>",
               f"gateway row: id_token_hint and a signed key= go with the rest of the query ({gh.get('http.path')}, {gj.get('http.path')})")
         lc = json.loads(rows[("after", "otel_logs")]["attr-code"][2])
-        check(lc.get("http.path") == "/cb?code=<REDACTED>&state=x" and lc.get("url.query") == "code=<REDACTED>&state=x"
+        check(lc.get("http.path") == "/cb?code=<REDACTED>&state=<REDACTED>" and lc.get("url.query") == "code=<REDACTED>&state=<REDACTED>"
               and lc.get("saml") == "SAMLResponse=<REDACTED>&RelayState=r" and lc.get("exit") == "code=1" and lc.get("note") == "status code=200"
               and lc.get("q2") == "zipcode=20100&code_name=x",
-              f"log attributes: a code in http.path (v1.5 key) and in url.query (v1.6 key) is masked, `state` stays, `code=1` and `status code=200` as whole values and zipcode/code_name are untouched ({lc})")
+              f"log attributes: a code in http.path (v1.5 key) and in url.query (v1.6 key) is masked with the `state` beside it, `code=1` and `status code=200` as whole values and zipcode/code_name are untouched ({lc})")
+        ls = json.loads(rows[("after", "otel_logs")]["attr-signin"][2])
+        check(ls == {**ls, "http.path": "/sso/redirect_uri?state=<REDACTED>&session_state=<REDACTED>&code=<REDACTED>", "url.query": "state=<REDACTED>&session_state=<REDACTED>&page=2",
+                     "first": "session_state=<REDACTED>", "hint": "id_token_hint=<REDACTED>", "phase": "state=ok", "note": "job state=ok"},
+              f"log attributes: the parameters of a sign-in are masked on a row that is not the gateway's, the path stays, `state=ok` stays ({ls})")
+        lt = json.loads(rows[("after", "otel_logs")]["attr-state"][2])
+        check(lt == {**lt, "http.path": "/cb?state=<REDACTED>&code=<REDACTED>&page=2", "http.target": "/cb?session_state=<REDACTED>&page=2&state=<REDACTED>", "url.query": "state=<REDACTED>&code=<REDACTED>",
+                     "both": "/a?state=<REDACTED>&code=<REDACTED>&state=<REDACTED>", "other": "/items?state=open&page=2"},
+              f"log attributes: `state` goes beside code= or session_state= in the same value, and stays in the value that has neither ({lt})")
         ra = rows[("after", "krateo_audit")]["audit-clean"]
         check(ra[3] == "github.com/krateo-platformops/core-provider" and json.loads(ra[2]).get("event.name") == "audit"
               and json.loads(ra[2]).get("krateo.audit.action") == "helm.upgrade", "audit record: scope, event.name and governed attributes unchanged")

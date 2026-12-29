@@ -390,6 +390,14 @@ opentelemetry-collector:
       transform:
         error_mode: ignore
         log_statements:
+          # 0.3.40: incident-provider's event about a check without a verdict keeps the script, the runs and the exit code; the output it quotes after
+          # them is not stored. First, because a statement below can turn the body into a string. The node agent has the same rule for the log line.
+          - context: log
+            conditions:
+              - 'IsMap(body) and body["object"]["reason"] == "ChecksUnknown"'
+            statements:
+              - 'replace_pattern(body["object"]["message"], "(?s)(gave no verdict in [0-9]+ consecutive runs over [0-9a-z.]+, the last (?:exit -?[0-9]+|no exit code)): .+$", "$$1: (text not stored)")'
+              - 'replace_pattern(body["object"]["note"], "(?s)(gave no verdict in [0-9]+ consecutive runs over [0-9a-z.]+, the last (?:exit -?[0-9]+|no exit code)): .+$", "$$1: (text not stored)") where body["object"]["note"] != nil'
           - context: log
             statements:
               - 'replace_pattern(body.string, "eyJ[A-Za-z0-9._-]{20,}", "<REDACTED-JWT>")'
@@ -397,11 +405,15 @@ opentelemetry-collector:
               # Credentials inside URLs (0.3.33), the statements of otel-collector-daemonset 0.1.57 (its values.yaml explains them): an event message or an object's
               # status quotes the URL a client called, userinfo and credential-named query parameters included. Not retroactive.
               - 'replace_pattern(body.string, "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
-              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|session_state|session_code|id_token_hint|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where (IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")) and IsMatch(body.string, "(\\?|&|;|\\\\u0026)(?i:code|session_state)=")'
               - 'replace_all_patterns(attributes, "value", "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
-              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|session_state|session_code|id_token_hint))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
               - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]((?s:.*?)(\\?|&|;|\\\\u0026)(?i:code|session_state)=)", "$$1$$2=<REDACTED>$$3")'
+              - 'replace_all_patterns(attributes, "value", "((\\?|&|;|\\\\u0026)(?i:code|session_state)=(?s:.*?)(\\?|&|;|\\\\u0026))((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$4=<REDACTED>")'
               - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
+              - 'replace_pattern(attributes["url.query"], "(^|\\?|&|;|\\\\u0026)((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil and IsMatch(attributes["url.query"], "(^|\\?|&|;|\\\\u0026)(?i:code|session_state)=")'
       batch:
         send_batch_size: 10000
         timeout: 5s
@@ -472,11 +484,15 @@ opentelemetry-collector:
               # Credentials inside URLs (0.3.33), the statements of otel-collector-daemonset 0.1.57 (its values.yaml explains them): an event message or an object's
               # status quotes the URL a client called, userinfo and credential-named query parameters included. Not retroactive.
               - 'replace_pattern(body.string, "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
-              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|session_state|session_code|id_token_hint|code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")'
+              - 'replace_pattern(body.string, "(\\?|&|;|\\\\u0026)((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where (IsMatch(body.string, "\\?") or IsMatch(body.string, "&") or IsMatch(body.string, ";") or IsMatch(body.string, "\\\\u0026")) and IsMatch(body.string, "(\\?|&|;|\\\\u0026)(?i:code|session_state)=")'
               - 'replace_all_patterns(attributes, "value", "(://)[^/?#\\s\\x22\\x27<>]+@", "$$1<REDACTED>@")'
-              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(^|\\?|&|;|\\\\u0026)((?i:access_token|refresh_token|id_token|token|api_key|apikey|api-key|client_secret|secret|password|passwd|sig|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|X-Goog-Signature|code_verifier|SAMLResponse|assertion|client_assertion|session_state|session_code|id_token_hint))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
               - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>")'
+              - 'replace_all_patterns(attributes, "value", "(\\?|&|;|\\\\u0026)((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]((?s:.*?)(\\?|&|;|\\\\u0026)(?i:code|session_state)=)", "$$1$$2=<REDACTED>$$3")'
+              - 'replace_all_patterns(attributes, "value", "((\\?|&|;|\\\\u0026)(?i:code|session_state)=(?s:.*?)(\\?|&|;|\\\\u0026))((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$4=<REDACTED>")'
               - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
+              - 'replace_pattern(attributes["url.query"], "(^|\\?|&|;|\\\\u0026)((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil and IsMatch(attributes["url.query"], "(^|\\?|&|;|\\\\u0026)(?i:code|session_state)=")'
       compositionresolver:
         cache_ttl: 5m
         negative_cache_ttl: 30s
@@ -527,8 +543,8 @@ opentelemetry-collector:
       # (the billing views of krateo-observability, whose targets belong to other components); the source row is
       # stored and the view's failure is logged. Logs and traces (and the audit exporter) use the `clickhouse`
       # exporters WITHOUT the setting on purpose: a broken audit or trace view must fail its insert so the
-      # collector retries, never a silent gap in the WORM trail. The user is the same (otel_writer), whose
-      # profile does not carry the setting, so scoping it to this instance is the only place it exists.
+      # collector retries, never a silent gap in the WORM trail. The user is the same as for the other exporters, and
+      # its profile does not carry the setting, so scoping it to this instance is the only place it exists.
       clickhouse/metrics:
         endpoint: "tcp://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:9000"
         username: "${env:CH_USERNAME}"

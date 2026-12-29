@@ -11,7 +11,7 @@
     compare-silent     High      no line of the fast run for compare.silentAfterSeconds.
 */ -}}
 {{- if and .Values.alerts.enabled .Values.compare.enabled }}
-{{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.compare'" (include "krateo-audit-worm.name" .) }}
+{{- $line := printf "%s AND JSONExtractString(Body, 'attributes', 'event.name') = 'krateo.audit.compare'" (include "krateo-audit-worm.ownLines" .) }}
 {{- $status := "JSONExtractString(Body, 'attributes', 'krateo.audit.status')" }}
 {{- $mode := "JSONExtractString(Body, 'attributes', 'krateo.audit.compare.mode')" }}
 {{- if lt (int .Values.compare.unhealthyLookbackSeconds) (mul 2 (int .Values.compare.unhealthyAfterSeconds)) }}

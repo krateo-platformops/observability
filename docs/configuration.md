@@ -898,9 +898,9 @@ Wraps the same upstream chart in `daemonset` mode, stock
   first `/`, `?`, `#`, space or quote becomes `<REDACTED>`, scheme and host kept. (2) A query parameter, after `?`, `&`, `;` or a
   JSON-escaped `\u0026`, whose name is one of `access_token`, `refresh_token`, `id_token`, `token`, `api_key`, `apikey`, `api-key`,
   `client_secret`, `secret`, `password`, `passwd`, `sig`, `signature`, `X-Amz-Signature`, `X-Amz-Credential`,
-  `X-Amz-Security-Token`, `X-Goog-Signature` and the sign-in parameters `code`, `code_verifier`, `SAMLResponse`, `assertion`, `client_assertion` (case-insensitive, the whole name; the agent gateway writes the
-  whole path of every request into its access log, so a browser's OIDC return `/cb?code=...&state=...` was stored in `otel_logs` until now, and **a URL's `code` value is no longer readable in logs**; `state` stays, it is not a credential by itself. `code` is the one name that is an ordinary
-  word, so it is masked only after `?`, `&`, `;` or `\u0026`, or as the start of the `url.query` attribute (`code=...&state=x`); a whole attribute value `code=1`, `exit code=1`, `status code=200`, `zipcode=20100`, `code_name=x` and `codec=1` are left alone. A `code=` as the start of any OTHER attribute's whole value is not masked): the name stays and the value, up to the next `&`,
+  `X-Amz-Security-Token`, `X-Goog-Signature` and the sign-in parameters `code`, `session_state`, `session_code`, `id_token_hint`, `code_verifier`, `SAMLResponse`, `assertion`, `client_assertion` (case-insensitive, the whole name; the agent gateway writes the
+  whole path of every request into its access log, so a browser's OIDC return `/cb?code=...&state=...` was stored in `otel_logs` until now, and **a URL's `code` value is no longer readable in logs**. `state` is masked only beside a sign-in parameter: when the same body, status message or attribute value also holds `code=` or `session_state=` after a separator (`/cb?state=...&code=...`). `/items?state=open&page=2` and `state=ok` stay as they are. In an attribute value with several `state` parameters in a row on the same side of a `code=` or `session_state=`, only the first of them is masked. `code` is the one name of the list that is an ordinary
+  word, so it is masked only after `?`, `&`, `;` or `\u0026`, or as the start of the `url.query` attribute (`code=...&state=...`); a whole attribute value `code=1`, `exit code=1`, `status code=200`, `zipcode=20100`, `code_name=x` and `codec=1` are left alone. A `code=` as the start of any OTHER attribute's whole value is not masked): the name stays and the value, up to the next `&`,
   `#`, `;`, space, quote, backslash, closing bracket or comma (a trailing `.`, `!`, `?` or `:` stays), is replaced by `<REDACTED>`.
   Generic names (`key`, `id`) are not in the list, and an email address or an `image@sha256:` digest is not a URL
   userinfo. A bare user name with no password is userinfo too: `ssh://git@host` is stored as `ssh://<REDACTED>@host`, which is accepted (the
@@ -962,8 +962,8 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `ERROR+1` are errors too. Unknown levels keep their text with `SeverityNumber` 0. camelCase
   `traceId` is plumbing's shortid and is deliberately not mapped.
 - `config.processors.transform`: strips ANSI escapes from log bodies. The pod label
-  `krateo.io/composition-id` is on the row as a resource attribute, under that name (`k8sattributes` writes every pod
-  label under its own key; the daemonset does not run `compositionresolver`).
+  `krateo.io/composition-id` is on the row as a resource attribute, under that name (`k8sattributes` writes a pod's
+  labels under their own keys, see "Resource names of the platform"; the daemonset does not run `compositionresolver`).
 - `config.exporters.clickhouse`: same endpoint/creds as the deployment chart;
   `create_schema: true` here is what creates `otel_traces` (the gateway has no traces
   pipeline); **`ttl: 168h`** — do not remove.
@@ -976,7 +976,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
   - `traces/slo`: `otlp` → `memory_limiter`, `filter/slo-spans` (keeps only `snowplow` SERVER
     spans and `krateo-frontend` spans with ScopeName `snowplow/rum-ingest`, then drops
     `http.route` `/refreshes` and `/telemetry/v1/traces` and, since 0.1.16, abandoned
-    interactions, `krateo.interaction.abandoned == true` as a bool, and, since 0.1.60, the span named `krateo.widget.read.loop`: a stopped request loop is a guard that did its job, not a failed call; it stays in `otel_traces`), `transform` (the same JWT redaction as
+    interactions, `krateo.interaction.abandoned == true` as a bool, and, since 0.1.60, the span named `krateo.widget.read.loop`: a stopped request loop is a guard that did its job, not a failed call; and, since 0.1.71, the span named `krateo.live.list.dropped`: a report of a dropped live list isn't counted as a failed call; both stay in `otel_traces`), `transform` (the same JWT redaction as
     `traces`), `transform/slo-resource` (keeps only the `service.name` resource attribute),
     `transform/slo-error` (sets `krateo.sli.error`) → the `span_metrics` connector.
   - `metrics/slo`: `span_metrics` → `memory_limiter`, `batch` → the existing `clickhouse`
@@ -1084,6 +1084,44 @@ could claim another namespace, or another pod's IP and uid, and the claim stood.
   `tests/export-senders-routing-docker.py` (claims restored and marked for an unresolved sender, deleted on the pipelines without
   `k8sattributes`, never on filelog or scrapes) and `tests/export-identity-kind.py` (a real cluster, workflow `check-export`).
 
+### Resource names of the platform are set by the collector (0.1.72)
+
+The names the platform sets or reads itself (`telemetry.source`, `k8s.*`, `krateo.<name>`, `service.*`, `container.*`) have a dot and no slash.
+`k8sattributes` stores what a pod says about itself under other names:
+
+- **Pod labels:** a key with a slash (`app.kubernetes.io/name`, `helm.sh/chart`, `krateo.io/composition-id`) or without a dot (`app`) is stored
+  under its own key. **A label whose key has a dot and no slash (`team.name`) is not stored.** To store one, add a rule for it under
+  `config.processors.k8sattributes.extract.labels`; that list replaces the default one, so repeat the default rule
+  (`tag_name: $$1`, `key_regex: (.*)`, `from: pod`), which the chart then narrows as above.
+- **Pod annotations `resource.opentelemetry.io/<name>`:** `service.name`, `service.version`, `service.namespace`, `service.instance.id`,
+  `deployment.environment` and `deployment.environment.name` are stored under `<name>`; `service.name` decides the row's `ServiceName`.
+  Others are not stored.
+- **Pushed telemetry:** `telemetry.source` is deleted from what a sender sends to the node agent. `otel-collector-deployment` sets it on the
+  events and objects it reads.
+
+This holds in every mode (node agent, audit collector, child mode; the deletion on pushed telemetry is the node agent's and the audit collector's).
+Tests: `tests/resource-names-kind.py` (workflow `check-export`) and `tests/export-senders-render.py`.
+
+### Texts that are not stored with the pod logs (`scriptOutput`, 0.1.72)
+
+The output of check and repair scripts is not stored with the pod logs. incident-provider runs every script in a pod of one namespace; a row of a pod there keeps its time, pod, container and stream, and its text is `text not stored`. The severity, the trace ids and every other log attribute are empty. Who needs the output reads it in the incident, with the rights that apply there.
+
+- `opentelemetry-collector.config.scriptOutput.namespaces` (default `[krateo-incident-checks]`) must name incident-provider's `checks.namespace`. Set both from one place. The render refuses an empty list, a name that isn't a namespace, `krateo-system`, `kube-*` and the release's own namespace.
+- A pod with exactly the name of a script pod in another namespace stores no text either. It reads `text not stored, namespace not configured`: search for that text when the namespaces of the two charts may differ.
+- These rows carry the log attribute `krateo.not_stored`, with the value `script` or `namespace not configured`. Only the collector sets it: a record that arrives with it loses it.
+- The pods of a virtual cluster are recognised by the name vcluster gives them on this cluster. That name is cut at 63 characters, so the beginning of the namespace is enough; the tenant shipper reads vcluster's annotations and compares the whole name.
+- `scriptOutput.enabled: false` stores the output again.
+
+Three more texts are left out, by the message of the line, compared whole:
+
+| Line | Left out | Stays |
+|---|---|---|
+| an assistant's `Tool execution started`, `Tool execution failed`, `Tool execution completed with error` | the values of `args`, `error`, `errorVerbose` | tool, call id, session id, `argKeys`, `reason`, `durationMs` |
+| an assistant's `Found memories`, `Searching memory`, `Failed to parse summary as JSON, using original content` | the values of `query`, `output`, `error` | everything else |
+| incident-provider's line and event with the reason `ChecksUnknown` | the output quoted after the exit code | script, runs, exit code, `reason` |
+
+Rows stored before the upgrade stay as they are.
+
 ### Visitors' addresses are shortened (`addressMinimisation`, 0.1.59)
 
 A visitor's address is personal data. Since 0.1.59 the node agent and the tenant shipper write a PUBLIC address as the network it belongs to, in two places, by two rules (`opentelemetry-collector.config.addressMinimisation`, default ON).
@@ -1102,6 +1140,25 @@ Limits, on purpose: `ipv4Prefix` is 8, 16 or 24 and `ipv6Prefix` 16, 32, 48 or 6
 The gateway's access-log row (0.1.68) is bounded in two ways. The labels of the excluded-hop counter `krateo.gateway_audit.excluded` (`mcp.method.name`, `a2a.method`, `http.method`) come from fixed lists, taken from the protocol specifications named in `values.yaml` next to the processor `transform/gateway-excluded-labels`; any other value is written as `other`, an empty one stays empty, and the row in `otel_logs` keeps its text. Every text of the row named here has a length limit: `a2a.method`, `tool`, `mcp.method.name`, `gen_ai.tool.name` and `gen_ai.prompt.name` 128 bytes, `gen_ai.request.model` and `agw.ai.original_model` 256, `error` 1024, `mcp.resource.uri` 1024 after its query is removed, each cut with `...TRUNCATED`; a value that ends with the mark and has at most 4 x limit + 12 bytes (what a cut by characters gives) is left as it is; `mcp.session.id` is replaced by `sha256:` and the first 16 hex characters of its SHA-256 (a value of exactly that form is left). The limits are in one block of the shared log `transform` in `values.yaml`. The error text of the row is masked, then cut: the credential and URL masks run over it, the detail of a parse error (a text with `failed to parse` or `response body failed`: everything after the first `:` that follows) is replaced by `(detail withheld)`, and the cut to 1024 comes last. The `error` field of the console line is treated the same way, its cut counted in characters. The stored console line of the gateway (text or JSON) is cut at 16384 bytes with the same mark, by the last block of the shared log `transform`, so every masking has run on the whole line first; a shorter line is not touched.
 
 The gateway's console line (text and JSON format) carries the forwarded chain as `source_xff`: one address, a list, an address with a port. From 0.1.68 the value is replaced whole by `<REDACTED>` in the console line (empty stays empty); the exported record keeps the chain, shortened as above. The chart never applies `source_xff` as a text key, whatever the list holds; an entry for it does no harm. `src.addr`, `client.address` and `raw_peer_address` (the TCP peer the gateway writes when the PROXY protocol is on) are always applied, and a values file that sets `textKeys` replaces the default list, so it only adds keys.
+
+The gateway proxy's warnings about unreadable answers are stored without the answer's text (0.1.71). This holds for every agentgateway proxy: the rule goes by the container name `agentgateway`, which the controller gives each proxy, in text and in JSON format. Time, level, module and message stay, so an alert on the message still works, and an error of another kind (`upstream call timeout`) stays.
+
+- The fields `body` and `error_body` are removed. A text line writes them without quotes, so everything from the field to the end of the line goes, also a field behind it.
+- `error` reads `(detail withheld)` beside such a field and in a line that says `failed to parse`, `failed to deserialize`, `failed to marshal` or `failed to decode`.
+- In a message, in the request line's `error` and in the exported record's `error`, the text after such a sentence and its `:`, after `, body=`, and after a decoder's `invalid type:`, `invalid value:`, `unknown variant` or `unknown field` reads `(detail withheld)`; what stands before it stays, and a text that was withheld before it was written is stored as it is.
+- Any other error text is stored, with the masks for credentials, tokens and sign-in parameters applied to it as to every line. A provider's free text that has none of these beginnings is therefore still readable.
+- A text with several lines arrives as several log lines. In that container a stdout line that does not begin with the proxy's time and level, each followed by a tab (or `{"level":...,"time":...`), is stored as `(detail withheld)`: the row stays, so the number of lines can be seen. This also holds for the further lines of any other message with several lines.
+- stderr isn't changed. A crash report of the proxy (a Rust panic) goes there and is stored whole; its message can hold a value the program was working on.
+
+Every line of the proxy's container is masked and cut, whatever fields it has (0.1.72). The collector goes by the container's name, which it takes from the path of the log file.
+
+- `http.path` and a referer are stored without their query, `url.query` and `mcp.session.id` read `<REDACTED>`, in text and in JSON. The exported record of the same request keeps the session's handle (`sha256:` and 16 hex characters): search by it there.
+- The file reader joins a line that begins with two spaces or with `}` to the line before it. On stdout everything after the first line break of such an entry reads `(detail withheld)`.
+- A row that is withheld has no severity, and the severity text is one of the proxy's five levels or empty.
+- Every line is cut at 16384 bytes with the mark `...TRUNCATED`, not only a request line.
+- For what a request did, read the exported record; the console line is for a person looking into the proxy.
+
+Rows stored before the upgrade stay as they are.
 
 **Before you upgrade:** the default changes. After this release a query or a HyperDX view that reads a visitor's full address from `otel_logs` (`src.addr`, `client.address`, `source_xff`) gets a network, and `krateo_audit` has no `krateo.request.client_address` outside the kinds above. A search of this repository, nightly-review, clickstack-agent, incident-agent, clickhouse-mcp-server, alert-provider and the frontend found no reader of these fields; a saved HyperDX search made by hand is not in any repository. The way back is `opentelemetry-collector.config.addressMinimisation.enabled: false` (ordinary logs) and `...audit.enabled: false` (audit records); the node agent rolls once on either change. Rows already written are not rewritten.
 
@@ -1475,6 +1532,16 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   CrashLoopBackOff (why it is nulled, not gated).
 - **The composition types are generated, not authored.** Change the chart values /
   `values.schema.json` surface and let `core-provider` re-derive the CRD ([api](./api.md)).
+
+## How many API requests HyperDX accepts: `clickstack.hyperdx.config.EXTERNAL_API_RATE_LIMIT_MAX` (0.1.136)
+
+How many API requests a minute HyperDX accepts for each key: `"600"` by default, a text of digits, at least `"100"`. HyperDX answers more with `429` until the minute has passed. It holds for
+`/api/v2` only; sign-in and HyperDX's own pages do not use it. alert-provider reads its alerts over this API with one key, once a minute (its `config.reconcileInterval`): 3 requests for a pass, 1 for each
+alert, 1 more for each metric alert and 1 more for each alert with `groupBy`. With HyperDX's own default of 100, that is reached with about 80 alerts, and then every alert waits
+for the next minute (`Synced` is `False`, reason `ReconcileDeferred`), so incidents open and close later. A change restarts HyperDX.
+
+The key sits in `clickstack.hyperdx.config`, which is merged with your own keys, and not in `clickstack.hyperdx.deployment.env`, where an own list replaces the chart's.
+`templates/hyperdx-api-requests-guard.yaml` refuses that name in the env list, because it would win.
 
 ## HyperDX may notify alert-provider inside the cluster (0.1.123)
 

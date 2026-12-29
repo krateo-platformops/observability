@@ -94,6 +94,11 @@ A guard that did its job is not a failed call, so a span of exactly that name is
 in `traces.span.metrics.calls` or `traces.span.metrics.duration`, and it stays in `otel_traces`, where the alert
 `sre-widget-request-loop` reads it. Any other `ERROR` span without an HTTP status is still counted.
 
+**A report of a dropped live list isn't counted as a failed call** (otel-collector-daemonset 0.1.71). The portal reports a dropped live list as one span,
+`krateo.live.list.dropped` (service `krateo-frontend`, always status `ERROR`). A span of exactly that name is dropped before the
+connector as well: it makes no point in `traces.span.metrics.calls` or `traces.span.metrics.duration`, and it stays in
+`otel_traces`. No default alert counts it.
+
 **Metrics, exactly as they land:**
 
 | MetricName | Table | Type | Unit (`MetricUnit`) |

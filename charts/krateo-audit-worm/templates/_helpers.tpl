@@ -19,6 +19,19 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
+{{/*
+The lines of this release's own Jobs in otel_logs, as one condition: the service's name, the namespace, a line read from the pod's own log, and a time that has come.
+Every Alert of this chart builds on it (tests/alerts-docker.py checks each one), and the README's queries over the log repeat it.
+- ScopeName: the node collector reads a pod's log file and leaves the scope empty; a record that was sent to it keeps its sender's scope, and
+  only named scopes reach otel_logs.
+- krateo.identity.unverified: the node collector's mark for a record whose sender it could not resolve to a pod.
+- Five minutes: room for a node whose clock is ahead.
+*/}}
+{{- define "krateo-audit-worm.ownLines" -}}
+{{- $sq := "'" -}}
+ServiceName = '{{ include "krateo-audit-worm.name" . | replace $sq "''" }}' AND ResourceAttributes['k8s.namespace.name'] = '{{ .Release.Namespace }}' AND ScopeName = '' AND ResourceAttributes['krateo.identity.unverified'] = '' AND Timestamp <= now() + INTERVAL 300 SECOND
+{{- end -}}
+
 {{/* ClickHouse connection env of one job: (dict "root" $ "secret" <the job's Secret> "qt" <query timeout> "optional" <true: the Secret reference may be missing; only the compare says so>). */}}
 {{- define "krateo-audit-worm.chEnv" -}}
 - name: CH_HOST

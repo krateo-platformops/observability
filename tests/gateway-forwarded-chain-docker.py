@@ -316,7 +316,7 @@ def attrs_of(lr):
 def read_out(path):
     recs = []
     if path.exists():
-        for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
+        for line in path.read_bytes().decode("utf-8", errors="replace").rpartition("\n")[0].splitlines():  # whole lines only: the collector may be writing the last one
             if line.strip():
                 for rl in json.loads(line).get("resourceLogs", []):
                     for sl in rl.get("scopeLogs", []):

@@ -11,7 +11,7 @@ Input: tests/address-shortening-docker.py's fixed table and its seeded random ad
 line may carry (brackets, port, zone, upper case, spaces, a marker lookalike, cut), plus lists of 0 to 12 entries. SEED=<n> repeats a run.
 
 Also printed, old against new: the bytes of the node agent's ConfigMap, the statements and regular expressions of each address processor.
-The new chart must refuse to render above 950,000 bytes, and must stay under SIZE_CAP with 40 entries. The closed side is tested by taking the
+The new chart must refuse to render above 950,000 bytes, and must stay under SIZE_CAP with 40 entries (control: with 120 entries it does not). The closed side is tested by taking the
 statements of one address entry out, one at a time: no original address may come out. (Start-up and memory under the chart's limits are
 measured on a kind cluster by a separate script, not here.)
 
@@ -48,7 +48,10 @@ A = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(A)
 
 CHART = "charts/otel-collector-daemonset"
-SIZE_CAP = 425_000  # bytes of the node agent ConfigMap with 40 resource entries: 398,485 measured before the gateway statements of 0.1.68, which add about 12,000 (read from the chart, to be confirmed by a run); the cap is the sum plus a margin of about 3%. It guards against growth; the limits are the chart's own refusal at 950,000 and the 1 MiB of a ConfigMap
+# The node agent's ConfigMap with 40 resource entries: 428,041 bytes measured at 0.1.72, and a margin of 3%. It is a guard against growth and no limit of Kubernetes.
+# The two real limits are 1,048,576 bytes each: of a ConfigMap (the chart refuses to render above 950,000), and of the Secret in which Helm stores the whole
+# release. tests/collector-release-size-kind.py measures both on a cluster and holds the Secret under 700,000. A higher figure here needs that measurement first.
+SIZE_CAP = 441_000
 FAILED = []
 
 
@@ -89,8 +92,18 @@ def render(root, *extra):
     return cm["data"]["relay"], ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
-def with_entries():
-    return ["--set-json", "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(entries40())]
+def with_entries(more=0):
+    extra = [{"group": f"more{i}.invalid", "resource": f"gadgets{i}", "verbs": ["get", "update", "patch"], "namespace": f"more-{i}"} for i in range(more)]
+    return ["--set-json", "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.resources=" + json.dumps(entries40() + extra)]
+
+
+def size(text):
+    """Bytes, as Kubernetes counts them."""
+    return len(text.encode())
+
+
+def within_cap(text):
+    return size(text) <= SIZE_CAP
 
 
 PROCS = {"log": ("transform/address-minimise-log", "log_statements", "logs"),
@@ -465,12 +478,14 @@ def main():
     for label, text in (("old, default", old_default), ("old, 40 entries", old_40), ("new, default", new_default), ("new, 40 entries", new_40)):
         if text is None:
             continue
-        print(f"  {label}: {len(text)} bytes", flush=True)
+        print(f"  {label}: {size(text)} bytes", flush=True)
         for k, v in stats(text).items():
             print(f"      {k}: {v[0]} bytes of statements, {v[1]} statements, {v[2]} patterns ({v[3]} distinct)", flush=True)
-    check(len(new_40) <= SIZE_CAP, f"new chart, 40 entries: {len(new_40)} bytes, at most {SIZE_CAP}")
+    check(within_cap(new_40), f"new chart, 40 entries: {size(new_40)} bytes, at most {SIZE_CAP}")
+    grown, _ = render(new_root, *with_entries(80))
+    check(not within_cap(grown), f"control: with 80 entries more the config has {size(grown)} bytes and the same check refuses it")
     if old_40:
-        check(len(new_40) < len(old_40), f"new chart is smaller than the old one with 40 entries ({len(new_40)} < {len(old_40)})")
+        check(size(new_40) < size(old_40), f"new chart is smaller than the old one with 40 entries ({size(new_40)} < {size(old_40)})")
     # a verb with a pattern character other than the dot is refused at render (the schema)
     for bad in ("x|y", "a(b", "a*", 'q"t', "a\\b", "a b"):
         p = subprocess.run(["helm", "template", "eq", str(new_root / CHART), "-n", "krateo-system", "--set-json",

@@ -225,6 +225,10 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
                 d["data"]["relay"] = L.undo_address_minimisation(d["data"]["relay"])
             if stats:
                 d["data"]["relay"] = L.undo_collector_statistics(d["data"]["relay"])
+            d["data"]["relay"] = L.undo_sign_in_parameters_and_live_list(d["data"]["relay"])  # declared, on both sides
+            d["data"]["relay"] = L.undo_gateway_error_fields(d["data"]["relay"])  # declared, on both sides
+            d["data"]["relay"] = L.undo_resource_names(d["data"]["relay"])  # declared, on both sides
+            d["data"]["relay"] = L.undo_script_output(d["data"]["relay"])  # declared, on both sides
             d["data"]["relay"] = L.undo_gateway_bounds(L.undo_forwarded_chain(L.undo_definition_waiting_since(L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))))))  # the bounds on the gateway's row and the counter labels (0.1.68), the masking of the forwarded chain in the gateway's console line (0.1.68), the wait for the list of pods on the audit copies (0.1.66), the definition rows keep status.scaleToZero.waitingSince (0.3.38), the signal attribute of the collector's counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them drops the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
@@ -373,6 +377,24 @@ def identity():
     for label, vals in (("child", [FIX / "collector-child-values.yaml"]), ("forward-only", [FIX / "collector-sandbox-values.yaml"])):
         c = relay(helm(ROOT / "charts" / DS, vals))
         check(not [x for x in c["processors"] if "identity" in x] and "metrics/otlp" not in c["service"]["pipelines"], f"{label} mode: no identity transform, no metrics/otlp")
+    # The platform's resource names are set by the collector (0.1.72): which labels and annotations are stored, in every mode, and telemetry.source on pushed telemetry.
+    child = relay(helm(ROOT / "charts" / DS, [FIX / "collector-child-values.yaml"]))
+    for label, c in (("node agent", cfg), ("audit collector", ac), ("child mode", child)):
+        e = c["processors"]["k8sattributes"]["extract"]
+        check([x["key_regex"] for x in e["labels"]] == [L.PLATFORM_KEYS] and e["annotations"] == [L.WORKLOAD_ANNOTATIONS] and e["otel_annotations"] is False,
+              f"{label}: labels with a slash or without a dot, and the annotations that describe a workload ({json.dumps({k: e.get(k) for k in ('labels', 'annotations', 'otel_annotations')})})")
+    key, ann = re.compile("^(?:" + L.PLATFORM_KEYS + ")$"), re.compile("^(?:" + L.WORKLOAD_ANNOTATIONS["key_regex"] + ")$")
+    taken = ["app", "pod-template-hash", "app.kubernetes.io/name", "helm.sh/chart", "krateo.io/composition-id", "gateway.networking.k8s.io/gateway-name"]
+    left = ["telemetry.source", "krateo.tenant", "krateo.org", "k8s.namespace.name", "k8s.pod.uid", "service.name", "container.image.tag"]
+    check(all(key.match(x) for x in taken) and not [x for x in left if key.match(x)], "the label rule takes the keys our charts and Kubernetes write, and none of the platform's names")
+    named = ["service.name", "service.version", "service.namespace", "service.instance.id", "deployment.environment", "deployment.environment.name"]
+    check(all((m := ann.match("resource.opentelemetry.io/" + x)) and m.group(1) == x for x in named)
+          and not [x for x in left if x != "service.name" and ann.match("resource.opentelemetry.io/" + x)], "the annotation rule takes the six names that describe a workload, under their own name, and none of the platform's")
+    check(all(L.SOURCE_RULE in cfg["processors"][x][f"{sig}_statements"][0]["statements"] for x in (claim, strip) for sig in ("log", "metric", "trace")),
+          f"telemetry.source of a sender is deleted by {claim} and {strip}, for logs, metrics and traces")
+    own = {"labels": [{"from": "pod", "key": "team.name", "tag_name": "team.name"}, {"from": "namespace", "key_regex": "(.*)", "tag_name": "ns.$$1"}]}
+    e = relay(helm(ROOT / "charts" / DS, [{"opentelemetry-collector": {"config": {"processors": {"k8sattributes": {"extract": own}}}}}]))["processors"]["k8sattributes"]["extract"]
+    check(e["labels"] == own["labels"], f"rules of an installation's own stay as they were written ({e['labels']})")
     r3 = helm(ROOT / "charts" / DS, [{"opentelemetry-collector": {"config": {"processors": {"k8sattributes": {"extract": {"metadata": ["k8s.namespace.name"]}}}}}}])
     check(r3.returncode != 0 and "does not extract k8s.pod.uid" in r3.stderr, "k8sattributes without k8s.pod.uid in extract.metadata fails the render" + ("" if r3.returncode else " (it rendered)"))
 
@@ -571,6 +593,16 @@ def stored_names_undo_controls():
     check(L.undo_stored_names(lone) == lone, "(control) the list extracted without the tag is still a difference")
 
 
+def gateway_error_fields_undo_controls():
+    relay = lambda *extra: {"processors": {"transform/gateway-audit": {"log_statements": [{"context": "log", "statements": ["set(a, 1)", *extra]}]}}}  # noqa: E731
+    old, new = relay(), relay(*L.GATEWAY_ERROR_RULES)
+    check(L.undo_gateway_error_fields(new) == old, "the statements on the gateway's error fields are undone")
+    check(L.undo_gateway_error_fields(old) == old, "a base without them is unchanged")
+    check(L.undo_gateway_error_fields(relay(L.GATEWAY_ERROR_RULES[0] + " or true")) != old, "(control) such a statement in another form is still a difference")
+    text = (ROOT / "charts" / DS / "values.yaml").read_text()
+    check(all(text.count("'" + x + "'") == 1 for x in L.GATEWAY_ERROR_RULES), "the statements stand in the chart exactly once, as written here")
+
+
 def wait_for_pods_undo_controls():
     """The declared 0.1.66 difference (the audit copies wait for the list of pods) is undone on the processor without a node filter only."""
     print("--- the wait-for-pods undo: the audit copies' k8sattributes only")
@@ -638,6 +670,7 @@ def main():
         stored_names_undo_controls()
         forwarded_chain_undo_controls()
         gateway_bounds_undo_controls()
+        gateway_error_fields_undo_controls()
         identity()
         if base is not None:
             off_by_default(base)
