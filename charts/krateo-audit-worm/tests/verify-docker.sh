@@ -2,7 +2,9 @@
 # krateo-audit-worm's real seal.sh and verify.sh against a real ClickHouse in one container, with
 # no cluster, so it also runs in CI. tests/e2e-kind.sh covers the Jobs; this covers the chain.
 #
-#   usage: [SERVER_TZ=Europe/Rome] tests/verify-docker.sh [chart-dir]
+#   usage: [SERVER_TZ=Europe/Rome] [SEAL_COLUMNS=8] tests/verify-docker.sh [chart-dir]
+#   SEAL_COLUMNS=8: the seal table as releases before 0.2.11 made it, without the four more columns; every check below but one then runs over that table
+#   ("all three dropped": the sealer makes new, empty tables there, which have all twelve).
 #
 # Proves verify.sh reports each kind of chain damage, names the seal, and keeps a long chain
 # inside activeDeadlineSeconds. It timed out at 264 seals on a production cluster for 5 days.
@@ -87,12 +89,20 @@ CH -q "CREATE TABLE krateo_audit (Timestamp DateTime64(9), TraceId String, SpanI
 echo "== a clean chain, with an empty window in it =="
 expect "$(CH -q "SELECT timezone()")" "${SERVER_TZ:-UTC}" "server time zone"
 expect "$(verify)" "0 ok " "before the first seal: ok"
+SEAL_COLUMNS="${SEAL_COLUMNS:-12}"
+case "$SEAL_COLUMNS" in 8) RANGE_SQL=verify-chain-range.sql ;; 12) RANGE_SQL=verify-chain-range-2.sql ;; *) echo "FAIL  SEAL_COLUMNS is 8 or 12"; exit 1 ;; esac
+if [ "$SEAL_COLUMNS" = 8 ]; then
+  dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e "$NAME" sh -c 'set -eu; . /scripts/lib.sh; ensure_schema' || fail "the tables could not be made"
+  CH -q "ALTER TABLE krateo_audit_seal DROP COLUMN earlier, DROP COLUMN period_days, DROP COLUMN newest_ns, DROP COLUMN seal_form"
+fi
+columns_are() { expect "$(CH -q "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = 'krateo_audit_seal'")" "$SEAL_COLUMNS" "the seal table has $SEAL_COLUMNS columns $1"; }
 seal() { script seal >"$W/seal.out" || { fail "seal.sh failed"; cat "$W/seal.out"; }; sleep 1.1; }
 seal; insert 3; seal; seal; insert 2; seal
 expect "$(CH -q "SELECT arrayStringConcat(groupArray(toString(row_count)), ',') FROM (SELECT row_count FROM krateo_audit_seal ORDER BY seal_seq)")" "0,3,0,2" "seals cover 0,3,0,2 rows"
 expect "$(verify)" "0 ok " "verify: ok"
 expect "$(attr checked_seals)" "4" "4 seals checked"
 expect "$(attr head_seal_seq)" "4" "chain head is seal 4"
+columns_are "after the first seals"
 CH -q "CREATE TABLE good_seal AS krateo_audit_seal"; CH -q "INSERT INTO good_seal SELECT * FROM krateo_audit_seal"
 # A section that swaps a table or a view for something else must put the original back. Every such section ends with `original_back`, and the test STOPS if it is not:
 # what comes after would otherwise be built on a stub (a view that mirrors nothing made every later chain empty and every row check vacuous).
@@ -339,11 +349,11 @@ mutated() { # NAME FILE SED-EXPRESSION...: the script with one property broken (
   done
 }
 restore_script() { cp "$W/orig-$1" "$W/scripts/$1"; }
-# the verifier picks its file by the seal table's columns: with the four more columns, which this table has, it reads verify-chain-range-2.sql
-expect "$(CH -q "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = 'krateo_audit_seal'")" "12" "the seal table has the four more columns"
-if mutated carried verify-chain-range-2.sql 's/lagInFrame(seal_hash, 1, {prev_hash:String})/lagInFrame(seal_hash, 1, prev_seal_hash)/'; then
+# the verifier picks its file by the seal table's columns: the fault goes into the one it reads here
+columns_are "here"
+if mutated carried "$RANGE_SQL" 's/lagInFrame(seal_hash, 1, {prev_hash:String})/lagInFrame(seal_hash, 1, prev_seal_hash)/'; then
   expect "$(vrun -e VERIFY_BATCH_SEALS=1 | cut -d' ' -f1-2)" "0 ok" "MUTATION every batch starts from the stored hash instead of the carried one: the rewritten seal passes (so the test above covers it)"
-  restore_script verify-chain-range-2.sql
+  restore_script "$RANGE_SQL"
 fi
 mini
 CH -q "ALTER TABLE krateo_audit_worm UPDATE Body = 'edited' WHERE ingested_at = toDateTime64('2026-01-01 00:00:02', 9) SETTINGS mutations_sync = 2"
@@ -558,6 +568,7 @@ if mutated stale8 verify.sh 's/INTERVAL 5400 SECOND/INTERVAL 8 SECOND/'; then
 fi
 cp "$W/verify.sh.keep" "$W/scripts/verify.sh"
 
+columns_are "after the long runs"
 echo "== time limits, and a pass that runs past its budget (0.2.3) =="
 # vout ENV...: the verifier's whole output; the exit code is the caller's $?
 vout() { dx -e CH_HOST=127.0.0.1 -e CH_PORT=9000 -e CH_DB=default -e CLICKHOUSE_USER=e2e -e CLICKHOUSE_PASSWORD=e2e -e LAG_SECONDS=0 "$@" "$NAME" sh /scripts/verify.sh 2>&1; }
@@ -677,6 +688,8 @@ if mutated plainstatus lib.sh 's/^\( *\)( printf /\1printf /' 's/ ) 2>\/dev\/nul
   restore_script lib.sh
 fi
 cp "$W/verify.sh.keep" "$W/scripts/verify.sh"
+
+columns_are "at the end"
 
 echo
 [ "$FAILS" -gt 0 ] && { echo "$FAILS check(s) failed"; exit 1; }
