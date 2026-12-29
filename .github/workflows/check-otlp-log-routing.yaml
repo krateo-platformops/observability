@@ -23,6 +23,7 @@ on:
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
       - "tests/gateway-proxy-warning-docker.py"
+      - "tests/script-output-docker.py"
       - "tests/error-full-docker.py"
       - "tests/collector-image-compare-docker.py"
       - "tests/export_senders_lib.py"
@@ -52,6 +53,7 @@ on:
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
       - "tests/gateway-proxy-warning-docker.py"
+      - "tests/script-output-docker.py"
       - "tests/error-full-docker.py"
       - "tests/collector-image-compare-docker.py"
       - "tests/export_senders_lib.py"
@@ -130,6 +132,10 @@ jobs:
       - name: The gateway proxy's warnings are stored without the answer's text (a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/gateway-proxy-warning-docker.py .
+      # The output of check scripts and the arguments of tool calls: log files through the chart's own receiver, the tenant shipper and the event collector.
+      - name: Texts that are not stored with the pod logs (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/script-output-docker.py .
       - name: error_full reaches neither the store nor an export (the rendered node-agent and export collectors, a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/error-full-docker.py .

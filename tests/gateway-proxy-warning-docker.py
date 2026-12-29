@@ -12,7 +12,12 @@ the values unquoted; JSON = level, time, scope, message, then the fields.
   4. lines of the proxy without these fields, its stderr, and lines of other programs that do have them are stored byte for byte;
   5. no planted text is anywhere in what the collector wrote;
   6. CONTROL: without the rule every planted text is stored (the test sees what it looks for);
-  7. every pipeline that reads the log files runs the rule before anything is sent, in every shape the chart renders in, the tenant shipper too.
+  7. every line of the proxy's container is masked whatever fields it has (0.1.72): a further line of a text with several lines, also one that the
+     receiver joins to the line before, one that is complete JSON or begins as the proxy's lines do, and one of 1 MiB. No session id, no query, no severity
+     of its own, at most 16384 bytes and the mark. CONTROL: without the two groups of 0.1.72 each of these is seen;
+  9. a line read from a log file arrives with an empty scope name and version, for every program (alerts count container lines by the empty scope name). It
+     runs in the chart's pinned image, so it also holds for the next version of the image. CONTROL: without the step the file receiver's own name is there;
+  8. every pipeline that reads the log files runs the rule before anything is sent, in every shape the chart renders in, the tenant shipper too.
 ONLY=bench: the collector's CPU per line with and without the rule. Not part of CI.
 Run: python3 tests/gateway-proxy-warning-docker.py [repo-root]    Needs docker and helm. Exit 0 = all passed.
 """
@@ -62,6 +67,41 @@ def is_rule(block):
     return any(CONTAINER in c for c in block.get("conditions") or [])
 
 
+def is_scope_rule(block):
+    """The step that empties the scope the file receiver writes (0.1.70)."""
+    return block.get("context") == "scope" and 'set(name, "")' in block["statements"]
+
+
+def without_scope_rule(transform):
+    tr = copy.deepcopy(transform)
+    tr["log_statements"] = [b for b in tr["log_statements"] if not is_scope_rule(b)]
+    return tr
+
+
+def file_scopes(raw):
+    """{(scope name, scope version): number of lines} of the records that were read from a log file, in what the collector wrote."""
+    out = {}
+    for line in raw.splitlines():
+        for rl in json.loads(line).get("resourceLogs", []):
+            for sl in rl.get("scopeLogs", []):
+                n = sum(any(a["key"] == "log.file.path" for a in lr.get("attributes") or []) for lr in sl.get("logRecords", []))
+                if n:
+                    k = (sl.get("scope", {}).get("name", ""), sl.get("scope", {}).get("version", ""))
+                    out[k] = out.get(k, 0) + n
+    return out
+
+
+def is_line_rule(block):
+    """The two groups of 0.1.72: they go by the container alone."""
+    return is_rule(block) and any("mcp\\\\.session" in s or "16384" in s for s in block["statements"])
+
+
+def without_line_rule(transform):
+    tr = copy.deepcopy(transform)
+    tr["log_statements"] = [b for b in tr["log_statements"] if not is_line_rule(b)]
+    return tr
+
+
 def without_rule(transform):
     tr = copy.deepcopy(transform)
     tr["log_statements"] = [b for b in tr["log_statements"] if not is_rule(b)]
@@ -89,6 +129,51 @@ QUOTED = "processing failed: Bedrock guardrail API error: status=400 Bad Request
 # an error of another kind stays, and the chart's masks for credentials and sign-in parameters run over it
 CRED = f"upstream said no to https://svc:{P}-CRED1@api.example.com/cb?token={P}-CRED2&code={P}-CRED3&state={P}-CRED4&a=1 with eyJ{P}-CRED5-{'A' * 20} at once"
 CRED_STORED = "upstream said no to https://<REDACTED>@api.example.com/cb?token=<REDACTED>&code=<REDACTED>&state=<REDACTED>&a=1 with <REDACTED-JWT> at once"
+
+
+R = "<REDACTED>"
+CUT = 16384
+MARK = "...TRUNCATED"
+
+
+def further_lines(tag):
+    """[(id, the lines written, the lines stored, the severity texts stored)]: the further lines of a text with several lines (0.1.72). None: not looked at."""
+    s, q, r, lv = f"{P}-SESSION-{tag}", f"{P}-QUERY-{tag}", f"{P}-REST-{tag}", f"{P}-LEVEL-{tag}"
+    first = REQ + "a2a.method=message/send"
+    rest = f'mcp.session.id={s} http.path=/mcp?a={q} url.query=a={q} http.referer=https://web.example/?a={q} duration=3ms'
+    kept = f'mcp.session.id={R} http.path=/mcp?{R} url.query={R} http.referer=https://web.example/?{R} duration=3ms'
+    obj = lambda sid, path, query: js("info", "made up", "hello", ("mcp.session.id", sid), ("http.path", path), ("url.query", query), ("referer", path))
+    sent, stored = obj(s, f"/mcp?a={q}", f"a={q}"), obj(R, f"/mcp?{R}", R)
+    long = js("info", "made up", "hello", ("note", "z" * 90000))
+    twice = f'{{"level":"info","time":"{TS}","scope":"made up","level":"loud"}}'
+    return [
+        ("further-plain", [first, f"{r} {rest}"], [first, W], ["", ""]),
+        # the form of three recorded lines (v1.8.1), the last one with a single space in front, which the receiver does not join; the values are made up
+        ("further-recorded", [f"{TS}\tinfo\trequest gateway=default/default listener=listener0 route=default/tools http.method=POST http.version=HTTP/1.1 http.status=200 protocol=mcp "
+                              "mcp.method.name=tools/call mcp.target=stub mcp.resource.type=tool gen_ai.tool.name=zqv", '{"made_up":"line"}',
+                              f' mcp.session.id={s} duration=0ms user="" team="" tenant="" owner="" tool="zqv\\n{{\\"made_up\\":\\"line\\"}}\\n" path="/mcp"'],
+         [f"{TS}\tinfo\trequest gateway=default/default listener=listener0 route=default/tools http.method=POST http.version=HTTP/1.1 http.status=200 protocol=mcp "
+          "mcp.method.name=tools/call mcp.target=stub mcp.resource.type=tool gen_ai.tool.name=zqv", W, W], ["", "", ""]),
+        ("further-indented", [first, f"  {r} {rest}"], [f"{first}\n{W}"], [""]),
+        ("further-brace", [first, f"}} {r} {rest}"], [f"{first}\n{W}"], [""]),
+        ("further-json", [first, sent, f"{r} {rest}"], [first, stored, W], ["", "INFO", ""]),
+        ("further-json-rest", [first, f"{sent} {rest}"], [first, f"{stored} {kept}"], None),
+        ("further-text", [first, f"{TS}\tinfo\tmade up\t{rest}"], [first, f"{TS}\tinfo\tmade up\t{kept}"], ["", ""]),
+        ("further-quoted", [first, f'{TS}\tinfo\tmade up\tmcp.session.id="{s}" http.path="/mcp?a={q}" url.query="a={q}" end=yes'],
+         [first, f'{TS}\tinfo\tmade up\tmcp.session.id="{R}" http.path="/mcp?{R}" url.query="{R}" end=yes'], ["", ""]),
+        ("further-level", [first, f'{{"level":"{lv}"}}', f'{{"level":"error","note":"{r}"}}'], [first, W, W], ["", "", ""]),
+        ("further-level-twice", [first, twice], [first, twice], ["", ""]),
+        ("further-json-long", [first, long], [first, long[:CUT] + MARK], ["", "INFO"]),
+        # an ordinary line of one request
+        ("session-text", [REQ + f"mcp.session.id={s} duration=3ms"], [REQ + f"mcp.session.id={R} duration=3ms"], [""]),
+        ("session-json", [js("info", "request", None, ("gateway", "krateo-system/edge"), ("mcp.session.id", s), ("http.status", 200))],
+         [js("info", "request", None, ("gateway", "krateo-system/edge"), ("mcp.session.id", R), ("http.status", 200))], ["INFO"]),
+    ]
+
+
+def big_line(tag):
+    """A further line of 1 MiB that is one complete JSON object: the receiver cuts it into several entries."""
+    return js("info", "made up", "hello", ("note", "z" * (1 << 20)), ("mcp.session.id", f"{P}-BIG-{tag}"))
 
 
 def proxy_lines(tag):
@@ -167,9 +252,10 @@ def proxy_lines(tag):
         # a request line above 16 KB: the runtime writes it in parts, the receiver joins them BEFORE the rule, so its end is not taken for a further line. The stored line has the
         # length limit it had before (16384 bytes and the mark)
         ("split-request", "stdout", [REQ + 'user_agent="' + "u" * 40000 + '" duration=3ms'], [(REQ + 'user_agent="' + "u" * 40000)[:16384] + "...TRUNCATED"]),
-        ("split-same-line", "stdout", [text("info", "proxy", "a long line", "note=" + "n" * 40000 + " end=yes")], [text("info", "proxy", "a long line", "note=" + "n" * 40000 + " end=yes")]),
-        ("split-same-json", "stdout", [js("info", "proxy", "a long line", ("note", "n" * 40000), ("end", "yes"))], [js("info", "proxy", "a long line", ("note", "n" * 40000), ("end", "yes"))]),
+        ("split-same-line", "stdout", [text("info", "proxy", "a long line", "note=" + "n" * 40000 + " end=yes")], [text("info", "proxy", "a long line", "note=" + "n" * 40000 + " end=yes")[:CUT] + MARK]),
+        ("split-same-json", "stdout", [js("info", "proxy", "a long line", ("note", "n" * 40000), ("end", "yes"))], [js("info", "proxy", "a long line", ("note", "n" * 40000), ("end", "yes"))[:CUT] + MARK]),
     ]
+    out += [(cid, "stdout", sent, stored) for cid, sent, stored, _ in further_lines(tag)]
     # nothing to remove: byte for byte
     for cid, stream, line in [
         ("same-request", "stdout", REQ + 'error="upstream call timeout" reason=Timeout duration=3ms user_agent="made up"'),
@@ -288,6 +374,8 @@ def run(image, cfg):
                 (d / "90.log").write_text(cri("stdout", split_line(tag), len(case_of) + 1))
                 case_of[f"/var/log/pods/{folder}/90.log"] = (tag, "text-split")
                 want += 1
+                (d / "91.log").write_text(cri("stdout", REQ + "a2a.method=x", len(case_of) + 1) + cri("stdout", big_line(tag), len(case_of) + 1))
+                case_of[f"/var/log/pods/{folder}/91.log"] = (tag, "big")  # how many entries it becomes is the receiver's affair: not in the count
         rows = [(k, sent) for k, sent, _ in ROWS]
         post(port, [{"timeUnixNano": str(time.time_ns()), "severityNumber": 17, "severityText": "ERROR", "body": {"stringValue": "request"},
                      "attributes": [kv("t", x), kv("gateway", "krateo-system/edge"), kv("route", "krateo-system/llm"), kv("http.status", "503"), kv("error", e)]} for x, e in rows], {"service.name": "agentgateway"})
@@ -301,8 +389,8 @@ def run(image, cfg):
         for res, lr in records(c.work / "out" / "files.jsonl"):
             by_case.setdefault(case_of.get(lr["attributes"].get("log.file.path"), ("?", "?")), []).append((res, lr))
         exported = {lr["attributes"].get("t"): lr["attributes"] for _, lr in records(c.work / "out" / "rows.jsonl")}
-        raw = "".join(x.read_text() for x in sorted((c.work / "out").glob("*.jsonl")))
-        return by_case, exported, raw, c.log(), want, last
+        raw = "".join(x.read_text().rpartition("\n")[0] + "\n" for x in sorted((c.work / "out").glob("*.jsonl")))
+        return by_case, exported, raw, c.log(), want, last - sum(len(v) for (_, cid), v in by_case.items() if cid == "big")
     finally:
         c.close()
 
@@ -329,7 +417,7 @@ def main():
     tr = relay["processors"]["transform"]
     if os.environ.get("ONLY") == "bench":
         return bench(image, tr)
-    plants = [f"{P}-{k}-{tag}" for tag in PODS for k in ("BODY", "EB", "ERROR")] + [f"{P}-{k}-row" for k in ("EB", "SENTENCE", "VALUE", "DECODE")]  # -PARSE-row was withheld before this rule
+    plants = [f"{P}-{k}-{tag}" for tag in PODS for k in ("BODY", "EB", "ERROR", "SESSION", "QUERY", "REST", "LEVEL")] + [f"{P}-{k}-row" for k in ("EB", "SENTENCE", "VALUE", "DECODE")]  # -PARSE-row was withheld before this rule
     print(f"--- the chart as rendered ({sum(is_rule(b) for b in tr['log_statements'])} groups of the rule)")
     got, rows, raw, log, want, n = run(image, config(relay, tr))
     bad = [x for x in log.splitlines() if "\terror\t" in x]
@@ -344,17 +432,45 @@ def main():
                 check(b and PARSE in b[0] and "warn" in b[0] and (cid != "json-parse" or recs[0][1].get("severityNumber") == 13), f"1. {tag} {cid}: message and level are still there")
     for tag in OTHERS:
         check(bodies(got.get((tag, "other"))) == OTHER, f"4. {tag}: the lines of another program are stored byte for byte, body fields and all")
+    for tag in PODS:
+        for cid, _, _, levels in further_lines(tag):
+            if levels is None:
+                continue
+            sev = [lr.get("severityText", "") for _, lr in got.get((tag, cid)) or []]
+            nums = [lr.get("severityNumber", 0) for _, lr in got.get((tag, cid)) or []]
+            check(sev == levels and nums == [9 if x else 0 for x in levels], f"7. {tag} {cid}: the severity is the proxy's or none ({str(sev)[:200]}, {nums})")
+        big = bodies(got.get((tag, "big")))
+        check(len(big) > 2 and len(big[1]) == CUT + len(MARK) and big[1].endswith(MARK) and set(big[2:]) == {W},
+              f"7. {tag}: a further line of 1 MiB is cut to {CUT} bytes and the mark, what the receiver cut off it is withheld ({len(big)} entries, lengths {[len(x) for x in big][:4]})")
+    longest = max(len(b.encode()) for (tag, _), recs in got.items() if tag in PODS for b in bodies(recs))
+    check(longest <= CUT + len(MARK), f"7. no line of the proxies is longer than the limit and the mark ({longest} bytes)")
     names = {res.get("k8s.container.name") for (tag, _), recs in got.items() if tag in PODS for res, _ in recs}
     check(names == {"agentgateway"}, f"the container's name comes from the path of the log file ({sorted(map(str, names))})")
     for k, _, stored in ROWS:
         e = rows.get(k, {}).get("error")
         check(e == stored, f"3. the exported record's error, {k}: stored as expected ({e!r})")
-    left = [x for x in plants + [f"{P}-PARSE-row", f"{P}-CRED"] if x in raw]
+    left = [x for x in plants + [f"{P}-PARSE-row", f"{P}-CRED", f"{P}-BIG"] if x in raw or x.upper() in raw]  # a level is stored in capitals
     check(not left and raw.count(f"{P}KEEP") == 3 * len(OTHERS), f"5. no planted text is in anything the collector wrote ({left})")
-    print("--- control: the rule taken out")
-    _, _, raw0, _, _, n0 = run(image, config(relay, without_rule(tr)))
+    scopes = file_scopes(raw)
+    check(set(scopes) == {("", "")} and scopes[("", "")] >= want, f"9. every line read from a log file has an empty scope name and version ({scopes})")
+    print("--- control: the rule taken out, and the step that empties the scope")
+    _, _, raw0, _, _, n0 = run(image, config(relay, without_scope_rule(without_rule(tr))))
+    named = file_scopes(raw0)
+    check(named and all(name.endswith("/filelogreceiver") for name, _ in named), f"9. CONTROL: without the step the lines have the file receiver's name ({named})")
     seen = [x for x in plants if x in raw0]
     check(n0 == want and seen == plants, f"6. CONTROL: without the rule {len(seen)} of {len(plants)} planted texts are stored (the test sees what it looks for)")
+    print("--- control: the two groups of 0.1.72 taken out")
+    check(sum(is_line_rule(b) for b in tr["log_statements"]) == 2, "7. the control takes out two groups")
+    got1, _, raw1, _, _, _ = run(image, config(relay, without_line_rule(tr)))
+    for tag in PODS:
+        b = lambda cid: "".join(bodies(got1.get((tag, cid))))
+        sev = lambda cid: [lr.get("severityText", "") for _, lr in got1.get((tag, cid)) or []]
+        for what, seen in (("the session id of an ordinary line", f"{P}-SESSION-{tag}" in b("session-text")), ("the session id in a further JSON line", f"{P}-SESSION-{tag}" in b("further-json")),
+                           ("the query in a further line", f"{P}-QUERY-{tag}" in b("further-text")), ("the text of an indented further line", f"{P}-REST-{tag}" in b("further-indented")),
+                           ("the text of a further line that begins with }", f"{P}-REST-{tag}" in b("further-brace")), ("a level that is not the proxy's", f"{P}-LEVEL-{tag}".upper() in sev("further-level")),
+                           ("a second level in one line", "LOUD" in sev("further-level-twice")), ("a further line above the limit", len(b("further-json-long")) > 90000),
+                           ("a further line of 1 MiB above the limit", max(map(len, bodies(got1.get((tag, "big"))) or [""])) > CUT + len(MARK))):
+            check(seen, f"7. CONTROL {tag}: without them {what} is stored")
     print("--- every shape of the chart")
     for chart, shape, args, _ in SHAPES:
         if chart != "otel-collector-daemonset":
@@ -363,7 +479,9 @@ def main():
             for pn, pipe in cfg["service"]["pipelines"].items():
                 if "filelog" in pipe["receivers"]:
                     rules = sum(is_rule(b) for b in ((cfg["processors"].get("transform") or {}).get("log_statements") or [])) if "transform" in pipe["processors"] else 0
-                    check(rules == 2, f"7. {shape}, {name}, pipeline {pn}: the rule runs before the exporters ({rules} groups)")
+                    empties = [i for i, b in enumerate(((cfg["processors"].get("transform") or {}).get("log_statements") or [])) if is_scope_rule(b)]
+                    check(len(empties) == 1 and "transform" in pipe["processors"], f"9. {shape}, {name}, pipeline {pn}: the scope of a file line is emptied before the exporters")
+                    check(rules == 4, f"8. {shape}, {name}, pipeline {pn}: the rule runs before the exporters ({rules} groups)")
     print(f"\n{len(FAILS)} failed")
     for f in FAILS:
         print("  FAIL", f)

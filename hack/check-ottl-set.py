@@ -6,7 +6,7 @@ or a body that had a value is emptied, and one that was not there is added with 
 source that can be missing needs a condition that says it is there, in the statement's own `where` or as the only entry of its group's `conditions`.
 
 Every statement of every transform processor, in every shape the collector charts render (hack/collector_shapes.py), is read:
-  - a literal, or a converter that refuses a missing argument (the statement is then skipped: ToLowerCase, Split, Substring, SHA256, ParseJSON, ...), is fine;
+  - a literal (also a trace or span id written out, TraceID(0x00...)), or a converter that refuses a missing argument (the statement is then skipped: ToLowerCase, Split, Substring, SHA256, ParseJSON, ...), is fine;
   - String(), Int() and Double() hand a missing argument on, so their argument is looked at;
   - a key (attributes["x"], cache["x"]["y"], resource.attributes["x"], body["x"], ...) and the body need one of: `<source> != nil`, IsString, IsList, IsMap, IsInt,
     IsBool, IsDouble or IsMatch of it (also of its String()), `<source> == <literal>`, and for a list entry [n] a `Len(<list>) > n`;
@@ -115,7 +115,7 @@ def conjuncts(cond):
     return [c for p in parts for c in conjuncts(p)] if len(parts) > 1 else [squeeze(cond)] if cond else []
 
 
-LITERAL = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|[A-Z][_0-9A-Z]+)$')
+LITERAL = re.compile(r'^(?:"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|[A-Z][_0-9A-Z]+|(?:TraceID|SpanID)\(0x[0-9a-fA-F]+\))$')
 
 
 def guarded(e, facts):
@@ -185,10 +185,10 @@ def controls():
            'set(attributes["a"], attributes["b"]) where attributes["b"] != nil or attributes["c"] != nil', 'set(attributes["a"], String(attributes["b"]))', 'set(attributes["a"], Int(attributes["b"])) where true',
            'set(attributes["a"], cache["j"]["sub"]) where cache["j"] != nil', 'set(body, attributes["b"])', 'set(attributes["a"], body)', 'set(attributes["a"], nil)', 'set(attributes["a"], Unheard(attributes["b"]))',
            'set(attributes["a"], attributes["l"][1]) where Len(attributes["l"]) > 0', 'set(attributes["a"], attributes["b"]) where not (attributes["b"] != nil)',
-           'set(attributes["a"], attributes["b"]) where attributes["x"] == "attributes[\\"b\\"] != nil"']
+           'set(attributes["a"], attributes["b"]) where attributes["x"] == "attributes[\\"b\\"] != nil"', 'set(trace_id, TraceID(attributes["b"]))']
     good = ['set(attributes["a"], "x")', 'set(attributes["a"], attributes["b"]) where attributes["b"] != nil', 'set(attributes["a"], attributes["b"]) where (attributes["c"] == nil or true) and (attributes["b"] != nil)',
             'set(attributes["a"], ToLowerCase(attributes["b"]))', 'set(attributes["a"], String(attributes["b"])) where IsMatch(String(attributes["b"]), "a and (b")', 'set(attributes["a"], event_name)',
-            'set(attributes["a"], attributes["l"][0]) where Len(attributes["l"]) > 0', 'set(status.message, cache["lbl"])\n  where cache["lbl"]  != nil', 'set(attributes["a"], attributes["b"]) where attributes["b"] == "x"']
+            'set(attributes["a"], attributes["l"][0]) where Len(attributes["l"]) > 0', 'set(status.message, cache["lbl"])\n  where cache["lbl"]  != nil', 'set(attributes["a"], attributes["b"]) where attributes["b"] == "x"', 'set(span_id, SpanID(0x0000000000000000))']
     check(all(faults(s) for s in bad), f"control: every one of {len(bad)} statements that can write a missing value is found ({[s for s in bad if not faults(s)]})")
     check(all(faults(s) == [] for s in good), f"control: none of {len(good)} safe statements is ({[s for s in good if faults(s)]})")
     s = 'set(attributes["a"], attributes["b"])'

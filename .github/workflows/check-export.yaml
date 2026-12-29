@@ -30,6 +30,9 @@
 #               hold carries the pod's own identity; an unresolvable sender keeps its claim and is marked
 #               krateo.identity.unverified=true; honest senders are stored with the base revision's attribute keys;
 #               kubeletstats and filelog data are untouched.
+#   names       (kind) the resource names of the platform are set by the collector: pods whose labels and annotations use such names,
+#               and a sender that writes telemetry.source, are stored under their own identity and without those names; the labels
+#               and annotations that describe a workload are kept. The same pods against the chart without each rule show the difference.
 #
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
@@ -52,6 +55,7 @@ on:
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
       - "tests/export-identity-kind.py"
+      - "tests/resource-names-kind.py"
       - ".github/actions/install-kind/**"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
@@ -77,6 +81,7 @@ on:
       - "tests/export-senders-routing-docker.py"
       - "tests/export-senders-isolation-docker.py"
       - "tests/export-identity-kind.py"
+      - "tests/resource-names-kind.py"
       - ".github/actions/install-kind/**"
       - "tests/export_senders_lib.py"
       - "tests/vendored.py"
@@ -211,3 +216,24 @@ jobs:
         uses: ./.github/actions/install-kind
       - name: Pushed telemetry gets the connection's identity, on kind
         run: python3 tests/export-identity-kind.py .
+
+  names:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: The resource names of the platform are set by the collector, on kind
+        run: python3 tests/resource-names-kind.py .

@@ -18,8 +18,11 @@ on:
       - "tests/address-shortening-docker.py"
       - "tests/address-shortening-cost-docker.py"
       - "tests/address-equality-docker.py"
+      - "tests/collector-release-size-kind.py"
+      - ".github/actions/install-kind/**"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-1.8.1-model-calls.otlp.jsonl"
       - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
       - "tests/fixtures/agentgateway-0.8.30-groups-samples.txt"
       - "tests/fixtures/agentgateway-0.8.30-groups-otlp-samples.txt"
@@ -36,8 +39,11 @@ on:
       - "tests/address-shortening-docker.py"
       - "tests/address-shortening-cost-docker.py"
       - "tests/address-equality-docker.py"
+      - "tests/collector-release-size-kind.py"
+      - ".github/actions/install-kind/**"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-1.8.1-model-calls.otlp.jsonl"
       - "tests/fixtures/agentgateway-0.8.29-edge-samples.txt"
       - "tests/fixtures/agentgateway-0.8.30-groups-samples.txt"
       - "tests/fixtures/agentgateway-0.8.30-groups-otlp-samples.txt"
@@ -94,3 +100,24 @@ jobs:
         run: python3 tests/address-equality-docker.py .
       - name: The audit row of a caller with 200 groups reaches krateo_audit whole (a real ClickHouse)
         run: python3 tests/gateway-audit-groups-clickhouse-docker.py .
+
+  release-size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: The release's Secret and the collector's ConfigMap stay well under the limits of Kubernetes, on kind
+        run: python3 tests/collector-release-size-kind.py .

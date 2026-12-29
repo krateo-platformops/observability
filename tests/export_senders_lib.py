@@ -782,7 +782,8 @@ def undo_sign_in_parameters_and_live_list(relay):
     """The collectors after 0.1.70 (daemonset): three more names in the list of parameters masked in addresses, the statements that mask `state`
     beside a sign-in parameter, the SLO filter's condition on the portal's report of a dropped live list, and the two groups and the three
     statements for the gateway proxy's warnings (tests/gateway-proxy-warning-docker.py). Applied to BOTH sides, so a base
-    that has the change loses the same parts. What is masked is proved by tests/otlp-log-routing-docker.py, not here."""
+    that has the change loses the same parts. The two groups of 0.1.72 for every line of the proxy's container go with them, by the same condition.
+    What is masked is proved by tests/otlp-log-routing-docker.py and tests/gateway-proxy-warning-docker.py, not here."""
     cfg = copy.deepcopy(relay)
     procs = cfg.get("processors") or {}
     for name in ("transform", "transform/definitions"):
@@ -799,6 +800,66 @@ def undo_sign_in_parameters_and_live_list(relay):
     spans = ((procs.get("filter/slo-spans") or {}).get("traces") or {}).get("span")
     if spans:
         procs["filter/slo-spans"]["traces"]["span"] = [x for x in spans if x != LIVE_LIST_SPAN]
+    return cfg
+
+
+GATEWAY_ERROR_RULES = tuple(
+    'set(attributes["krateo.audit.outcome"], "failure") where attributes["krateo.audit.outcome"] == "success" and ' + x
+    for x in ('attributes["error"] != nil and attributes["error"] != ""', 'attributes["mcp.error.code"] != nil',
+              r'cache["finish"] != nil and IsMatch(cache["finish"], "^\\s*\\[\\s*\\x22error\\x22(?:\\s*,\\s*\\x22error\\x22)*\\s*\\]\\s*$")')) + (
+    'set(cache["finish"], attributes["gen_ai.response.finish_reasons"]) where IsString(attributes["gen_ai.response.finish_reasons"])',
+    'set(cache["finish"], String(attributes["gen_ai.response.finish_reasons"])) where IsList(attributes["gen_ai.response.finish_reasons"])')
+
+
+def undo_gateway_error_fields(relay):
+    """0.1.72 (otel-collector-daemonset): the statements that let the outcome of a gateway record read the gateway's error fields. Applied to BOTH
+    sides, so a base that has them loses them too. What they do is proved by tests/gateway-audit-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    for block in ((cfg.get("processors") or {}).get("transform/gateway-audit") or {}).get("log_statements") or []:
+        if isinstance(block, dict) and isinstance(block.get("statements"), list):
+            block["statements"] = [x for x in block["statements"] if x not in GATEWAY_ERROR_RULES]
+    return cfg
+
+
+PLATFORM_KEYS = "([^.]*|[^/]*/.*)"  # the pod labels the node agent stores: keys with a slash, and keys without a dot
+WORKLOAD_ANNOTATIONS = {"tag_name": "$$1", "from": "pod",
+                        "key_regex": r"resource\.opentelemetry\.io/(service\.(?:name|version|namespace|instance\.id)|deployment\.environment(?:\.name)?)"}
+SOURCE_RULE = 'delete_key(attributes, "telemetry.source")'
+
+
+def undo_resource_names(relay):
+    """0.1.72 (otel-collector-daemonset): the resource names of the platform are set by the collector. The two rules of k8sattributes put back to the
+    preset's, and the statement on telemetry.source taken out of the pushed-identity transforms. Applied to BOTH sides, so a base that has the change
+    loses the same parts. What the rules do is proved by tests/resource-names-kind.py, not here."""
+    cfg = copy.deepcopy(relay)
+    for name, conf in (cfg.get("processors") or {}).items():
+        if not isinstance(conf, dict):
+            continue
+        if name.split("/")[0] == "k8sattributes" and isinstance(conf.get("extract"), dict):
+            ex = conf["extract"]
+            for rule in (ex.get("labels") or []) + (ex.get("annotations") or []):
+                if rule.get("key_regex") == PLATFORM_KEYS:
+                    rule["key_regex"] = "(.*)"
+            if WORKLOAD_ANNOTATIONS in (ex.get("annotations") or []):
+                ex["annotations"].remove(WORKLOAD_ANNOTATIONS)
+                ex["otel_annotations"] = True
+                if not ex["annotations"]:
+                    del ex["annotations"]
+        if name in ("transform/identity-claim", "transform/identity-strip"):
+            for signal in ("log", "metric", "trace"):
+                for block in conf.get(signal + "_statements") or []:
+                    block["statements"] = [x for x in block["statements"] if x != SOURCE_RULE]
+    return cfg
+
+
+def undo_script_output(relay):
+    """0.1.72 (otel-collector-daemonset) and 0.3.40 (otel-collector-deployment): the groups that write "text not stored" (the output of check scripts, the
+    arguments of a tool call, the output quoted in ChecksUnknown). Applied to BOTH sides, so a base that has them loses them too. What they do is proved by
+    tests/script-output-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    tr = (cfg.get("processors") or {}).get("transform") or {}
+    if tr.get("log_statements"):
+        tr["log_statements"] = [b for b in tr["log_statements"] if not (isinstance(b, dict) and any("text not stored" in x or "krateo.not_stored" in x for x in b.get("statements") or []))]
     return cfg
 
 
