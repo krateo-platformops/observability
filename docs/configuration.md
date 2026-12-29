@@ -1426,6 +1426,8 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   `rows_after`; `exact: false` means a restore holds a number from `rows_before` to `rows_after`, inclusive, for a table only appended to.
 - **Store retries.** The plan's reads and the write of `metadata.json` are repeated for at least `s3.retry.seconds` (60 s by default) every `s3.retry.pauseSeconds` when the store refuses for a short time (HTTP 5xx, SlowDown, a timeout or a reset connection), never after a refusal or for a missing key; each repeat is logged and counted in the run line's `store_retries`.
 - **Retention** is a recovery window (35 days in the examples), not the data's own retention: a backup is a full copy, so a row removed by its TTL after N days can live N + `retentionDays` + the length of one chain (`fullEvery` plus any delay before a full succeeds; "up to six weeks" with the example's 35 days and the default weekly full, calculated from the settings, not fixed). Failed full backups make it longer, because the newest complete chain is never pruned and nothing in the chart bounds it; long-term evidence belongs in a separate write-once export.
+- **Restoring into a table that now keeps its rows longer:** the restored parts carry the expiry dates of the backup. Renew them (`ALTER TABLE ... MATERIALIZE TTL`) before expiry runs; the order is in
+  the README, "Restoring a backup made with a shorter retention period".
 - **Pruning** deletes whole chains only, when the chain's newest backup is older than `retentionDays`, never the newest complete
   chain; a delete the store refuses is logged and does not fail the run.
 - **The run line**, one per run: `{"event":"krateo.backup.run","set","result","reason","kind","backup_id","rows","bytes","duration_seconds"}`.

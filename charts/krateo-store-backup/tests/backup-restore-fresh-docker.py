@@ -601,7 +601,18 @@ try:
     ok(before == src["platdb.krateo_audit"] + 17, "TTL merges were stopped during the restore: the five rows older than the TTL are still in krateo_audit", before)
     for t in NAMES:
         F.ok(f"SYSTEM START MERGES platdb.{t}")
-    F.ok("SYSTEM START TTL MERGES platdb.krateo_audit")
+    plat = lambda tag: readme_sql(tag).replace("default.", "platdb.").replace("'default'", "'platdb'").replace("<days>", "730")      # the README names the platform's database
+    old_dates = lambda: F.ok(plat("expiry-check")).split("\t")[0]
+    ok(int(old_dates()) > 0, "recipe step 8: before the renewal the restored parts carry the expiry dates of the backup (365 days), not the platform's 730", old_dates())
+    F.ok(plat("expiry-renew").split(";")[1])
+    for _ in range(120):
+        left = F.ok(plat("expiry-wait"))
+        if left == "0":
+            break
+        lab.time.sleep(1)
+    ok(left == "0" and old_dates() == "0", "recipe step 8: MATERIALIZE TTL ends while expiry is held, and no part carries an old date", (left, old_dates()))
+    ok(F.n("platdb.krateo_audit") == before, "recipe step 8: and nothing was removed by it", F.n("platdb.krateo_audit"))
+    F.ok(plat("expiry-start"))
     F.ok("OPTIMIZE TABLE platdb.krateo_audit FINAL")
     ok(F.n("platdb.krateo_audit") == before - 5, "after SYSTEM START TTL MERGES the table's own TTL removes exactly the 5 expired rows", F.n("platdb.krateo_audit"))
     ok(F.n("platdb.krateo_audit_worm") == got["platdb.krateo_audit_worm"], "the WORM table (no TTL) keeps them", F.n("platdb.krateo_audit_worm"))
