@@ -758,11 +758,11 @@ def undo_gateway_bounds(relay):
     transform/gateway-excluded-labels with its place in the pipeline logs/gateway-audit-excluded. Applied to BOTH sides, so a base that has the change
     loses the same parts. Anything else stays a difference."""
     cfg = copy.deepcopy(relay)
-    keys = ("16384", "FFFD", "agw.ai.original_model", "error", "detail withheld", "a2a.method", "mcp.method.name", "gen_ai.tool.name", "gen_ai.prompt.name", "gen_ai.request.model", "mcp.resource.uri", "mcp.session.id", 'attributes["tool"]')
+    keys = ("a2a.", "{32})", "16384", "FFFD", "agw.ai.original_model", "error", "detail withheld", "a2a.method", "mcp.method.name", "gen_ai.tool.name", "gen_ai.prompt.name", "gen_ai.request.model", "mcp.resource.uri", "mcp.session.id", 'attributes["tool"]')
     tr = (cfg.get("processors") or {}).get("transform")
     if isinstance(tr, dict) and isinstance(tr.get("log_statements"), list):
         tr["log_statements"] = [b for b in tr["log_statements"]
-                                if not (b.get("statements") and all(any(k in x for k in keys) and ("TRUNCATED" in x or "SHA256" in x or "mcp.resource.uri" in x or "detail withheld" in x) for x in b["statements"]))]
+                                if not (b.get("statements") and all(any(k in x for k in keys) and ("TRUNCATED" in x or "SHA256" in x or "mcp.resource.uri" in x or "detail withheld" in x or 'set(attributes["a2a.task.state"], "other")' in x) for x in b["statements"]))]
     (cfg.get("processors") or {}).pop("transform/gateway-excluded-labels", None)
     for p in ((cfg.get("service") or {}).get("pipelines") or {}).values():
         if isinstance(p.get("processors"), list):
@@ -863,6 +863,72 @@ def undo_script_output(relay):
     return cfg
 
 
+def undo_method_limit(relay):
+    """0.1.73 (otel-collector-daemonset): the statements that cut the HTTP method of the gateway's row at 32 characters, those on its a2a fields (which replace
+    the two on a2a.method), the two names added to the counter's list, and the block for the gateway's spans. Applied to BOTH sides. What they do
+    is proved by tests/gateway-row-bounds-docker.py and tests/gateway-span-bounds-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    tr = (cfg.get("processors") or {}).get("transform") or {}
+    if tr.get("trace_statements"):
+        tr["trace_statements"] = [b for b in tr["trace_statements"] if b.get("conditions") != ['instrumentation_scope.name == "agentgateway"']]
+    for b in ((cfg.get("processors") or {}).get("transform/gateway-excluded-labels") or {}).get("log_statements") or []:
+        b["statements"] = [x.replace("|tasks/list|", "|").replace("|unknown)$", ")$") if x.startswith('set(attributes["a2a.method"]') else x for x in b["statements"]]
+    for b in ((cfg.get("processors") or {}).get("transform") or {}).get("log_statements") or []:
+        if isinstance(b, dict) and b.get("statements"):
+            b["statements"] = [x for x in b["statements"] if not ("TRUNCATED" in x and ("{32})" in x or 'attributes["a2a.' in x)) and not x.startswith('set(attributes["a2a.task.state"]')]
+    return cfg
+
+
+PUSHED_LOG_PROCESSORS = ("transform/pushed-time", "transform/pushed-scope")
+
+
+def undo_pushed_logs(relay):
+    """0.1.73 (otel-collector-daemonset): the two processors that set the time and the scope of pushed log rows, with their places in the pipelines. Applied to
+    BOTH sides. What they do is proved by tests/pushed-logs-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    for name in PUSHED_LOG_PROCESSORS:
+        (cfg.get("processors") or {}).pop(name, None)
+    for p in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        if isinstance(p.get("processors"), list):
+            p["processors"] = [x for x in p["processors"] if x not in PUSHED_LOG_PROCESSORS]
+    return cfg
+
+
+def undo_console_entries(relay):
+    """0.1.73 (otel-collector-daemonset): the file reader's step that joins the lines of a text in the gateway proxy's log, and the condition that keeps those
+    lines out of the general step. Applied to BOTH sides. What they do is proved by tests/console-entries-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    flog = (cfg.get("receivers") or {}).get("filelog") or {}
+    if flog.get("operators"):
+        flog["operators"] = [o for o in flog["operators"] if o.get("id") != "recombine-gateway"]
+        for o in flog["operators"]:
+            if o.get("id") == "recombine-multiline" and '"agentgateway"' in o.get("if", ""):
+                del o["if"]
+    return cfg
+
+
+INTAKE_COUNT_PIPELINES = ("metrics/platform-names", "metrics/platform-names-counted", "logs/gateway-senders", "metrics/gateway-senders")
+INTAKE_COUNT_PROCESSORS = ("transform/platform-names", "filter/platform-names", "transform/platform-names-sender", "transform/platform-names-counted", "transform/gateway-senders")
+INTAKE_COUNT_CONNECTORS = ("count/platform-names", "count/gateway-senders")
+
+
+def undo_intake_counts(relay):
+    """0.1.73 (otel-collector-daemonset): the step that deletes the platform's names from pushed metrics (setting `remove`), the count of these names and the count of
+    who sends the gateway's access log. Applied to BOTH sides. What they do is proved by tests/platform-names-docker.py and tests/intake-counts-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    pipes = (cfg.get("service") or {}).get("pipelines") or {}
+    for name in INTAKE_COUNT_PIPELINES:
+        pipes.pop(name, None)
+    for name in INTAKE_COUNT_PROCESSORS:
+        (cfg.get("processors") or {}).pop(name, None)
+    for name in INTAKE_COUNT_CONNECTORS:
+        (cfg.get("connectors") or {}).pop(name, None)
+    for p in pipes.values():
+        if isinstance(p.get("processors"), list):
+            p["processors"] = [x for x in p["processors"] if x not in INTAKE_COUNT_PROCESSORS]
+    return cfg
+
+
 def undo_end_reason(relay):
     """0.3.41 (otel-collector-deployment): the reason a container last ended on the points of k8s_cluster. Applied to BOTH sides, so a base that has it
     loses the same key. What it does is proved by tests/container-end-reason-kind.py, not here."""
@@ -879,6 +945,16 @@ FILE_SCOPE = "github.com/open-telemetry/opentelemetry-collector-contrib/receiver
 
 LABEL_COPY = ('set(attributes["krateo.io/composition-id"], resource.attributes["k8s.pod.labels.krateo.io/composition-id"]) '
               'where resource.attributes["k8s.pod.labels.krateo.io/composition-id"] != nil')
+
+
+def undo_event_name(relay):
+    """0.1.73 (otel-collector-daemonset): the conditions of transform/event-name are one entry, joined with `and`. Applied to BOTH sides, so a base with two entries reads the
+    same. What it does is proved by tests/event-name-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    for g in ((cfg.get("processors") or {}).get("transform/event-name") or {}).get("log_statements") or []:
+        if set(g.get("conditions") or []) == {'event_name != ""', 'attributes["event.name"] == nil'}:
+            g["conditions"] = ['event_name != "" and attributes["event.name"] == nil']
+    return cfg
 
 
 def undo_stored_names(relay):

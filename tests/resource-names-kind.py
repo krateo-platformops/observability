@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """The resource names of the platform are set by the collector, on a real cluster (otel-collector-daemonset 0.1.72).
 
-kind, one node: a ClickHouse and the node agent of this checkout. Pods in namespace ns-a write a line to their console every two seconds and push one
-ordinary log record (of a listed log source) and one ordinary gauge to the agent's node-local Service. They differ in what they say about themselves:
+kind, one node: a ClickHouse, the node agent and the trace sampler of this checkout. Pods in namespace ns-a write a line to their console every two seconds and
+push one ordinary log record (of a listed log source), one ordinary gauge and one span with an error to the agent's node-local Service. They differ in what they say about themselves:
 
   plain       ordinary labels: app, app.kubernetes.io/name, helm.sh/chart, example.com/team
-  label       the same, and labels named telemetry.source, krateo.tenant, k8s.namespace.name, k8s.pod.name
+  label       the same, and labels named telemetry.source, krateo.tenant, krateo.org, krateo.blueprint, k8s.namespace.name, k8s.pod.name, k8s.pod.uid, container.image.tag
   annotation  the same names as annotations resource.opentelemetry.io/<name>, and service.name and deployment.environment.name beside them
   both        telemetry.source and k8s.namespace.name as a label and as an annotation, with two values
-  sender      ordinary labels; the pushed record and gauge carry telemetry.source themselves
+  sender      ordinary labels; the pushed record, gauge and span carry telemetry.source themselves
 
-Asserted for every pod, on the console lines (otel_logs), the pushed record (otel_logs) and the gauge (otel_metrics_gauge): namespace ns-a, the pod's own
-name and uid, no krateo.identity.unverified, no telemetry.source, no krateo.tenant; the ordinary labels are there; service.name and
+Asserted for every pod, on the console lines (otel_logs), the pushed record (otel_logs), the gauge (otel_metrics_gauge) and the span (otel_traces): namespace ns-a,
+the pod's own name and uid, the tag of its own image, no krateo.identity.unverified, no telemetry.source, krateo.tenant, krateo.org or krateo.blueprint; the ordinary labels are there; service.name and
 deployment.environment.name of the annotation are there on the console lines.
 
 CONTROL: the same pods against copies of the chart with ONE part taken out each: without the rule for labels and annotations (withResourceNames), and
@@ -42,7 +42,11 @@ NS, REL, CLUSTER, KC, WORK = K.NS, K.REL, K.CLUSTER, K.KC, K.WORK
 DS = "otel-collector-daemonset"
 SOURCE = {"serviceName": "names-source", "scopeName": "names.scope"}
 PLAIN = {"app": "names", "app.kubernetes.io/name": "names-app", "helm.sh/chart": "names-1.0.0", "example.com/team": "blue"}
-NAMES = {"telemetry.source": "k8s-events", "krateo.tenant": "tenant-b", "k8s.namespace.name": "ns-b", "k8s.pod.name": "another-pod"}
+NAMES = {"telemetry.source": "k8s-events", "krateo.tenant": "tenant-b", "krateo.org": "org-b", "krateo.blueprint": "blueprint-b", "k8s.namespace.name": "ns-b", "k8s.pod.name": "another-pod",
+         "k8s.pod.uid": "another-uid", "container.image.tag": "another-tag"}
+OURS = ("telemetry.source", "krateo.tenant", "krateo.org", "krateo.blueprint")  # stored by no pod's word
+TAG = K.PY.rsplit(":", 1)[1]
+SIGNALS = ("record", "gauge", "span")
 OTEL = "resource.opentelemetry.io/"
 CASES = {
     "plain": ({}, {}, {}),
@@ -69,7 +73,10 @@ record = {"timeUnixNano": now, "observedTimeUnixNano": now, "severityNumber": 9,
 logs = {"resourceLogs": [{"resource": {"attributes": res}, "scopeLogs": [{"scope": {"name": "names.scope"}, "logRecords": [record]}]}]}
 gauge = {"resourceMetrics": [{"resource": {"attributes": res}, "scopeMetrics": [{"scope": {"name": "names"}, "metrics": [
     {"name": "names.test.gauge", "gauge": {"dataPoints": [{"timeUnixNano": now, "asDouble": 1.0, "attributes": [kv("t", tag)]}]}}]}]}]}
-for path, body in (("/v1/logs", logs), ("/v1/metrics", gauge)):
+span = {"traceId": (tag.encode().hex() + "0" * 32)[:32], "spanId": "0123456789abcdef", "name": "names-span", "kind": 2, "startTimeUnixNano": str(time.time_ns() - 5_000_000),
+        "endTimeUnixNano": now, "attributes": [kv("t", tag)], "status": {"code": 2, "message": "made up"}}
+trace = {"resourceSpans": [{"resource": {"attributes": res}, "scopeSpans": [{"scope": {"name": "names"}, "spans": [span]}]}]}
+for path, body in (("/v1/logs", logs), ("/v1/metrics", gauge), ("/v1/traces", trace)):
     for i in range(60):
         try:
             urllib.request.urlopen(urllib.request.Request(url + path, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=5).read(); break
@@ -91,12 +98,13 @@ def rows(tag):
     """What is stored of one pod: signal -> [(service name, resource attributes)]. Console lines from before the agent knew the pod carry no label and are left out."""
     q = {"console": f"SELECT ServiceName AS s, ResourceAttributes AS r FROM default.otel_logs WHERE Body LIKE '%names-line {tag}%' AND ResourceAttributes['app'] = 'names' LIMIT 50",
          "record": f"SELECT ServiceName AS s, ResourceAttributes AS r FROM default.otel_logs WHERE LogAttributes['t'] = '{tag}'",
-         "gauge": f"SELECT ServiceName AS s, ResourceAttributes AS r FROM default.otel_metrics_gauge WHERE MetricName = 'names.test.gauge' AND Attributes['t'] = '{tag}'"}
+         "gauge": f"SELECT ServiceName AS s, ResourceAttributes AS r FROM default.otel_metrics_gauge WHERE MetricName = 'names.test.gauge' AND Attributes['t'] = '{tag}'",
+         "span": f"SELECT ServiceName AS s, ResourceAttributes AS r FROM default.otel_traces WHERE SpanAttributes['t'] = '{tag}'"}
     return {k: [(x["s"], x["r"]) for x in ch_rows(v)] for k, v in q.items()}
 
 
 def run(prefix, cases):
-    """One pod per case, until each of its three signals is stored: case -> rows."""
+    """One pod per case, until each of its four signals is stored: case -> rows."""
     kc("apply", "-f", "-", ns="ns-a", input=json.dumps({"apiVersion": "v1", "kind": "List", "items": [pod(prefix + c, c) for c in cases]}))
     end, got = time.time() + 300, {}
     while time.time() < end:
@@ -105,7 +113,7 @@ def run(prefix, cases):
             break
         time.sleep(10)
     missing = [(c, s) for c, x in got.items() for s, r in x.items() if not r]
-    check(not missing, f"{prefix}*: the console lines, the record and the gauge of every pod are stored (missing: {missing})")
+    check(not missing, f"{prefix}*: the console lines, the record, the gauge and the span of every pod are stored (missing: {missing})")
     ids = {c: json.loads(kc("get", "pod", prefix + c, "-o", "json", ns="ns-a"))["metadata"]["uid"] for c in cases}
     kc("delete", "pod", "--all", "--wait=true", ns="ns-a")
     return got, ids
@@ -131,7 +139,8 @@ def without(root, name, part):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
-    require_vendored(str(root / "charts" / DS))
+    for c in (DS, "otel-collector-tailsampling"):
+        require_vendored(str(root / "charts" / c))
     images = (K.IMG, K.CH, K.PY)
     for i in images:
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
@@ -152,6 +161,9 @@ def main():
         values = WORK / "agent.yaml"
         values.write_text(yaml.safe_dump({"opentelemetry-collector": {"config": {"extraOtlpLogSources": [SOURCE]}}}))
 
+        helm("install", K.TS_REL, str(root / "charts/otel-collector-tailsampling"))
+        kc("rollout", "status", f"deploy/{K.TS_REL}-opentelemetry-collector", "--timeout=240s")
+
         print("--- this checkout's agent", flush=True)
         install(root / "charts" / DS, values)
         got, ids = run("n-", CASES)
@@ -160,8 +172,10 @@ def main():
                 where = f"{case} / {signal}"
                 bad = [r for _, r in stored if r.get("k8s.namespace.name") != "ns-a" or r.get("k8s.pod.name") != "n-" + case or r.get("k8s.pod.uid") != ids[case] or K.MARK in r]
                 check(stored and not bad, f"{where}: namespace ns-a, the pod's own name and uid, no marker ({len(stored)} rows){f' {bad[:1]}' if bad else ''}")
-                bad = [r for _, r in stored if "telemetry.source" in r or "krateo.tenant" in r]
-                check(stored and not bad, f"{where}: no telemetry.source and no krateo.tenant{f' {bad[:1]}' if bad else ''}")
+                bad = [r for _, r in stored if r.get("container.image.tag") != TAG]
+                check(stored and not bad, f"{where}: the tag of the pod's own image{f' {bad[:1]}' if bad else ''}")
+                bad = [r for _, r in stored if set(OURS) & set(r)]
+                check(stored and not bad, f"{where}: none of {', '.join(OURS)}{f' {bad[:1]}' if bad else ''}")
                 bad = [r for _, r in stored if any(r.get(k) != v for k, v in PLAIN.items())]
                 check(stored and not bad, f"{where}: the ordinary labels are stored under their own keys{f' {bad[:1]}' if bad else ''}")
         a = got["annotation"]["console"]
@@ -174,17 +188,17 @@ def main():
         got, _ = run("r-", ("label", "annotation", "sender"))
         for case in ("label", "annotation"):
             c = got[case]["console"]
-            check(c and all(r.get("telemetry.source") == "k8s-events" and r.get("krateo.tenant") == "tenant-b" and r.get("k8s.namespace.name") == "ns-a" for _, r in c),
+            check(c and all(all(r.get(k) == NAMES[k] for k in OURS) and r.get("k8s.namespace.name") == "ns-a" for _, r in c),
                   f"CONTROL {case} / console: the names of the pod are stored, the namespace comes from the file's path ({c[:1]})")
-            for signal in ("record", "gauge"):
+            for signal in SIGNALS:
                 c = got[case][signal]
-                check(c and all(r.get("k8s.namespace.name") == "ns-b" and r.get("telemetry.source") == "k8s-events" and K.MARK not in r for _, r in c), f"CONTROL {case} / {signal}: the names of the pod are stored ({c[:1]})")
-        check(got["sender"]["record"] and all("telemetry.source" not in r for s in ("record", "gauge") for _, r in got["sender"][s]), "CONTROL sender: the other part still deletes telemetry.source")
+                check(c and all(r.get("k8s.namespace.name") == "ns-b" and all(r.get(k) == NAMES[k] for k in OURS) and K.MARK not in r for _, r in c), f"CONTROL {case} / {signal}: the names of the pod are stored ({c[:1]})")
+        check(got["sender"]["record"] and all("telemetry.source" not in r for s in SIGNALS for _, r in got["sender"][s]), "CONTROL sender: the other part still deletes telemetry.source")
 
         print("--- CONTROL: the chart without the deletion of telemetry.source on pushed telemetry", flush=True)
         install(without(root, "no-deletion", DELETION), values)
         got, _ = run("d-", ("label", "sender"))
-        for signal in ("record", "gauge"):
+        for signal in SIGNALS:
             c = got["sender"][signal]
             check(c and all(r.get("telemetry.source") == "k8s-events" for _, r in c), f"CONTROL sender / {signal}: the sender's telemetry.source is stored ({c[:1]})")
             c = got["label"][signal]

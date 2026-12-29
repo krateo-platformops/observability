@@ -226,7 +226,8 @@ def without_pushed_identity(text, undo=True):
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
 # None now: the entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
-# undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, in without_this_release below.
+# undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, and what 0.1.73 changes by
+# undo_method_limit, undo_pushed_logs, undo_console_entries, undo_intake_counts and undo_event_name, in without_this_release below; child mode's identity transforms (0.1.73) are undone in the new render while the base has none there.
 INTENDED_ADDED, INTENDED_REMOVED = {}, {}
 
 
@@ -247,16 +248,18 @@ def without_url_masking(text):
     return out
 
 
-def without_this_release(text):
+def without_this_release(text, identity=False):
     """The render as objects, minus the config changes of 0.1.71 (sign-in parameters, the gateway proxy's warnings, the span of a dropped live list) and of
     0.1.72 (the outcome of a gateway record, the platform's resource names, the texts that are not stored) and the config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
-    from export_senders_lib import undo_gateway_error_fields, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
+    from export_senders_lib import undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
     out = []
     for d in yaml.safe_load_all(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            d["data"]["relay"] = undo_script_output(undo_resource_names(undo_gateway_error_fields(undo_sign_in_parameters_and_live_list(yaml.safe_load(d["data"]["relay"])))))
+            relay = undo_script_output(undo_resource_names(undo_gateway_error_fields(undo_sign_in_parameters_and_live_list(yaml.safe_load(d["data"]["relay"])))))
+            relay = undo_event_name(undo_intake_counts(undo_console_entries(undo_pushed_logs(undo_method_limit(relay)))))
+            d["data"]["relay"] = undo_pushed_identity(relay) if identity else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -313,7 +316,7 @@ def test_identity(root, new, tmp):
             # The base has every earlier change, so only what THIS revision declares is undone, on both sides. The earlier releases' undo functions are not used here:
             # they take whole processors and statements out of both renders, and a change inside one of those would go unseen.
             al = yaml.safe_dump_all(without_this_release(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
-            bl = yaml.safe_dump_all(without_this_release(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_this_release(b.stdout.replace(str(new.path), "X"), identity="transform/identity-claim" not in a.stdout), sort_keys=True).splitlines()
         if rendered and "min_size: 1048576" not in a.stdout and "min_size: 1048576" in b.stdout:
             # This revision's intended change (0.1.64, the ClickHouse exporters batch and no batch processor stands in front of them), undone on both
             # sides through the one definition export_senders_lib.undo_exporter_batching; any other difference still shows.

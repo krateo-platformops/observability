@@ -5,7 +5,7 @@ otel-collector-daemonset, otel-collector-deployment, otel-collector-tailsampling
   0. PUSHED IDENTITY (0.1.54, not behind a key): the node agent's OTLP-fed pipelines carry the claim / verify / strip transforms
      and `metrics` is split into `metrics` (host scrapers) and `metrics/otlp`. The intended diff against the branch point is
      declared once, as a function (export_senders_lib.undo_pushed_identity): with it undone the node agent renders what the
-     branch point rendered, and child mode and forward-only (which do not get it) are byte for byte the branch point's.
+     branch point rendered, and forward-only (which does not get it) is byte for byte the branch point's.
   1. OFF BY DEFAULT: with the key unset (or its endpoint empty) every chart renders what this revision renders without the key
      (the explicit empty key equals the default render), and, with the declared identity change undone, what the branch point
      rendered, for each mode the chart supports (the only difference allowed is the chart's own version in the
@@ -229,6 +229,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
             d["data"]["relay"] = L.undo_gateway_error_fields(d["data"]["relay"])  # declared, on both sides
             d["data"]["relay"] = L.undo_resource_names(d["data"]["relay"])  # declared, on both sides
             d["data"]["relay"] = L.undo_script_output(d["data"]["relay"])  # declared, on both sides
+            d["data"]["relay"] = L.undo_event_name(L.undo_intake_counts(L.undo_console_entries(L.undo_method_limit(L.undo_pushed_logs(d["data"]["relay"])))))  # declared, on both sides
             d["data"]["relay"] = L.undo_end_reason(d["data"]["relay"])  # declared, on both sides
             d["data"]["relay"] = L.undo_gateway_bounds(L.undo_forwarded_chain(L.undo_definition_waiting_since(L.undo_wait_for_pods(L.undo_signal_attribute(L.undo_audit_release_3_1_203(L.undo_a2a_empty_method(L.undo_start_without_clickhouse(L.undo_agent_content(L.undo_address_form(L.undo_error_full(d["data"]["relay"])))))))))))  # the bounds on the gateway's row and the counter labels (0.1.68), the masking of the forwarded chain in the gateway's console line (0.1.68), the wait for the list of pods on the audit copies (0.1.66), the definition rows keep status.scaleToZero.waitingSince (0.3.38), the signal attribute of the collector's counters (0.1.65), 0.1.61, 0.1.62, 0.1.63 and 0.1.64 (collectors start without ClickHouse), declared; a base that has them drops the same lines
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
@@ -243,8 +244,8 @@ def off_by_default(base):
     ds_values = {
         "default": ([], True),
         "explicit empty key": ([{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": "", "auditEndpoint": ""}}}}], True),
-        "child (mode: deployment)": ([FIX / "collector-child-values.yaml"], False),
-        "child with gateway forwarding": ([FIX / "collector-child-gateway-values.yaml"], False),
+        "child (mode: deployment)": ([FIX / "collector-child-values.yaml"], True),
+        "child with gateway forwarding": ([FIX / "collector-child-gateway-values.yaml"], True),
         "forward-only sandbox": ([FIX / "collector-sandbox-values.yaml"], False),
         "extra OTLP log sources": ([FIX / "collector-otlp-sources-values.yaml"], True),
         "auditCollector enabled": ([{"auditCollector": {"enabled": True}}], True),
@@ -356,7 +357,21 @@ def identity():
               f"{name}: no k8sattributes here, so {strip} (identity keys deleted, nothing set) follows memory_limiter")
     check(pp["metrics"]["receivers"] == ["hostmetrics", "kubeletstats"] and not [x for x in pp["metrics"]["processors"] if "identity" in x],
           "metrics: keeps hostmetrics and kubeletstats and no identity transform (they set pod identity themselves)")
-    check(pp["metrics/otlp"]["processors"] == pp["metrics"]["processors"][:pp["metrics"]["processors"].index("k8sattributes")] + [claim, "k8sattributes", verify]
+    # The platform's names (0.1.73): by default no pipeline deletes them; with `remove` metrics/otlp does, right after memory_limiter, and nothing else is different there.
+    names = "transform/platform-names"
+    rem = relay(helm(ROOT / "charts" / DS, [{"opentelemetry-collector": {"config": {"platformNamesOnPushedMetrics": "remove"}}}]))
+    check(names not in cfg["processors"] and not [n for n, p in raw.items() if names in p["processors"]], "the default deletes the platform's names nowhere")
+    check({n: [i for i, x in enumerate(p["processors"]) if x == names] for n, p in rem["service"]["pipelines"].items() if names in p["processors"]} == {"metrics/otlp": [1]},
+          "with `remove` metrics/otlp, and no other pipeline, deletes the platform's names right after memory_limiter")
+    pr = rem["service"]["pipelines"]["metrics/otlp"]["processors"]
+    pr[:] = [x for x in pr if x != names]
+    del rem["processors"][names]
+    counted = "transform/platform-names-counted"
+    word = json.dumps(cfg["processors"][counted]).replace("would_remove", "removed")
+    check(json.dumps(rem["processors"].pop(counted)) == word and word != json.dumps(cfg["processors"][counted])
+          and rem == {**cfg, "processors": {k: v for k, v in cfg["processors"].items() if k != counted}}, "`remove` changes that step and the counter's word `would_remove`, nothing else")
+    check(pp["metrics/otlp"]["processors"]
+          == pp["metrics"]["processors"][:pp["metrics"]["processors"].index("k8sattributes")] + [claim, "k8sattributes", verify]
           and pp["metrics/otlp"]["exporters"] == pp["metrics"]["exporters"], "metrics/otlp: the processors and exporters of metrics, with the transforms around k8sattributes")
     for name in ("logs", "metrics/agentgateway", "metrics/clickhouse", "metrics/slo", "traces/slo", "metrics/gateway-audit-excluded", "metrics/gateway-refused-hop"):
         check(not [x for x in pp[name]["processors"] if "identity" in x], f"{name}: no identity transform (filelog, scrapers, connectors, span metrics are not pushed identity)")
@@ -371,13 +386,28 @@ def identity():
           "the claim step deletes every identity key the render's associations read, for logs, metrics and traces")
     check(cfg["processors"][verify]["error_mode"] == "ignore" and cfg["processors"][verify]["log_statements"][0]["statements"][0] == 'set(attributes["krateo.identity.unverified"], "true")',
           "the verify step sets the marker first and unconditionally (fail closed), error_mode ignore")
+    # The two counters (0.1.73): fed by the receiver, the sender from the connection, ending in a counter; the counter's own pipeline is not exported.
+    for name, first in (("metrics/platform-names", "filter/platform-names"), ("logs/gateway-senders", "filter/gateway-access-log")):
+        count = "count/" + name.split("/")[1]
+        check(pp[name]["receivers"] == ["otlp"] and around(name) and pp[name]["processors"][1] == first and pp[name]["exporters"] == [count],
+              f"{name}: {first} first, the sender from the connection, and nothing but the counter {count} ({pp[name]})")
+        readers = {n: p["exporters"] for n, p in pp.items() if count in p["receivers"]}
+        check(list(readers.values()) == [["clickhouse/metrics"]], f"{count}: one pipeline writes it, to the metrics exporter ({readers})")
     r2 = helm(ROOT / "charts" / DS, [{"auditCollector": {"enabled": True}}])
     ac = relay(r2, "-audit")
+    check(set(L.INTAKE_COUNT_PIPELINES) & set(ac["service"]["pipelines"]) == {"logs/gateway-senders", "metrics/gateway-senders"},
+          "the replicated audit collector counts who sends the gateway's access log; it takes no metrics")
     check(all(x in ac["processors"] for x in (claim, verify, strip)) and ac["service"]["pipelines"]["logs/audit"]["processors"] == raw["logs/audit"]["processors"],
           "the replicated audit collector carries the same transforms in the same places")
-    for label, vals in (("child", [FIX / "collector-child-values.yaml"]), ("forward-only", [FIX / "collector-sandbox-values.yaml"])):
-        c = relay(helm(ROOT / "charts" / DS, vals))
-        check(not [x for x in c["processors"] if "identity" in x] and "metrics/otlp" not in c["service"]["pipelines"], f"{label} mode: no identity transform, no metrics/otlp")
+    c = relay(helm(ROOT / "charts" / DS, [FIX / "collector-sandbox-values.yaml"]))
+    check(not [x for x in c["processors"] if "identity" in x or "pushed" in x] and "metrics/otlp" not in c["service"]["pipelines"],
+          "forward-only mode: no identity transform, no metrics/otlp")
+    # Child mode (0.1.73): the same transforms, written once. Where they sit there is in tests/collector-child-render.py.
+    c = relay(helm(ROOT / "charts" / DS, [FIX / "collector-child-values.yaml"]))
+    check(all(c["processors"].get(x) == cfg["processors"][x] for x in (claim, verify, strip)) and "metrics/otlp" not in c["service"]["pipelines"],
+          "child mode: the node agent's identity transforms, and `metrics` keeps its name")
+    c2 = relay(helm(ROOT / "charts" / DS, [FIX / "collector-child-values.yaml", {"opentelemetry-collector": {"config": {"platformNamesOnPushedMetrics": "remove"}}}]))
+    check(set(L.INTAKE_COUNT_PIPELINES) <= set(c["service"]["pipelines"]) and names not in c["processors"] and c2 == c, "child mode: both counters, and `remove` changes nothing there")
     # The platform's resource names are set by the collector (0.1.72): which labels and annotations are stored, in every mode, and telemetry.source on pushed telemetry.
     child = relay(helm(ROOT / "charts" / DS, [FIX / "collector-child-values.yaml"]))
     for label, c in (("node agent", cfg), ("audit collector", ac), ("child mode", child)):

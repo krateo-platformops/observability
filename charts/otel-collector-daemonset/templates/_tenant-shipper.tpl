@@ -53,6 +53,14 @@ character, a missing value. These refuse the combinations.
 {{- else if not .Values.hostAgent.enabled }}
 {{- fail "hostAgent.enabled is false and tenantShipper.enabled is false: nothing would render. Enable one of them." }}
 {{- end }}
+{{- if .Values.networkPolicy.enabled }}
+{{- if not .Values.hostAgent.enabled }}
+{{- fail "networkPolicy.enabled is true and hostAgent.enabled is false: the tenant shipper receives nothing over the network, so there is no collector to protect. Set networkPolicy.enabled to false." }}
+{{- end }}
+{{- if ((index .Values "opentelemetry-collector").networkPolicy).enabled }}
+{{- fail "networkPolicy.enabled and opentelemetry-collector.networkPolicy.enabled are both true. Policies for the same pods add up, so the second one would admit senders that are not in networkPolicy.namespaces. Set one of them to false." }}
+{{- end }}
+{{- end }}
 {{- if .Values.hostAgent.enabled }}
 {{- $subPc := index .Values "opentelemetry-collector" }}
 {{- if and (eq $subPc.mode "deployment") (eq (default "" $subPc.priorityClassName) .Values.priorityClass.name) (not (eq .Values.priorityClass.create false)) }}
@@ -150,6 +158,7 @@ What is new here, and the reason each line exists:
 {{- $statements := ((($host.processors).transform).log_statements) }}
 {{- if $statements }}
 {{- $so := include "otel-collector-daemonset.scriptOutput.groups" (dict "so" $host.scriptOutput "own" (include "otel-collector-daemonset.namespace" .) "shipper" true) | fromYamlArray }}
+{{- $so = concat $so (include "otel-collector-daemonset.jsonOnly.groups" (dict "names" $host.jsonOnlyContainers) | fromYamlArray) }}
 {{- $statements = concat $so $statements }}
 {{- end }}
 {{- $batch := (($host.processors).batch) }}

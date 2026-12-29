@@ -48,10 +48,10 @@ A = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(A)
 
 CHART = "charts/otel-collector-daemonset"
-# The node agent's ConfigMap with 40 resource entries: 428,041 bytes measured at 0.1.72, and a margin of 3%. It is a guard against growth and no limit of Kubernetes.
+# The node agent's ConfigMap with 40 resource entries: 442,705 bytes measured at 0.1.73, and a margin of 3%. It is a guard against growth and no limit of Kubernetes.
 # The two real limits are 1,048,576 bytes each: of a ConfigMap (the chart refuses to render above 950,000), and of the Secret in which Helm stores the whole
 # release. tests/collector-release-size-kind.py measures both on a cluster and holds the Secret under 700,000. A higher figure here needs that measurement first.
-SIZE_CAP = 441_000
+SIZE_CAP = 456_000
 FAILED = []
 
 

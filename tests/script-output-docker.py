@@ -143,7 +143,7 @@ def folder(ns, pod, container, i):
 def files():
     """[(case, folder, stream, lines)]: one file per case."""
     out = [(c, folder(ns, pod, cont, i), stream, lines) for i, (c, ns, pod, cont, stream, lines, _) in enumerate(PODS)]
-    return out + [("line-" + c, folder("agents", "helper-" + str(i), "kagent", 100 + i), "stderr", [line]) for i, (c, line, _) in enumerate(LINES)] \
+    return out + [("line-" + c, folder("agents", "helper-" + str(i), "app" if c == "same-text" else "kagent", 100 + i), "stderr", [line]) for i, (c, line, _) in enumerate(LINES)] \
         + [("line-" + c, folder("krateo-system", "incident-provider-" + str(i), "incident-provider", 200 + i), "stderr", [line]) for i, (c, line, _) in enumerate(VERDICTS)]
 
 
@@ -216,10 +216,8 @@ def replaced(tr, old, new):
 
 
 def bare(res, lr, attributes):
-    """No severity, no trace, no other attribute. An event.name without a value holds nothing of the line (transform/event-name copies the record's own event name, and a line in a
-    file has none), so it may be there; one with a value may not."""
-    keys = {k for k, v in lr["attributes"].items() if (k, v) != ("event.name", "")}
-    return not lr.get("severityNumber") and not lr.get("severityText") and not lr.get("traceId") and not lr.get("spanId") and keys == attributes
+    """No severity, no trace, no other attribute."""
+    return not lr.get("severityNumber") and not lr.get("severityText") and not lr.get("traceId") and not lr.get("spanId") and set(lr["attributes"]) == attributes
 
 
 def errors(log):
@@ -365,7 +363,7 @@ def shapes(root):
             for pn, pipe in cfg["service"]["pipelines"].items():
                 if "filelog" in pipe["receivers"]:
                     gs = cfg["processors"]["transform"]["log_statements"] if "transform" in pipe["processors"] else []
-                    check(len(gs) > 5 and [is_ours(g) for g in gs[:4]] == [True, True, True, False] and sum(map(is_ours, gs)) == 6, f"8. {shape}, {name}, pipeline {pn}: the rule for script pods comes first, six groups in all")
+                    check(len(gs) > 7 and [is_ours(g) for g in gs[:6]] == [True] * 5 + [False] and sum(map(is_ours, gs)) == 8, f"8. {shape}, {name}, pipeline {pn}: the rules for script pods and for JSON-only containers come first, eight groups in all")
 
     def helm(*sets, ns="krateo-system"):
         return subprocess.run(["helm", "template", "t", str(root / "charts/otel-collector-daemonset"), "-n", ns, *[x for s in sets for x in ("--set-json", s)]], capture_output=True, text=True)
@@ -376,7 +374,7 @@ def shapes(root):
         r = helm(*sets, ns=ns or "krateo-system")
         check(r.returncode != 0 and "scriptOutput" in r.stderr, f"9. {what}: refused ({r.stderr.strip()[-160:]!r})")
     off = helm(f"{KEY}.enabled=false")
-    check(off.returncode == 0 and f'set(body, "{GONE}' not in off.stdout and f'delete_key(attributes, "{MARK}")' in off.stdout, "9. enabled false: rendered, without the rule for script pods; a sender still cannot set the mark")
+    check(off.returncode == 0 and f'set(body, "{GONE}")' not in off.stdout and f'set(body, "{UNSET}")' not in off.stdout and f'delete_key(attributes, "{MARK}")' in off.stdout, "9. enabled false: rendered, without the rule for script pods; a sender still cannot set the mark")
     two = helm(f'{KEY}.namespaces=["{NS}","my-own-checks"]')
     check(two.returncode == 0 and f"(?:{NS}|my-own-checks)_" in two.stdout, "9. two namespaces: both are in the rule")
 

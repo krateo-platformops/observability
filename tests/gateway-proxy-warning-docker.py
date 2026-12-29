@@ -7,7 +7,7 @@ ClickHouse exporters become file exporters and k8sattributes, which needs a clus
 of the proxy's own formatter (agentgateway v1.8.1, crates/core/src/telemetry.rs): text = time, tab, level, tab, module, tab, message, tab, key=value with
 the values unquoted; JSON = level, time, scope, message, then the fields.
   1. the warnings with body or error_body, in both formats and for both proxies: the stored line is exactly the expected one, message and level are in it;
-  2. an answer with several lines: every further line of it is "(detail withheld)", indented or not, also when the field was split by the runtime;
+  2. an answer with several lines is one row, and nothing of its further lines is stored, indented or not, also when the field was split by the runtime;
   3. an answer quoted in a message, in the request line's error or in the exported record's error: what stands before it stays;
   4. lines of the proxy without these fields, its stderr, and lines of other programs that do have them are stored byte for byte;
   5. no planted text is anywhere in what the collector wrote;
@@ -81,7 +81,7 @@ def without_scope_rule(transform):
 def file_scopes(raw):
     """{(scope name, scope version): number of lines} of the records that were read from a log file, in what the collector wrote."""
     out = {}
-    for line in raw.splitlines():
+    for line in raw.rpartition("\n")[0].splitlines():
         for rl in json.loads(line).get("resourceLogs", []):
             for sl in rl.get("scopeLogs", []):
                 n = sum(any(a["key"] == "log.file.path" for a in lr.get("attributes") or []) for lr in sl.get("logRecords", []))
@@ -147,21 +147,25 @@ def further_lines(tag):
     long = js("info", "made up", "hello", ("note", "z" * 90000))
     twice = f'{{"level":"info","time":"{TS}","scope":"made up","level":"loud"}}'
     return [
-        ("further-plain", [first, f"{r} {rest}"], [first, W], ["", ""]),
-        # the form of three recorded lines (v1.8.1), the last one with a single space in front, which the receiver does not join; the values are made up
+        ("further-plain", [first, f"{r} {rest}"], [f"{first}\n{W}"], [""]),
+        # the form of three recorded lines (v1.8.1), the last one with a single space in front; the values are made up
         ("further-recorded", [f"{TS}\tinfo\trequest gateway=default/default listener=listener0 route=default/tools http.method=POST http.version=HTTP/1.1 http.status=200 protocol=mcp "
                               "mcp.method.name=tools/call mcp.target=stub mcp.resource.type=tool gen_ai.tool.name=zqv", '{"made_up":"line"}',
                               f' mcp.session.id={s} duration=0ms user="" team="" tenant="" owner="" tool="zqv\\n{{\\"made_up\\":\\"line\\"}}\\n" path="/mcp"'],
          [f"{TS}\tinfo\trequest gateway=default/default listener=listener0 route=default/tools http.method=POST http.version=HTTP/1.1 http.status=200 protocol=mcp "
-          "mcp.method.name=tools/call mcp.target=stub mcp.resource.type=tool gen_ai.tool.name=zqv", W, W], ["", "", ""]),
+          f"mcp.method.name=tools/call mcp.target=stub mcp.resource.type=tool gen_ai.tool.name=zqv\n{W}"], [""]),
         ("further-indented", [first, f"  {r} {rest}"], [f"{first}\n{W}"], [""]),
         ("further-brace", [first, f"}} {r} {rest}"], [f"{first}\n{W}"], [""]),
-        ("further-json", [first, sent, f"{r} {rest}"], [first, stored, W], ["", "INFO", ""]),
+        ("further-json", [first, sent], [first, stored], ["", "INFO"]),
+        ("further-json-more", [first, sent, f"{r} {rest}"], [first, f"{stored}\n{W}"], ["", ""]),
         ("further-json-rest", [first, f"{sent} {rest}"], [first, f"{stored} {kept}"], None),
         ("further-text", [first, f"{TS}\tinfo\tmade up\t{rest}"], [first, f"{TS}\tinfo\tmade up\t{kept}"], ["", ""]),
         ("further-quoted", [first, f'{TS}\tinfo\tmade up\tmcp.session.id="{s}" http.path="/mcp?a={q}" url.query="a={q}" end=yes'],
          [first, f'{TS}\tinfo\tmade up\tmcp.session.id="{R}" http.path="/mcp?{R}" url.query="{R}" end=yes'], ["", ""]),
-        ("further-level", [first, f'{{"level":"{lv}"}}', f'{{"level":"error","note":"{r}"}}'], [first, W, W], ["", "", ""]),
+        ("further-level", [first, f'{{"level":"{lv}"}}', f'{{"level":"error","note":"{r}"}}'], [f"{first}\n{W}"], [""]),
+        # the same with nothing before it to join: the rest of a text whose beginning was passed on already
+        ("alone-level", [f'{{"level":"{lv}"}}', f'{{"level":"error","note":"{r}"}}'], [W], [""]),
+        ("alone-one-level", [f'{{"level":"{lv}"}}'], [W], [""]),
         ("further-level-twice", [first, twice], [first, twice], ["", ""]),
         ("further-json-long", [first, long], [first, long[:CUT] + MARK], ["", "INFO"]),
         # an ordinary line of one request
@@ -190,9 +194,9 @@ def proxy_lines(tag):
          [text("warn", "llm::policy::bedrock_guardrails", "Bedrock guardrail API returned error", "status=400 Bad Request")]),
         ("text-message", "stdout", [f"{TS}\twarn\tllm::policy\trequest guard error, failing open: Bedrock guardrail API error: status=400 Bad Request, body={{\"m\":\"{e}\"}}\t{IDS.strip()}"],
          [f"{TS}\twarn\tllm::policy\trequest guard error, failing open: Bedrock guardrail API error: status=400 Bad Request,"]),
-        # several lines, not indented: each further line is a line of its own
+        # several lines, not indented: the receiver joins them to the first, and what follows body= goes to the end of the entry
         ("text-lines", "stdout", [text("warn", "agent_llm", PARSE, "error=expected value at line 1 column 1 body=<html>"), f"<h1>{b}</h1>", f"{b} body={b}", f'{{"level":"{b}"}}'],
-         [text("warn", "agent_llm", PARSE, f"error={W}"), W, W, W]),
+         [text("warn", "agent_llm", PARSE, f"error={W}")]),
         # several lines, indented: the receiver joins them to the line before
         ("text-indented", "stdout", [text("warn", "agent_llm", PARSE, "error=missing field `choices` at line 3 column 1 body={"), f'  "id": "{b}"', "}"],
          [text("warn", "agent_llm", PARSE, f"error={W}")]),
@@ -222,15 +226,15 @@ def proxy_lines(tag):
     three = [f'{{"a": "{b}"', f"{b} second", f"{e} third"]
     out += [
         # three lines, planted texts in the second and the third
-        ("text-lines-body", "stdout", [text("warn", "agent_llm", PARSE, f"{IDS}error=expected ident at line 1 column 2 body={three[0]}"), *three[1:]], [text("warn", "agent_llm", PARSE, f"{IDS}error={W}"), W, W]),
+        ("text-lines-body", "stdout", [text("warn", "agent_llm", PARSE, f"{IDS}error=expected ident at line 1 column 2 body={three[0]}"), *three[1:]], [text("warn", "agent_llm", PARSE, f"{IDS}error={W}")]),
         ("text-lines-error-body", "stdout", [text("warn", "llm::policy::azure_content_safety", "Azure Content Safety API returned error", f"{IDS}status=500 error_body={three[0]}"), three[1], three[2] + " endpoint=safety.example.com"],
-         [text("warn", "llm::policy::azure_content_safety", "Azure Content Safety API returned error", f"{IDS}status=500"), W, W]),
+         [text("warn", "llm::policy::azure_content_safety", "Azure Content Safety API returned error", f"{IDS}status=500")]),
         ("json-lines-body", "stdout", [js("warn", "agent_llm", PARSE, ("connection.id", 9), ("error", "expected ident at line 1 column 2"), ("body", "\n".join(three)))], [js("warn", "agent_llm", PARSE, ("connection.id", 9), ("error", W))]),
         ("json-lines-error-body", "stdout", [js("warn", "agentgateway::llm::policy::bedrock_guardrails", "Bedrock guardrail API returned error", ("status", "400"), ("error_body", "\n".join(three)), ("guardrail_id", "g-1"))],
          [js("warn", "agentgateway::llm::policy::bedrock_guardrails", "Bedrock guardrail API returned error", ("status", "400"), ("guardrail_id", "g-1"))]),
         # a further line that begins with a date, a full time, a time and a level, or a JSON object is still a further line: time TAB level TAB is wanted
         ("text-lines-dates", "stdout", [text("warn", "agent_llm", PARSE, "error=x body=first"), f"2026-12-26 {b}", f"{TS} {b}", f"{TS}\t{b}\tx", f"{TS}\tinfo {b}", f"{TS} warn agent_llm {b}", f'{{"level":"info","note":"{b}"}}'],
-         [text("warn", "agent_llm", PARSE, f"error={W}")] + [W] * 6),
+         [text("warn", "agent_llm", PARSE, f"error={W}")]),
         # a decoder's error without the fields
         ("text-stream", "stdout", [text("error", "agent_llm::conversion::bedrock", "failed to deserialize bedrock stream event", f"{IDS}error={serde}")], [text("error", "agent_llm::conversion::bedrock", "failed to deserialize bedrock stream event", f"{IDS}error={W}")]),
         ("text-sentence", "stdout", [f"{TS}\twarn\tllm::policy\trequest guard error, failing open: Failed to parse Azure Content Safety analyzeText response: {serde}\t{IDS.strip()}"],
@@ -467,7 +471,7 @@ def main():
         sev = lambda cid: [lr.get("severityText", "") for _, lr in got1.get((tag, cid)) or []]
         for what, seen in (("the session id of an ordinary line", f"{P}-SESSION-{tag}" in b("session-text")), ("the session id in a further JSON line", f"{P}-SESSION-{tag}" in b("further-json")),
                            ("the query in a further line", f"{P}-QUERY-{tag}" in b("further-text")), ("the text of an indented further line", f"{P}-REST-{tag}" in b("further-indented")),
-                           ("the text of a further line that begins with }", f"{P}-REST-{tag}" in b("further-brace")), ("a level that is not the proxy's", f"{P}-LEVEL-{tag}".upper() in sev("further-level")),
+                           ("the text of a further line that begins with }", f"{P}-REST-{tag}" in b("further-brace")), ("a level that is not the proxy's", f"{P}-LEVEL-{tag}".upper() in sev("alone-one-level")),
                            ("a second level in one line", "LOUD" in sev("further-level-twice")), ("a further line above the limit", len(b("further-json-long")) > 90000),
                            ("a further line of 1 MiB above the limit", max(map(len, bodies(got1.get((tag, "big"))) or [""])) > CUT + len(MARK))):
             check(seen, f"7. CONTROL {tag}: without them {what} is stored")

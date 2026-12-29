@@ -8,7 +8,7 @@ metrics/gateway-audit-excluded (the counter). Checks:
   1. LABELS. 600 excluded MCP requests with 600 methods that are not in the list and 400 requests with no route and 400 HTTP methods that are not in
      the list give the counter ONE series for each protocol, the label "other"; listed methods (tools/list, GET) keep their name; an empty label
      stays empty; the count adds up to the 1,000 plus the listed ones. The row in otel_logs keeps the text.
-  2. LENGTHS. In the row of the gateway: a2a.method, tool, gen_ai.tool.name and gen_ai.prompt.name are cut at 128 bytes, gen_ai.request.model and agw.ai.original_model at 256, error at 1,024,
+  2. LENGTHS. In the row of the gateway: tool, gen_ai.tool.name and gen_ai.prompt.name are cut at 128 bytes, a2a.method, a2a.result.kind and a2a.context.id at 64 characters with the marker (a2a.task.state is a listed state or other), gen_ai.request.model and agw.ai.original_model at 256, error at 1,024,
      mcp.resource.uri at 1,024 after everything from the first "?" is removed, mcp.method.name at 128, each with "...TRUNCATED"; a text exactly at its limit is unchanged;
      the audit record's krateo.audit.gateway.mcp_tool is the cut tool name. A row of another program (no attribute gateway) is not touched.
      A value that was cut by characters (it ends with the mark and has at most 4 x limit + 12 bytes: four-byte characters) is left byte for byte;
@@ -49,7 +49,7 @@ from free_ports import free_port  # noqa: E402  (tests take their ports from one
 CHART = "charts/otel-collector-daemonset"
 FAILS = []
 LABEL = ""
-LIMITS = {"a2a.method": 128, "tool": 128, "mcp.method.name": 128, "gen_ai.tool.name": 128, "gen_ai.prompt.name": 128, "gen_ai.request.model": 256, "agw.ai.original_model": 256, "error": 1024, "mcp.resource.uri": 1024}
+LIMITS = {"tool": 128, "mcp.method.name": 128, "gen_ai.tool.name": 128, "gen_ai.prompt.name": 128, "gen_ai.request.model": 256, "agw.ai.original_model": 256, "error": 1024, "mcp.resource.uri": 1024}  # in bytes; the method's 32 characters are in METHODS
 LISTED_MCP, LISTED_HTTP = "tools/list", "GET"
 
 
@@ -111,8 +111,8 @@ def sv(v):
     return {"stringValue": v}
 
 
-def request(attrs, ts, gateway=True):
-    """One OTLP request with one record in the form of the gateway's access log (scope request)."""
+def request(attrs, ts, gateway=True, scope="request", body=None):
+    """One OTLP request with one record in the form of the gateway's access log (scope request; agentgateway.access with a title for the 1.6+ shape)."""
     at = {"gateway": "default/default", "listener": "listener0", "src.addr": "10.244.0.10:50256", "http.method": "POST", "http.version": "HTTP/1.1",
           "http.status": 200, "duration": "5ms", "user": "alice", "team": "devs", "principal": "human", "user_agent": "made-up/1",
           "backend_host": "kagent-controller.krateo-system.svc:8083"}
@@ -120,9 +120,9 @@ def request(attrs, ts, gateway=True):
         at.pop("gateway")
     at.update(attrs)
     al = [{"key": k, "value": ({"intValue": str(v)} if isinstance(v, int) else sv(v))} for k, v in at.items() if v is not None]
-    lr = {"timeUnixNano": str(ts), "observedTimeUnixNano": str(ts), "severityNumber": 9, "severityText": "INFO", "body": {}, "attributes": al}
+    lr = {"timeUnixNano": str(ts), "observedTimeUnixNano": str(ts), "severityNumber": 9, "severityText": "INFO", "body": sv(body) if body else {}, "attributes": al}
     return {"resourceLogs": [{"resource": {"attributes": [{"key": "service.name", "value": sv("agentgateway")}]},
-                              "scopeLogs": [{"scope": {"name": "request"}, "logRecords": [lr]}]}]}
+                              "scopeLogs": [{"scope": {"name": scope}, "logRecords": [lr]}]}]}
 
 
 def attrs_of(lr):
@@ -136,6 +136,36 @@ EMOJI = "\U0001F600"
 GW_CUT = EMOJI * 128 + MARK
 SESSION = "mcp-session-0123456789abcdef-secret"
 LONG_URI_TAIL = "u" * 1200
+LONG_METHOD = "M" * 300
+FIXTURE = pathlib.Path(__file__).resolve().parent / "fixtures" / "agentgateway-1.8.1-methods.otlp.jsonl"  # recorded from agentgateway 1.8.1 with made-up requests
+A2A_METHODS = ["message/send", "message/stream", "tasks/get", "tasks/list", "tasks/cancel", "tasks/resubscribe", "tasks/pushNotificationConfig/get", "tasks/pushNotificationConfig/set",
+               "tasks/pushNotificationConfig/list", "tasks/pushNotificationConfig/delete", "agent/getAuthenticatedExtendedCard", "SendMessage", "SendStreamingMessage", "GetTask", "ListTasks",
+               "CancelTask", "SubscribeToTask", "GetTaskPushNotificationConfig", "CreateTaskPushNotificationConfig", "ListTaskPushNotificationConfigs", "DeleteTaskPushNotificationConfig",
+               "GetExtendedAgentCard", "unknown"]
+A2A_STATES = ["submitted", "working", "input-required", "completed", "canceled", "failed", "rejected", "auth-required", "unknown"]
+A2A_STATES += ["TASK_STATE_" + x for x in ("UNSPECIFIED", "SUBMITTED", "WORKING", "COMPLETED", "FAILED", "CANCELED", "INPUT_REQUIRED", "REJECTED", "AUTH_REQUIRED")] + [""]
+FREE = ("a2a.method", "a2a.result.kind", "a2a.context.id")
+# id -> (attributes sent, stored). Without a route, so each is counted under its method and none becomes an audit record.
+A2A = {f"a2a-name-{i}": ({"a2a.method": m, "a2a.task.state": A2A_STATES[i % len(A2A_STATES)]},) * 2 for i, m in enumerate(A2A_METHODS)}
+A2A["a2a-long"] = ({**{k: "Z" * 20000 for k in FREE}, "a2a.task.state": "S" * 20000}, {**{k: "Z" * 52 + MARK for k in FREE}, "a2a.task.state": "other"})
+A2A["a2a-64"] = ({k: "Z" * 64 for k in FREE},) * 2
+A2A["a2a-65"] = ({k: "Z" * 65 for k in FREE}, {k: "Z" * 52 + MARK for k in FREE})
+A2A["a2a-nearly"] = ({"a2a.method": "tasks/getX", "a2a.task.state": "completed "}, {"a2a.method": "tasks/getX", "a2a.task.state": "other"})
+A2A["a2a-multibyte"] = ({k: EMOJI * 70 for k in FREE}, {k: EMOJI * 52 + MARK for k in FREE})
+# id -> (attributes, title sent, http.method stored, title stored). All without a route, so each is counted and none becomes an audit record.
+METHODS = {
+    "method-long": ({"http.method": LONG_METHOD, "http.request.method": LONG_METHOD, "http.request.method_original": LONG_METHOD}, LONG_METHOD + " /typed/v1/models 404",
+                    "M" * 32 + MARK, "M" * 32 + MARK + " /typed/v1/models 404"),
+    "method-at-limit": ({"http.method": "M" * 32}, "M" * 32 + " /x 404", "M" * 32, "M" * 32 + " /x 404"),
+    "method-one-over": ({"http.method": "M" * 33}, "M" * 33 + " /x 404", "M" * 32 + MARK, "M" * 32 + MARK + " /x 404"),
+    "method-cut-before": ({"http.method": "M" * 32 + MARK}, "M" * 32 + MARK + " /x 404", "M" * 32 + MARK, "M" * 32 + MARK + " /x 404"),
+    "method-both-names": ({"http.method": "GET", "http.request.method": "GET"}, 'GET "/a path/with/' + "p" * 60 + '" 404', "GET", 'GET "/a path/with/' + "p" * 60 + '" 404'),
+    "method-long-quoted": ({"http.method": LONG_METHOD}, '"' + LONG_METHOD + '" "/x" 404', "M" * 32 + MARK, '"' + "M" * 32 + MARK + '" "/x" 404'),
+    "method-quoted": ({"http.method": '"GET"'}, '"GET" "/x" 404', '"GET"', '"GET" "/x" 404'),
+    "title-quoted-path": ({"http.method": "GET"}, '"/' + "p" * 80 + '" 404', "GET", '"/' + "p" * 80 + '" 404'),
+    "title-no-method": ({"http.method": "GET"}, "/" + "p" * 80 + " 404", "GET", "/" + "p" * 80 + " 404"),
+}
+COUNTED = 1004 + len(METHODS) + len(A2A) + 1  # and the one recorded request that is counted here; the two refused ones are counted elsewhere
 PLANTS = ("PLANTEDPROMPT", "sk-madeup-KEY123456789", "PLANTEDRESP", "PLANTEDSTREAM")
 ERR_FORMS = {  # id -> (sent, stored)
     "perr-request": ('failed to parse MCP request: invalid type: string "PLANTEDPROMPT sk-madeup-KEY123456789", expected a map at line 1 column 9',
@@ -193,7 +223,18 @@ def build_requests():
     for cid, (sent, _) in ERR_FORMS.items():
         out.append((cid, request({"route": MCP_ROUTE, "protocol": "mcp", "mcp.method.name": "tools/call", "error": sent, "reason": "MCP", "t": cid}, ts + len(out))))
     out.append(("err-jwt-border", request({"route": MCP_ROUTE, "protocol": "mcp", "mcp.method.name": "tools/call", "error": JWT_BORDER, "reason": "MCP", "t": "err-jwt-border"}, ts + len(out))))
-    out.append(("other-program", request({"a2a.method": "A" * 200, "gen_ai.request.model": "M" * 400, "mcp.session.id": SESSION, "t": "other-program"}, ts + len(out), gateway=False)))
+    for cid, (attrs, title, _, _) in METHODS.items():
+        out.append((cid, request({"protocol": "http", "http.status": None, "http.response.status_code": 404, "error": "route not found", "reason": "NotFound", "user": "", "principal": None,
+                                  **attrs, "t": cid}, ts + len(out), scope="agentgateway.access", body=title)))
+    for cid, (attrs, _) in A2A.items():
+        out.append((cid, request({"protocol": "a2a", **attrs, "t": cid}, ts + len(out))))
+    for line in FIXTURE.read_text().splitlines():  # as the gateway sent them; `t` is added to find the row again
+        req = json.loads(line)
+        lr = req["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+        cid = "recorded-" + attrs_of(lr)["user_agent"]
+        lr["attributes"].append({"key": "t", "value": sv(cid)})
+        out.append((cid, req))
+    out.append(("other-program", request({"http.method": LONG_METHOD, "a2a.method": "A" * 200, "gen_ai.request.model": "M" * 400, "mcp.session.id": SESSION, "t": "other-program"}, ts + len(out), gateway=False)))
     return out
 
 
@@ -218,6 +259,7 @@ def invalid_lines(path):
 
 LAST_INVALID = {}
 LAST_OTHER = {}
+LAST_TITLES = {}
 
 
 def read_logs(path):
@@ -253,7 +295,7 @@ def read_series(path):
     return series
 
 
-def run(image, cfg, reqs, min_series=1004, key="t"):
+def run(image, cfg, reqs, min_series=None, key="t"):
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwbounds-")); os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
     (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
@@ -275,9 +317,11 @@ def run(image, cfg, reqs, min_series=1004, key="t"):
         for _ in range(90):
             time.sleep(1)
             rows = read_logs(work / "out" / "otel.jsonl")
-            if len(rows) >= want and sum(read_series(work / "out" / "metrics.jsonl").values()) >= min_series:
+            if len(rows) >= want and sum(read_series(work / "out" / "metrics.jsonl").values()) >= (COUNTED if min_series is None else min_series):
                 break
         time.sleep(3)
+        LAST_TITLES.clear()
+        LAST_TITLES.update({attrs_of(lr).get(key): (lr.get("body") or {}).get("stringValue") for _, lr in read_logs(work / "out" / "otel.jsonl")})
         LAST_OTHER.clear()
         LAST_OTHER.update({attrs_of(lr).get(key): attrs_of(lr) for _, lr in read_logs(work / "out" / "other.jsonl")})
         LAST_INVALID.update({n: invalid_lines(work / "out" / f"{n}.jsonl") for n in ("otel", "audit")})
@@ -326,11 +370,11 @@ def main():
     total = sum(series.values())
     # The exact labels. mcp.method.name: "other" (the 600 unlisted methods), tools/list, and "" (a request that has no such field). http.method: "other" (the 400
     # unlisted ones), GET (the listed request and the one with an empty MCP method), and POST (the MCP requests and the a2a request carry it by default).
-    # a2a.method: "" only, because the one a2a request in the set has an empty method. A name that is not listed here would be red.
-    check(len(series) <= 6 and mcp_l == {"other", LISTED_MCP, ""} and http_l == {"other", LISTED_HTTP, "POST"} and a2a_l == {""},
-          f"1. the counter has {len(series)} series; mcp.method.name {sorted(mcp_l)}, http.method {sorted(http_l)}, a2a.method {sorted(a2a_l)} (at most 6 series, the labels 'other' or listed)")
+    # a2a.method: the 23 listed names, "other", and "" for the requests that are not a2a and the one with an empty method. A name that is not listed here would be red.
+    check(len(series) <= 7 + len(A2A_METHODS) + 1 and mcp_l == {"other", LISTED_MCP, ""} and http_l == {"other", LISTED_HTTP, "POST"} and a2a_l == {"", "other", *A2A_METHODS},
+          f"1. the counter has {len(series)} series; mcp.method.name {sorted(mcp_l)}, http.method {sorted(http_l)}, a2a.method {sorted(a2a_l)} (at most {7 + len(A2A_METHODS) + 1} series, the labels 'other' or listed)")
     check("other" in mcp_l and "other" in http_l and LISTED_MCP in mcp_l and LISTED_HTTP in http_l, "1. an unlisted method is 'other', a listed one keeps its name")
-    check(total == 1004, f"1. the counts add up to the 1,000 unlisted, the 3 listed requests and the one with an empty a2a method ({total})")
+    check(total == COUNTED, f"1. the counts add up to the 1,000 unlisted, the 3 listed requests, the one with an empty a2a method and the {len(METHODS)} of the method, the {len(A2A)} of the a2a and one of the recorded checks ({total}, expected {COUNTED})")
     check(all(rows.get(f"inv-mcp-{i}", {}).get("mcp.method.name") == f"notifications/inv{i}" for i in range(600))
           and all(rows.get(f"inv-http-{i}", {}).get("http.method") == f"INV{i}" for i in range(400)), "1. the row in otel_logs keeps every method as sent")
     check(rows.get("empty-mcp", {}).get("mcp.method.name") == "", "1. an empty method stays empty in the row")
@@ -338,9 +382,9 @@ def main():
           "1. an empty a2a.method stays empty: the request is counted with the empty label and has no audit record")
     # 2. lengths
     lm, la, al, sp, so = rows.get("long-mcp", {}), rows.get("long-a2a", {}), rows.get("at-limit", {}), rows.get("one-over", {}), rows.get("short-uri", {})
-    for key, who in (("tool", lm), ("gen_ai.tool.name", lm), ("gen_ai.prompt.name", lm), ("gen_ai.request.model", lm), ("agw.ai.original_model", lm), ("error", lm), ("a2a.method", la)):
+    for key, who in (("tool", lm), ("gen_ai.tool.name", lm), ("gen_ai.prompt.name", lm), ("gen_ai.request.model", lm), ("agw.ai.original_model", lm), ("error", lm)):
         sent = {"tool": "T" * 300, "gen_ai.tool.name": "N" * 200, "gen_ai.prompt.name": "P" * 200, "gen_ai.request.model": "M" * 400, "agw.ai.original_model": "O" * 400,
-                "error": "E" * 3000, "a2a.method": "A" * 200}[key]
+                "error": "E" * 3000}[key]
         check(who.get(key) == cut(sent, LIMITS[key]), f"2. {key} is cut at {LIMITS[key]} bytes with the marker ({len(str(who.get(key)))} characters: {str(who.get(key))[-24:]!r})")
     uri = lm.get("mcp.resource.uri", "")
     check(uri == cut(("file:///x/" + LONG_URI_TAIL), 1024) and "?" not in uri and "SECRETQUERY" not in json.dumps(lm), "2. mcp.resource.uri has no query and is cut at 1,024 bytes with the marker")
@@ -352,13 +396,29 @@ def main():
     tool_got = attrs_of(aud[1]).get("krateo.audit.gateway.mcp_tool") if aud else None
     check(tool_got == "T" * 128 + "...TRUNCATED", f"2. the audit record's krateo.audit.gateway.mcp_tool is the cut tool name ({str(tool_got)[:40]!r}, {len(str(tool_got))} characters)")
     op = LAST_OTHER.get("other-program", {})
-    check(op.get("a2a.method") == "A" * 200 and op.get("gen_ai.request.model") == "M" * 400 and op.get("mcp.session.id") == SESSION,
+    check(op.get("http.method") == LONG_METHOD and op.get("a2a.method") == "A" * 200 and op.get("gen_ai.request.model") == "M" * 400 and op.get("mcp.session.id") == SESSION,
           "2. a row of another program (no attribute gateway) is not touched")
+    for cid, (sent, _, method, title) in METHODS.items():
+        row = rows.get(cid, {})
+        check(all(row.get(k) == method for k in sent) and LAST_TITLES.get(cid) == title,
+              f"2. {cid}: the method is stored as {str(row.get('http.method'))[:48]!r} under {len(sent)} name(s), the title as {str(LAST_TITLES.get(cid))[:60]!r}")
+        check(ts_of[cid] not in audit, f"2. {cid}: a request with no route is counted and has no audit record")
+    check(la.get("a2a.method") == "A" * 52 + MARK, f"2. a2a.method is 64 characters with the marker ({str(la.get('a2a.method'))[-24:]!r})")
+    for cid, (_, stored) in A2A.items():
+        got = {k: rows.get(cid, {}).get(k) for k in stored}
+        check(got == stored and ts_of[cid] not in audit, f"2. {cid}: stored as { {k: (str(v)[:20], len(str(v))) for k, v in got.items()} }, no audit record")
+    for cid, req in reqs:
+        if cid.startswith("recorded-"):
+            sent = req["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+            keys = ("http.method", "http.request.method")
+            check(all(rows.get(cid, {}).get(k) == attrs_of(sent)[k] for k in keys) and LAST_TITLES.get(cid) == sent["body"]["stringValue"],
+                  f"2. {cid}: a recorded row whose method is short enough is stored as sent ({LAST_TITLES.get(cid)!r})")
+            check(ts_of[cid] not in audit, f"2. {cid}: no audit record")
     lmn = rows.get("long-method", {})
     check(lmn.get("mcp.method.name") == "x" * 128 + MARK, f"2. mcp.method.name is cut at 128 bytes with the marker ({str(lmn.get('mcp.method.name'))[-24:]!r})")
     check(rows.get("gw-cut", {}).get("tool") == GW_CUT, "2. a value cut by characters (128 four-byte characters and the mark, 524 bytes) is left byte for byte")
     cm = rows.get("marked-long", {})
-    check(cm.get("tool") == "T" * 128 + MARK and cm.get("a2a.method") == "A" * 128 + MARK and cm.get("gen_ai.tool.name") == cut(EMOJI * 128 + "x", 128) + "",
+    check(cm.get("tool") == "T" * 128 + MARK and cm.get("a2a.method") == "A" * 52 + MARK and cm.get("gen_ai.tool.name") == cut(EMOJI * 128 + "x", 128) + "",
           f"2. a long value that carries the mark is cut ({len(str(cm.get('tool')))}, {len(str(cm.get('a2a.method')))}, {len(str(cm.get('gen_ai.tool.name')))} characters)")
     mb = rows.get("multibyte", {})
     mbt = mb.get("tool", "")
@@ -394,6 +454,9 @@ def main():
     LABEL = "control: the processor of the labels and the block of the bounds taken out"
     if "transform/gateway-excluded-labels" in relay["processors"] and bounds_blocks(relay["processors"]["transform"]):
         rows2, audit2, series2, log2 = run(image, build_config(relay, True), reqs)
+        check(rows2.get("method-long", {}).get("http.method") == LONG_METHOD and LAST_TITLES.get("method-long") == METHODS["method-long"][1],
+              "4. without the block an overlong method keeps its length, in the field and in the title")
+        check(all(rows2.get("a2a-long", {}).get(k) == v for k, v in A2A["a2a-long"][0].items()), "4. without the block the a2a fields keep their 20,000 characters")
         check("Everything is ready" in log2, "4. the control collector started")
         check(len(series2) >= 1000, f"4. without the processor the counter has {len(series2)} series (1,000 or more: the test sees what it looks for)")
         l2 = rows2.get("long-mcp", {})

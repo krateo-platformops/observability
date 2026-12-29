@@ -176,7 +176,7 @@ def render(root):
     audit = cm.pop(f"{REL}-audit")
     agent = next(iter(cm.values()))
     check(set(audit["service"]["pipelines"]) == {"logs/audit", "logs/gateway", "logs/gateway-audit", "logs/gateway-audit-excluded", "metrics/gateway-audit-excluded",
-                                                      "logs/gateway-refused-hop", "metrics/gateway-refused-hop",
+                                                      "logs/gateway-refused-hop", "metrics/gateway-refused-hop", "logs/gateway-senders", "metrics/gateway-senders",
                                                       "metrics/self-audit", "metrics/self-loss", "metrics/self-queue",
                                                       "metrics/self-refused"}  # the last four: its own statistics (0.1.60; metrics/self-refused 0.1.65)
           and all(audit["service"]["pipelines"][n] == agent["service"]["pipelines"][n] for n in audit["service"]["pipelines"]), "its pipelines are the agents' own")

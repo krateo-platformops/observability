@@ -62,3 +62,80 @@ Rendered in front of the `transform` processor's own groups. tests/script-output
       (dict "context" "log" "conditions" (list (printf "%s and %s and not %s" $file $named $known)) "statements" (append (prepend $clear "set(body, \"text not stored, namespace not configured\")") (printf "set(%s, \"namespace not configured\")" $mark)))) }}
 {{- end }}
 {{- end }}
+
+{{/*
+THE PHRASES A ROW WITHOUT ITS TEXT STILL NAMES (0.1.73): what the alerts sre-app-panic, sre-app-out-of-memory, sre-upstream-timeouts, sre-rbac-denied-burst and
+sre-certificate-expiry-warning of krateo-observability look for in the text of a row, so that they count such a row as they would count the line.
+  phrase  what the row says, in quotes; the alert's own condition must hold for the row with it (the quote before it is what their patterns want in front);
+  all     patterns that must all be found in the line. (?i) where the alert ignores upper and lower case; the alert's own pattern where it has one.
+A change of those alerts that is not made here turns tests/json-only-alerts-docker.py red, which reads the phrases from the rendered alerts.
+*/}}
+{{- define "otel-collector-daemonset.jsonOnly.phrases" -}}
+- {phrase: 'panic: ', all: ['panic: ']}
+- {phrase: 'Traceback (most recent call last)', all: ['Traceback [(]most recent call last[)]']}
+- {phrase: 'Unhandled exception', all: ['Unhandled exception']}
+- {phrase: 'out of memory', all: ['(?i)out of memory']}
+- {phrase: 'OutOfMemoryError', all: ['OutOfMemoryError']}
+- {phrase: 'cannot allocate memory', all: ['(?i)cannot allocate memory']}
+- {phrase: 'context deadline exceeded', all: ['context deadline exceeded']}
+- {phrase: 'i/o timeout', all: ['(?i)i/o timeout']}
+- {phrase: 'connection refused', all: ['(?i)connection refused']}
+- {phrase: 'deadline exceeded', all: ['(?:[\\x22]|[:;] )deadline exceeded']}
+- {phrase: 'network timeout', all: ['(?:[\\x22]|[:;] )network timeout']}
+- {phrase: 'DNS lookup failed', all: ['(?:[\\x22]|[:;] )DNS lookup failed']}
+- {phrase: 'is forbidden: user', all: ['(?i)is forbidden: user']}
+- {phrase: ' failed: 403 Forbidden', all: [' failed: 403 Forbidden']}
+- {phrase: 'permission denied', all: ['(?i)permission denied']}
+- {phrase: 'AccessDenied', all: ['AccessDenied']}
+- {phrase: 'was refused (403)', all: ['was refused(?:[:] Forbidden)? [(]403[)]']}
+- {phrase: 'x509: certificate', all: ['(?i)x509: certificate']}
+- {phrase: 'certificate expir', all: ['(?i)certificate', '(?i)expir']}
+- {phrase: 'TLS certificate signed', all: ['(?:[:;] |[\\x22])TLS certificate signed']}
+- {phrase: 'TLS certificate does not', all: ['(?:[:;] |[\\x22])TLS certificate does not']}
+- {phrase: 'TLS certificate is not', all: ['(?:[:;] |[\\x22])TLS certificate is not']}
+- {phrase: 'TLS certificate verification', all: ['(?:[:;] |[\\x22])TLS certificate verification']}
+- {phrase: 'the peer does not speak TLS', all: ['(?:[:;] |[\\x22])the peer does not speak TLS']}
+{{- end }}
+
+{{/*
+CONTAINERS THAT WRITE ONLY JSON LINES (config.jsonOnlyContainers, 0.1.73). Two groups, for lines read from a log file in a container of the list:
+  1. a row that does not begin with {"level":" is not stored: "text not stored, not a JSON line", krateo.not_stored = "not a JSON line". Such a row is the later
+     part of a line the file reader had to split, a crash report, or a plain line. A row that a rule above marked already is left as it is. When the row contains
+     phrases of the list otel-collector-daemonset.jsonOnly.phrases, the text names them: `text not stored, not a JSON line; it contains "panic: "`, several
+     with a comma between them, in the order of the list. The words come from the list, never from the row;
+  2. everything after the first line break of a row is not stored: the runtime's own lines have none, a later part that begins with two spaces or with }
+     is joined to the part before it.
+Call with (dict "names" <config.jsonOnlyContainers>). Gives a list of log_statements groups, empty for an empty list. tests/console-entries-docker.py.
+*/}}
+{{- define "otel-collector-daemonset.jsonOnly.groups" -}}
+{{- $found := list }}
+{{- range $p := include "otel-collector-daemonset.jsonOnly.phrases" . | fromYamlArray }}
+{{- $when := list }}
+{{- range $x := $p.all }}{{ $when = append $when (printf `IsMatch(cache["line"], "%s")` $x) }}{{ end }}
+{{- $found = append $found (printf `set(cache["found"], Concat([cache["found"], ", \"%s\""], "")) where %s` $p.phrase (join " and " $when)) }}
+{{- end }}
+{{- $where := "opentelemetry-collector.config.jsonOnlyContainers" }}
+{{- if not (kindIs "slice" .names) }}
+{{- fail (printf "%s must be a list of container names; [] switches the rule off." $where) }}
+{{- end }}
+{{- range $n := .names }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" ($n | toString)) }}
+{{- fail (printf "%s: %q is not a container name." $where ($n | toString)) }}
+{{- end }}
+{{- if eq $n "agentgateway" }}
+{{- fail (printf "%s: the container agentgateway writes text lines and has rules of its own." $where) }}
+{{- end }}
+{{- end }}
+{{- if .names }}
+{{- $in := printf "attributes[\"log.file.path\"] != nil and IsMatch(resource.attributes[\"k8s.container.name\"], \"^(?:%s)$\")" (join "|" .names) }}
+{{- toYaml (list
+      (dict "context" "log" "conditions" (list (printf "%s and attributes[\"krateo.not_stored\"] == nil and not IsMatch(body.string, \"^\\\\{\\\\x22level\\\\x22:\\\\x22\")" $in))
+            "statements" (concat (list `set(cache["line"], body.string) where body.string != nil` `set(cache["found"], "")` `set(body, "text not stored, not a JSON line")`) $found (list
+              `replace_pattern(cache["found"], "^, ", "")` `set(body, Concat(["text not stored, not a JSON line; it contains ", cache["found"]], "")) where cache["found"] != ""`
+              "set(severity_number, 0)" "set(severity_text, \"\")" "set(trace_id, TraceID(0x00000000000000000000000000000000))" "set(span_id, SpanID(0x0000000000000000))" "keep_keys(attributes, [\"log.iostream\", \"log.file.path\"])" "set(attributes[\"krateo.not_stored\"], \"not a JSON line\")")))
+      (dict "context" "log" "conditions" (list (printf "%s and IsMatch(body.string, \"\\\\n\")" $in))
+            "statements" (list "replace_pattern(body.string, \"(\\\\n)(?s:.*)$\", \"$$1(text not stored)\")"))) }}
+{{- else }}
+{{- "[]" }}
+{{- end }}
+{{- end }}

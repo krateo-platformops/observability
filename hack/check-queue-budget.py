@@ -173,7 +173,7 @@ def main():
                               f"{chart}: otlp {proto}: request limit {v} < batch max_size {fed_max['otlp']} < smallest queue {fed['otlp']}, and at most half of it")
             if "filelog" in fed:
                 rec = [o for o in rc["filelog"]["operators"] if o.get("type") == "recombine"]
-                cap = int(rec[0].get("max_log_size", 1048576)) if rec else 1048576
+                cap = max([int(o.get("max_log_size", 1048576)) for o in rec] or [1048576])
                 check(100 * cap <= fed["filelog"] // 2,
                       f"{chart}: filelog worst batch 100 x {cap} fits the smallest queue it feeds ({fed['filelog']})")
         if chart == "otel-collector-daemonset":

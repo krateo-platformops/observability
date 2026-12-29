@@ -54,6 +54,16 @@ tenantShipper:
 localService:
   enabled: true
 
+# WHO MAY SEND TO THE COLLECTORS (0.1.73, templates/networkpolicy.yaml). Off: nothing is rendered. On: a NetworkPolicy that admits connections to 4317 and
+# 4318 from the pods of the collectors' own namespace and of the namespaces listed here, for the node agent and for the audit collector.
+# A program whose namespace is not in the list cannot deliver to this collector, audit records included. So list first, then switch on.
+# Many senders use their node's address (status.hostIP) and not a Service. Whether a policy applies there, and whether it recognises the sender, depends on
+# the cluster's network plugin. Seen under Cilium: another node's address is closed to listed senders too, and a pod on the node's own network still reaches
+# the collector of its node, listed or not. docs/configuration.md.
+networkPolicy:
+  enabled: false
+  namespaces: []
+
 # A replicated path for audit records (templates/audit-collector.yaml), so they survive a collector
 # roll, a drain or a pod deletion; a crash can still drop some. Off: nothing is rendered. On, nothing
 # changes until a sender's OTLP logs endpoint points at <release>-audit:4317 (gRPC) or :4318 (HTTP).
@@ -258,6 +268,30 @@ opentelemetry-collector:
       enabled: true
       namespaces:
         - krateo-incident-checks
+
+    # CONTAINERS THAT WRITE ONLY JSON LINES (0.1.73, templates/_script-output.tpl): the assistants' runtime. The file reader passes a line above 100 KiB on in
+    # parts, and only the first part has the field the rules for these lines go by. So in these containers a row that does not begin with {"level":" reads
+    # "text not stored, not a JSON line", and everything after the first line break of a row is not stored. The row stays, and names the
+    # phrases the platform's alerts look for when the line has one: `text not stored, not a JSON line; it contains "panic: "`. A crash report is not JSON either:
+    # read it with `kubectl logs --previous`. An assistant's image should write its log as JSON lines; the text of other lines is not stored. To read them, use
+    # `kubectl logs`. `kagent` is the main container of EVERY assistant, also of one with its own image: taking the name out of the list switches the rule off for
+    # all of them. Add the names of further containers that write only such lines, but no Krateo controller and no program that writes audit
+    # records unless all its lines are JSON: two alerts read their other lines (docs/configuration.md). [] switches the rule off.
+    jsonOnlyContainers:
+      - kagent
+
+    # THE NAMESPACES THE GATEWAY'S ACCESS LOG COMES FROM (0.1.73, templates/_collector-config.tpl, withIntakeCounts): the namespaces of your Gateways. It only
+    # COUNTS: krateo.collector.intake.checked in otel_metrics_sum, with result `ok`, `other namespace`, `sender unknown` (the connection belongs to no pod this
+    # collector knows) or, while the list is empty, `no list set`. No record is refused or changed by it. The namespace is the sending pod's, read from the
+    # connection.
+    gatewayLogNamespaces: []
+
+    # THE PLATFORM'S NAMES ON PUSHED METRICS (0.1.73, the same template). krateo.tenant, krateo.org and krateo.blueprint are set by the platform, in the host's
+    # gateway collector. A metric sent to this collector with one of them is counted: krateo.collector.intake.platform_name, with the sending pod.
+    #   count    the names stay as sent, the counter says action="would_remove".
+    #   remove   the names are deleted before the metric is stored, the counter says action="removed". Switch to it when the counter shows no program that needs
+    #            them; such a program sends its metrics to the gateway collector. Child mode only counts, whatever stands here.
+    platformNamesOnPushedMetrics: count
 
     # CLICKHOUSE OVER TLS. This chart's own key, like krateoGateway: templates/_clickhouse-tls.tpl reads it and takes it out of the config.
     # enabled: false = the config is what it was, byte for byte. true = EVERY ClickHouse exporter of the config (clickhouse, clickhouse/metrics,
@@ -493,8 +527,26 @@ opentelemetry-collector:
           - id: container-parser
             max_log_size: 102400
             type: container
+          # 0.1.73: A TEXT WITH SEVERAL LINES IN THE GATEWAY PROXY'S LOG IS ONE ENTRY. On stdout of the container `agentgateway` an entry begins only where a line begins
+          # as the proxy's lines do (time with six digits, tab, level, tab; or {"level":...,"time":...); every other line joins the entry before it, however many there
+          # are. The rule for that container in `transform` then withholds all of it after the first line break, so such a text is one row and not one per line.
+          # No limit by the number of lines (0); above max_log_size, or after 5 seconds, the entry is passed on and what follows becomes the next one.
+          # tests/console-entries-docker.py.
+          - id: recombine-gateway
+            type: recombine
+            if: 'resource["k8s.container.name"] == "agentgateway" and attributes["log.iostream"] == "stdout"'
+            combine_field: body
+            combine_with: "\n"
+            is_first_entry: 'body matches "^(?:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{6}Z\\t(?:trace|debug|info|warn|error)\\t|\\{\\x22level\\x22:\\x22(?:trace|debug|info|warn|error)\\x22,\\x22time\\x22:\\x22\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{6}Z\\x22)"'
+            source_identifier: attributes["log.file.path"]
+            max_batch_size: 0
+            max_unmatched_batch_size: 0
+            max_log_size: 131072
+            overwrite_with: oldest
           - id: recombine-multiline
             type: recombine
+            # the lines of the step above do not wait here a second time
+            if: 'not (resource["k8s.container.name"] == "agentgateway" and attributes["log.iostream"] == "stdout")'
             combine_field: body
             combine_with: "\n"
             is_first_entry: 'body not matches "^  " and body not matches "^}"'
@@ -901,8 +953,9 @@ opentelemetry-collector:
           #   2. beside such a field, and in a line that says "failed to parse" (deserialize, marshal, decode), the whole `error` becomes "(detail withheld)";
           #   3. in a message, and in the request line's error, what follows such a sentence and its ":" becomes "(detail withheld)", as does the text after
           #      ", body=" and after a decoder's "invalid type: ", "invalid value: ", "unknown variant " or "unknown field "; a text that ends so already stays as it is;
-          #   4. a stdout line that does not begin as the proxy's lines do (time, tab, level, tab; or {"level":...,"time":...) is a further line of a text
-          #      with several lines, which has no field name: it becomes "(detail withheld)". The row stays, so the number of lines can be seen.
+          #   4. a stdout entry that does not begin as the proxy's lines do (time, tab, level, tab; or {"level":...,"time":...) is the rest of a text
+          #      with several lines, which has no field name: it becomes "(detail withheld)". From 0.1.73 the file reader joins such lines to the entry they
+          #      belong to (recombine-gateway above); what is left here is what it had to pass on by itself.
           # Time, level, module and message stay, an error of another kind stays, and lines of stderr and of other programs are stored as they came.
           # tests/gateway-proxy-warning-docker.py.
           - context: log
@@ -927,13 +980,13 @@ opentelemetry-collector:
               - 'replace_pattern(body.string, "(\\serror=\\x22(?:[^\\x22\\\\]|\\\\.)*?(?i:invalid (?:type|value): |unknown (?:variant|field) ))(?:[^\\x22\\\\]|\\\\.)*", "$$1(detail withheld)") where cache["gwrequest"] == true'
           - context: log
             conditions:
-              - 'resource.attributes["k8s.container.name"] == "agentgateway" and attributes["log.iostream"] == "stdout" and not IsMatch(body.string, "^(?:\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z\\t(?:trace|debug|info|warn|error)\\t|\\{\\x22level\\x22:\\x22(?:trace|debug|info|warn|error)\\x22,\\x22time\\x22:\\x22\\d{4}-|$)")'
+              - 'resource.attributes["k8s.container.name"] == "agentgateway" and attributes["log.iostream"] == "stdout" and not IsMatch(body.string, "^(?:\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{6}Z\\t(?:trace|debug|info|warn|error)\\t|\\{\\x22level\\x22:\\x22(?:trace|debug|info|warn|error)\\x22,\\x22time\\x22:\\x22\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{6}Z\\x22|$)")'
             statements:
               - 'set(body, "(detail withheld)")'
           # 0.1.72: EVERY LINE OF THE GATEWAY PROXY'S CONTAINER IS MASKED AND CUT ALIKE, WHATEVER FIELDS IT HAS. This group goes by the container's name, which comes from the path of the log file:
           #   1. http.path and a referer lose the query, url.query and mcp.session.id are replaced by <REDACTED>, in text and in JSON. The exported record keeps
           #      the handle of the session (sha256: and 16 hex characters), so two sessions can still be told apart there;
-          #   2. the file reader joins a line that begins with two spaces or with } to the line before it: on stdout everything after the first line break is "(detail withheld)";
+          #   2. the file reader joins the further lines of a text to its first line (recombine-gateway above): on stdout everything after the first line break is "(detail withheld)";
           #   3. the severity is read from the line's own JSON: a row that is withheld has none, and no row has a text other than the proxy's five levels.
           # The length limit for every line of the container is below, behind the one for the request line.
           # tests/gateway-proxy-warning-docker.py.
@@ -953,8 +1006,13 @@ opentelemetry-collector:
           # 0.1.68: EVERY TEXT OF THE GATEWAY'S ACCESS-LOG ROW HAS A LENGTH LIMIT The row of the agent
           # gateway (attribute `gateway`; scope request, or agentgateway.access for the 1.6+ shape) carries the texts named here. A text longer
           # than its limit is cut to the limit in BYTES and gets "...TRUNCATED" (as user_agent.original does in transform/gateway-audit):
-          #     a2a.method 128   tool 128 (the source of krateo.audit.gateway.mcp_tool)   mcp.method.name 128   gen_ai.tool.name 128   gen_ai.prompt.name 128
+          #     tool 128 (the source of krateo.audit.gateway.mcp_tool)   mcp.method.name 128   gen_ai.tool.name 128   gen_ai.prompt.name 128
           #     gen_ai.request.model 256   agw.ai.original_model 256   error 1024   mcp.resource.uri 1024, after everything from the first "?" is removed
+          #     http.method, http.request.method and http.request.method_original 32 CHARACTERS (0.1.73; the longest method of RFC 9110 has 7), and the
+          #     same for the method the record's title begins with ("POST /path 200"): the first word of the body, up to a space or a slash, in quotes or not.
+          #     A cut value keeps its first 32 characters, so cutting it again gives the same text and these four need no condition on the mark.
+          #     a2a.method, a2a.result.kind and a2a.context.id 64 CHARACTERS IN ALL (0.1.73): a longer text keeps 52 and gets the mark. a2a.task.state is
+          #     one of the protocol's states (0.3.0: specification/json/a2a.json, TaskState; the current definition: a2a.proto, enum TaskState) or "other".
           # THE ERROR TEXT IS MASKED, THEN CUT: the credential, address and URL masks above have run over attributes["error"] (replace_all_patterns over every
           # attribute), the detail of a parse error is replaced (below), and the cut to 1024 bytes is the LAST statement on it, so a value that lies across the cut
           # was masked whole. The forms covered: a text with "failed to parse" (request or response) or "response body failed" keeps everything up to and
@@ -974,7 +1032,14 @@ opentelemetry-collector:
             conditions:
               - 'attributes["gateway"] != nil and (instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access")'
             statements:
-              - 'set(attributes["a2a.method"], Concat([Substring(String(attributes["a2a.method"]), 0, 128), "...TRUNCATED"], "")) where attributes["a2a.method"] != nil and Len(String(attributes["a2a.method"])) > 128 and not (IsMatch(String(attributes["a2a.method"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["a2a.method"])) <= 524)'
+              - 'replace_pattern(attributes["http.method"], "^((?s:.){32})(?s:.)+$", "$$1...TRUNCATED") where attributes["http.method"] != nil'
+              - 'replace_pattern(attributes["http.request.method"], "^((?s:.){32})(?s:.)+$", "$$1...TRUNCATED") where attributes["http.request.method"] != nil'
+              - 'replace_pattern(attributes["http.request.method_original"], "^((?s:.){32})(?s:.)+$", "$$1...TRUNCATED") where attributes["http.request.method_original"] != nil'
+              - 'replace_pattern(body.string, "^(\\x22?[^\\s/\\x22]{32})[^\\s/\\x22]+", "$$1...TRUNCATED") where IsString(body)'
+              - 'replace_pattern(attributes["a2a.method"], "^((?s:.){52})(?s:.){13,}$", "$$1...TRUNCATED") where attributes["a2a.method"] != nil'
+              - 'replace_pattern(attributes["a2a.result.kind"], "^((?s:.){52})(?s:.){13,}$", "$$1...TRUNCATED") where attributes["a2a.result.kind"] != nil'
+              - 'replace_pattern(attributes["a2a.context.id"], "^((?s:.){52})(?s:.){13,}$", "$$1...TRUNCATED") where attributes["a2a.context.id"] != nil'
+              - 'set(attributes["a2a.task.state"], "other") where attributes["a2a.task.state"] != nil and attributes["a2a.task.state"] != "" and not IsMatch(String(attributes["a2a.task.state"]), "^(?:submitted|working|input-required|completed|canceled|failed|rejected|auth-required|unknown|TASK_STATE_(?:UNSPECIFIED|SUBMITTED|WORKING|COMPLETED|FAILED|CANCELED|INPUT_REQUIRED|REJECTED|AUTH_REQUIRED))$")'
               - 'set(attributes["tool"], Concat([Substring(String(attributes["tool"]), 0, 128), "...TRUNCATED"], "")) where attributes["tool"] != nil and Len(String(attributes["tool"])) > 128 and not (IsMatch(String(attributes["tool"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["tool"])) <= 524)'
               - 'set(attributes["mcp.method.name"], Concat([Substring(String(attributes["mcp.method.name"]), 0, 128), "...TRUNCATED"], "")) where attributes["mcp.method.name"] != nil and Len(String(attributes["mcp.method.name"])) > 128 and not (IsMatch(String(attributes["mcp.method.name"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["mcp.method.name"])) <= 524)'
               - 'set(attributes["gen_ai.tool.name"], Concat([Substring(String(attributes["gen_ai.tool.name"]), 0, 128), "...TRUNCATED"], "")) where attributes["gen_ai.tool.name"] != nil and Len(String(attributes["gen_ai.tool.name"])) > 128 and not (IsMatch(String(attributes["gen_ai.tool.name"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["gen_ai.tool.name"])) <= 524)'
@@ -989,7 +1054,6 @@ opentelemetry-collector:
               - 'replace_pattern(attributes["mcp.resource.uri"], "[?](?s:.*)$", "") where attributes["mcp.resource.uri"] != nil'
               - 'set(attributes["mcp.resource.uri"], Concat([Substring(String(attributes["mcp.resource.uri"]), 0, 1024), "...TRUNCATED"], "")) where attributes["mcp.resource.uri"] != nil and Len(String(attributes["mcp.resource.uri"])) > 1024 and not (IsMatch(String(attributes["mcp.resource.uri"]), "[.][.][.]TRUNCATED$") and Len(String(attributes["mcp.resource.uri"])) <= 4108)'
               - 'set(attributes["mcp.session.id"], Concat(["sha256:", Substring(SHA256(String(attributes["mcp.session.id"])), 0, 16)], "")) where attributes["mcp.session.id"] != nil and attributes["mcp.session.id"] != "" and not IsMatch(String(attributes["mcp.session.id"]), "^sha256:[0-9a-f]{16}$")'
-              - 'replace_pattern(attributes["a2a.method"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["a2a.method"] != nil and Len(String(attributes["a2a.method"])) >= 137'
               - 'replace_pattern(attributes["tool"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["tool"] != nil and Len(String(attributes["tool"])) >= 137'
               - 'replace_pattern(attributes["mcp.method.name"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["mcp.method.name"] != nil and Len(String(attributes["mcp.method.name"])) >= 137'
               - 'replace_pattern(attributes["gen_ai.tool.name"], "\\x{FFFD}+[.][.][.]TRUNCATED$", "...TRUNCATED") where attributes["gen_ai.tool.name"] != nil and Len(String(attributes["gen_ai.tool.name"])) >= 137'
@@ -1175,6 +1239,22 @@ opentelemetry-collector:
               - 'replace_all_patterns(attributes, "value", "((\\?|&|;|\\\\u0026)(?i:code|session_state)=(?s:.*?)(\\?|&|;|\\\\u0026))((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$4=<REDACTED>")'
               - 'replace_pattern(attributes["url.query"], "(^)((?i:code))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil'
               - 'replace_pattern(attributes["url.query"], "(^|\\?|&|;|\\\\u0026)((?i:state))=[^&#;\\s\\x22\\x27<>\\\\)\\]},]*[^&#;\\s\\x22\\x27<>\\\\)\\]},.!?:]", "$$1$$2=<REDACTED>") where attributes["url.query"] != nil and IsMatch(attributes["url.query"], "(^|\\?|&|;|\\\\u0026)(?i:code|session_state)=")'
+          # 0.1.73: the spans of the agent gateway (scope agentgateway, which every one of them has) carry the method and the a2a fields too: the same limits and the
+          # same list as on its access-log row. The name of a span begins with the method ("POST /path"); its first word is cut only when the method is longer than
+          # 32 characters, because a gRPC call's span is named after the service. A whole name has at most 256 characters, mark included.
+          - context: span
+            conditions:
+              - 'instrumentation_scope.name == "agentgateway"'
+            statements:
+              - 'replace_pattern(name, "^([^\\s/]{32})[^\\s/]+", "$$1...TRUNCATED") where (attributes["http.method"] != nil and Len(String(attributes["http.method"])) > 32) or (attributes["http.request.method"] != nil and Len(String(attributes["http.request.method"])) > 32)'
+              - 'replace_pattern(name, "^((?s:.){244})(?s:.){13,}$", "$$1...TRUNCATED")'
+              - 'replace_pattern(attributes["http.method"], "^((?s:.){32})(?s:.)+$", "$$1...TRUNCATED") where attributes["http.method"] != nil'
+              - 'replace_pattern(attributes["http.request.method"], "^((?s:.){32})(?s:.)+$", "$$1...TRUNCATED") where attributes["http.request.method"] != nil'
+              - 'replace_pattern(attributes["http.request.method_original"], "^((?s:.){32})(?s:.)+$", "$$1...TRUNCATED") where attributes["http.request.method_original"] != nil'
+              - 'replace_pattern(attributes["a2a.method"], "^((?s:.){52})(?s:.){13,}$", "$$1...TRUNCATED") where attributes["a2a.method"] != nil'
+              - 'replace_pattern(attributes["a2a.result.kind"], "^((?s:.){52})(?s:.){13,}$", "$$1...TRUNCATED") where attributes["a2a.result.kind"] != nil'
+              - 'replace_pattern(attributes["a2a.context.id"], "^((?s:.){52})(?s:.){13,}$", "$$1...TRUNCATED") where attributes["a2a.context.id"] != nil'
+              - 'set(attributes["a2a.task.state"], "other") where attributes["a2a.task.state"] != nil and attributes["a2a.task.state"] != "" and not IsMatch(String(attributes["a2a.task.state"]), "^(?:submitted|working|input-required|completed|canceled|failed|rejected|auth-required|unknown|TASK_STATE_(?:UNSPECIFIED|SUBMITTED|WORKING|COMPLETED|FAILED|CANCELED|INPUT_REQUIRED|REJECTED|AUTH_REQUIRED))$")'
       # THE AUDIT TABLE HAS TWO PRODUCERS NOW, so the pipelines below partition the OTLP log
       # stream instead of letting both land in krateo_audit. The `logs/audit` comment below
       # anticipated exactly this: "If a second [OTLP log producer] ever appears, gate THIS
@@ -1209,14 +1289,14 @@ opentelemetry-collector:
       # at its start; a collector that started while ClickHouse was away did not find it and leaves the column empty until it restarts. The same
       # name as an attribute (event.name, which the audit library sets itself) loses nothing. ONLY in the pipelines that write otel_logs, never
       # in front of filter/audit-only: that filter keeps what carries event.name = "audit", so a record could otherwise reach krateo_audit through
-      # its event name alone. Not set when the attribute is there.
+      # its event name alone. Not set when the attribute is there, and not set when the record has no event name. One condition, because several
+      # entries of `conditions` are alternatives. tests/event-name-docker.py.
       transform/event-name:
         error_mode: ignore
         log_statements:
           - context: log
             conditions:
-              - 'event_name != ""'
-              - 'attributes["event.name"] == nil'
+              - 'event_name != "" and attributes["event.name"] == nil'
             statements:
               - 'set(attributes["event.name"], event_name)'
       filter/audit-only:
@@ -1550,7 +1630,8 @@ opentelemetry-collector:
       #   mcp.method.name  every request and notification method of the Model Context Protocol schema, versions 2025-06-18 and 2025-11-25
       #                    (modelcontextprotocol/modelcontextprotocol, schema/<version>/schema.ts, the `method:` literals).
       #   a2a.method       the JSON-RPC methods of the A2A specification 0.3.0 (specification/json/a2a.json) and the operation names of the
-      #                    current definition (specification/a2a.proto, the `rpc` lines).
+      #                    current definition (specification/a2a.proto, the `rpc` lines), with tasks/list (0.1.73) and the gateway's own word "unknown"
+      #                    for a request whose method it could not read.
       #   http.method      the methods of RFC 9110 section 9 and PATCH (RFC 5789).
       # A method of a later version of a protocol is "other" until it is added here (the gateway's own row still names it).
       transform/gateway-excluded-labels:
@@ -1559,7 +1640,7 @@ opentelemetry-collector:
           - context: log
             statements:
               - 'set(attributes["mcp.method.name"], "other") where attributes["mcp.method.name"] != nil and attributes["mcp.method.name"] != "" and not IsMatch(String(attributes["mcp.method.name"]), "^(?:initialize|ping|notifications/initialized|notifications/cancelled|notifications/progress|notifications/message|notifications/resources/list_changed|notifications/resources/updated|notifications/prompts/list_changed|notifications/tools/list_changed|notifications/roots/list_changed|notifications/elicitation/complete|notifications/tasks/status|resources/list|resources/templates/list|resources/read|resources/subscribe|resources/unsubscribe|prompts/list|prompts/get|tools/list|tools/call|completion/complete|logging/setLevel|roots/list|sampling/createMessage|elicitation/create|tasks/get|tasks/result|tasks/list|tasks/cancel)$")'
-              - 'set(attributes["a2a.method"], "other") where attributes["a2a.method"] != nil and attributes["a2a.method"] != "" and not IsMatch(String(attributes["a2a.method"]), "^(?:message/send|message/stream|tasks/get|tasks/cancel|tasks/resubscribe|tasks/pushNotificationConfig/set|tasks/pushNotificationConfig/get|tasks/pushNotificationConfig/list|tasks/pushNotificationConfig/delete|agent/getAuthenticatedExtendedCard|SendMessage|SendStreamingMessage|GetTask|ListTasks|CancelTask|SubscribeToTask|CreateTaskPushNotificationConfig|GetTaskPushNotificationConfig|ListTaskPushNotificationConfigs|GetExtendedAgentCard|DeleteTaskPushNotificationConfig)$")'
+              - 'set(attributes["a2a.method"], "other") where attributes["a2a.method"] != nil and attributes["a2a.method"] != "" and not IsMatch(String(attributes["a2a.method"]), "^(?:message/send|message/stream|tasks/get|tasks/list|tasks/cancel|tasks/resubscribe|tasks/pushNotificationConfig/set|tasks/pushNotificationConfig/get|tasks/pushNotificationConfig/list|tasks/pushNotificationConfig/delete|agent/getAuthenticatedExtendedCard|SendMessage|SendStreamingMessage|GetTask|ListTasks|CancelTask|SubscribeToTask|CreateTaskPushNotificationConfig|GetTaskPushNotificationConfig|ListTaskPushNotificationConfigs|GetExtendedAgentCard|DeleteTaskPushNotificationConfig|unknown)$")'
               - 'set(attributes["http.method"], "other") where attributes["http.method"] != nil and attributes["http.method"] != "" and not IsMatch(String(attributes["http.method"]), "^(?:GET|HEAD|POST|PUT|DELETE|CONNECT|OPTIONS|TRACE|PATCH)$")'
       filter/gateway-refused-hop:
         error_mode: ignore

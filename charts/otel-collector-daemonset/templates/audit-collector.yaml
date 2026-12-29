@@ -16,6 +16,10 @@
 {{- $full := include "otel-collector-daemonset.collectorConfig" $sub | fromYaml }}
 {{- if hasKey $full "Error" }}{{ fail "auditCollector: opentelemetry-collector.config is not valid YAML" }}{{ end }}
 {{- $names := list "logs/audit" "logs/gateway" "logs/gateway-audit" "logs/gateway-audit-excluded" "metrics/gateway-audit-excluded" "logs/gateway-refused-hop" "metrics/gateway-refused-hop" }}
+{{- /* The count of who sends the gateway's access log. */}}
+{{- if hasKey $full.service.pipelines "logs/gateway-senders" }}
+{{- $names = concat $names (list "logs/gateway-senders" "metrics/gateway-senders") }}
+{{- end }}
 {{- /* The collector's own statistics ride along when they are on: the same three pipelines, cut from the same config. */}}
 {{- if hasKey $full.service.pipelines "metrics/self-audit" }}
 {{- $names = concat $names (list "metrics/self-audit" "metrics/self-loss" "metrics/self-queue") }}

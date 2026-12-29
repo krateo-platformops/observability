@@ -1,0 +1,42 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /* WHO MAY SEND TO THE COLLECTORS OF THIS RELEASE (0.1.73), off by default: TCP 4317 and 4318, from the pods of the collectors' own namespace and of
+       networkPolicy.namespaces. One policy for the node agent (in child mode for the Deployment) and one for the audit collector, when it is on.
+       Ingress only: what a collector connects to itself is untouched. The kubelet's probes are not subject to a policy.
+       The namespace is matched by kubernetes.io/metadata.name, which the API server sets. */ -}}
+{{- $sub := index .Subcharts "opentelemetry-collector" }}
+{{- $ns := include "otel-collector-daemonset.namespace" . }}
+{{- $from := uniq (concat (list $ns) (.Values.networkPolicy.namespaces | default list)) }}
+{{- $pods := list (dict "name" (printf "%s-otlp" .Release.Name) "labels" (printf "%s\n%s" (include "opentelemetry-collector.selectorLabels" $sub) (include "opentelemetry-collector.component" $sub) | fromYaml)) }}
+{{- if .Values.auditCollector.enabled }}
+{{- $pods = append $pods (dict "name" (printf "%s-audit-otlp" .Release.Name) "labels" (include "otel-collector-daemonset.auditSelector" . | fromYaml)) }}
+{{- end }}
+{{- range $p := $pods }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $p.name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ $.Chart.Name }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/part-of: krateo
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $p.labels | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  {{- toYaml $from | nindent 18 }}
+      ports:
+        - {protocol: TCP, port: 4317}
+        - {protocol: TCP, port: 4318}
+{{- end }}
+{{- end }}
