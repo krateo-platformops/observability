@@ -68,6 +68,10 @@ spec:
             # a non-co-located authn.
             - name: URL_AUTHN
               value: {{ .Values.auth.urlAuthn | default (printf "http://authn.%s.svc.cluster.local:8082" .Release.Namespace) | quote }}
+            # The names this proxy is called by as the recipient of a token: one that carries an audience is
+            # accepted only when it lists one of them. Always this proxy's own, plus auth.tokenAudiences.
+            - name: TOKEN_AUDIENCE
+              value: {{ include "krateo-sse-proxy.tokenAudiences" . | quote }}
           {{- if .Values.auth.sessionCheckUrl }}
             # Optional sign-in check (sse-proxy 1.11.1): off unless auth.sessionCheckUrl is set. Each knob is emitted only
             # when set, so an unset value leaves the binary's own default.

@@ -19,7 +19,7 @@ image:
   # repository so a mirror/air-gap relocation only swaps the host and preserves the repo path.
   registry: ghcr.io
   repository: krateo-platformops/sse-proxy
-  tag: "1.11.2"
+  tag: "1.12.1"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -43,6 +43,14 @@ auth:
   # design — there is no open mode; the proxy refuses to start if it cannot resolve a
   # JWKS source. Set this to point at a non-co-located authn.
   urlAuthn: ""
+  # Further names accepted in a token's audience ("aud"), in addition to this proxy's own, <Service>.<namespace>, which is
+  # always accepted (for the release krateo-sse-proxy in krateo-system: krateo-sse-proxy.krateo-system). A sign-in token
+  # has no audience and is always accepted; a token that authn issued for a named service only when it lists one of these.
+  # An entry is for a service that passes its callers' tokens on to this one, by its name, <service>.<namespace>. It means:
+  # EVERY token issued for that service is accepted here too, also when it is sent here directly. The better way is a token
+  # that names both services in its audience; it needs no entry. Rendered as TOKEN_AUDIENCE; an sse-proxy image
+  # before 1.12.1 ignores it.
+  tokenAudiences: []
   # Optional check that a person's sign-in still stands (sse-proxy 1.11.1, off by default). With sessionCheckUrl set,
   # the person's own token is shown to that ONE address when a stream opens and at an interval while it is open
   # (a GET with the bearer token and nothing else): a 401 ends the stream and is passed on, a 400 naming a missing

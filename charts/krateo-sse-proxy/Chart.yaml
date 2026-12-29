@@ -134,8 +134,15 @@ type: application
 # 0.1.43: bump the sse-proxy image to 1.11.2 (sse-proxy#65). An event that is stored after a newer one also reaches the live stream: each poll reads the
 # 30 seconds before the newest sent event again and sends what it has not sent yet, so an event can arrive up to 30 seconds older than the one before it.
 # What a new client gets is unchanged. No template, value or schema change; the pod restarts once and open streams reconnect.
-version: 0.1.43
-appVersion: "1.11.2"
+# 0.1.44: bump the sse-proxy image to 1.12.0 (sse-proxy#66). GET /events takes two optional filters, reason (exact) and involved_object_uid (a UUID); both
+# apply before the limit of 200 rows. The namespace rule applies as before, and a request without them is answered as before. No template, value or schema change.
+# 0.1.45: bump the sse-proxy image to 1.12.1 (sse-proxy#68). GET /audit reads the outcome and the object of a record under their current names, and under the
+# older ones for a record that has only those; no field or parameter of the API changes. sse-proxy checks a token's audience, as snowplow does: a token without
+# an audience, which every sign-in token is, is accepted as before; one with an audience only when it lists this proxy's own name (<Service>.<namespace>,
+# always in the list) or one of the new value auth.tokenAudiences (default []), rendered as TOKEN_AUDIENCE. Image 1.12.1 and this chart go together: without
+# the variable it refuses every token with an audience, and an older image ignores the variable. The pod restarts once and open streams reconnect.
+version: 0.1.45
+appVersion: "1.12.1"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
 keywords:
@@ -149,4 +156,4 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/krateo-platformops/sse-proxy:1.11.2
+    ghcr.io/krateo-platformops/sse-proxy:1.12.1

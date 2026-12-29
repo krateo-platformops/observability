@@ -1453,7 +1453,7 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   the portal bell. A single hub eliminates the split; the poller starts 30 seconds back
   on restart. (To scale >1: gate readiness on poller health + add session affinity, or move
   to a shared event store.)
-- `image`: `registry: ghcr.io` + `repository: krateo-platformops/sse-proxy` + `tag: "1.11.2"`
+- `image`: `registry: ghcr.io` + `repository: krateo-platformops/sse-proxy` + `tag: "1.12.1"`
   (registry split out so a mirror relocation only swaps the host);
   `global.imageRegistry` overrides the registry host for mirror/air-gapped installs.
 - `service.type: ClusterIP`, `service.port: 8080`; container port 8080, `/health`
@@ -1462,6 +1462,13 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   http://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:8123`,
   `clickhouse.user: default`, password from the `clickhouse-credentials` Secret
   (`passwordSecret.optional: true`).
+- **`auth.tokenAudiences` (default `[]`, since 0.1.45)**: further names accepted in a token's audience, rendered as
+  `TOKEN_AUDIENCE` after this proxy's own, `<Service>.<namespace>`, which is always in the list. A sign-in token has no audience and is always accepted; a token that authn issued for one service is accepted
+  only when it lists one of these names, else `401` with the cause `TokenAudienceMismatch`. The check is in the sse-proxy
+  image from 1.12.1; an older image ignores the variable. An entry is for a service that passes its callers' tokens on (snowplow
+  does for a RESTAction with `exportJwt`): a caller's token issued only for that service is refused here without it. It means
+  that every token issued for that service is accepted here too, also when it is sent directly. The better way is a token
+  that names both services in its audience; it needs no entry.
 - Renders the fixed-name **`sse-proxy-internal-endpoint` Secret** (`server-url` → this
   chart's own Service) — snowplow RESTActions reference it by that exact name; don't rename.
 - `resources`: limits `cpu 200m / memory 128Mi`, requests `cpu 50m / memory 32Mi`. Hardened

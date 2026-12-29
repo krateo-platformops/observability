@@ -24,7 +24,7 @@ import tempfile
 CHART = "charts/krateo-sse-proxy"
 NS = "krateo-system"
 
-# The five env vars the chart has always set. Every case below states its full expected
+# The env vars the chart always sets. Every case below states its full expected
 # key set, so a regression that DROPS one of these fails too.
 BASE = {
     "CLICKHOUSE_URL",
@@ -32,6 +32,7 @@ BASE = {
     "CLICKHOUSE_PASSWORD",
     "LISTEN_ADDR",
     "URL_AUTHN",
+    "TOKEN_AUDIENCE",
 }
 # The endpoint default is now the pod's OWN node via a projected HOST_IP, not the collector
 # Service's DNS name. The Service is headless, so its name resolved to every collector pod and
@@ -49,13 +50,13 @@ NULL_AUDIT = {"verb": None, "resource": None, "apiGroup": None}
 NODE_LOCAL_OTLP = "http://$(HOST_IP):4318"
 
 
-def render(root: pathlib.Path, values: dict, namespace: str = NS) -> list[dict]:
+def render(root: pathlib.Path, values: dict, namespace: str = NS, release: str = "sse") -> list[dict]:
     """helm template the chart with `values`, returning the rendered objects."""
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
         json.dump(values, fh)  # JSON is valid YAML; helm reads it as values
         vf = fh.name
     out = subprocess.run(
-        ["helm", "template", "sse", str(root / CHART), "-n", namespace, "-f", vf],
+        ["helm", "template", release, str(root / CHART), "-n", namespace, "-f", vf],
         capture_output=True, text=True,
     )
     if out.returncode != 0:
@@ -110,7 +111,7 @@ def main() -> int:
     objs = render(root, {})
     env = env_of(objs)
     check("A defaults", set(env) == BASE | SCOPING,
-          f"env keys == the 5 base vars + scoping ({diff(set(env), BASE | SCOPING)})")
+          f"env keys == the base vars + scoping ({diff(set(env), BASE | SCOPING)})")
     check("A defaults", env.get("RBAC_SCOPING_ENABLED") == "true", "RBAC_SCOPING_ENABLED == 'true'")
     got_audit = {k: env.get(k) for k in AUDIT_DEFAULT}
     check("A defaults", got_audit == AUDIT_DEFAULT,
@@ -223,7 +224,7 @@ def main() -> int:
     objs = render(root, {"rbacScoping": {"enabled": False}})
     env = env_of(objs)
     check("J scoping-off", set(env) == BASE,
-          f"env keys == the 5 base vars: no RBAC_SCOPING_*, no AUDIT_SCOPING_* ({diff(set(env), BASE)})")
+          f"env keys == the base vars: no RBAC_SCOPING_*, no AUDIT_SCOPING_* ({diff(set(env), BASE)})")
     check("J scoping-off", not [o for o in objs if o["kind"] in ("ClusterRole", "ClusterRoleBinding")],
           "no ClusterRole or ClusterRoleBinding rendered")
 
@@ -241,6 +242,26 @@ def main() -> int:
           == {"AUDIT_SCOPING_VERB", "AUDIT_SCOPING_APIGROUP"},
           "one null key drops only that AUDIT_SCOPING_* var")
 
+    # ---- L. the audiences: the proxy's own name always, the configured ones after it ----
+    def audiences(values, release="krateo-sse-proxy", **kw):
+        """TOKEN_AUDIENCE, and the name the rendered Service gives: <Service>.<namespace>."""
+        objs = render(root, values, release=release, **kw)
+        svc = next(o for o in objs if o["kind"] == "Service")["metadata"]
+        return env_of(objs).get("TOKEN_AUDIENCE"), f"{svc['name']}.{svc['namespace']}"
+    # The installer pins the release name to the component's name (label krateo.io/release-name), so this is its render.
+    check("L audiences", audiences({}) == ("krateo-sse-proxy.krateo-system",) * 2,
+          "release krateo-sse-proxy in krateo-system, as the installer has it: exactly krateo-sse-proxy.krateo-system")
+    for want, values, kw in [
+        ("krateo-sse-proxy.other", {}, {"namespace": "other"}),
+        ("sse-krateo-sse-proxy.krateo-system", {}, {"release": "sse"}),
+        ("krateo-sse-proxy-1a2b3c.krateo-system", {}, {"release": "krateo-sse-proxy-1a2b3c"}),
+        ("events.krateo-system", {"fullnameOverride": "events"}, {}),
+    ]:
+        check("L audiences", audiences(values, **kw) == (want, want), f"{values} {kw}: exactly the Service's name, {want}")
+    got = audiences({"auth": {"tokenAudiences": ["snowplow.krateo-system", "krateo-sse-proxy.krateo-system"]}})[0]
+    check("L audiences", got == "krateo-sse-proxy.krateo-system,snowplow.krateo-system",
+          f"auth.tokenAudiences adds to the own name and never replaces it; a repeated name is written once ({got})")
+
     # ---- I. the schema actually rejects what it should ----
     for bad, why in [
         ({"otel": {"protocol": "grpc"}}, "otel.protocol (removed: the binary ignores it)"),
@@ -248,6 +269,11 @@ def main() -> int:
         ({"otel": {"enabled": "yes"}}, "a non-boolean otel.enabled"),
         ({"rbacScoping": {"enabled": "yes"}}, "a non-boolean rbacScoping.enabled"),
         ({"auditScoping": {"verbs": "get"}}, "a typo'd key under auditScoping"),
+        ({"auth": {"tokenAudiences": "a.b"}}, "auth.tokenAudiences as a string"),
+        ({"auth": {"tokenAudiences": [""]}}, "an empty name in auth.tokenAudiences"),
+        ({"auth": {"tokenAudiences": ["a.b,c.d"]}}, "a comma inside a name of auth.tokenAudiences"),
+        ({"auth": {"tokenAudiences": ["a b"]}}, "whitespace inside a name of auth.tokenAudiences"),
+        ({"auth": {"tokenAudiences": [7]}}, "a number in auth.tokenAudiences"),
     ]:
         try:
             render(root, bad)
