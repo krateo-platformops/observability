@@ -22,10 +22,11 @@ The audit pod gets a memory limit of 1 GiB (the request is 128 Mi), `GOMEMLIMIT`
 `GOMEMLIMIT` must be below the limit: the render refuses it otherwise. Change both together. If a namespace has a quota on memory limits, it needs room for
 1 GiB for each copy, and for one copy more during an update. The scheduler plans with the request, so a burst can use memory that the node has promised to nobody.
 
-**What a sender sees.** Above what the pod can hold, the collector answers 503 (HTTP) or a refusal status (gRPC) instead of dying. A sender must repeat a
-refused request. Accepted records survive the crash of a pod or a node; they do not survive the loss of the volume. In these tests every accepted record was stored.
+**What a sender sees.** When the memory limiter or a full queue refuses, the collector answers 503 (HTTP) or a refusal status (gRPC). That is no guarantee:
+every request is read and unpacked before it can be refused, so enough large requests at the same moment can still end the pod (out of memory), and
+Kubernetes starts it again. A sender must repeat a refused request, and one that got no answer. Accepted records survive the crash of a pod or a node; they do not survive the loss of the volume. In the tests below every accepted record was stored.
 
-Why: with the queue on disk and 512 Mi, 20 requests of 7.5 MB arriving at the same moment killed the pod (out of memory, exit 137) in 4 of 5 rounds. With the queue in memory and 512 Mi it did not die. The collector reads
+Why: with the queue on disk and 512 Mi, 20 requests of 7.5 MB arriving at the same moment killed the pod (out of memory, exit 137) in 4 of 5 rounds. The collector reads
 each request into memory before it can refuse it, and the limiter only looked once a second.
 
 ## What was measured, with the queue on disk
