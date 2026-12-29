@@ -14,6 +14,8 @@
 #                      upserts the chart's dashboard, a decoy ConfigMap is not read, invalid JSON is reported
 #   definition-row     tests/definition-row-collector-kind.py (creates its own kind cluster; about 12 minutes): a CompositionDefinition row through the chart's collector image into
 #                      ClickHouse, then the where of sre-krateo-definition-waiting-for-controller over it; the cluster collector's pod readings and sre-audit-export-failing over them
+#   container-end-reason tests/container-end-reason-kind.py (creates its own kind cluster; about 25 minutes): containers that are stopped at their memory limit, once and again
+#                      and again, and ones that are not: the reason on the stored points of the cluster collector, and a query that tells them apart
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
 #                      pull requests that touch it)
 #
@@ -34,6 +36,7 @@ on:
       - "tests/slo-dashboard-kind.py"
       - "tests/volume-events-kind.py"
       - "tests/definition-row-collector-kind.py"
+      - "tests/container-end-reason-kind.py"
       - "tests/customer-order-alerts-docker.py"
       - "tests/export-identity-kind.py"
       - "tests/slo_grid.py"
@@ -232,6 +235,26 @@ jobs:
         uses: ./.github/actions/install-kind
       - name: A CompositionDefinition row and the pod readings through the chart's collector, then the wheres that read them
         run: python3 tests/definition-row-collector-kind.py .
+  container-end-reason:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: Why a container last ended, from Kubernetes through the chart's collector into ClickHouse
+        run: python3 tests/container-end-reason-kind.py .
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90

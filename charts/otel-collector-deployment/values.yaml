@@ -324,6 +324,12 @@ opentelemetry-collector:
             enabled: false
           k8s.replicaset.desired:
             enabled: false
+        # 0.3.41: why a container last ended (OOMKilled, Error, Completed) stands on the points of a container that has ended before, beside
+        # k8s.container.restarts. Kubernetes writes no event for a container that is stopped at its memory limit. No further rows: the points are there already.
+        # A container's series change when the reason does, so a query groups by namespace, pod and container. tests/container-end-reason-kind.py.
+        resource_attributes:
+          k8s.container.status.last_terminated_reason:
+            enabled: true
 
     processors:
       # JOB-OWNED PODS' READINESS. A completed Job's pod reports k8s.container.ready = 0 for as long
