@@ -25,6 +25,8 @@ from that one file; everything else still counts.
                     not count; without the exclusion the routine line DOES count (the test sees the bug it fixes);
                     the same message text from another file or from another service still counts (the exclusion is
                     the one message of the one file)
+   changedObjects  a composition controller's line that lists the objects it changed must not count, under any title, although an
+                   object's name holds both words; with the field error, or with the word only in its text, a line must count
    netd            GKE's netd Pod-object dump (netlink_metrics.go, "pods are:") must not count; a netd line with a
                    real x509 expiry error must; the dump text from another service must (the exclusion is netd's)
 
@@ -56,6 +58,9 @@ EXCLUSION = ("NOT (positionCaseInsensitive(Body, 'dynamic_source.go') > 0 "
              "AND positionCaseInsensitive(Body, '\"Certificate needs renewal\"') > 0) AND ")
 NETD_EXCLUSION = ("NOT (ServiceName = 'netd' AND positionCaseInsensitive(Body, 'netlink_metrics.go') > 0 "
                   "AND positionCaseInsensitive(Body, 'pods are:') > 0) AND ")
+REPAIRED = " OR JSONExtractString(Body, 'msg') = 'composition repaired again'"
+CHANGED_EXCLUSION = f"NOT ((JSONHas(Body, 'changedObjects'){REPAIRED}) AND NOT JSONHas(Body, 'error')) AND "
+BY_TITLE = "JSONExtractString(Body, 'msg') != 'Composition drift detected and self-healed' AND "  # the rule before 0.1.137
 WANT = {"threshold": 1, "thresholdType": "above", "interval": "1h"}
 FAILS = 0
 
@@ -64,6 +69,30 @@ ROUTINE = ('I1201 13:01:04.001603       1 dynamic_source.go:147] "Certificate ne
 # Synthetic klog line shaped like GKE's netd Pod-object dump; the pod spec is made up.
 NETD_DUMP = ('I1212 11:00:01.895497       1 netlink_metrics.go:199] pods are: map["10.0.0.10":"&Pod{ObjectMeta:{demo-pod demo '
              'labels:map[app:demo] ... Args:[--tls-certificate-expiry-warning=72h] ...}"]')
+NAMED = "observability.krateo.io/v1alpha1/Alert/krateo-system/sre-certificate-expiry-warning"
+
+
+def changed(msg, objects=(NAMED,), **more):
+    """A composition controller's line about what it changed; the fields are the controller's, the values are made up.
+    The chart's name holds both words too, so a line without an object would count as well if the rule asked for a content."""
+    return json.dumps({"level": "info", "msg": msg, "package": "oci://registry.example.invalid/charts/certificate-expiry-demo", "desiredStateChange": "", "created": 0, "deleted": 0,
+                       "patched": 1, "changedObjects": None if objects is None else list(objects), "changedObjectsOmitted": 0,
+                       "changedPaths": {o: ["spec.where"] for o in objects or ()}, **more})
+
+
+TITLES = {  # the five lines of the composition controller that carry changedObjects
+    "drift": "Composition drift detected and self-healed",
+    "upgrade": "Composition upgraded to a changed desired state",
+    "retry": "Composition upgrade retried after a failed revision",
+    "update": "Update wrote a helm revision; Observe's reconcile had not fully converged",
+    "healed": "Composition's failed release healed against what its failed revision applied",
+}
+
+
+def repaired(msg="composition repaired again", **more):
+    return json.dumps({"level": "warn", "msg": msg, "object": NAMED, "paths": ["spec.where"], "repairs": 3, **more})
+
+
 # (case id, ServiceName, Body, telemetry.source, must count)
 CASES = [
     ("routine-webhook", "cert-manager-webhook", ROUTINE, "", False),
@@ -86,6 +115,22 @@ CASES = [
     ("netd-own-x509", "netd",
      'E1212 11:05:00.000000       1 tls.go:50] dial failed: x509: certificate has expired or is not yet valid', "", True),
     ("other-service-netd-dump-text", "payments-api", NETD_DUMP, "", True),
+    *((f"changed-{line}-{form}", "widgets-v1-controller", changed(title, objects=objects), "", False)
+      for line, title in TITLES.items() for form, objects in (("null", None), ("empty", ()), ("named", (NAMED,)))),
+    ("changed-any-other-title", "gadgets-v2-controller", changed("A made-up title"), "", False),
+    ("healed-nothing", "widgets-v1-controller",
+     json.dumps({"level": "info", "msg": "Composition's failed release cannot be healed: its failed revision carries no record of what was applied", "release": "demo",
+                 "revision": 3, "recorded": False}), "", False),
+    ("repaired-again", "widgets-v1-controller", repaired(), "", False),
+    ("repaired-again-with-error", "widgets-v1-controller", repaired(error="x509: certificate signed by unknown authority"), "", True),
+    ("repaired-again-quoted", "payments-api", repaired(msg="seen: composition repaired again"), "", True),
+    ("changed-with-error", "widgets-v1-controller",
+     changed(TITLES["healed"], objects=("v1/ConfigMap/demo/app",), error="calling webhook: x509: certificate has expired or is not yet valid"), "", True),
+    ("quotes-changed-objects", "payments-api",
+     json.dumps({"level": "warn", "msg": "the certificate of payments expires in 3 days; seen beside \"changedObjects\":[\"demo\"]"}), "", True),
+    ("quotes-changed-objects-text", "payments-api", 'W the certificate of payments expires in 3 days; seen beside {"changedObjects":["demo"]}', "", True),
+    ("changed-objects-further-down", "payments-api",
+     json.dumps({"level": "warn", "msg": "TLS certificate expires in 3 days", "request": {"changedObjects": ["demo"]}}), "", True),
     ("control-unrelated-info", "cert-manager-webhook",
      'I1201 13:01:05.000000       1 dynamic_source.go:292] "Updated cert-manager TLS certificate" logger="cert-manager" DNSNames=["cert-manager-webhook"]', "", False),
     ("control-other-source", "cert-manager-webhook", ROUTINE, "k8s-events", False),
@@ -115,6 +160,7 @@ def render(root):
     where = spec.get("where", "")
     check("ResourceAttributes['telemetry.source'] = ''" in where, f"{NAME}: the where reads the filelog source")
     check(EXCLUSION in where, f"{NAME}: the where excludes cert-manager's dynamic_source.go \"Certificate needs renewal\" line")
+    check(where.count(CHANGED_EXCLUSION) == 1 and "self-healed" not in where, f"{NAME}: the where excludes a line by its own field changedObjects, not by its title")
     check(NETD_EXCLUSION in where, f"{NAME}: the where excludes GKE's netd netlink_metrics.go \"pods are:\" dump")
     return spec
 
@@ -174,6 +220,16 @@ def replay(root, spec):
                                    f"{'must count' if must else 'must NOT count'}")
         no_netd = counts(port, where.replace(NETD_EXCLUSION, ""))
         check(no_netd.get("netd-pod-dump", 0) == 1, "control: without the netd exclusion the dump line counts (this test sees the false firing)")
+        titled = counts(port, where.replace(CHANGED_EXCLUSION, BY_TITLE))
+        want = {f"changed-{line}-{form}": int(line != "drift") for line in TITLES for form in ("null", "empty", "named")}
+        check({k: titled.get(k, 0) for k in want} == want, "control: by the one old title the other four lines count, in all three forms (this test sees the false firing)")
+        filled = counts(port, where.replace("JSONHas(Body, 'changedObjects')", "JSONLength(Body, 'changedObjects') > 0"))
+        check(all(filled.get(f"changed-{line}-{form}", 0) == (form != "named") for line in TITLES for form in ("null", "empty", "named")),
+              "control: a rule that asks for a content counts the lines with null and with an empty list")
+        no_repaired = counts(port, where.replace(REPAIRED, ""))
+        check(no_repaired.get("repaired-again", 0) == 1, "control: without its message the line about a repeated repair counts (this test sees the false firing)")
+        no_error = counts(port, where.replace(CHANGED_EXCLUSION, "NOT JSONHas(Body, 'changedObjects') AND "))
+        check(no_error.get("changed-with-error", 0) == 0, "control: by the field alone the refused certificate is lost (this test sees the miss)")
         loose = counts(port, where.replace(EXCLUSION, ""))
         check(loose.get("routine-webhook", 0) == 1 and loose.get("routine-controller", 0) == 1,
               "control: without the exclusion the routine line counts (this test sees the false firing)")

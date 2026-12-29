@@ -24,6 +24,7 @@ import uuid
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import line_source  # noqa: E402
 import hyperdx_lines  # noqa: E402  (the line HyperDX writes after a check, as its source builds it)
 import ch_ready  # noqa: E402  (ready = the final server, not the one the image's entrypoint starts for the setup)
 
@@ -61,7 +62,7 @@ def alert():
     vals = yaml.safe_load((ROOT / "charts/krateo-observability/values.yaml").read_text())
     a = [x for x in vals["defaultAlerts"]["alerts"] if x["name"] == ALERT]
     assert len(a) == 1, "the alert is in values.yaml once"
-    a = a[0]
+    a = {**a[0], "where": line_source.fill(ROOT, a[0]["where"])}
     assert "metricRef" not in a and "gate" not in a, "a log alert with no gate: silent until a program writes the counter"
     return a
 
@@ -109,13 +110,13 @@ def main():
         q(name, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), Attributes Map(LowCardinality(String), String), "
                 "StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) ENGINE = MergeTree PARTITION BY toDate(TimeUnix) "
                 "ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))")
-        q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String, ServiceName LowCardinality(String), ResourceAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
-        q(name, "INSERT INTO otel_logs SELECT now64(9) - toIntervalSecond(number * 60), 'x', 'svc', map() FROM numbers(3)")
+        q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String, ServiceName LowCardinality(String), ResourceAttributes Map(LowCardinality(String), String), ScopeName String) ENGINE = MergeTree ORDER BY Timestamp")
+        q(name, "INSERT INTO otel_logs (Timestamp, Body, ServiceName, ResourceAttributes) SELECT now64(9) - toIntervalSecond(number * 60), 'x', 'svc', map() FROM numbers(3)")
 
         def logline(body, age_h, source=None, service="snowplow", pod="p1"):
             ra = f"map('k8s.pod.name','{pod}','k8s.namespace.name','krateo-system'" + (f",'telemetry.source','{source}'" if source else "") + ")"
             b = body.replace("\\", "\\\\").replace("'", "\\'")
-            q(name, f"INSERT INTO otel_logs VALUES (now64(9) - toIntervalSecond({int(age_h * 3600)}), '{b}', '{service}', {ra})")
+            q(name, f"INSERT INTO otel_logs (Timestamp, Body, ServiceName, ResourceAttributes) VALUES (now64(9) - toIntervalSecond({int(age_h * 3600)}), '{b}', '{service}', {ra})")
 
         def clearlogs():
             q(name, "ALTER TABLE otel_logs DELETE WHERE Body != 'x' SETTINGS mutations_sync = 2")
@@ -252,7 +253,7 @@ def main():
         reset(); clearlogs(); put(name, "p1", "queue_full", 72, 0.5, 0, 200)
         q(name, "ALTER TABLE otel_logs DELETE WHERE 1 SETTINGS mutations_sync = 2")
         check(int(q(name, "SELECT count() FROM otel_logs")) == 0 and not R(), "NO log row at all in the window: the counter is up but the alert cannot fire (the limit of every alert of this kind)")
-        q(name, "INSERT INTO otel_logs SELECT now64(9) - toIntervalSecond(number * 60), 'x', 'svc', map() FROM numbers(3)")
+        q(name, "INSERT INTO otel_logs (Timestamp, Body, ServiceName, ResourceAttributes) SELECT now64(9) - toIntervalSecond(number * 60), 'x', 'svc', map() FROM numbers(3)")
         check(R(), "the same counter with log rows in the window again: red")
         # the two halves of the OR, each switched off in the same run: the control must be red, the text to cut must be found, the mutant must be off
         SPLIT = " OR (SELECT count() FROM otel_logs WHERE "

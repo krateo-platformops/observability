@@ -19,6 +19,10 @@
 #  8. a composition deleted without its Helm release, and an object in two releases (tests/composition-release-alerts-docker.py).
 #  9. snowplow's register of dependencies, more than 80 percent full or full, per pod (tests/snowplow-register-alerts-docker.py).
 # 10. an object snowplow could not refresh by itself, and snowplow without the API server for 10 minutes (tests/snowplow-refresh-alerts-docker.py).
+# 11. a provider that cannot connect and an object that cannot be observed, from the lines real controllers wrote for an hour, and the node's own out-of-memory event
+#     (tests/error-line-alerts-docker.py).
+# 12. each alert on one program's log line counts that program's lines only: not the same text sent over OTLP, from another container or from another namespace
+#     (tests/alert-line-source-docker.py).
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
@@ -45,6 +49,9 @@ on:
       - "tests/relay-permission-alerts-docker.py"
       - "tests/composition-refused-alert-docker.py"
       - "tests/composition-release-alerts-docker.py"
+      - "tests/error-line-alerts-docker.py"
+      - "tests/alert-line-source-docker.py"
+      - "tests/fixtures/controller-error-lines.jsonl"
       - "tests/snowplow-register-alerts-docker.py"
       - "tests/snowplow-refresh-alerts-docker.py"
       - "tests/session-relay-alerts-docker.py"
@@ -58,6 +65,7 @@ on:
       - ".github/workflows/check-definition-alerts.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
   push:
     branches: [main]
     paths:
@@ -75,6 +83,9 @@ on:
       - "tests/relay-permission-alerts-docker.py"
       - "tests/composition-refused-alert-docker.py"
       - "tests/composition-release-alerts-docker.py"
+      - "tests/error-line-alerts-docker.py"
+      - "tests/alert-line-source-docker.py"
+      - "tests/fixtures/controller-error-lines.jsonl"
       - "tests/snowplow-register-alerts-docker.py"
       - "tests/snowplow-refresh-alerts-docker.py"
       - "tests/session-relay-alerts-docker.py"
@@ -87,6 +98,7 @@ on:
       - "tests/fixtures/otel_logs.sql"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -147,3 +159,9 @@ jobs:
         run: python3 tests/snowplow-register-alerts-docker.py .
       - name: An object snowplow could not refresh, and snowplow without the API server, open an alert each
         run: python3 tests/snowplow-refresh-alerts-docker.py .
+      - name: A provider that cannot connect, and an object that cannot be observed, open an alert that holds; a short fault opens none
+        if: ${{ !cancelled() }}
+        run: python3 tests/error-line-alerts-docker.py .
+      - name: Each log alert reads the lines of its own program, and no other row with the same text
+        if: ${{ !cancelled() }}
+        run: python3 tests/alert-line-source-docker.py .

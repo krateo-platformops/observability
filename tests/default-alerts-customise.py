@@ -29,6 +29,8 @@ import sys
 import tempfile
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import line_source  # noqa: E402
 
 CHART = "charts/krateo-observability"
 failures = []
@@ -128,7 +130,7 @@ def main():
 
     print("\n== 6. severity")
     levels = ("Critical", "High", "Medium", "Low")
-    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true")
+    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true")
     check(len(every) == len(da["alerts"]), f"every defaultAlerts.alerts entry renders with extended, sessionRelay and the gates on ({len(every)})")
     bad = sorted(n for n, d in every.items() if d["spec"].get("severity") not in levels)
     check(not bad, f"every default alert renders a spec.severity of Critical, High, Medium or Low (bad: {bad})")
@@ -170,8 +172,8 @@ def main():
     print("\n== 8. a refused composition is always in one of the two alerts (0.1.130)")
     REF, OBS, TOKEN = "sre-krateo-composition-refused", "sre-krateo-composition-observe-failure", "%REFUSED_COMPOSITIONS_APART%"
     entry = next(a for a in da["alerts"] if a["name"] == OBS)
-    check(entry["where"].endswith(TOKEN), f"values.yaml: the where of {OBS} ends with {TOKEN}")
-    plain = entry["where"].replace(TOKEN, "")
+    form = entry["fromContainerLogs"]   # what renders where container logs are collected; the entry's own fields (events) where they are not
+    check(entry["where"].endswith(TOKEN) and form["where"].endswith(TOKEN), f"values.yaml: both wheres of {OBS} end with {TOKEN}")
     without = [entry]  # short: the whole list does not fit into one command-line argument
     copy = {**next(a for a in da["alerts"] if a["name"] == REF), "name": "x-own-refused"}
     # label, arguments, does the refused alert render
@@ -186,8 +188,10 @@ def main():
             got = alerts(where_root, *args)
             spec = got[OBS]["spec"]
             w, d = spec["where"], spec["description"]
-            left_out = w.startswith(plain + " AND (") and "NOT IN (SELECT" in w and "'composition refused'" in w and REF in d
-            counted = w == plain and d == entry["description"]
+            source = entry if "defaultAlerts.containerLogs=false" in args else form
+            plain = line_source.fill(root, source["where"].replace(TOKEN, ""))
+            left_out = w.startswith(plain + " AND (JSONExtractString(Body, 'kind'), ") and "NOT IN (SELECT" in w and "'composition refused'" in w and REF in d
+            counted = w == plain and d == source["description"]
             if (REF in got) != on or not (left_out if on else counted) or "%" in w:
                 out.append(label)
         return out

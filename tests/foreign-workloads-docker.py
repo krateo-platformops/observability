@@ -42,6 +42,8 @@ import sys
 import tempfile
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import line_source  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("defalerts", HERE / "definition-alerts-docker.py")
@@ -59,6 +61,7 @@ MARKED = {
     "sre-kubernetes-warning-burst": ("FailedSomething", "Something warned", "Pod", "Warning"),
 }
 VOLUME = "sre-volume-attach-failure"
+LINES = {"sre-krateo-composition-observe-failure", "sre-krateo-provider-connection-failure"}
 # the kubelet's own wording (kubernetes v1.32.2: pkg/volume/util/operationexecutor generateVolumeMsg "%v for volume %q %v" with ": <err>"; pkg/kubelet/kubelet.go "Unable to attach or mount volumes: %v";
 # volume_manager.go "unmounted volumes=%v, unattached volumes=%v, failed to process volumes=%v: %w"); the pull25 run reads the same rows from a real node
 SECRET_MISSING = 'MountVolume.SetUp failed for volume "v" : secret "krateo-no-such-secret-25" not found'
@@ -112,7 +115,7 @@ def event(ts, alert, ns, name, kind=None):
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     values = yaml.safe_load((root / da.CHART / "values.yaml").read_text())["defaultAlerts"]
-    base = {a["name"]: a for a in values["alerts"]}
+    base = {a["name"]: {**a, "where": line_source.fill(root, a.get("where", ""))} for a in values["alerts"]}
 
     # ---------------- 1. render
     marked = sorted(n for n, a in base.items() if a.get("skipsForeignWorkloads"))
@@ -124,9 +127,11 @@ def main():
     for n in MARKED:
         a = default.get(n)
         da.check(a is not None and a["where"] == base[n]["where"] and a.get("description") == base[n].get("description"),
-                 f"{n}: with no list, the where and the description are the bytes of values.yaml")
+                 f"{n}: with no list, the where (its line tokens filled in) and the description are the bytes of values.yaml")
     with_list = helm(root, {"foreignWorkloads": [ENTRY]})
-    da.check(all(with_list[n] == default[n] for n in default if n not in MARKED and n != VOLUME), "every unmarked Alert renders the same with a list")
+    lines = {n for n, a in base.items() if (a.get("fromContainerLogs") or {}).get("skipsForeignWorkloads")}   # they read the pod that wrote the line: tests/error-line-alerts-docker.py
+    da.check(lines == LINES, f"values.yaml: exactly the two alerts on controllers' error lines carry the marker in their container-log form ({sorted(lines)})")
+    da.check(all(with_list[n] == default[n] for n in default if n not in MARKED and n != VOLUME and n not in LINES), "every unmarked Alert renders the same with a list")
     for n in MARKED:
         w, d = with_list[n]["where"], with_list[n]["description"]
         da.check(w.startswith(base[n]["where"] + " AND NOT ("), f"{n}: the clause is appended to the where, which is otherwise unchanged")
@@ -206,10 +211,10 @@ def main():
     for form, make in (("namespaces of one group", lambda i: {**EXC, "namespace": f"tenant-{i:04d}"}), ("entries that share nothing", lambda i: {**EXC, "namespace": f"tenant-{i:04d}", "name": f"app-{i:04d}-.+"})):
         n = longest(make)
         fits = helm(root, {"foreignWorkloads": [make(i) for i in range(n)]})
-        top = max(len(fits[a]["where"]) for a in [*MARKED, VOLUME])
+        top = max(len(fits[a]["where"]) for a in [*MARKED, VOLUME, *LINES])
         p = helm(root, {"foreignWorkloads": [make(i) for i in range(n + 1)]}, fail=True)
-        step = 12 if form.startswith("namespaces") else 340
-        da.check(9000 - step <= top <= 9000 and p.returncode != 0 and "foreignWorkloads is too long" in p.stderr and VOLUME in p.stderr and str(n + 1) in p.stderr,
+        step = 12 if form.startswith("namespaces") else 380   # the longest condition is the one on error lines: it reads the pod from the path of the log file
+        da.check(9000 - step <= top <= 9000 and p.returncode != 0 and "foreignWorkloads is too long" in p.stderr and any(a in p.stderr for a in LINES) and str(n + 1) in p.stderr,
                  f"{form}: {n} entries render (the longest condition has {top} characters), {n + 1} are refused, with the alert's name")
     da.check(max(len(a.get("where", "")) for a in default.values()) <= 9000, "every default condition is far enough from the limit")
     plain = {"name": "x-long", "displayName": "x", "threshold": 1, "thresholdType": "above", "interval": "5m"}
@@ -259,7 +264,7 @@ def main():
         vol_base = base[VOLUME]
         da.check(vol_base.get("skipsForeignWorkloadsWhere") and vol_base.get("skipsForeignWorkloadsNote"), f"{VOLUME}: carries the condition and its words")
         vdefault, vlist = default[VOLUME], with_list[VOLUME]
-        da.check(vdefault["where"] == vol_base["where"] and vdefault.get("description") == vol_base.get("description"), f"{VOLUME}: with no list, the where and the description are the bytes of values.yaml")
+        da.check(vdefault["where"] == vol_base["where"] and vdefault.get("description") == vol_base.get("description"), f"{VOLUME}: with no list, the where (its line tokens filled in) and the description are the bytes of values.yaml")
         da.check(vlist["where"].startswith(vol_base["where"] + " AND NOT (") and vol_base["skipsForeignWorkloadsWhere"] in vlist["where"], f"{VOLUME}: the clause carries the condition inside the NOT")
         da.check(vlist["description"].startswith(vol_base["description"]) and "defaultAlerts.foreignWorkloads" in vlist["description"] and ENTRY["namespace"] in vlist["description"]
                  and "Secret or ConfigMap" in vlist["description"] and "a grouped row alone still count" in vlist["description"],

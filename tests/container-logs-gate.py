@@ -26,6 +26,8 @@ import subprocess
 import sys
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+import line_source  # noqa: E402
 
 CHART = "charts/krateo-observability"
 CONTAINER_LOG = {
@@ -45,8 +47,11 @@ CONTAINER_LOG = {
     "sre-llm-usage-not-accepted", "sre-llm-usage-record-refused",
     "sre-certificate-authority-expires-soon", "sre-certificate-authority-expires-very-soon", "sre-certificate-authority-not-readable",
     "sre-authn-not-running", "sre-authn-signing-key-changed",
+    "sre-authn-certificates-not-issued", "sre-authn-certificates-delayed",
     "sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-audit-page-check-stopped",
 }
+# Rules with two sources: container logs where they are collected (fromContainerLogs), events where they are not. They render in both cases.
+TWO_SOURCES = {"sre-krateo-composition-observe-failure", "sre-krateo-provider-connection-failure"}
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 failures = []
 
@@ -93,6 +98,11 @@ def main():
     marked = {a["name"] for a in alerts if a.get("signal") == "containerLogs"}
     check(marked == CONTAINER_LOG, f"the marked rules are the {len(CONTAINER_LOG)} named (extra {sorted(marked - CONTAINER_LOG)}, missing {sorted(CONTAINER_LOG - marked)})")
 
+    two = {a["name"]: a for a in alerts if a.get("fromContainerLogs")}
+    check(set(two) == TWO_SOURCES and not TWO_SOURCES & marked, f"the rules with a container-log form are the {len(TWO_SOURCES)} named, without the marker ({sorted(two)})")
+    check(all(FILELOG in a["fromContainerLogs"]["where"] and "'k8s-events'" in a["where"] and FILELOG not in a["where"] for a in two.values()),
+          "their own where reads events, the other form container logs")
+
     print("\n== 3. render")
     # an entry with `gate` waits for a values switch: all are off by default (sre-session-relay-silent),
     # except maintenanceSync and auditPage, which are on
@@ -110,6 +120,15 @@ def main():
               f"{label}, containerLogs false: exactly the container-log rules are dropped, nothing else ({sorted(dropped)}; unexpected {sorted(off - on)})")
         check("sre-alert-provider-stalled" in on and "sre-alert-provider-stalled" not in off, f"{label}: sre-alert-provider-stalled is dropped when false")
         check(m_on == m_off and m_on, f"{label}: the Metrics are unchanged ({len(m_on)})")
+    lines, events = render_specs(root), render_specs(root, "--set", "defaultAlerts.containerLogs=false")
+    for n, a in sorted(two.items()):
+        form = a["fromContainerLogs"]
+        check(lines[n]["where"].startswith(form["where"].split("%")[0]) and lines[n]["threshold"] == form["threshold"] and lines[n]["description"].startswith(form["description"])
+              and lines[n]["runbook"] == form["runbook"] and lines[n].get("evidenceWhere") == FILELOG, f"{n}: containerLogs true renders the container-log form, with its evidenceWhere")
+        check(events[n]["where"] == line_source.fill(root, a["where"].replace("%REFUSED_COMPOSITIONS_APART%", "")) and events[n]["threshold"] == a["threshold"] and events[n]["description"] == a["description"]
+              and events[n]["runbook"] == a["runbook"] and "evidenceWhere" not in events[n], f"{n}: containerLogs false renders the entry's own fields")
+        check(all(lines[n][k] == events[n][k] for k in ("displayName", "severity", "interval", "thresholdType")), f"{n}: name, severity and interval are the same in both")
+        check("fromContainerLogs" not in lines[n] and "fromContainerLogs" not in events[n], f"{n}: the field itself is not rendered")
     off, m_off = render(root, "--set", "defaultAlerts.enabled=false", "--set", "defaultAlerts.containerLogs=false")
     check(not off and not m_off, "defaultAlerts.enabled=false still renders none")
 
@@ -129,7 +148,7 @@ def main():
     marked_specs = {n: sp for n, sp in specs.items() if n in CONTAINER_LOG - waiting}
     check(marked_specs and all(sp.get("evidenceWhere") == FILELOG for sp in marked_specs.values()),
           f"every container-log rule renders evidenceWhere = {FILELOG!r} ({sorted(n for n, sp in marked_specs.items() if sp.get('evidenceWhere') != FILELOG)})")
-    others = sorted(n for n, sp in specs.items() if n not in CONTAINER_LOG and "evidenceWhere" in sp)
+    others = sorted(n for n, sp in specs.items() if n not in CONTAINER_LOG | TWO_SOURCES and "evidenceWhere" in sp)
     check(not others, f"no other rule renders it ({others})")
     check(all("evidenceWhere" not in sp for sp in specs.values() if sp.get("metricRef")), "a metric alert never renders it (alert-provider refuses it there)")
     mine = {"name": "x-own", "signal": "containerLogs", "where": "1", "evidenceWhere": "ServiceName = 'x'", "threshold": 1, "thresholdType": "above", "interval": "15m"}
