@@ -57,7 +57,7 @@ try:
     for f in certs.iterdir():
         f.chmod(0o644)
     lab.sh("docker", "run", "-d", "--name", tls, "--network", L.net, "--tmpfs", "/data", "-v", f"{certs}:/certs:ro",
-           "-e", f"MINIO_ROOT_USER={L.root_key}", "-e", f"MINIO_ROOT_PASSWORD={L.root_secret}", lab.MINIO, "server", "/data", "--certs-dir", "/certs")
+           "-e", "MINIO_BROWSER=off", "-e", f"MINIO_ROOT_USER={L.root_key}", "-e", f"MINIO_ROOT_PASSWORD={L.root_secret}", lab.MINIO, "server", "/data", "--certs-dir", "/certs")
     L.created.append(("container", tls))
     time.sleep(5)
     t0 = time.time()

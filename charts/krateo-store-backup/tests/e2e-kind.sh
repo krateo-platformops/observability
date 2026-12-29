@@ -143,6 +143,7 @@ spec:
           image: $MINIO_IMAGE
           args: [server, /data]
           env:
+            - {name: MINIO_BROWSER, value: "off"}  # its web console takes a random port, which can be in use
             - {name: MINIO_ROOT_USER, valueFrom: {secretKeyRef: {name: minio-root, key: user}}}
             - {name: MINIO_ROOT_PASSWORD, valueFrom: {secretKeyRef: {name: minio-root, key: password}}}
           ports: [{containerPort: 9000}]

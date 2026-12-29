@@ -197,8 +197,9 @@ class Lab:
         pull_images([S3CLI, CLIENT, SERVER, MINIO, MC, *([BAO_IMAGE, SSL_IMAGE] if keyservice else []), *([SSL_IMAGE] if self.tls else [])])
         sh("docker", "network", "create", self.net)
         self.created.append(("network", self.net))
+        # Without its web console, which nobody opens here: the console takes a random port, and the server ends when that port is in use.
         sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",
-           "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
+           "-e", "MINIO_BROWSER=off", "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
         self.created.append(("container", self.s3))
         users = {"admin": {"password": self.admin_pw, "profile": "default", "quota": "default", "access_management": 1},
                  # the grants krateo-observability defines, as they are (one statement per user)

@@ -152,8 +152,9 @@ class Lab:
         sh("docker", "network", "create", self.net)
         self.created.append(("network", self.net))
         if self.store:
+            # Without its web console, which nobody opens here: the console takes a random port, and the server ends when that port is in use.
             sh("docker", "run", "-d", "--name", self.s3, "--network", self.net, "-p", "127.0.0.1::9000", "--tmpfs", "/data",
-               "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
+               "-e", "MINIO_BROWSER=off", "-e", f"MINIO_ROOT_USER={self.root_key}", "-e", f"MINIO_ROOT_PASSWORD={self.root_secret}", MINIO, "server", "/data")
             self.created.append(("container", self.s3))
         # The backup user is defined the way krateo-observability defines its users: in users.d, with ONE grants item.
         import hashlib
