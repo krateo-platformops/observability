@@ -611,10 +611,10 @@ try:
             break
         lab.time.sleep(1)
     ok(left == "0" and old_dates() == "0", "recipe step 8: MATERIALIZE TTL ends while expiry is held, and no part carries an old date", (left, old_dates()))
-    ok(F.n("platdb.krateo_audit") == before, "recipe step 8: and nothing was removed by it", F.n("platdb.krateo_audit"))
+    ok(F.n("platdb.krateo_audit") == before - 5, "recipe step 8: the renewal itself removes exactly the 5 rows that are past the platform's own period, although expiry is held; every other row stays", F.n("platdb.krateo_audit"))
     F.ok(plat("expiry-start"))
     F.ok("OPTIMIZE TABLE platdb.krateo_audit FINAL")
-    ok(F.n("platdb.krateo_audit") == before - 5, "after SYSTEM START TTL MERGES the table's own TTL removes exactly the 5 expired rows", F.n("platdb.krateo_audit"))
+    ok(F.n("platdb.krateo_audit") == before - 5, "after SYSTEM START TTL MERGES and a merge no further row is gone: still the 5 expired rows only", F.n("platdb.krateo_audit"))
     ok(F.n("platdb.krateo_audit_worm") == got["platdb.krateo_audit_worm"], "the WORM table (no TTL) keeps them", F.n("platdb.krateo_audit_worm"))
     rc, out, v = run_script(F, "verify")
     ok(rc == 0 and v["status"] == "ok", "and the chain still verifies after the TTL merge", (rc, v))

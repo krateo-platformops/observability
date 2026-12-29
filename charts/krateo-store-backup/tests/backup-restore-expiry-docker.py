@@ -78,6 +78,11 @@ def until(fn, secs):
     return False
 
 
+def dates():
+    """The README's question about old dates: "<parts with an old date>\\t<parts>"."""
+    return L.ch(dict(readme_steps())["expiry-check"])
+
+
 def run_step(tag, sql):
     """One step of the README. The two questions are waited for or judged, as the README says."""
     if tag == "expiry-wait":
@@ -90,7 +95,9 @@ def run_step(tag, sql):
             got = L.ch(q)
             if tag == "expiry-renew" and "START MERGES" in q:      # an ordinary merge that comes before the renewal, forced: with expiry held it must not remove a row
                 L.ch(f"OPTIMIZE TABLE {DB}.krateo_audit FINAL")
+                ok(until(lambda: dates().split("\t")[1] == "5", 60), "the forced merge took place: 5 parts, one a day", dates())
                 ok(tags() == {f"d{a}": 20 for a in AGES}, "ordinary merges before the renewal, while expiry is held, remove nothing", tags())
+                ok(dates() == "5\t5", "and the merged parts still carry the old dates, so the renewal is still needed", dates())
             if tag == "expiry-restore":
                 ok("RESTORED" in got, "README step: the restore says RESTORED", got)
 
@@ -104,7 +111,7 @@ def backup(docs):
 
 try:
     steps = readme_steps()
-    print("INFO  the README's order:", [t for t, _ in steps], flush=True)
+    ok([t for t, _ in steps] == list(STEPS), "the README has the steps in the order that keeps the rows: hold, restore, renew, wait, ask, start", [t for t, _ in steps])
     sql = dict(steps)
     L.start()
     key, secret, _ = L.make_user("ro", ["s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject"])
@@ -131,7 +138,7 @@ try:
         run_step(tag, from_backup(q, url))
         if tag == "expiry-restore":
             ok(tags() == want, "after the restore every row of the backup is there", tags())
-            ok(int(L.ch(sql["expiry-check"]).split("\t")[0]) == 10, "and every restored part carries the old date, although the table says 732 days", L.ch(sql["expiry-check"]))
+            ok(dates() == "10\t10", "and all 10 restored parts carry the old date, although the table says 732 days", dates())
     put("over", NEW + 10)
     ok(until(lambda: "over" not in tags(), 300), "CONTROL expiry runs: a day older than 732 days is removed", tags())
     L.ch(f"OPTIMIZE TABLE {DB}.krateo_audit FINAL")
