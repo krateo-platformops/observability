@@ -863,6 +863,16 @@ def undo_script_output(relay):
     return cfg
 
 
+def undo_end_reason(relay):
+    """0.3.41 (otel-collector-deployment): the reason a container last ended on the points of k8s_cluster. Applied to BOTH sides, so a base that has it
+    loses the same key. What it does is proved by tests/container-end-reason-kind.py, not here."""
+    cfg = copy.deepcopy(relay)
+    kcl = (cfg.get("receivers") or {}).get("k8s_cluster")
+    if isinstance(kcl, dict) and kcl.get("resource_attributes") == {"k8s.container.status.last_terminated_reason": {"enabled": True}}:
+        kcl.pop("resource_attributes")
+    return cfg
+
+
 IMAGE_TAG_PROCESSORS = ("transform/image-tag-claim", "transform/image-tag")
 FILE_SCOPE = "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/filelogreceiver"
 

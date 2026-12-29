@@ -613,7 +613,8 @@ All under `opentelemetry-collector:` (the upstream dep):
   receivers and pipelines it does not run, and builds the result with upstream's own config
   template; `checksum/config` hashes it. Override `config.*` as before.
 - `config.receivers`: `k8sobjects` (watch Events), `k8sobjects/definitions` (0.3.25: pull
-  CompositionDefinitions, `core.krateo.io`, every 5 minutes, all namespaces) and `k8s_cluster` (30s);
+  CompositionDefinitions, `core.krateo.io`, every 5 minutes, all namespaces) and `k8s_cluster` (30s; from 0.3.41 the points of a container that has ended before carry
+  the resource attribute `k8s.container.status.last_terminated_reason`, for example `OOMKilled`);
   upstream's default `jaeger`/`otlp`/`zipkin`/`prometheus` receivers and its `traces`
   pipeline are **left out** while they hold upstream's default value (no `null`: Helm 4 no
   longer applies a parent chart's nulls to a subchart, upstream Helm change 31979). Leaving

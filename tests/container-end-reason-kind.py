@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Why a container last ended, on the stored points of the cluster collector (otel-collector-deployment 0.3.41).
+
+Kubernetes writes no event for a container that is stopped at its memory limit. The k8s_cluster receiver can put the reason on the points of the container; this
+test shows it with the image the chart ships, from a real cluster into ClickHouse. A kind cluster, a ClickHouse with the tables the schema Job's script makes, the
+chart with its default values, and pods with one container each, made when the collector runs:
+  loop    passes its memory limit again and again          once    passes it a single time, then runs on
+  exits   ends with exit code 1 again and again            calm    never ends
+  1. The reason stands on the stored points of k8s.container.restarts, and it is the one Kubernetes has: OOMKilled for loop and once, Error for exits, none for calm.
+  2. A QUERY over these points tells them apart: the restarts have risen and the newest reason is OOMKilled. It names loop and once, not exits and calm.
+  3. It goes quiet: when once has run on for longer than the query looks back, it is not named any more. The query's 15 and 30 minutes are 4 and 8 here, nothing else.
+  4. No gap: k8s.container.ready of loop and exits has a point at least every 60 seconds, grouped by namespace, pod and container, also when the reason changes.
+  5. CONTROLS over the same rows: with another word for the reason it names none; without the rise of the restarts it still names once after 3.
+  6. CONTROL with the setting off (helm upgrade): the new points carry no reason.
+Printed as FIGURE: rows for each container and round of readings, and the length of the resource attributes, with and without the setting.
+Not covered: an alert, HyperDX, a container that is stopped before the collector has read it once.
+Run: python3 tests/container-end-reason-kind.py [repo-root] [--keep]     Needs docker, kind, kubectl, helm. Exit 0 = passed.
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import secrets
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import docker_guard  # noqa: E402,F401  (every docker call has a time limit)
+import chart_schema  # noqa: E402
+from vendored import require as require_vendored  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("defrow", HERE / "definition-row-collector-kind.py")
+D = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(D)  # its cluster helpers, its ClickHouse and its CRD
+check, sh, kc, helm, ch, NS, CLUSTER, KC = D.check, D.sh, D.kc, D.helm, D.ch, D.NS, D.CLUSTER, D.KC
+KEY = "k8s.container.status.last_terminated_reason"
+POD, REASON = "ResourceAttributes['k8s.pod.name']", f"ResourceAttributes['{KEY}']"
+KILL = "exec tail /dev/zero"
+PODS = {  # name -> (what it runs, the reason expected)
+    "loop": (f"sleep 45; {KILL}", "OOMKilled"),
+    "once": (f"if [ -e /d/x ]; then exec sleep 36000; fi; touch /d/x; sleep 75; {KILL}", "OOMKilled"),
+    "exits": ("sleep 45; exit 1", "Error"),
+    "calm": ("exec sleep 36000", ""),
+}
+NEAR, FAR = 4, 8   # minutes; 15 and 30 where an alert uses the query
+
+
+def pod(name, command):
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": NS}, "spec": {
+        "terminationGracePeriodSeconds": 1, "volumes": [{"name": "d", "emptyDir": {}}],
+        "containers": [{"name": "c", "image": D.BUSY, "imagePullPolicy": "IfNotPresent", "command": ["sh", "-c", command], "volumeMounts": [{"name": "d", "mountPath": "/d"}],
+                        "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "32Mi"}}}]}}
+
+
+def in_kubernetes(name):
+    """(restarts, the reason of the last end) as the API server has them."""
+    s = json.loads(kc("get", "pod", name, "-o", "json"))["status"]["containerStatuses"][0]
+    return s["restartCount"], ((s.get("lastState") or {}).get("terminated") or {}).get("reason", "")
+
+
+def named(word="OOMKilled", rise=True):
+    """The pods the query names."""
+    newest = f"maxIf(Value, {REASON} = '{word}' AND TimeUnix > now() - INTERVAL {NEAR} MINUTE)"
+    q = (f"SELECT {POD} AS p FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.restarts' AND ResourceAttributes['k8s.namespace.name'] = '{NS}' AND TimeUnix > now() - INTERVAL {FAR} MINUTE "
+         f"GROUP BY ResourceAttributes['k8s.namespace.name'], p, ResourceAttributes['k8s.container.name'] HAVING {newest} > " + ("min(Value)" if rise else "0") + " ORDER BY p")
+    return [x for x in ch(q).split("\n") if x in PODS]
+
+
+def stored_reason(name, since=0):
+    return ch(f"SELECT argMax({REASON}, TimeUnix) FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.restarts' AND {POD} = '{name}' AND toUnixTimestamp(toDateTime(TimeUnix)) >= {since}")
+
+
+def longest_gap(name):
+    t = [int(x) for x in ch(f"SELECT DISTINCT toUnixTimestamp(toDateTime(TimeUnix)) AS t FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.ready' AND {POD} = '{name}' ORDER BY t").split("\n") if x]
+    return len(t), max((b - a for a, b in zip(t, t[1:])), default=None)
+
+
+def figure(label, since):
+    rows, rounds, length = ch(f"SELECT count(), uniqExact(TimeUnix), round(avg(length(toString(ResourceAttributes)))) FROM default.otel_metrics_gauge WHERE startsWith(MetricName, 'k8s.container.') "
+                              f"AND {POD} = 'once' AND toUnixTimestamp(toDateTime(TimeUnix)) >= {since}").split("\t")
+    print(f"FIGURE {label}: {rows} rows of k8s.container.* for one container in {rounds} rounds, resource attributes {length} characters on average", flush=True)
+    return int(rows) / max(int(rounds), 1)
+
+
+def wait(seconds, done, every=5):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if done():
+                return True
+        except SystemExit:
+            pass   # a single failed exec says nothing
+        time.sleep(every)
+    return False
+
+
+def main():
+    root = pathlib.Path(next((a for a in sys.argv[1:] if not a.startswith("--")), ".")).resolve()
+    chart = root / D.DEPL_CHART
+    require_vendored(str(chart))
+    require_vendored(str(root / D.OBS_CHART))
+    server = D.shipped_server_image(root)
+    image = re.search(r'image:\s*"?([^"\s]+)"?', sh("helm", "template", D.DEPL, str(chart), "-n", NS)).group(1)
+    for i in (server, image, D.BUSY):
+        if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
+            sh("docker", "pull", "-q", i)
+    print(f"collector image {image}; ClickHouse {server}", flush=True)
+    try:
+        sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s", *(["--image", os.environ["KIND_NODE_IMAGE"]] if os.environ.get("KIND_NODE_IMAGE") else []))
+        for n, i in enumerate((server, image, D.BUSY)):
+            tar = str(D.WORK / f"image-{n}.tar")
+            plat = sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", i).strip()
+            sh("docker", "save", "--platform", plat, "-o", tar, i)
+            sh("kind", "load", "image-archive", "--name", CLUSTER, tar)
+        sh("kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "create", "ns", NS)
+        kc("apply", "-f", "-", input=D.manifests(secrets.token_hex(12)).replace("{CH_IMAGE}", server))
+        kc("rollout", "status", "deploy/ch", "--timeout=180s")
+        rc, log = chart_schema.make_tables_kube(["kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "-n", NS, "exec", "deploy/ch", "--"], root, "otel_writer")
+        check(rc == 0, f"the schema Job's script made the collector tables ({log.strip()[-200:]})")
+        kc("apply", "-f", "-", input=D.CRD)
+        kc("wait", "--for=condition=Established", "crd/compositiondefinitions.core.krateo.io", "--timeout=60s")
+        helm("install", D.DEPL, str(chart))
+        collector = kc("get", "deploy", "-l", f"app.kubernetes.io/instance={D.DEPL}", "-o", "name").strip()
+        kc("rollout", "status", collector, "--timeout=240s")
+        check(True, "the collector with the chart's default values is Ready")
+        if not check(wait(240, lambda: int(ch("SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.restarts'")) > 0), "its points arrive"):
+            return 1
+        start = int(time.time())
+        for name, (command, _) in PODS.items():
+            kc("apply", "-f", "-", input=json.dumps(pod(name, command)))
+
+        print("--- 1. the reason", flush=True)
+        wait(420, lambda: all(stored_reason(n) == r and (not r or in_kubernetes(n)[0] > 0) for n, (_, r) in PODS.items()))
+        for name, (_, want) in PODS.items():
+            restarts, reason = in_kubernetes(name)
+            got = stored_reason(name)
+            check(got == want == reason, f"1. {name}: stored reason {got!r}, in Kubernetes {reason!r}, expected {want!r} ({restarts} restarts)")
+
+        print("--- 2. the query", flush=True)
+        check(wait(150, lambda: named() == ["loop", "once"]), f"2. the query names the containers that passed their memory limit, and only them ({named()})")
+        check(named("Error") == ["exits"], f"2. with the reason Error it names the one that ends with an error ({named('Error')})")
+        check(named("made-up") == [], "5. CONTROL: with a word that is no reason it names none")
+        first = in_kubernetes("once")[0]
+
+        print("--- 3. it goes quiet", flush=True)
+        check(wait(FAR * 60 + 180, lambda: "once" not in named()), f"3. once has run on: the query does not name it any more ({named()})")
+        check(in_kubernetes("once") == (first, "OOMKilled") and first == 1, f"3. it was stopped a single time ({in_kubernetes('once')})")
+        check("once" in named(rise=False), f"5. CONTROL: without the rise of the restarts it would still be named ({named(rise=False)})")
+
+        print("--- 4. no gap", flush=True)
+        for name in ("loop", "exits"):
+            n, gap = longest_gap(name)
+            check(n >= 10 and gap is not None and gap <= 60, f"4. {name}: {n} readings of k8s.container.ready, the longest time between two is {gap} s")
+        check(stored_reason("calm", start) == "", "1. calm still has no reason")
+        with_it = figure("setting on", int(time.time()) - 240)
+
+        print("--- 6. the setting off", flush=True)
+        helm("upgrade", D.DEPL, str(chart), "--set", "opentelemetry-collector.config.receivers.k8s_cluster.resource_attributes.k8s\\.container\\.status\\.last_terminated_reason.enabled=false")
+        kc("rollout", "status", collector, "--timeout=240s")
+        time.sleep(45)      # the pod before it is gone, and what it had sent has arrived
+        off = int(time.time())
+        time.sleep(200)
+        n = int(ch(f"SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.restarts' AND {POD} = 'once' AND toUnixTimestamp(toDateTime(TimeUnix)) >= {off}"))
+        check(n >= 3 and stored_reason("once", off) == "" and in_kubernetes("once")[1] == "OOMKilled", f"6. CONTROL: with the setting off {n} new points of once carry no reason, though Kubernetes has one")
+        without = figure("setting off", off)
+        check(abs(with_it - without) < 0.5, f"6. the setting adds no row: {with_it:.1f} and {without:.1f} rows for each round of readings")
+    finally:
+        if D.FAILS:
+            print(kc("get", "pods", "-o", "wide", check=False)[-2000:])
+            print(kc("logs", "-l", f"app.kubernetes.io/instance={D.DEPL}", "--tail=40", check=False)[-3000:])
+        print(f"{len(D.FAILS)} failure(s)", flush=True)
+        if "--keep" not in sys.argv:
+            sh("kind", "delete", "cluster", "--name", CLUSTER, "--kubeconfig", KC, check=False)
+    return 1 if D.FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
