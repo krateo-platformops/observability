@@ -54,16 +54,26 @@ def ch(port, sql, params=None, data=None):
 
 
 def audit(t, seconds, actor, method, resource, version, name, namespace,
-          group="composition.krateo.io", action="call", outcome="success"):
-    """A krateo_audit row as snowplow writes it: the object reference lives in LogAttributes."""
+          group="composition.krateo.io", action="call", outcome="success", names="both"):
+    """A krateo_audit row as snowplow writes it: the object reference lives in LogAttributes.
+
+    names: the current names of the outcome and the object, the older ones, both (as the audit library writes them), or
+    `differ`: both, with other values under the older names, which must not be read."""
     attrs = {
-        "event.name": "audit", "krateo.action": action, "outcome": outcome,
+        "event.name": "audit", "krateo.action": action,
         "user.name": actor, "session.id": f"sess-{actor}",
         "http.request.method": method, "http.response.status_code": "200",
-        "k8s.resource.group": group, "k8s.resource.version": version,
-        "k8s.resource.resource": resource, "k8s.resource.name": name,
         "k8s.namespace.name": namespace,
     }
+    for current, older, value in (("krateo.audit.outcome", "outcome", outcome),
+                                  ("krateo.audit.object_ref.api_group", "k8s.resource.group", group),
+                                  ("krateo.audit.object_ref.api_version", "k8s.resource.version", version),
+                                  ("krateo.audit.object_ref.resource", "k8s.resource.resource", resource),
+                                  ("krateo.audit.object_ref.name", "k8s.resource.name", name)):
+        if names != "older":
+            attrs[current] = value
+        if names != "current":
+            attrs[older] = "older-value" if names == "differ" else value
     return {"Timestamp": ts(t, seconds), "TraceId": f"{abs(hash((actor, seconds, name))):032x}"[:32],
             "SpanId": "", "ServiceName": "snowplow", "SeverityText": "INFO", "Body": "audit",
             "LogAttributes": attrs, "ResourceAttributes": {"service.name": "snowplow"}}
@@ -111,11 +121,18 @@ WRITES = [
     audit(T1, 60, "bob", "PATCH", *AF, "fb3", NS),                      # W3
     audit(T2, 0, "carol", "PATCH", "clusterthings", "v1-0-0", "ct1", ""),  # W4: cluster-scoped
     audit(T3, 0, "dave", "DELETE", *AF, "fb9", NS),                     # W5: nothing followed
+    # The names of the outcome and the object: each of these three has one reconcile.
+    audit(T2, 100, "current", "PATCH", *AF, "fb30", NS, names="current"),
+    audit(T2, 200, "older", "PATCH", *AF, "fb31", NS, names="older"),
+    audit(T2, 300, "differ", "PATCH", *AF, "fb32", NS, names="differ"),
     audit(T4, 0, "frank", "PATCH", *AF, "fb20", NS),                    # W6: pooled and new-cdc spans
     # Excluded writes: never a row.
     audit(T3, 10, "erin", "POST", *AF, "fb9", NS, action="call.dryRun"),
     audit(T3, 20, "erin", "PATCH", *AF, "fb9", NS, outcome="failure"),
     audit(T3, 30, "erin", "POST", "auditrecords", "v1alpha1", "-", NS, group="audit.krateo.io"),
+    audit(T3, 40, "erin", "PATCH", *AF, "fb9", NS, outcome="failure", names="current"),
+    audit(T3, 50, "erin", "PATCH", *AF, "fb9", NS, outcome="failure", names="older"),
+    audit(T3, 60, "erin", "POST", "auditrecords", "v1alpha1", "-", NS, group="audit.krateo.io", names="current"),
 ]
 
 SPANS = [
@@ -132,6 +149,9 @@ SPANS = [
     span(T1, 90, AF_CTRL, "AcmeFeedback", "fb3", NS, sid=11),               # W2 and W3: ambiguous
     span(T2, 3, CT, "ClusterThing", "ct1", "", sid=12),                     # W4
     span(T2, 3, CT, "ClusterThing", "ct1", "ns-x", sid=13),                 # namespaced twin
+    span(T2, 101, AF_CTRL, "AcmeFeedback", "fb30", NS, sid=18),             # current names only
+    span(T2, 202, AF_CTRL, "AcmeFeedback", "fb31", NS, sid=19),             # older names only
+    span(T2, 303, AF_CTRL, "AcmeFeedback", "fb32", NS, sid=20),             # both, with different values
     # W6, cdc >= 2.13.100. The point attribute decides, whatever the resource attributes say.
     span(T4, 4, POOL, "AcmeFeedback", "fb20", NS, sid=14, point_gvr=AF_CTRL,
          deployment="cdc-pool-1"),                                          # pooled, this Kind: match
@@ -148,6 +168,9 @@ EXPECTED = {
     ("bob", "fb3"): (1, 30000, 0, 1, ["alice"]),
     ("carol", "ct1"): (1, 3000, 0, 0, []),
     ("dave", "fb9"): (0, None, 0, 0, []),
+    ("current", "fb30"): (1, 1000, 0, 0, []),
+    ("older", "fb31"): (1, 2000, 0, 0, []),
+    ("differ", "fb32"): (1, 3000, 0, 0, []),
     ("frank", "fb20"): (2, 4000, 0, 0, []),
 }
 

@@ -22,9 +22,12 @@ A write with no reconcile after it still gets a row, with `reconciles = 0`.
 
 | audit record (`LogAttributes`) | reconcile span |
 |---|---|
-| `k8s.resource.group` + `/` + `k8s.resource.version` + `/` + `k8s.resource.resource` | span attribute `krateo.composition.gvr`, else resource attribute `krateo.io/composition-gvr` |
-| `k8s.resource.name` | `k8s.object.name` |
+| `api_group` + `/` + `api_version` + `/` + `resource`, each under `krateo.audit.object_ref.` | span attribute `krateo.composition.gvr`, else resource attribute `krateo.io/composition-gvr` |
+| `krateo.audit.object_ref.name` | `k8s.object.name` |
 | `k8s.namespace.name` | `k8s.object.namespace` (`''` on both sides for a cluster-scoped object) |
+
+The object is read under the older names (`k8s.resource.group`, `.version`, `.resource`, `.name`) for a record that has only
+those, and the outcome likewise: `krateo.audit.outcome`, else `outcome`.
 
 Why the composition GVR, and not the Kind:
 
@@ -92,5 +95,5 @@ It's tested by `tests/audit-reconcile-join-docker.py` (workflow `check-audit-rec
 test runs the query in the ClickHouse version a production cluster runs, against tables created from a production cluster's own
 DDL (`tests/fixtures/`). It loads matches and negative controls (a reconcile outside the window,
 before the write, on another name, namespace or resource, a non-root span, a non-reconcile span, a
-namespaced twin of a cluster-scoped object), excluded writes (dry run, failed, AuditRecord) and an
-ambiguous pair.
+namespaced twin of a cluster-scoped object), excluded writes (dry run, failed, AuditRecord), an
+ambiguous pair, and records with the current names only, the older names only, and both.
