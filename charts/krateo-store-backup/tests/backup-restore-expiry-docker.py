@@ -96,7 +96,7 @@ def run_step(tag, sql):
             if tag == "expiry-renew" and "START MERGES" in q:      # an ordinary merge that comes before the renewal, forced: with expiry held it must not remove a row
                 L.ch(f"OPTIMIZE TABLE {DB}.krateo_audit FINAL")
                 ok(until(lambda: dates().split("\t")[1] == "5", 60), "the forced merge took place: 5 parts, one a day", dates())
-                ok(tags() == {f"d{a}": 20 for a in AGES}, "ordinary merges before the renewal, while expiry is held, remove nothing", tags())
+                ok(tags() == {f"age{a}": 20 for a in AGES}, "ordinary merges before the renewal, while expiry is held, remove nothing", tags())
                 ok(dates() == "5\t5", "and the merged parts still carry the old dates, so the renewal is still needed", dates())
             if tag == "expiry-restore":
                 ok("RESTORED" in got, "README step: the restore says RESTORED", got)
@@ -125,8 +125,8 @@ try:
         L.ch(q)
     for age in AGES:
         for _ in range(2):      # two parts a day: the merges that start before the expiry then have something to do
-            put(f"d{age}", age, 10)
-    want = {f"d{a}": 20 for a in AGES}
+            put(f"age{age}", age, 10)
+    want = {f"age{a}": 20 for a in AGES}
     ok(tags() == want, "the source holds the five days", tags())
     n_old, n_parts = L.ch(sql["expiry-check"]).split("\t")
     ok(n_old == n_parts == "10", "CONTROL the README's question counts every part of a 365-day table as old", (n_old, n_parts))
@@ -157,8 +157,8 @@ try:
         run_step(tag, from_backup(sql[tag], url))
     L.ch(f"SYSTEM START MERGES {DB}.krateo_audit")
     L.ch(f"SYSTEM START TTL MERGES {DB}.krateo_audit")
-    gone = until(lambda: not {"d400", "d370"} & set(tags()), 300)
-    ok(gone and tags() == {f"d{a}": 20 for a in (360, 100, 3)}, "CONTROL without the renewal the days between the two periods are removed: the order matters", tags())
+    gone = until(lambda: not {"age400", "age370"} & set(tags()), 300)
+    ok(gone and tags() == {f"age{a}": 20 for a in (360, 100, 3)}, "CONTROL without the renewal the days between the two periods are removed: the order matters", tags())
     ok(f"toIntervalDay({NEW})" in L.ch(f"SHOW CREATE TABLE {DB}.krateo_audit FORMAT TSVRaw"), "CONTROL although the table's definition says 732 days")
 
     # ---- 4. no table there
