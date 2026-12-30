@@ -108,9 +108,7 @@ class Pod:
                 out += ["-v", f"{self.store}:{m['mountPath']}"]
             else:
                 for item in v["secret"]["items"]:
-                    f = self.dir / f"{m['name']}-{item['path']}"
-                    f.write_bytes(secrets[v["secret"]["secretName"]][item["key"]])
-                    os.chmod(f, 0o644)
+                    f = self.ctx["files"][v["secret"]["secretName"]][item["key"]]     # the test's own certificate, where openssl made it (base.make_pki)
                     out += ["-v", f"{f}:{m['mountPath']}/{item['path']}:ro"]
         return out
 
@@ -479,8 +477,8 @@ def main():
     base.make_pki(pki)
     token = os.urandom(18).hex()
     ctx = {"root": root, "work": work, "net": f"export-queue-{os.getpid()}", "pki": pki, "token": token, "created": [], "volumes": [], "mounts": [],
-           "secrets": {"export-credentials": {"authorization": f"Bearer {token}".encode()}, "export-ca": {"ca.crt": (pki / "ca.crt").read_bytes()},
-                       "export-mtls": {"tls.crt": (pki / "client.crt").read_bytes(), "tls.key": (pki / "client.key").read_bytes()}}}
+           "secrets": {"export-credentials": {"authorization": f"Bearer {token}".encode()}},
+           "files": {"export-ca": {"ca.crt": pki / "ca.crt"}, "export-mtls": {"tls.crt": pki / "client.crt", "tls.key": pki / "client.key"}}}
     docker("network", "create", ctx["net"])
     ran = 0
     try:

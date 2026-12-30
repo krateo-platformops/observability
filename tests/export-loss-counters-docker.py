@@ -355,8 +355,8 @@ def main():
             Q.base.make_pki(pki)
             token = os.urandom(18).hex()
             ctx = {"root": root, "work": work, "net": rig.net, "pki": pki, "token": token, "created": [], "volumes": [], "mounts": [],
-                   "secrets": {"export-credentials": {"authorization": f"Bearer {token}".encode()}, "export-ca": {"ca.crt": (pki / "ca.crt").read_bytes()},
-                               "export-mtls": {"tls.crt": (pki / "client.crt").read_bytes(), "tls.key": (pki / "client.key").read_bytes()}}}
+                   "secrets": {"export-credentials": {"authorization": f"Bearer {token}".encode()}},
+                   "files": {"export-ca": {"ca.crt": pki / "ca.crt"}, "export-mtls": {"tls.crt": pki / "client.crt", "tls.key": pki / "client.key"}}}
             try:
                 ctx["image"] = Export(ctx, "image").work["spec"]["template"]["spec"]["containers"][0]["image"]
                 dest = Q.Destination(ctx)
