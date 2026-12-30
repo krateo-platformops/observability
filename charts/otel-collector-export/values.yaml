@@ -125,12 +125,49 @@ fields: {}
 # are log records and add to logs). The rule stays first inside filter/scope as well; nothing is weakened, the count is an addition.
 separateUnverifiedFilter: false
 
+# THIS COLLECTOR'S OWN COUNTERS OF RECORDS NOT DELIVERED, for an alert: what it gave up after the retry time, could not queue, or refused, as one metric,
+# krateo_export_records_lost{reason, signal, exporter or receiver}. They are pushed over OTLP/gRPC to a collector that writes metrics to the store, never
+# through a destination. On, as in the other collector charts; but this collector writes to no store itself, so NOTHING is sent until `endpoint` names
+# one. docs/export.md, "Metrics to alert on".
+selfTelemetry:
+  enabled: true
+  # host:port of an OTLP/gRPC receiver in the cluster, for example the node collector's Service:
+  #   otel-collector-daemonset-local.krateo-system.svc:4317
+  endpoint: ""
+  intervalSeconds: 60
+  # The pods behind `endpoint`, for the NetworkPolicy's egress (NetworkPolicyPeers). Empty = the pods labelled
+  # app.kubernetes.io/name: opentelemetry-collector in the release namespace (the node collector's label).
+  peers: []
+
 delivery:
   queueSize: 1000
   numConsumers: 4
   retryInitialInterval: 5s
   retryMaxInterval: 30s
   retryMaxElapsedTime: 120s
+  # The queue can be kept on disk. Off (the default), it is in memory: what waits there is gone when the pod is replaced while a destination is
+  # away. On, the workload is a StatefulSet with a volume per replica, and the data the collector accepted is sent after the restart.
+  # Read docs/export.md, "The queue on disk", before switching it on or off: which interruption it covers, and how to empty it first.
+  queueStorage:
+    # true alone covers a restart, not a long interruption: a batch is still given up after retryMaxElapsedTime (120s above). Raise that too.
+    enabled: false
+    # Of each replica's volume, a whole number of Mi, Gi or Ti. The render refuses less than 9 x queueBytes per queue file. A volume's size and class
+    # cannot be changed by an upgrade (volumeClaimTemplates are fixed).
+    size: 4Gi
+    # Empty = the cluster's default StorageClass.
+    storageClassName: ""
+    # The limit of ONE queue, in bytes (uncompressed). There is one per destination and kind; logs and audit records share one. It takes the place of
+    # queueSize. Covered time = queueBytes / what arrives for that queue per second, and not longer than retryMaxElapsedTime.
+    queueBytes: 67108864
+    # Every write is flushed to the disk before it counts. false is faster, and the last writes can be missing or damaged when the node dies.
+    fsync: true
+    # Any image with python3 (3.9 or later); the default is one that krateo-observability runs already, so there is no further image to mirror. It runs
+    # before the collector starts, moves aside a queue file the collector could not start with, and waits while less than queueBytes is free.
+    fileCheck:
+      image:
+        repository: quay.io/kiwigrid/k8s-sidecar
+        tag: "2.10.1"
+        pullPolicy: IfNotPresent
 
 image:
   repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
@@ -138,7 +175,9 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 replicaCount: 1
-# memory_limiter sits at 80% of the memory limit (spike 25%) and refuses data before the kernel kills the pod.
+# memory_limiter refuses data from 45% of the memory limit on.
+# It follows limits.memory; GOMEMLIMIT does too, but is set only for a whole number of Mi or Gi (512Mi, 1Gi). 512Mi is calculated for one destination; docs/export.md, "Memory", says what each
+# further one can take.
 resources:
   limits:
     cpu: "1"
@@ -146,7 +185,7 @@ resources:
   requests:
     cpu: 100m
     memory: 128Mi
-# The image's own user (10001). Nothing is written to disk: the root filesystem is read-only.
+# The image's own user (10001). The root filesystem is read-only; only with delivery.queueStorage is anything written to disk, on its own volume.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001

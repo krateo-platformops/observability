@@ -156,6 +156,17 @@
         "unscoped": {"type": "boolean"}
       }
     },
+    "selfTelemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The collector's own counters of records not delivered, pushed to a collector that writes to the store. Nothing is sent while endpoint is empty.",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "endpoint": {"type": "string", "description": "host:port of an OTLP/gRPC receiver in the cluster, without a scheme."},
+        "intervalSeconds": {"type": "integer", "minimum": 5},
+        "peers": {"type": "array", "items": {"type": "object"}, "description": "NetworkPolicyPeers of the pods behind endpoint."}
+      }
+    },
     "delivery": {
       "type": "object",
       "additionalProperties": false,
@@ -165,7 +176,34 @@
         "numConsumers": {"type": "integer", "minimum": 1},
         "retryInitialInterval": {"type": "string"},
         "retryMaxInterval": {"type": "string"},
-        "retryMaxElapsedTime": {"type": "string"}
+        "retryMaxElapsedTime": {"type": "string"},
+        "queueStorage": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The queue on disk: a StatefulSet with a volume per replica instead of the Deployment. Off by default.",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "size": {"type": "string", "description": "Of each replica's volume: a whole number of Mi, Gi or Ti."},
+            "storageClassName": {"type": "string", "description": "Empty = the cluster's default."},
+            "queueBytes": {"type": "integer", "minimum": 1, "description": "The limit of one queue; there is one per destination and kind."},
+            "fsync": {"type": "boolean"},
+            "fileCheck": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "image": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "repository": {"type": "string", "minLength": 1},
+                    "tag": {"type": "string", "minLength": 1},
+                    "pullPolicy": {"type": "string"}
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "image": {

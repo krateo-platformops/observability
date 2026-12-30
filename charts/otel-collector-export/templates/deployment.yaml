@@ -1,6 +1,8 @@
 {{- $m := include "otel-collector-export.model" . | fromJson }}
+{{- /* With the queue on disk each replica needs a volume of its own that comes back with it, so the workload is a StatefulSet. */}}
+{{- $s := .Values.delivery.queueStorage | default dict }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $s.enabled }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
   name: {{ include "otel-collector-export.fullname" . }}
   namespace: {{ .Release.Namespace }}
@@ -12,9 +14,16 @@ spec:
   selector:
     matchLabels:
       {{- include "otel-collector-export.selectorLabels" . | nindent 6 }}
+  {{- if $s.enabled }}
+  serviceName: {{ include "otel-collector-export.fullname" . }}-headless
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  {{- else }}
   strategy:
     type: RollingUpdate
     rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  {{- end }}
   template:
     metadata:
       annotations:
@@ -34,9 +43,35 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.podSecurityContext }}
+      {{- $psc := .Values.podSecurityContext }}
+      {{- if and $s.enabled $psc (hasKey $psc "fsGroup") (not (hasKey $psc "fsGroupChangePolicy")) }}
+      {{- /* the volume's owner is set once, not file by file at every start */}}
+      {{- $psc = merge (dict "fsGroupChangePolicy" "OnRootMismatch") $psc }}
+      {{- end }}
+      {{- with $psc }}
       securityContext:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $s.enabled }}
+      initContainers:
+        # Moves aside a queue file the collector could not start with, and waits for room on a full volume (files/queue-file-check.py).
+        - name: queue-file-check
+          image: "{{ $s.fileCheck.image.repository }}:{{ $s.fileCheck.image.tag }}"
+          imagePullPolicy: {{ $s.fileCheck.image.pullPolicy }}
+          command: ["python3", "-I", "-S", "/conf/queue-file-check.py", "/var/lib/otelcol/queue", "{{ int64 (include "otel-collector-export.queueStorage" . | fromJson).startFree }}"]
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            limits: {cpu: "1", memory: 64Mi}
+            requests: {cpu: 10m, memory: 16Mi}
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+              readOnly: true
+            - name: queue
+              mountPath: /var/lib/otelcol
       {{- end }}
       containers:
         - name: otel-collector-export
@@ -71,6 +106,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- with include "otel-collector-export.goMemLimit" . }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
             {{- /* A header's value: from its Secret, into this variable; the ConfigMap holds ${env:NAME} only. */}}
             {{- range $dest := $m.destinations }}
             {{- range $h := $dest.headers }}
@@ -104,6 +143,10 @@ spec:
             - name: config
               mountPath: /conf
               readOnly: true
+            {{- if $s.enabled }}
+            - name: queue
+              mountPath: /var/lib/otelcol
+            {{- end }}
             {{- range $dest := $m.destinations }}
             {{- if $dest.ca }}
             - name: {{ printf "ca-%s" $dest.name }}
@@ -125,6 +168,10 @@ spec:
             items:
               - key: relay
                 path: relay.yaml
+              {{- if $s.enabled }}
+              - key: queue-file-check.py
+                path: queue-file-check.py
+              {{- end }}
         {{- range $dest := $m.destinations }}
         {{- if $dest.ca }}
         - name: {{ printf "ca-%s" $dest.name }}
@@ -159,3 +206,18 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+  {{- if $s.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: queue
+        labels:
+          {{- include "otel-collector-export.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $s.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $s.size | quote }}
+  {{- end }}

@@ -58,4 +58,12 @@ spec:
           port: {{ . }}
         {{- end }}
     {{- end }}
+    {{- with include "otel-collector-export.selfTelemetry" . | fromJson }}
+    # This collector's own counters of records not delivered, to the collector that writes them to the store (selfTelemetry).
+    - to:
+        {{- toYaml ($.Values.selfTelemetry.peers | default (list (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "opentelemetry-collector"))))) | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .port }}
+    {{- end }}
 {{- end }}

@@ -403,6 +403,17 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- end }}
 
 {{/* Where a destination's CA bundle and client certificate are mounted in the pod. */}}
+{{/*
+GOMEMLIMIT: 80% of the container's memory limit, as the upstream chart does; the runtime collects harder before it gets there. Only Mi and Gi
+limits are understood; any other unit, or no limit, leaves it unset.
+*/}}
+{{- define "otel-collector-export.goMemLimit" -}}
+{{- $m := dig "limits" "memory" "" (.Values.resources | default dict) | toString }}
+{{- if regexMatch "^[1-9][0-9]*Mi$" $m }}{{ div (mul (trimSuffix "Mi" $m | int64) 80) 100 }}MiB
+{{- else if regexMatch "^[1-9][0-9]*Gi$" $m }}{{ div (mul (trimSuffix "Gi" $m | int64) 1024 80) 100 }}MiB
+{{- end }}
+{{- end }}
+
 {{- define "otel-collector-export.caDir" -}}/etc/otel-export/{{ . }}/ca{{- end }}
 {{- define "otel-collector-export.certDir" -}}/etc/otel-export/{{ . }}/client{{- end }}
 
@@ -423,6 +434,63 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- end }}
 
 {{/*
+Where the collector's own counters of records not delivered go (selfTelemetry), checked, as JSON {endpoint, port, interval}; an empty object while there is no endpoint.
+*/}}
+{{- define "otel-collector-export.selfTelemetry" -}}
+{{- $st := .Values.selfTelemetry | default dict -}}
+{{- if and $st.enabled $st.endpoint -}}
+{{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?:[0-9]{1,5}$" $st.endpoint) -}}
+{{- fail (printf "otel-collector-export: selfTelemetry.endpoint %q must be host:port of an OTLP/gRPC receiver in the cluster, without a scheme." $st.endpoint) -}}
+{{- end -}}
+{{- dict "endpoint" $st.endpoint "port" (regexFind "[0-9]+$" $st.endpoint | int) "interval" (int ($st.intervalSeconds | default 60)) | toJson -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- end }}
+
+{{/*
+The queue on disk (delivery.queueStorage), checked, as JSON; nothing while it is off.
+Every exporter keeps one queue file per kind it sends (audit records are logs, so logs and audit share one). The sizes follow
+otel-collector-daemonset's audit collector: a file may grow to three times its queue, because it also grows while the queue is read
+and works in pages of 4 KiB, so the queue reaches its limit before the file does; compaction's thresholds follow the file's size,
+because the collector refuses to start with a threshold above it; and the volume holds every file three times: the live one, the
+copy compaction writes, and one set aside after damage.
+*/}}
+{{- define "otel-collector-export.queueStorage" -}}
+{{- $s := .Values.delivery.queueStorage | default dict -}}
+{{- if $s.enabled -}}
+{{- $m := include "otel-collector-export.model" . | fromJson -}}
+{{- $files := 0 -}}
+{{- range $dest := $m.destinations -}}
+{{- $kinds := dict -}}
+{{- range $k := $dest.signals -}}{{- $_ := set $kinds (ternary "logs" $k (eq $k "audit")) true -}}{{- end -}}
+{{- $files = add $files (len $kinds) -}}
+{{- end -}}
+{{- $mult := dict "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 -}}
+{{- $num := regexFind "^[1-9][0-9]*" (toString $s.size) -}}
+{{- $unit := regexFind "(Mi|Gi|Ti)$" (toString $s.size) -}}
+{{- if or (not $num) (not $unit) (ne (toString $s.size) (print $num $unit)) -}}
+{{- fail (printf "otel-collector-export: delivery.queueStorage.size %q must be a whole number of Mi, Gi or Ti." (toString $s.size)) -}}
+{{- end -}}
+{{- $volume := mul (int64 $num) (int64 (index $mult $unit)) -}}
+{{- $qb := int64 $s.queueBytes -}}
+{{- $fileMax := mul $qb 3 -}}
+{{- $fileMaxMiB := div $fileMax 1048576 -}}
+{{- if lt $fileMaxMiB 10 -}}
+{{- fail (printf "otel-collector-export: delivery.queueStorage.queueBytes %d is too small: at least 4194304 (4 MiB) are needed." $qb) -}}
+{{- end -}}
+{{- $need := mul 3 (mul $files $fileMax) -}}
+{{- if gt $need $volume -}}
+{{- fail (printf "otel-collector-export: delivery.queueStorage.size %s is too small: %d queue files (one per destination and kind) x 9 x queueBytes %d need %d bytes. Raise size or lower queueBytes." (toString $s.size) $files $qb $need) -}}
+{{- end -}}
+{{- $rebound := min 100 (max 1 (div $fileMaxMiB 10)) -}}
+{{- dict "queueBytes" $qb "startFree" (mul $files $qb) "fileMax" $fileMax "fsync" $s.fsync "reboundNeeded" $rebound "reboundTrigger" (max 1 (div $rebound 10)) | toJson -}}
+{{- else -}}
+{}
+{{- end -}}
+{{- end }}
+
+{{/*
 The collector's config. Everything a destination needs is written here as a reference: a header value is
 ${env:NAME} (the pod's variable, from a Secret), a certificate is a file path (a Secret mounted as a file).
 No secret value is ever in this text, so it is safe in a ConfigMap.
@@ -430,6 +498,26 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- define "otel-collector-export.config" -}}
 {{- $m := include "otel-collector-export.model" . | fromJson -}}
 {{- $q := .Values.delivery -}}
+{{- $disk := include "otel-collector-export.queueStorage" . | fromJson -}}
+{{- $extensions := dict "health_check" (dict "endpoint" "${env:MY_POD_IP}:13133") -}}
+{{- $extList := list "health_check" -}}
+{{- if $disk -}}
+{{- $_ := set $extensions "file_storage" (dict
+      "directory" "/var/lib/otelcol/queue"
+      "create_directory" true
+      "directory_permissions" "0700"
+      "fsync" $disk.fsync
+      "recreate" true
+      "max_size" (int64 $disk.fileMax)
+      "compaction" (dict "on_start" true "on_rebound" true "directory" "/var/lib/otelcol/queue" "cleanup_on_start" true
+                         "rebound_needed_threshold_mib" (int64 $disk.reboundNeeded) "rebound_trigger_threshold_mib" (int64 $disk.reboundTrigger) "check_interval" "5s")) -}}
+{{- $extList = append $extList "file_storage" -}}
+{{- end -}}
+{{- /* THE EXPORT'S MEMORY LIMITS (docs/export.md, "Memory"). The batch step counts records, not bytes, and every consumer makes a second copy of what it
+       sends, for each attempt. So an exporter with its queue in memory cuts a batch into requests of at most as many bytes as ONE incoming request
+       may have (a record larger than that could not be cut, and cannot come in either). min_size 0: nothing waits to be merged. With the queue on
+       disk queueBytes is the bound, and a batch is read back whole. */ -}}
+{{- $maxRequestMiB := 4 -}}
 {{- $exporters := dict -}}
 {{- $bySignal := dict "logs" (list) "metrics" (list) "traces" (list) "audit" (list) -}}
 {{- range $dest := $m.destinations -}}
@@ -451,7 +539,12 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- if $dest.skipVerify -}}{{- $_ := set $tls "insecure_skip_verify" true -}}{{- end -}}
 {{- if $tls -}}{{- $_ := set $ex "tls" $tls -}}{{- end -}}
 {{- $_ := set $ex "retry_on_failure" (dict "enabled" true "initial_interval" $q.retryInitialInterval "max_interval" $q.retryMaxInterval "max_elapsed_time" $q.retryMaxElapsedTime) -}}
-{{- $_ := set $ex "sending_queue" (dict "enabled" true "num_consumers" (int64 $q.numConsumers) "queue_size" (int64 $q.queueSize)) -}}
+{{- if $disk -}}
+{{- $_ := set $ex "sending_queue" (dict "enabled" true "num_consumers" (int64 $q.numConsumers) "sizer" "bytes" "queue_size" (int64 $disk.queueBytes) "block_on_overflow" false "storage" "file_storage") -}}
+{{- else -}}
+{{- $_ := set $ex "sending_queue" (dict "enabled" true "num_consumers" (int64 $q.numConsumers) "queue_size" (int64 $q.queueSize)
+      "batch" (dict "sizer" "bytes" "min_size" 0 "max_size" (mul $maxRequestMiB 1048576))) -}}
+{{- end -}}
 {{- $_ := set $exporters $id $ex -}}
 {{- range $s := $dest.signals -}}
 {{- $_ := set $bySignal $s (append (index $bySignal $s) $id) -}}
@@ -494,9 +587,15 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
        agent removes the field at intake; this is the backstop for records that come from somewhere else (docs/error-full.md). Here the
        record is DROPPED, not rewritten: the export sees records it did not shape. The name is a key in the record's or the resource's attributes at any depth (the attributes written as text hold it),
        or appears in the body in any spelling (plain, or with a \uXXXX escape for any of its letters). */ -}}
+{{- /* This collector's own counters of records not delivered (selfTelemetry) go to the store. The store's collector may send a copy of all metrics back here; they are not
+       for a destination. */ -}}
+{{- $self := include "otel-collector-export.selfTelemetry" . | fromJson -}}
+{{- if $self -}}
+{{- $_ := set $kconds "metrics" (append $kconds.metrics "metric.name == \"krateo_export_records_lost\"") -}}
+{{- end -}}
 {{- $errFull := "IsMatch(String(attributes), \"error_full\") or IsMatch(String(resource.attributes), \"error_full\") or IsMatch(body.string, \"(?:e|\\\\\\\\u0065)(?:r|\\\\\\\\u0072)(?:r|\\\\\\\\u0072)(?:o|\\\\\\\\u006[fF])(?:r|\\\\\\\\u0072)(?:_|\\\\\\\\u005[fF])(?:f|\\\\\\\\u0066)(?:u|\\\\\\\\u0075)(?:l|\\\\\\\\u006[cC])(?:l|\\\\\\\\u006[cC])\")" -}}
 {{- $processors := dict
-  "memory_limiter" (dict "check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25)
+  "memory_limiter" (dict "check_interval" "1s" "limit_percentage" 80 "spike_limit_percentage" 35)
   "filter/scope" (dict "error_mode" "propagate" "logs" (dict "log_record" (append (concat $conds $kconds.logs) $errFull)) "metrics" (dict "metric" (concat $conds $kconds.metrics)) "traces" (dict "span" (concat $conds $kconds.traces)))
   "batch" (dict "send_batch_size" 2000 "send_batch_max_size" 4000 "timeout" "5s") -}}
 {{- /* separateUnverifiedFilter (default false): the marker rule ALSO runs as its own first processor, filter/unverified, so that
@@ -569,7 +668,7 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
        to this collector whether or not a destination lists logs) gets an answer instead of "Unimplemented", and counts no failed send. That pipeline
        has no destination exporter, no filter and no pattern: nothing of it can reach a destination, whatever the scope or fields say. The audit
        port is a receiver of its own and keeps being rendered only when a destination lists the audit signal. */ -}}
-{{- $_ := set $receivers "otlp" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4317"))) -}}
+{{- $_ := set $receivers "otlp" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4317" "max_recv_msg_size_mib" $maxRequestMiB))) -}}
 {{- range $s := list "logs" "metrics" "traces" -}}
 {{- if index $bySignal $s -}}
 {{- $_ := set $pipelines $s (dict "receivers" (list "otlp") "processors" (index $chains $s) "exporters" (index $bySignal $s)) -}}
@@ -579,20 +678,74 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- end -}}
 {{- end -}}
 {{- if $bySignal.audit -}}
-{{- $_ := set $receivers "otlp/audit" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4319"))) -}}
+{{- $_ := set $receivers "otlp/audit" (dict "protocols" (dict "grpc" (dict "endpoint" "${env:MY_POD_IP}:4319" "max_recv_msg_size_mib" $maxRequestMiB))) -}}
 {{- $_ := set $pipelines "logs/audit" (dict "receivers" (list "otlp/audit") "processors" (index $chains "audit") "exporters" $bySignal.audit) -}}
 {{- end -}}
 
+{{- /* THE COLLECTOR'S OWN COUNTERS OF RECORDS NOT DELIVERED (selfTelemetry): the SDK pushes them to a receiver on the loopback, and a pipeline of their own hands them to a
+       collector that writes to the store. Not through a destination, not through the queue on disk, and without a memory limiter, so they still
+       leave when the export is what fails. One name, krateo_export_records_lost, not the other collectors' krateo_collector_records_lost: the
+       alerts on that one are about data the STORE did not get. Only named labels are kept: the collector also sets server.address, server.port and
+       url.path, and the destination's address does not belong in the store. exporter is <type>/<the destination's name>, so a series stays one series.
+       A send that the collector's own stop interrupts is counted as failed too, with error.type Shutdown, although the queue on disk keeps the batch
+       and the next process sends it. Those points are left out. The collector removes error.type below the telemetry level "detailed", and at that
+       level it wants no views or a full list: so the list here is the collector's own one for "normal", without the entry that removes error.type and
+       with one for the queue's size histograms, which "normal" does not have. error.type (a gRPC code or a fixed word) and error.permanent stay as
+       labels, or two series would become one. */ -}}
+{{- $metrics := dict -}}
+{{- $readers := list (dict "pull" (dict "exporter" (dict "prometheus" (dict "host" "${env:MY_POD_IP}" "port" 8888)))) -}}
+{{- if $self -}}
+{{- $own := "otlp_grpc/own.telemetry" -}}
+{{- $keep := printf "(IsMatch(metric.name, \"^otelcol_exporter_(send_failed|enqueue_failed)_(log_records|metric_points|spans)$\") and attributes[\"exporter\"] != \"%s\") or (IsMatch(metric.name, \"^otelcol_receiver_(refused|failed)_(log_records|metric_points|spans)$\") and attributes[\"receiver\"] != \"otlp/self\")" $own -}}
+{{- $drop := list (printf "not (%s)" $keep) "attributes[\"error.type\"] == \"Shutdown\"" -}}
+{{- $readers = append $readers (dict "periodic" (dict "interval" (mul $self.interval 1000) "exporter" (dict "otlp" (dict "protocol" "grpc" "endpoint" "http://127.0.0.1:4327" "insecure" true)))) -}}
+{{- $views := list -}}
+{{- range $v := list
+      (list "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc" "")
+      (list "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp" "")
+      (list "go.opentelemetry.io/collector/processor/processorhelper" "otelcol_processor_internal_duration")
+      (list "go.opentelemetry.io/collector/exporter/exporterhelper" "otelcol_exporter_queue_batch_send_size_bytes")
+      (list "go.opentelemetry.io/collector/exporter/exporterhelper" "otelcol_exporter_queue_batch_send_size")
+      (list "go.opentelemetry.io/collector/exporter/exporterhelper" "otelcol_exporter_enqueue_size*")
+      (list "go.opentelemetry.io/collector/processor/batchprocessor" "otelcol_processor_batch_batch_send_size_bytes")
+      (list "go.opentelemetry.io/collector/service" "otelcol.*.consumed.size")
+      (list "go.opentelemetry.io/collector/service" "otelcol.*.produced.size") -}}
+{{- $sel := dict "meter_name" (index $v 0) -}}
+{{- if index $v 1 -}}{{- $_ := set $sel "instrument_name" (index $v 1) -}}{{- end -}}
+{{- $views = append $views (dict "selector" $sel "stream" (dict "aggregation" (dict "drop" (dict)))) -}}
+{{- end -}}
+{{- $metrics = dict "level" "detailed" "views" $views -}}
+{{- $_ := set $receivers "otlp/self" (dict "protocols" (dict "grpc" (dict "endpoint" "127.0.0.1:4327"))) -}}
+{{- $_ := set $processors "filter/self" (dict "error_mode" "ignore" "metrics" (dict "datapoint" $drop)) -}}
+{{- $_ := set $processors "transform/self" (dict "error_mode" "ignore" "metric_statements" (list
+      (dict "context" "datapoint" "statements" (list
+        "set(attributes[\"reason\"], \"send_failed\") where IsMatch(metric.name, \"_send_failed_\")"
+        "set(attributes[\"reason\"], \"enqueue_failed\") where IsMatch(metric.name, \"_enqueue_failed_\")"
+        "set(attributes[\"reason\"], \"refused\") where IsMatch(metric.name, \"^otelcol_receiver_refused_\")"
+        "set(attributes[\"reason\"], \"receiver_failed\") where IsMatch(metric.name, \"^otelcol_receiver_failed_\")"
+        "set(attributes[\"signal\"], \"logs\") where IsMatch(metric.name, \"_log_records$\")"
+        "set(attributes[\"signal\"], \"metrics\") where IsMatch(metric.name, \"_metric_points$\")"
+        "set(attributes[\"signal\"], \"traces\") where IsMatch(metric.name, \"_spans$\")"
+        "keep_keys(attributes, [\"reason\", \"signal\", \"exporter\", \"receiver\", \"transport\", \"error.type\", \"error.permanent\"])"))
+      (dict "context" "metric" "statements" (list
+        "set(name, \"krateo_export_records_lost\")"
+        "set(description, \"Records, spans and metric points the export collector gave up, could not queue or refused, cumulative since it started.\")")))) -}}
+{{- $_ := set $processors "batch/self" (dict "timeout" "5s") -}}
+{{- $_ := set $exporters $own (dict "endpoint" $self.endpoint "tls" (dict "insecure" true) "timeout" "5s"
+      "retry_on_failure" (dict "enabled" true "initial_interval" "2s" "max_interval" "10s" "max_elapsed_time" "60s") "sending_queue" (dict "enabled" true "queue_size" 20)) -}}
+{{- $_ := set $pipelines "metrics/self" (dict "receivers" (list "otlp/self") "processors" (list "filter/self" "transform/self" "batch/self") "exporters" (list $own)) -}}
+{{- end -}}
+
 {{- dict
-  "extensions" (dict "health_check" (dict "endpoint" "${env:MY_POD_IP}:13133"))
+  "extensions" $extensions
   "receivers" $receivers
   "processors" $processors
   "exporters" $exporters
   "service" (dict
-    "extensions" (list "health_check")
+    "extensions" $extList
     "telemetry" (dict
       "resource" (dict "k8s.namespace.name" "${env:OTEL_K8S_NAMESPACE}" "k8s.pod.name" "${env:OTEL_K8S_POD_NAME}" "k8s.pod.ip" "${env:MY_POD_IP}")
-      "metrics" (dict "readers" (list (dict "pull" (dict "exporter" (dict "prometheus" (dict "host" "${env:MY_POD_IP}" "port" 8888)))))))
+      "metrics" (set $metrics "readers" $readers))
     "pipelines" $pipelines)
   | toYaml -}}
 {{- end }}
@@ -609,4 +762,8 @@ metadata:
 data:
   relay: |
     {{- include "otel-collector-export.config" . | nindent 4 }}
+  {{- if (.Values.delivery.queueStorage | default dict).enabled }}
+  queue-file-check.py: |
+    {{- .Files.Get "files/queue-file-check.py" | trim | nindent 4 }}
+  {{- end }}
 {{- end }}
