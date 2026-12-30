@@ -1413,8 +1413,12 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
   `k8s.namespace.name`); anything else is dropped before the exporters.
 - **Network.** `networkPolicy`: ingress on 4317 and 4319 from `peers` (default: the release namespace's pods); egress DNS
   plus `egress` (`{cidr, ports}`); none listed means nothing leaves.
+- **Queue on disk.** `delivery.queueStorage` (`enabled`, default false; `size`, `storageClassName`, `queueBytes`, `fsync`, `fileCheck.image`): a
+  StatefulSet with a volume per replica instead of the Deployment, and each exporter's queue in a file. See [export.md](export.md), "The queue on disk".
+- **What it did not deliver.** `selfTelemetry` (`enabled`, `endpoint`, `intervalSeconds`, `peers`): the metric `krateo_export_records_lost`, pushed to a
+  collector that writes to the store. Nothing is sent while `endpoint` is empty. See [export.md](export.md), "Metrics to alert on".
 - **No upstream subchart**: the pod's env, Secret volumes and `checksum/config` derive from `destinations`.
-- **Tested** by `tests/collector-export-render.py` and `tests/export-docker.py` (workflow `check-export`).
+- **Tested** by `tests/collector-export-render.py`, `tests/export-docker.py`, `tests/export-queue-storage-docker.py` and `tests/export-loss-counters-docker.py` (workflow `check-export`).
 - Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
 
 ## `charts/krateo-store-backup` — ClickHouse backups to an S3-compatible store (`0.1.0`)
