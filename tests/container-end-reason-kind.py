@@ -70,6 +70,17 @@ def in_kubernetes(name):
     return restarts, end.get("reason", "")
 
 
+def said(name, seconds=90):
+    """in_kubernetes() of a pod that has to have a last end. Between two ends of a container its status can be without one for a moment, so it is asked until it
+    names a reason; what it names is returned as it is, an empty one when the time is over."""
+    end = time.time() + seconds
+    while True:
+        restarts, reason = in_kubernetes(name)
+        if reason or time.time() > end:
+            return restarts, reason
+        time.sleep(2)
+
+
 def premise():
     """The name of the pod whose single stop at its memory limit Kubernetes calls OOMKilled, or None (a FAIL is written). A pod that is given up is deleted and leaves
     PODS; the next one has a new name, so none of its points mix with those of the pod before."""
@@ -176,9 +187,10 @@ def main():
         print("--- 1. the reason", flush=True)
         wait(420, lambda: all(stored_reason(n) == r and (not r or in_kubernetes(n)[0] > 0) for n, (_, r) in PODS.items()))
         for name, (_, want) in PODS.items():
-            restarts, reason = in_kubernetes(name)
+            restarts, reason = said(name) if want else in_kubernetes(name)
             got = stored_reason(name)
-            check(got == want == reason, f"1. {name}: stored reason {got!r}, in Kubernetes {reason!r}, expected {want!r} ({restarts} restarts)")
+            if not check(got == want == reason, f"1. {name}: stored reason {got!r}, in Kubernetes {reason!r}, expected {want!r} ({restarts} restarts)"):
+                print(kc("get", "pod", name, "-o", "jsonpath={.status.containerStatuses}"), flush=True)
 
         print("--- 2. the query", flush=True)
         check(wait(150, lambda: named() == ["loop", once]), f"2. the query names the containers that passed their memory limit, and only them ({named()})")
