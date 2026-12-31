@@ -66,6 +66,9 @@ INSERTs of steps 3 and 5 and the creation of `rv_page` therefore carry one fixed
 of a query that is still running (`Code: 216`), so it runs one of these statements at a time, and each INSERT compares with a table that already holds everything the
 one before it wrote. The recent fill also looks for `rv_page` in the statement itself, because a run may have asked its guard before another run created the view.
 
+Since `0.1.140` every other step of the schema that changes something carries an id too, `krateo-schema-change`, shared by all of them: see
+[configuration](configuration.md), "The ClickHouse schema".
+
 A run that is refused waits five seconds and asks the step's guard again: what the other run has filled meanwhile is no longer in its list. After 600 seconds of
 waiting in all it leaves the step to the other run, says so in its log and ends green; the next run of the CronJob looks again. The id needs no release and no expiry
 time: it is free when the query has ended, also when the client or the pod that sent it is gone. It needs no table and no right either. It holds on one ClickHouse
@@ -135,7 +138,8 @@ Like the other alerts that gate on a table or a counter (the maintenance-window 
 | `sre-audit-page-table-doubled` | in a check of the last ten intervals the table holds more rows than the source for some day. Nothing heals this. |
 | `sre-audit-page-check-stopped` | the newest check is older than ten intervals, or there is none and the table is older than `auditPage.firstFillMinutes`. |
 
-Never repair a difference by deleting rows from `krateo_audit`. Only the table is rebuilt: stop `rv_page` (`SYSTEM STOP VIEW`), drop the day's partition of
+Never repair a difference by deleting rows from `krateo_audit`, and never rebuild a day before the comparison. A day is rebuilt only if rows were copied twice (`count()` is higher than `uniqExact((c_hash, c_rn))` by exactly the difference) and a comparison of
+krateo-audit-worm that ran after the alert fired covers the whole day and says `ok` with 0 acknowledged and 0 skipped. The slice `k/n` that belongs to a day is the one with `k = toUInt32(toDate('<day>')) % n`; `fast` and `full` cover every hour of their range. Otherwise change neither table. The rebuild touches only the table: stop `rv_page` (`SYSTEM STOP VIEW`), drop the day's partition of
 `krateo_audit_page_data`, start the view again; the refresh compares whole days that differ and copies the day back. A day older than the newest nine is filled by the
 next run of the schema CronJob.
 

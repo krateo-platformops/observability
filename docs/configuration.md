@@ -323,6 +323,12 @@ one, the server starts anyway, and nothing runs them again before the next start
   manifest and removed with the release. Its name carries a hash of the ConfigMap content, the image and the chart version
   (`krateo-observability-clickhouse-schema-<hash>`): an upgrade that changes any DDL, the image or the chart version renders a NEW Job (a
   Job's pod template is immutable) and Helm deletes the previous one; a reconcile that changes nothing renders the same Job. No TTL deletes it.
+- **One change at a time** (`0.1.140`). An install or upgrade starts its Job while a run of the CronJob may still be at work. Every statement that changes the
+  schema therefore carries a fixed query id, and ClickHouse refuses a second query with the id of one that is still running: the other run waits and asks
+  the step's guard again. A change of the schema takes seconds: when one is still running after 10 minutes of waiting, the steps that need the id fail and the
+  Job is red, and the last lines of its log give the query that shows the statement. The Audit page's fills have an id of their own ([audit-page-table](audit-page-table.md), "Two runs at the same time"). It holds on one
+  ClickHouse server, and between runs of `0.1.140` or later. During the upgrade to `0.1.140` a view can
+  have its previous definition until the next run of the CronJob.
 - **Applier.** Each step is applied on its own. A guard or statement that fails is retried with a doubling backoff (5 s, at most 60 s, 12
   attempts), which covers a ClickHouse that is still starting or rolling and a transient error such as `NOT_A_LEADER`; `ACCESS_DENIED` and
   `SYNTAX_ERROR` are not retried. A step that still fails does not stop the others; the run ends with `schema: FAILED step <n>-<name>` for
@@ -337,6 +343,10 @@ one, the server starts anyway, and nothing runs them again before the next start
   on the three views, `SET DEFINER` on `billing-mv-definer`, and (`0.1.109`) `CREATE TABLE` on `krateo_maintenance_windows`. ClickHouse also requires of whoever creates a view `SELECT` on its source tables
   and `SELECT` and `INSERT` on its target (checked on 26.10.3.7). No `DROP`, `TRUNCATE`, `ALTER DELETE`, grant option or access to `krateo_audit`.
   Since `0.1.138` also `SHOW TABLES` on the view `krateo_audit_worm_mv`, to read its definition.
+- **The seal table** (`0.1.140`). `krateo_audit_seal`, which krateo-audit-worm makes, can take four more columns: `seal_form`, `newest_ns`,
+  `period_days` and `earlier`. The step `columns-krateo_audit_seal` adds them when the table exists and lacks one. `chart_ddl` may add these four
+  and no other, and can read or change no row. The Job waits for that right and fails without it; while the table does not exist, its last
+  line counts the step as `not yet`.
 - **Fresh install.** Nothing about the schema needs a server restart: the Job creates the collector tables, or finds the exporters', and creates
   the views in the same run when their sources exist (the CronJob picks up the rest). The collectors' exporters retry until a table exists.
 - **Values.** `schemaApplier.enabled` (bool, `true`; `false` renders neither object), `schemaApplier.cronjob.enabled` (bool, `true`),

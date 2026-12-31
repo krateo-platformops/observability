@@ -230,13 +230,16 @@ SH
 fi
 
 # --- 3f. the schema applier and a step whose query id is in use (Code 216): the run waits and asks the guard again, without counting an attempt; after SCHEMA_BUSY_WAIT
-# seconds it leaves the step to the other run and stays green. Only the statement carries the id, never the guard.
+# seconds it leaves a step with an id of its own (the page's fills) to the other run and stays green. Only the statement carries the id, never the guard.
+# A step with the id that all changes of the schema share fails then, also when the statement that holds the id is the run's own: the first try ended with a timeout (Code 209) and the
+# server is still at work on it. Every step of that id fails by name, and a step without it is still applied. The mutant (the old rule for that id) must stay green there.
 mkdir -p "$W/stub216" "$W/schema-lock"; echo G > "$W/schema-lock/3-z.guard.sql"; echo S > "$W/schema-lock/3-z.sql"; echo one-at-a-time > "$W/schema-lock/3-z.lock"
 cat > "$W/stub216/clickhouse-client" <<'SH'
 #!/bin/sh
-q=""; id=""; while [ $# -gt 0 ]; do case "$1" in --query) q=$2 ;; --query_id) id=$2 ;; esac; shift; done
+q=""; id=""; rep=""; while [ $# -gt 0 ]; do case "$1" in --query) q=$2 ;; --query_id) id=$2 ;; --replace_running_query=0) rep=0 ;; esac; shift; done
 if [ "$q" = G ]; then [ -z "$id" ] || { echo "the guard carries an id" >&2; exit 1; }; echo 1; exit 0; fi
 [ "$id" = one-at-a-time ] || { echo "the statement carries no id" >&2; exit 1; }
+[ "$rep" = 0 ] || { echo "the statement may take the place of a running one" >&2; exit 1; }
 n=$(cat /tmp/stub216.n 2>/dev/null || echo 0); echo $((n + 1)) > /tmp/stub216.n
 if [ "$n" -lt "$BUSY_TIMES" ]; then echo "Code: 216. DB::Exception: Received from 127.0.0.1:9000. DB::Exception: Query with id = one-at-a-time is already running. (QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING)" >&2; exit 216; fi
 echo done
@@ -248,11 +251,72 @@ if [ -f "$W/run-schema/apply.sh" ]; then
     timeout 100 docker exec -e BUSY_TIMES="$1" -e PATH="/w/stub216:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-lock -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
       -e SCHEMA_BUSY_WAIT="$2" -e SCHEMA_BUSY_STEP=1 chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"' 2>&1 </dev/null; }
   out=$(run216 3 60); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
-  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'applied 1, already in place 0, failed 0$' && [ "$(printf '%s\n' "$out" | grep -c 'another run is working on it; waiting')" = 1 ] && ! printf '%s' "$out" | grep -q 'attempt'; then ok "schema applier: a query id in use three times is waited for, one line, no attempt counted, then the step is applied"
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'applied 1, already in place 0, failed 0$' && [ "$(printf '%s\n' "$out" | grep -c 'a statement with its query id is running; waiting')" = 1 ] && ! printf '%s' "$out" | grep -q 'attempt'; then ok "schema applier: a query id in use three times is waited for, one line, no attempt counted, then the step is applied"
   else fail "schema applier, id in use: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
   out=$(run216 100000 3); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
   if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'failed 0, left to another run 1'; then ok "schema applier: a query id that stays in use: the step is left to the other run, the run exits 0"
   else fail "schema applier, id stays in use: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
+  # two changes of the schema that hang and one step without an id behind them
+  mkdir -p "$W/stubhang" "$W/schema-hang" "$W/run-schema-old"
+  for s in 1-a 2-b; do echo G > "$W/schema-hang/$s.guard.sql"; echo S > "$W/schema-hang/$s.sql"; echo krateo-schema-change > "$W/schema-hang/$s.lock"; done
+  echo G > "$W/schema-hang/3-c.guard.sql"; echo S > "$W/schema-hang/3-c.sql"
+  cat > "$W/stubhang/clickhouse-client" <<'SH'
+#!/bin/sh
+q=""; id=""; while [ $# -gt 0 ]; do case "$1" in --query) q=$2 ;; --query_id) id=$2 ;; esac; shift; done
+if [ "$q" = G ]; then [ -z "$id" ] || { echo "the guard carries an id" >&2; exit 1; }; echo 1; exit 0; fi
+[ -n "$id" ] || { echo done; exit 0; }
+if [ ! -f /tmp/stubhang.sent ]; then touch /tmp/stubhang.sent; echo "Code: 209. DB::NetException: Timeout exceeded while reading from socket. (SOCKET_TIMEOUT)" >&2; exit 209; fi
+echo "Code: 216. DB::Exception: Received from 127.0.0.1:9000. DB::Exception: Query with id = $id is already running. (QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING)" >&2; exit 216
+SH
+  python3 -I - "$W/run-schema/apply.sh" "$W/run-schema-old/apply.sh" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+a = 'if [ "$STEP_ID" = krateo-schema-change ]; then'
+assert s.count(a) == 1, "the rule for the shared id is not where the mutant expects it"
+open(sys.argv[2], "w").write(s.replace(a, "if false; then"))
+PY
+  chmod 755 "$W/stubhang/clickhouse-client"; chmod -R a+rX "$W"
+  runhang() { # folder of apply.sh
+    docker exec chl-listen rm -f /tmp/stubhang.sent >/dev/null 2>&1 </dev/null
+    timeout 100 docker exec -e PATH="/w/stubhang:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-hang -e SCHEMA_ATTEMPTS=3 -e SCHEMA_BACKOFF=1 \
+      -e SCHEMA_BUSY_WAIT=3 -e SCHEMA_BUSY_STEP=1 chl-listen sh -c 'sh /w/'"$1"'/apply.sh; echo "RC=$?"' 2>&1 </dev/null; }
+  out=$(runhang run-schema); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 1 ] && [ "$(printf '%s\n' "$out" | grep -cE '^schema: FAILED step (1-a|2-b) ')" = 2 ] && printf '%s' "$out" | grep -q 'last answer for step 1-a: a statement with the query id krateo-schema-change was still running after 3 s' \
+     && printf '%s' "$out" | grep -q 'step 3-c: applied' && ! printf '%s' "$out" | grep -q 'left to another run'; then ok "schema applier: a change of the schema that hangs: its step and the next one of that id fail by name, the other step is applied, the run ends red"
+  else fail "schema applier, a change that hangs: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-700)"; fi
+  out=$(runhang run-schema-old); rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p')
+  if [ "${rcv:-9}" = 0 ] && printf '%s' "$out" | grep -q 'failed 0, left to another run 2'; then ok "mutant (the old rule for that id): the same case ends green, as predicted"
+  else fail "mutant (the old rule for that id) did not behave as predicted: rc=${rcv:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi
+
+  # --- 3g. a step that names the right it needs (.right) and is looked at again after its statement (.verify). The stub answers R (the right), P (still to run), G (the guard) and S.
+  mkdir -p "$W/stubright" "$W/schema-right"
+  echo G > "$W/schema-right/1-r.guard.sql"; echo S > "$W/schema-right/1-r.sql"; echo R > "$W/schema-right/1-r.right"; echo P > "$W/schema-right/1-r.pending"; echo true > "$W/schema-right/1-r.verify"
+  cat > "$W/stubright/clickhouse-client" <<'SH'
+#!/bin/sh
+q=""; while [ $# -gt 0 ]; do [ "$1" = "--query" ] && q=$2; shift; done
+echo "$q" >> /tmp/stubright.log
+[ -f /tmp/stubright.t0 ] || date +%s > /tmp/stubright.t0
+case "$q" in
+  R) if [ $(( $(date +%s) - $(cat /tmp/stubright.t0) )) -ge "${RIGHT_AFTER:-0}" ]; then echo 1; else echo 0; fi ;;
+  G) if [ -n "${NO_TABLE:-}" ] || { [ -f /tmp/stubright.made ] && [ -z "${WITHOUT_EFFECT:-}" ]; }; then echo 0; else echo 1; fi ;;
+  P) echo "${NO_TABLE:-0}" ;;
+  S) touch /tmp/stubright.made ;;
+esac
+SH
+  chmod 755 "$W/stubright/clickhouse-client"; chmod -R a+rX "$W"
+  runright() { # SCHEMA_ACCESS_WAIT, then the stub's variables
+    _wait=$1; shift
+    docker exec chl-listen sh -c 'rm -f /tmp/stubright.*' >/dev/null 2>&1 </dev/null
+    timeout 100 docker exec "$@" -e PATH="/w/stubright:/usr/bin:/bin" -e CH_HOST=127.0.0.1 -e CH_USER=chart_ddl -e CLICKHOUSE_PASSWORD= -e SCHEMA_DIR=/w/schema-right -e SCHEMA_ATTEMPTS=1 -e SCHEMA_BACKOFF=1 \
+      -e SCHEMA_ACCESS_WAIT="$_wait" -e SCHEMA_ACCESS_STEP=1 chl-listen sh -c 'sh /w/run-schema/apply.sh; echo "RC=$?"; echo "SENT=$(grep -c "^S" /tmp/stubright.log)"' 2>&1 </dev/null; }
+  judge() { # what, exit code, statements sent, text in the output
+    rcv=$(printf '%s\n' "$out" | sed -n 's/^RC=\([0-9]*\)$/\1/p'); sent=$(printf '%s\n' "$out" | sed -n 's/^SENT=\([0-9]*\)$/\1/p')
+    if [ "${rcv:-9}" = "$2" ] && [ "${sent:-9}" = "$3" ] && printf '%s' "$out" | grep -qF "$4"; then ok "schema applier: $1"
+    else fail "schema applier: $1: rc=${rcv:-?}, statements sent ${sent:-?}: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"; fi; }
+  out=$(runright 30 -e RIGHT_AFTER=4); judge "a right that arrives after 4 s is waited for, then the step is applied" 0 1 'applied 1, already in place 0, failed 0'
+  out=$(runright 3 -e RIGHT_AFTER=100000); judge "a right that never arrives: the step fails and names it, its statement is not sent" 1 0 'last answer for step 1-r: the login does not have the right this step needs: R'
+  out=$(runright 3 -e NO_TABLE=1); judge "the right is there and the table is not: not yet, no statement" 0 0 'already in place 0, failed 0, not yet 1'
+  out=$(runright 3 -e WITHOUT_EFFECT=1); judge "a statement without an effect is a failure" 1 1 'last answer for step 1-r: the statement ended without an error and the guard still says 1'
 else fail "schema applier's script not rendered: the query id cases did not run"; fi
 
 # --- 4. a real server: the server's own limit, then a paused server

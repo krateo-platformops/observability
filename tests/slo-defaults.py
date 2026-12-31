@@ -41,13 +41,13 @@ STANDARD_LABELS = {
     "krateo.io/defaults-set": "krateo-observability",
 }
 COUNTS = {  # (Alerts, Metrics)
-    "default": (78, 13),
-    "extended": (84, 13),
-    "authorities": (81, 13),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
-    "extended+authorities": (87, 13),
-    "authn": (80, 13),  # with defaultAlerts.gates.authnRunningLine: the two authn alerts
-    "authn certificates": (80, 13),  # with defaultAlerts.gates.authnCertificateTimeouts: the two about certificates
-    "nightly review": (80, 13),  # with defaultAlerts.gates.nightlyReview
+    "default": (79, 13),
+    "extended": (85, 13),
+    "authorities": (82, 13),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
+    "extended+authorities": (88, 13),
+    "authn": (81, 13),  # with defaultAlerts.gates.authnRunningLine: the two authn alerts
+    "authn certificates": (81, 13),  # with defaultAlerts.gates.authnCertificateTimeouts: the two about certificates
+    "nightly review": (81, 13),  # with defaultAlerts.gates.nightlyReview
     "disabled": (0, 0),
 }
 

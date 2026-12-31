@@ -4,7 +4,7 @@
 The path is the real one: the export collector as rendered pushes its counters over OTLP to the node collector as rendered, whose exporter writes
 otel_metrics_sum. The node collector runs twice: from the tag in OLD_AGENT (an installation may keep that one), and from this checkout, without the cases in FIRST_ONLY. What a
 container without an API server needs is cut from its config by export_senders_lib.reduce_config (k8sattributes, the node's scrapers), nothing else.
-The alert is the entry in tests/fixtures/export-loss-alert.yaml; its `where` is run as it stands, as HyperDX would.
+The alert is sre-export-records-not-delivered of krateo-observability's values.yaml; its `where` is run with the condition the template fills in, as HyperDX would.
 
 Each case has a collector of its own, and each is judged by its own pod name:
   quiet      records are delivered: the counters reach the store (the receivers' refused series, at 0), and the alert is quiet. The metric's name
@@ -45,6 +45,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 import export_senders_lib as L  # noqa: E402
+import line_source  # noqa: E402
 spec = importlib.util.spec_from_file_location("queue_storage", HERE / "export-queue-storage-docker.py")
 Q = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(Q)
@@ -54,8 +55,10 @@ OLD_AGENT = os.environ.get("OLD_AGENT", "otel-collector-daemonset-0.1.62")
 AGENT = "node-collector"
 NAME = "krateo_export_records_lost"
 ONLY = [c for c in os.environ.get("ONLY", "").split(",") if c]
-ENTRY = yaml.safe_load((HERE / "fixtures/export-loss-alert.yaml").read_text())[0]
-RULE = ENTRY["where"]
+ALERTS = yaml.safe_load((HERE.parent / "charts/krateo-observability/values.yaml").read_text())["defaultAlerts"]["alerts"]
+ENTRY = next(a for a in ALERTS if a["name"] == "sre-export-records-not-delivered")
+RULE = line_source.fill(HERE.parent, ENTRY["where"])
+BEFORE = yaml.safe_load((HERE / "fixtures/export-loss-alert.yaml").read_text())[0]  # the same alert for a krateo-observability before 0.1.140
 RUNBOOK = re.findall(r"SELECT .*?(?= \. \d\. )", ENTRY["runbook"])  # the counter's query, then the log lines'
 
 
@@ -346,6 +349,8 @@ def main():
         raise SystemExit(f"FAIL the node collector at {OLD_AGENT} is not available (git tags needed): {r.stderr[-200:]}")
     agents = [(OLD_AGENT, old), ("this checkout", root)][:1 if ONLY else 2]
     ran = 0
+    count = lambda text: text.split(" + (SELECT count() FROM otel_logs", 1)[0]
+    check(count(BEFORE["where"]) == count(RULE) and "krateo_export_records_lost" in count(RULE), "the entry for older versions of krateo-observability asks the counter the same question")
     for label, agent_root in agents:
         print(f"##### node collector: {label}", flush=True)
         with L.Rig("export-counters") as rig:

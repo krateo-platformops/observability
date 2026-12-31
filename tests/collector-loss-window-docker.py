@@ -11,6 +11,7 @@ Scenarios (the lead's four, plus controls): one loss now is red; the same loss 2
 the first is red again (and off 25 h after it); a restart with a lower counter and a new loss is red, a restart with no new loss is off;
 a loss during an outage (no rows for a while, then the counter) is red after recovery; a rise in a quiet series is not hidden by a bigger
 series' older maximum; no series at all is off.
+sre-collector-export-copies-dropped and sre-export-records-not-delivered look back one hour; their cases follow the others'.
 It also measures what the query reads: rows read of a metrics table with many other metrics in it. This tests the SQL in ClickHouse, not HyperDX.
 
 Run: python3 tests/collector-loss-window-docker.py [repo-root]   (needs docker and PyYAML)
@@ -25,9 +26,11 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 import ch_ready  # noqa: E402  (ready = the final server, not the one the image's entrypoint starts for the setup)
+import line_source  # noqa: E402
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"
+DELIVERY = "sre-export-records-not-delivered"
 fails = 0
 T_ZERO = int(time.time())
 
@@ -59,8 +62,8 @@ def wheres():
     vals = yaml.safe_load((ROOT / "charts/krateo-observability/values.yaml").read_text())
     out = {}
     for a in vals["defaultAlerts"]["alerts"]:
-        if a["name"] in ("sre-collector-audit-records-lost", "sre-collector-losing-data", "sre-collector-export-copies-dropped"):
-            out[a["name"]] = (a["where"], a["threshold"])
+        if a["name"] in ("sre-collector-audit-records-lost", "sre-collector-losing-data", "sre-collector-export-copies-dropped", DELIVERY):
+            out[a["name"]] = (line_source.fill(ROOT, a["where"]), a["threshold"])
             assert "metricRef" not in a, "a log alert, not a metric one"
     return out
 
@@ -82,9 +85,54 @@ def reset(ch):
     q(ch, "TRUNCATE TABLE otel_metrics_sum")
 
 
+def delivery(ch, w):
+    """The export collector's own count (0.1.140): red for an hour after its counter rose or its lines about a queue file came, off otherwise."""
+    where, thr = w[DELIVERY]
+    M, POD = "krateo_export_records_lost", "krateo-otel-export-0"
+    R = lambda: red(ch, M, where, thr)
+    print(f"--- {DELIVERY}")
+    reset(ch)
+    check(not R(), "no series and no line: off")
+    for reason, exporter, receiver in (("send_failed", "otlp_http/primary", ""), ("enqueue_failed", "otlp_http/primary", ""), ("refused", "", "otlp"), ("receiver_failed", "", "otlp")):
+        reset(ch); put(ch, M, POD, reason, 72, 5, 0.6, 0, exporter, receiver); put(ch, M, POD, reason, 72, 0.5, 0, 7, exporter, receiver)
+        check(R(), f"{reason}: the count rose 30 minutes ago: red")
+        others = {a for a, (wh, th) in w.items() if a != DELIVERY and red(ch, M, wh, th)}
+        check(not others, f"{reason}: and none of the alerts on the platform's collectors ({others})")
+        reset(ch); put(ch, M, POD, reason, 72, 5, 1.6, 0, exporter, receiver); put(ch, M, POD, reason, 72, 1.5, 0, 7, exporter, receiver)
+        check(not R(), f"{reason}: the same 90 minutes ago, the count stands still above 0: off")
+    reset(ch); put(ch, M, POD, "refused", 72, 5, 0, 0, "", "otlp")
+    check(not R(), "a count that stays at 0: off")
+    reset(ch); put(ch, M, POD, "send_failed", 72, 5, 0.6, 900, "otlp_http/primary"); put(ch, M, POD, "send_failed", 0.5, 0.4, 0, 3, "otlp_http/primary")
+    check(R(), "a new process whose first count is above 0, though lower than the last one's: red")
+    reset(ch); put(ch, "krateo_collector_records_lost", "p1", "send_failed", 72, 0.5, 0, 200, exporter="otlp_grpc/export")
+    check(not R(), "a copy the platform's collectors gave up is the other alert's: off here")
+    reset(ch)
+    file_line = '{"level":"error","msg":"queue file damaged, moved aside, its records are not delivered","file":"exporter_otlp_http_primary_logs","bytes":4096}'
+    full_line = '{"level":"error","msg":"queue volume is full, the collector starts when there is room","free":0,"needed":67108864}'
+    own_line = '2026-01-01T00:00:00.000Z\\tinfo\\tfilestorage/extension.go:170\\tCorrupted database file renamed\\t{"original": "/var/lib/otelcol/queue/exporter_otlp_http_primary_logs"}'
+    quoted = '{"level":"info","msg":"a query about Corrupted database file renamed"}'
+    COLLECTOR, CHECK = "otel-collector-export", "queue-file-check"
+
+    def says(text, container, pod=POD, minutes=30, scope=""):
+        q(ch, f"INSERT INTO otel_logs (Timestamp, Body, ScopeName, ResourceAttributes) VALUES (now64(9) - INTERVAL {minutes} MINUTE, '{text}', '{scope}', map('k8s.pod.name', '{pod}', 'k8s.container.name', '{container}'))")
+        got = R()
+        q(ch, "ALTER TABLE otel_logs DELETE WHERE Body != 'x' SETTINGS mutations_sync = 2")
+        return got
+
+    for what, text, container in (("a damaged queue file", file_line, CHECK), ("a full volume", full_line, CHECK), ("the collector's own line about a damaged file", own_line, COLLECTOR)):
+        check(says(text, container), f"{what}, 30 minutes ago: red")
+        check(not says(text, container, minutes=90), f"{what}, 90 minutes ago: off")
+        check(not says(text, container, pod="another-0"), f"{what}, from another pod: off")
+        check(not says(text, container, scope="made-up"), f"{what}, not read from a container's log file: off")
+    check(not says(file_line.replace('"error"', '"info"', 1), CHECK), "a line of the start-up check that is no error: off")
+    check(not says(quoted, COLLECTOR), "a line that only quotes the collector's sentence: off")
+    check(int(q(ch, "SELECT count() FROM otel_logs")) == 3, "the three log rows of the window are there (control)")
+    reset(ch)
+
+
 def main():
     w = wheres()
-    check(set(w) == {"sre-collector-audit-records-lost", "sre-collector-losing-data", "sre-collector-export-copies-dropped"}, "the three alerts are in values.yaml with a where")
+    check(set(w) == {"sre-collector-audit-records-lost", "sre-collector-losing-data", "sre-collector-export-copies-dropped", DELIVERY}, "the four alerts are in values.yaml with a where")
     name = "stloss-" + uuid.uuid4().hex[:6]
     sh("docker", "run", "-d", "--name", name, "-e", "CLICKHOUSE_DB=default", "-e", "CLICKHOUSE_USER=default", "-e", "CLICKHOUSE_PASSWORD=", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", CH_IMAGE)
     try:
@@ -93,11 +141,11 @@ def main():
         q(name, "CREATE TABLE otel_metrics_sum (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), Attributes Map(LowCardinality(String), String), "
                 "StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) ENGINE = MergeTree PARTITION BY toDate(TimeUnix) "
                 "ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))")
-        q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String) ENGINE = MergeTree ORDER BY Timestamp")
-        q(name, "INSERT INTO otel_logs SELECT now64(9) - toIntervalSecond(number * 60), 'x' FROM numbers(3)")
+        q(name, "CREATE TABLE otel_logs (Timestamp DateTime64(9), Body String, ScopeName String, ResourceAttributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY Timestamp")
+        q(name, "INSERT INTO otel_logs (Timestamp, Body) SELECT now64(9) - toIntervalSecond(number * 60), 'x' FROM numbers(3)")
         EXPORT = ("otlp_grpc/export", "otlp_grpc/export-audit", "otlp/export")
         for alert, (where, thr) in w.items():
-            if alert == "sre-collector-export-copies-dropped":
+            if alert in ("sre-collector-export-copies-dropped", DELIVERY):
                 continue
             M = "krateo_collector_audit_records_lost" if "audit" in alert else "krateo_collector_records_lost"
             print(f"--- {alert}")
@@ -182,11 +230,12 @@ def main():
         # the lost copy fires ONLY the new alert, the lost ClickHouse write still fires the old one
         reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="otlp_grpc/export")
         both = {a: red(name, M, wh, th) for a, (wh, th) in w.items()}
-        check(both == {"sre-collector-audit-records-lost": False, "sre-collector-losing-data": False, "sre-collector-export-copies-dropped": True},
+        check(both == {"sre-collector-audit-records-lost": False, "sre-collector-losing-data": False, "sre-collector-export-copies-dropped": True, DELIVERY: False},
               f"a lost copy fires only the new alert: {both}")
         reset(name); put(name, M, "p1", "send_failed", 72, 0.5, 0, 200, exporter="clickhouse")
         both = {a: red(name, M, wh, th) for a, (wh, th) in w.items()}
         check(both["sre-collector-losing-data"] and not both["sre-collector-export-copies-dropped"], f"a lost ClickHouse write still fires the old alert only: {both}")
+        delivery(name, w)
         print("--- what the query reads")
         reset(name)
         # the collector series: 30 per metric (pods x reasons x exporters), a reading a minute for 3 days; and 40 other metrics of 40 series each

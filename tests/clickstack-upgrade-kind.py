@@ -222,6 +222,10 @@ After the upgrade it checks:
                      makes (the collectors no longer do): CREATE TABLE on the first two, CREATE VIEW on the view, SELECT on otel_traces and SELECT,
                      INSERT on otel_traces_trace_id_ts; nothing else of the user changes. It adds no env variable, so it rides another named
                      change's restart (name both). Name it BEFORE maintenance-windows, whose chart_ddl suffix it follows: its suffix is the outermost;
+       seal-columns
+                     ClickHouse (0.1.140, from a release that has chart_ddl, 0.1.99 and later; before that schema-job adds it whole): chart_ddl's one
+                     grants item gains, at its end, ALTER ADD COLUMN for four named columns of krateo_audit_seal; nothing else of the user changes.
+                     It adds no env variable, so it rides another named change's restart. Name it FIRST: its suffix is the outermost;
        slo-maintenance-grants
                      ClickHouse (0.1.110, from a release that has slo_rollup and snowplow_reader): snowplow_reader's one grants item becomes the old
                      statement plus `, SELECT ON default.krateo_maintenance_windows`, and slo_rollup's one grants item becomes exactly its 0.1.109
@@ -2212,6 +2216,15 @@ def _strip_collector_tables(old, new):
     return _strip_end_suffix_grants(old, new, {"chart_ddl": COLLECTOR_TABLES_SUFFIX})
 
 
+SEAL_COLUMNS_SUFFIX = ", ALTER ADD COLUMN(earlier, newest_ns, period_days, seal_form) ON default.krateo_audit_seal"
+
+
+def _strip_seal_columns(old, new):
+    """0.1.140 (from a release with chart_ddl). chart_ddl's ONE grants item gains, at its end, the right to add four named columns to the seal table;
+    nothing else of the user changes. No env variable changes, so ClickHouse rolls only because another named change rolls it."""
+    return _strip_end_suffix_grants(old, new, {"chart_ddl": SEAL_COLUMNS_SUFFIX})
+
+
 def _strip_ops_users(old, new):
     """0.1.57-0.1.64 (from before 0.1.48). Users chops, chlog-writer (env variables for both) and the passwordless
     exec_reader with its profile; portal_reader_snowplow's profile limits change value (same keys); snowplow_reader reads
@@ -2313,6 +2326,7 @@ CHANGES = {
     "slo-maintenance-grants": ("clickhouse", _strip_slo_maintenance_grants),
     "analyst-slo-grants": ("clickhouse", _strip_analyst_slo_grants),
     "collector-tables": ("clickhouse", _strip_collector_tables),
+    "seal-columns": ("clickhouse", _strip_seal_columns),
     "backup-user": ("clickhouse", _strip_backup_user),
     "audit-export-users": ("clickhouse", _strip_audit_export_users),
     "audit-comparer-user": ("clickhouse", _strip_audit_comparer_user),
@@ -2827,6 +2841,8 @@ def self_test():
         n = copy.deepcopy(base)
         ct_users(n)["chart_ddl"]["grants"][0]["query"] += right
         return n
+    SCOL = ["seal-columns"]
+    scol_new = with_right(ct_old, SEAL_COLUMNS_SUFFIX)
     SMG = ["slo-maintenance-grants"]
     smg_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
     smg_old = copy.deepcopy(ch47)
@@ -3218,6 +3234,13 @@ def self_test():
         ("analyst-slo-grants: analyst changed beyond its grants", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["analyst"].update({"profile": "other"})), ASG, False),
         ("analyst-slo-grants: another user widened as well", "clickhouse", ch47, with_asg(lambda n: asg_users(n)["snowplow_reader"]["grants"][0].update({"query": asg_users(n)["snowplow_reader"]["grants"][0]["query"] + ", SELECT ON default.krateo_slo_daily"})), ASG, False),
         ("analyst-slo-grants: the old spec has no analyst", "clickhouse", ch_old, with_asg(base=ch47), ASG, False),
+        ("seal-columns: exactly its change", "clickhouse", ct_old, scol_new, SCOL, True),
+        ("seal-columns: beside collector-tables, named first", "clickhouse", ct_old, with_right(with_ct(), SEAL_COLUMNS_SUFFIX), SCOL + CT, True),
+        ("seal-columns: changed, not named", "clickhouse", ct_old, scol_new, [], False),
+        ("seal-columns: named, no change", "clickhouse", ct_old, ct_old, SCOL, False),
+        ("seal-columns: the old spec already has it", "clickhouse", scol_new, scol_new, SCOL, False),
+        ("seal-columns: the whole table instead of the four columns", "clickhouse", ct_old, with_right(ct_old, ", ALTER ADD COLUMN ON default.krateo_audit_seal"), SCOL, False),
+        ("seal-columns: also INSERT", "clickhouse", ct_old, with_right(ct_old, SEAL_COLUMNS_SUFFIX + ", INSERT ON default.krateo_audit_seal"), SCOL, False),
         ("collector-tables: exactly its changes", "clickhouse", ct_old, with_ct(), CT, True),
         ("collector-tables: beside gateway-writer (the grants alone do not roll ClickHouse)", "clickhouse", ct_old, with_gateway(with_ct()), CT + GW, True),
         ("collector-tables: changed, not named", "clickhouse", ct_old, with_ct(), [], False),

@@ -21,7 +21,7 @@ import sys
 import yaml
 
 KEY, VALUE = "observability.krateo.io/records", "context"
-MARKED = 41
+MARKED = 42
 # these have a subquery and still pick their own rows: the subquery only leaves rows out or narrows them
 OWN_ROWS = {"sre-krateo-composition-reconcile-error", "sre-krateo-composition-refused", "sre-krateo-composition-observe-failure", "sre-krateo-provider-connection-failure",
             "sre-krateo-definition-stuck-converging", "sre-krateo-definition-waiting-for-controller"}

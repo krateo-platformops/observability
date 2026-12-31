@@ -47,6 +47,7 @@ CONTAINER_LOG = {
     "sre-llm-usage-not-accepted", "sre-llm-usage-record-refused",
     "sre-certificate-authority-expires-soon", "sre-certificate-authority-expires-very-soon", "sre-certificate-authority-not-readable",
     "sre-audit-retention-too-short",
+    "sre-export-records-not-delivered",
     "sre-authn-not-running", "sre-authn-signing-key-changed",
     "sre-authn-certificates-not-issued", "sre-authn-certificates-delayed", "sre-authn-sign-in-errors",
     "sre-nightly-review-partial", "sre-nightly-review-not-running",

@@ -86,6 +86,8 @@ OTHERS = {
                                  "the first four are only a filter, a field of the JSON line is compared too; the others are for a plain line of a rest-dynamic-controller, whose container is not in jsonOnlyContainers"),
     "sre-audit-retention-too-short": ({"tokens: schema warn expiry", "^schema: WARN table (?:default[.]krateo_audit|krateo_security[.]krateo_security_logs): expiry (?:too short|not as expected): "},
                                       "a line of the schema Job, whose container is not in jsonOnlyContainers"),
+    "sre-export-records-not-delivered": ({"tokens: corrupted database file renamed", r"^[0-9]{4}-[0-9:.TZ+-]+\\s+\\w+\\s+(\\S+\\s+)?Corrupted database file renamed"},
+                                         "a line of the export collector, whose container is not in jsonOnlyContainers"),
 }
 CONTAINERS = ["kagent"]  # the default of jsonOnlyContainers; the reasons above hold for this list
 FAILS = []

@@ -15,12 +15,12 @@ tests:
     asserts:
       - notMatchRegexRaw:
           pattern: The alert sre-audit-retention-too-short needs the schema Job
-  - it: schema applier off, the alert is left out and the others stay (72 Alerts)
+  - it: schema applier off, the alert is left out and the others stay (73 Alerts)
     template: templates/default-alerts.yaml
     set:
       schemaApplier.enabled: false
     asserts:
-      - hasDocuments: {count: 72}
+      - hasDocuments: {count: 73}
       - notEqual: {path: metadata.name, value: sre-audit-retention-too-short}
   - it: schema applier off, the notes say so
     template: templates/NOTES.txt

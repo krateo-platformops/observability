@@ -98,6 +98,9 @@ PORTAL_ROLLUPS = ["krateo_portal_error_1m", "krateo_portal_usage_1m", "krateo_po
                   "krateo_portal_log_services"]
 
 
+SEAL_COLUMNS_RIGHT = "ALTER ADD COLUMN(earlier, newest_ns, period_days, seal_form)"   # these four columns and no other
+
+
 def d(*tables, privs="SELECT"):
     return {f"default.{t}": privs for t in tables}
 
@@ -216,6 +219,8 @@ USERS = {
                    **{v: "CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT" for v in
                       ("showback.mv_otel_usage_gauge", "showback.mv_otel_usage_sum", "cmp.mv_otel_health")},
                    "default.krateo_maintenance_windows": "CREATE TABLE",
+                   # (0.1.140) four named columns of the seal table, which krateo-audit-worm makes
+                   "default.krateo_audit_seal": SEAL_COLUMNS_RIGHT,
                    # the table for security logs (0.1.134): chart_ddl creates it and reads two columns of it, never a text; the four columns of otel_logs are for
                    # the narrow view it creates
                    "krateo_security.*": "CREATE DATABASE", "krateo_security.krateo_security_logs": "CREATE TABLE, SELECT(Source, Timestamp)",
@@ -431,11 +436,12 @@ def check_render(root, docs):
         audit_bad = [(o, p) for o, ps in got.items() if o.startswith("default.krateo_audit")
                      for p in ps if re.match(r"(ALTER|DROP|TRUNCATE|ALL)", p)
                      and not (user == "audit_sealer" and o == "default.krateo_audit_seal" and p == "ALTER MODIFY SETTING")
+                     and not (user == "chart_ddl" and o == "default.krateo_audit_seal" and p == SEAL_COLUMNS_RIGHT)
                      # the one exception besides: page_ddl keeps the page's VIEW (krateo_audit_page, named exactly) in step with the chart: no table of the audit
                      # log (krateo_audit, krateo_audit_worm, krateo_audit_seal, ...) and not krateo_audit_page_data
                      and not (user == "page_ddl" and o == "default.krateo_audit_page"
                               and p in ("DROP VIEW", "ALTER VIEW MODIFY QUERY", "ALTER MODIFY COMMENT"))]
-        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING on the seal table and page_ddl's DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT on the view krateo_audit_page)")
+        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING and chart_ddl's four columns on the seal table, and page_ddl's DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT on the view krateo_audit_page)")
         if user != "audit_sealer":
             check("INSERT" not in got.get("default.krateo_audit_seal", set())
                   and "INSERT" not in got.get("default.krateo_audit_worm", set()),
@@ -490,6 +496,16 @@ def check_render(root, docs):
     for what, change, key in schema_controls(cm["data"]):
         got = schema_faults({**cm["data"], **change})
         check(got == [key], f"(control) refused, and by name: {what} ({got})")
+    ids = {k[:-len(".sql")]: cm["data"].get(k[:-len(".sql")] + ".lock") for k in cmk + reports}
+    reads = {k for k in ids if k + ".report" in cm["data"] or k + ".warn" in cm["data"]}
+    check(len(ids) > 20 and all(ids[k] is None if k in reads else ids[k] in ("krateo-schema-change", "krateo-audit-page-fill") for k in ids),
+          f"every step that changes something carries a query id, so two runs do not change the schema at the same time on one server; a step that only reads has none ({sorted(k for k in ids if (ids[k] is None) != (k in reads))})")
+    asks = {re.sub(r"^\d+-", "", k): v for k, v in cm["data"].items() if k.endswith(".right")}
+    names = lambda t: sorted(re.findall(r"\w+", t.split("(", 1)[1].split(")", 1)[0])) if "(" in t else []
+    ask = asks.get("columns-krateo_audit_seal.right", "")
+    check(list(asks) == ["columns-krateo_audit_seal.right"] and ask.startswith("CHECK GRANT ALTER ADD COLUMN(") and ask.endswith(" ON default.krateo_audit_seal")
+          and names(ask) == names(SEAL_COLUMNS_RIGHT) == sorted(re.findall(r"ADD COLUMN IF NOT EXISTS (\w+)", SEAL_COLUMNS_STEP)),
+          f"the seal table's step asks for exactly the right that chart_ddl has, on the columns it adds ({asks})")
     check(all("CREATE DATABASE" not in (u.get("grants") or [{}])[0].get("query", "").upper()
               for n_, u in users.items() if u.get("grants") and n_ not in ("showback_app", "chart_ddl")),
           "no user but showback_app and chart_ddl is granted CREATE DATABASE")
@@ -535,6 +551,12 @@ DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
 
 
 SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ")
+# The step for the seal table's four columns (0.1.140), whole: another column or another change in it is refused.
+SEAL_COLUMNS_STEP = """ALTER TABLE default.krateo_audit_seal
+    ADD COLUMN IF NOT EXISTS seal_form UInt8 DEFAULT 1,
+    ADD COLUMN IF NOT EXISTS newest_ns Int64 DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS period_days UInt32 DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS earlier Array(Tuple(UInt64, Int64)) DEFAULT []"""
 # The two steps that only warn, whole: anything else in them, or any other step of that kind, is refused.
 EXPIRY = "toDateTime(checked_at) + toIntervalDay(400)"
 FOUND = "extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')"
@@ -562,7 +584,7 @@ def schema_faults(data):
         elif step + ".warn" in data:
             ok = WARN_LINES.get(re.sub(r"^\d+-", "", step)) == text
         else:
-            ok = SCHEMA_STATEMENT.match(text) is not None
+            ok = SCHEMA_STATEMENT.match(text) is not None or text == SEAL_COLUMNS_STEP
         if not ok:
             bad.append(k)
     return bad
@@ -582,6 +604,8 @@ def schema_controls(data):
         ("the warning step with the ALTER as its statement", {warn + ".sql": ttl}, warn + ".sql"),
         ("the warning step with a second statement behind its own", {warn + ".sql": EXPIRY_LINE + "; " + ttl}, warn + ".sql"),
         ("the line about krateo_audit with an ALTER as its statement", {audit + ".sql": "ALTER TABLE default.krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(732)"}, audit + ".sql"),
+        ("the seal table's step with a fifth column", {new: SEAL_COLUMNS_STEP + ", ADD COLUMN IF NOT EXISTS note String"}, new),
+        ("a step that drops a column of the seal table", {new: "ALTER TABLE default.krateo_audit_seal DROP COLUMN seal_form"}, new),
         ("another step that is marked as a warning", {new: EXPIRY_LINE, "999-control.warn": "true"}, new),
         ("the line as a step that is not marked as a warning", {new: EXPIRY_LINE}, new),
     ]

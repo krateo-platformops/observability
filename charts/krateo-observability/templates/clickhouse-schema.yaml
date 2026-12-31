@@ -112,7 +112,7 @@
       "guard" (printf "SELECT %s%s AND (SELECT count() FROM (%s)) > 0" $needs (ternary (printf " AND %s" $s.also) "" (ne (default "" $s.also) "")) $s.each)
       "query" (trim $s.query)) }}
 {{- else }}
-{{- $steps = append $steps (dict "name" $s.name "login" $login "guard" $s.guard "query" (trim $s.query) "only" (default "" $s.only) "report" (default "" $s.report) "warn" (default false $s.warn)) }}
+{{- $steps = append $steps (dict "name" $s.name "login" $login "guard" $s.guard "pending" (default "" $s.pending) "right" (default "" $s.right) "verify" (default false $s.verify) "query" (trim $s.query) "only" (default "" $s.only) "report" (default "" $s.report) "warn" (default false $s.warn)) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -124,7 +124,12 @@
 {{- if $s.login }}{{ $_ := set $data (printf "%s.login" $key) $s.login }}{{ end }}
 {{- if $s.each }}{{ $_ := set $data (printf "%s.each.sql" $key) $s.each }}{{ end }}
 {{- if $s.pending }}{{ $_ := set $data (printf "%s.pending" $key) $s.pending }}{{ end }}
-{{- if $s.lock }}{{ $_ := set $data (printf "%s.lock" $key) $s.lock }}{{ end }}
+{{- if $s.right }}{{ $_ := set $data (printf "%s.right" $key) $s.right }}{{ end }}
+{{- if $s.verify }}{{ $_ := set $data (printf "%s.verify" $key) "true" }}{{ end }}
+{{- /* Every step that changes something has a query id: its own `lock`, or the one that all the others share. A ClickHouse server runs one statement of an id at a time, so two runs
+       (this version's Job and a CronJob's run) do not change the schema at the same moment on one server (files/clickhouse-schema-apply.sh). A step that only reads has none. */}}
+{{- if $s.lock }}{{ $_ := set $data (printf "%s.lock" $key) $s.lock }}
+{{- else if not (or $s.report $s.warn) }}{{ $_ := set $data (printf "%s.lock" $key) "krateo-schema-change" }}{{ end }}
 {{- if $s.only }}{{ $_ := set $data (printf "%s.only" $key) $s.only }}{{ end }}
 {{- if $s.report }}{{ $_ := set $data (printf "%s.report" $key) $s.report }}{{ end }}
 {{- if $s.warn }}{{ $_ := set $data (printf "%s.warn" $key) "true" }}{{ end }}

@@ -11,6 +11,8 @@
 # alerts on the same server image (a step of this workflow, not a workflow of its own: GitHub allows 50 referenced workflows).
 # And tests/security-log-table-docker.py (0.1.134, docs/security-log-table.md): the table for security logs, its logins, its expiry and its check.
 # And tests/audit-retention-docker.py (0.1.139, docs/audit-retention.md): the line and the alert when krateo_audit has another limit than set.
+# And tests/schema-two-runs-docker.py (0.1.140, docs/configuration.md): two runs of the schema applier do not change the schema at the same time.
+# And, in a job of its own, tests/seal-columns-docker.py (0.1.140, docs/configuration.md): the seal table can take four more columns.
 #
 # A separate workflow, like check-sandbox-verdict: lint.yaml is the org-wide canonical chart lint.
 
@@ -24,6 +26,9 @@ on:
       - "tests/audit-page-table-docker.py"
       - "tests/security-log-table-docker.py"
       - "tests/audit-retention-docker.py"
+      - "tests/schema-two-runs-docker.py"
+      - "tests/seal-columns-docker.py"
+      - "charts/krateo-audit-worm/**"
       - "tests/vendored.py"
       - "tests/sandbox-verdict-docker.py"
       - "docs/billing-views.md"
@@ -41,6 +46,9 @@ on:
       - "tests/audit-page-table-docker.py"
       - "tests/security-log-table-docker.py"
       - "tests/audit-retention-docker.py"
+      - "tests/schema-two-runs-docker.py"
+      - "tests/seal-columns-docker.py"
+      - "charts/krateo-audit-worm/**"
       - "tests/vendored.py"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
@@ -99,3 +107,39 @@ jobs:
         run: python3 tests/security-log-table-docker.py .
       - name: The limit of krateo_audit, its line and its alert on ClickHouse 26.10.3.7
         run: python3 tests/audit-retention-docker.py .
+      - name: Two runs of the schema applier do not change the schema at the same time
+        run: python3 tests/schema-two-runs-docker.py .
+      - name: Two runs of the schema applier on a Replicated default database
+        env:
+          SCHEMA_REPLICATED: "1"
+        run: python3 tests/schema-two-runs-docker.py .
+
+  # The seal table is made by the released versions of krateo-audit-worm, so this job reads their tags, and krateo-observability-0.1.139 for the way back.
+  seal-columns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The test's own controls
+        run: python3 tests/seal-columns-docker.py --self-test
+      - name: The seal table can take four more columns, on ClickHouse 26.10.3.7
+        env:
+          SEAL_COLUMNS_ROUNDS: "6"
+        run: python3 tests/seal-columns-docker.py .
+      - name: The same on a Replicated default database
+        env:
+          SCHEMA_REPLICATED: "1"
+          SEAL_COLUMNS_ROUNDS: "6"
+        run: python3 tests/seal-columns-docker.py .

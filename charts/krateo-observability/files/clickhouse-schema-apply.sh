@@ -25,8 +25,14 @@
 #  - A step may have a file <n>-<name>.lock: a fixed query id for its statement. ClickHouse refuses a second query with the id of one that is still
 #    running (Code 216), so statements that share an id never run at the same time, whichever run (Job, CronJob) sends them. There is nothing to
 #    release or to expire: the id is free when the query has ended, whatever became of the client that sent it. A refused run waits
-#    (SCHEMA_BUSY_STEP seconds, 5, at a time) and asks the step's guard again; after SCHEMA_BUSY_WAIT seconds of waiting in all (600) it leaves the
-#    step to the other run, which is not a failure (the next run of the CronJob looks again).
+#    (SCHEMA_BUSY_STEP seconds, 5, at a time) and asks the step's guard again, for SCHEMA_BUSY_WAIT seconds in all (600).
+#    Every step that changes something has one. The audit page's fills and the creation of rv_page share theirs: a fill may take long, so after that time the step is left to
+#    the other run, which is not a failure (the next run of the CronJob looks again). All the others share `krateo-schema-change` (0.1.140): such a change takes seconds, so an
+#    id that is held for all that time is a statement that hangs, another run's or this run's own after a timeout, and the step FAILS.
+#    "a statement with its query id is running" can also mean another step with the same id.
+#  - A step may have a file <n>-<name>.right: a CHECK GRANT, which returns 1 when the login has the right the step needs. It is asked before the guard,
+#    every SCHEMA_ACCESS_STEP seconds until SCHEMA_ACCESS_WAIT seconds after the start, and without the right the step fails: a guard cannot see a table the login has no right on.
+#  - A step may have a file <n>-<name>.verify: after its statement the guard is asked once more, and a guard that still says 1 fails the step.
 #  - A step may have a file <n>-<name>.warn: it changes nothing. When its guard says 1, the one line its statement returns is written as `schema: WARN ...`
 #    and counted as a warning in the last line; the run does not fail for it. The Job always writes it. A CronJob that runs every few minutes gets
 #    SCHEMA_WARN_SECONDS, the seconds between two of its runs, and writes it only in the first run of a UTC day; its other runs write no WARN line and end
@@ -55,7 +61,8 @@ ch() {
   _cw=""
   if command -v timeout >/dev/null 2>&1; then _cw="timeout -k 5 $_hard"; fi
   _cq=0
-  [ -z "${STEP_LOCK:-}" ] || set -- --query_id "$STEP_LOCK" "$@"
+  # with replace_running_query the server would end the statement that holds the id instead of refusing this one
+  [ -z "${STEP_LOCK:-}" ] || set -- --query_id "$STEP_LOCK" --replace_running_query=0 "$@"
   CLICKHOUSE_PASSWORD="${STEP_PASSWORD-$CLICKHOUSE_PASSWORD}" $_cw clickhouse-client --host "$CH_HOST" --port "${CH_PORT:-9000}" --user "${STEP_USER:-$CH_USER}" --connect_timeout="$CH_CONNECT_TIMEOUT" --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((CH_QUERY_TIMEOUT + 10)) --receive_timeout=$((CH_QUERY_TIMEOUT + 10)) --max_execution_time="$CH_QUERY_TIMEOUT" "$@" || _cq=$?
   case "$_cq" in 124|137|143) echo "Code: 209. Timeout exceeded: the client was stopped after $_hard seconds without an answer (SOCKET_TIMEOUT)" >&2 ;; esac
   return "$_cq"
@@ -74,7 +81,7 @@ retry() {
     else
       _rc=$?
     fi
-    # another run is executing a statement with this query id: no error and no attempt; the caller waits and asks the guard again
+    # a statement with this query id is still running: no error and no attempt; the caller waits and asks the guard again
     if [ -n "${STEP_LOCK:-}" ]; then case $_out in *"Code: 216."*) BUSY=1; return 1 ;; esac; fi
     LAST_ERR=$(printf '%s' "$_out" | tr '\n' ' ' | cut -c1-400 | sed -E "s/([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][A-Za-z_]*)[ =:'\"]+[^ ,)']*/\1=<masked>/g")
     [ -n "$LAST_ERR" ] || LAST_ERR="the client ended with status $_rc and printed nothing"
@@ -110,16 +117,23 @@ fail_step() {
 "
   LAST_ERR=""
 }
-# wait_turn <step>: another run holds the step's query id. Sleeps once and returns 0 (ask the guard again), or 1 when this run has waited long enough in all.
-_spent=0; _said=""; left=0; BUSY=""; STEP_LOCK=""
+# wait_turn <step>: a running statement holds the step's query id. Sleeps once and returns 0 (ask the guard again), or 1 when this run has waited long enough in all.
+_spent=0; _spent_change=0; _said=""; left=0; BUSY=""; STEP_LOCK=""
 wait_turn() {
-  if [ "$_spent" -ge "$BUSY_WAIT" ]; then
+  # a change of the schema takes seconds: an id that is held this long is a statement that hangs (another run's, or this run's own after a timeout), so the step is a failure
+  if [ "$STEP_ID" = krateo-schema-change ]; then
+    if [ "$_spent_change" -ge "$BUSY_WAIT" ]; then
+      LAST_ERR="a statement with the query id $STEP_ID was still running after $_spent_change s of waiting: SELECT user, elapsed, query FROM system.processes WHERE query_id = '$STEP_ID'"
+      fail_step "$1"; return 1
+    fi
+    _spent_change=$((_spent_change + BUSY_STEP))
+  elif [ "$_spent" -ge "$BUSY_WAIT" ]; then
     left=$((left + 1)); echo "schema: step $1: another run is still working on it after $_spent s of waiting; left to that run" >&2
     return 1
-  fi
-  [ "$_said" = "$1" ] || echo "schema: step $1: another run is working on it; waiting" >&2
+  else _spent=$((_spent + BUSY_STEP)); fi
+  [ "$_said" = "$1" ] || echo "schema: step $1: a statement with its query id is running; waiting" >&2
   _said=$1
-  sleep "$BUSY_STEP"; _spent=$((_spent + BUSY_STEP))
+  sleep "$BUSY_STEP"
   return 0
 }
 applied=0; skipped=0; failed=""; notyet=0; unfinished=0; warned=0; quiet=0
@@ -143,7 +157,15 @@ for g in "$DIR"/*.guard.sql; do
   fi
   STEP_ID=""; [ -f "$base.lock" ] && STEP_ID=$(cat "$base.lock")
   _filled=0; _pass=0; _prev=""; _last=""; days=""
-  # One round, unless another run is executing a statement with this step's query id (BUSY): then wait and ask the guard again, because that run may have done the work,
+  if [ -f "$base.right" ]; then
+    while :; do
+      if ! retry "$step" right "$base.right" >/dev/null; then fail_step "$step"; continue 2; fi
+      [ "$RETRY_OUT" = 1 ] && break
+      if [ $(( $(date +%s) - T_START )) -ge "$ACCESS_WAIT" ]; then LAST_ERR="the login does not have the right this step needs: $(cat "$base.right")"; fail_step "$step"; continue 2; fi
+      sleep "$ACCESS_STEP"
+    done
+  fi
+  # One round, unless a statement with this step's query id is running (BUSY): then wait and ask the guard again, because another run may have done the work,
   # or unless days were filled: then the guard is asked again (see above).
   while :; do
     BUSY=""
@@ -220,6 +242,11 @@ for g in "$DIR"/*.guard.sql; do
     echo "schema: step $step: applying" >&2
     STEP_LOCK=$STEP_ID
     if retry "$step" statement "$base.sql" >/dev/null; then
+      STEP_LOCK=""   # the guard never carries the id
+      if [ -f "$base.verify" ]; then
+        if ! retry "$step" guard "$g" >/dev/null; then fail_step "$step"; break; fi
+        if [ "$RETRY_OUT" = 1 ]; then LAST_ERR="the statement ended without an error and the guard still says 1"; fail_step "$step"; break; fi
+      fi
       applied=$((applied + 1)); echo "schema: step $step: applied" >&2
     elif [ -n "$BUSY" ]; then
       STEP_LOCK=""
