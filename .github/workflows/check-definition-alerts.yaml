@@ -23,6 +23,8 @@
 #     (tests/error-line-alerts-docker.py).
 # 12. each alert on one program's log line counts that program's lines only: not the same text sent over OTLP, from another container or from another namespace
 #     (tests/alert-line-source-docker.py).
+# 13. an old event that is written again counts nothing in eleven event alerts, a fresh one and one without a time do (tests/event-seen-lately-docker.py).
+# 14. a container that was stopped at its memory limit and started again, from its metrics (tests/container-memory-limit-docker.py).
 #
 # It is a separate workflow on purpose. lint.yaml is the org-wide canonical chart-repo lint,
 # identical across every krateo-* chart repo.
@@ -53,12 +55,15 @@ on:
       - "tests/composition-refused-alert-docker.py"
       - "tests/composition-release-alerts-docker.py"
       - "tests/error-line-alerts-docker.py"
+      - "tests/container-memory-limit-docker.py"
       - "tests/alert-line-source-docker.py"
+      - "tests/fixtures/otel-export-error-lines.jsonl"
       - "tests/fixtures/controller-error-lines.jsonl"
       - "tests/snowplow-register-alerts-docker.py"
       - "tests/snowplow-refresh-alerts-docker.py"
       - "tests/session-relay-alerts-docker.py"
       - "tests/job-failed-alert-docker.py"
+      - "tests/event-seen-lately-docker.py"
       - "tests/llm-usage-alerts-docker.py"
       - "tests/chart_schema.py"
       - "tests/clickhouse_users_expected.py"
@@ -90,12 +95,15 @@ on:
       - "tests/composition-refused-alert-docker.py"
       - "tests/composition-release-alerts-docker.py"
       - "tests/error-line-alerts-docker.py"
+      - "tests/container-memory-limit-docker.py"
       - "tests/alert-line-source-docker.py"
+      - "tests/fixtures/otel-export-error-lines.jsonl"
       - "tests/fixtures/controller-error-lines.jsonl"
       - "tests/snowplow-register-alerts-docker.py"
       - "tests/snowplow-refresh-alerts-docker.py"
       - "tests/session-relay-alerts-docker.py"
       - "tests/job-failed-alert-docker.py"
+      - "tests/event-seen-lately-docker.py"
       - "tests/llm-usage-alerts-docker.py"
       - "tests/chart_schema.py"
       - "tests/clickhouse_users_expected.py"
@@ -153,6 +161,9 @@ jobs:
         run: python3 tests/error-text-forms-docker.py .
       - name: A Job past its deadline is reported, the same reason on another object is not
         run: python3 tests/job-failed-alert-docker.py .
+      - name: An old event that is written again opens nothing, a fresh one and one without a time do
+        if: ${{ !cancelled() }}
+        run: python3 tests/event-seen-lately-docker.py .
       - name: LLM usage that does not reach showback, and a refused record
         run: python3 tests/llm-usage-alerts-docker.py .
       - name: The relay permission alerts, against the lines the relay writes
@@ -171,6 +182,9 @@ jobs:
       - name: A provider that cannot connect, and an object that cannot be observed, open an alert that holds; a short fault opens none
         if: ${{ !cancelled() }}
         run: python3 tests/error-line-alerts-docker.py .
+      - name: A container that was stopped at its memory limit is reported once its restarts rise, and not for a reason that only stays on the metric
+        if: ${{ !cancelled() }}
+        run: python3 tests/container-memory-limit-docker.py .
       - name: Each log alert reads the lines of its own program, and no other row with the same text
         if: ${{ !cancelled() }}
         run: python3 tests/alert-line-source-docker.py .

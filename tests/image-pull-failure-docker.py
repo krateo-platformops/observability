@@ -48,6 +48,7 @@ OLD_WHERE = ("ResourceAttributes['telemetry.source'] = 'k8s-events' AND JSONExtr
              "JSONExtractString(Body, 'object', 'reason') IN ('Failed', 'ErrImagePull', 'ImagePullBackOff') AND "
              "positionCaseInsensitive(JSONExtractString(Body, 'object', 'message'), 'pull image') > 0")
 MINUTES = 25
+RECORDED = dt.datetime(2026, 12, 23, 23, 38, 7)  # t = 0 of the fixture
 
 
 def PRE_WHERE_OF(where):
@@ -70,6 +71,10 @@ def event_rows(start):
     for line in FIXTURE.read_text().splitlines():
         r = json.loads(line)
         ts = start + dt.timedelta(seconds=r["t"])
+        # the recorded node's times, moved to this run (0.1.139: a row counts only when its event was last seen shortly before)
+        for k in ("firstTimestamp", "lastTimestamp"):
+            if r["object"].get(k):
+                r["object"][k] = (dt.datetime.strptime(r["object"][k], "%Y-%m-%dT%H:%M:%SZ") + (start - RECORDED)).strftime("%Y-%m-%dT%H:%M:%SZ")
         rows.append((r["object"]["involvedObject"]["name"], r["t"], da.log_row(ts, {"type": r["type"], "object": r["object"]}, "", "k8s-events")))
     return rows
 
@@ -116,11 +121,15 @@ def main():
 
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(minutes=1)
 
+        # 10 minutes and a bit before the row: every readable last time below is then at most 900 seconds before it
+        FIRST = (now - dt.timedelta(seconds=660)).replace(microsecond=0)
+        at = lambda s: (FIRST + dt.timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
         def planted(reason, message, typ="ADDED", span=300, fields=True, last=None):
             obj = {"type": "Warning", "reason": reason, "message": message, "count": 3,
                    "involvedObject": {"kind": "Pod", "namespace": "lab", "name": "p-1"}}
             if fields:
-                first = dt.datetime(2026, 12, 25, 1, 0, 0)
+                first = FIRST
                 obj["firstTimestamp"] = first.strftime("%Y-%m-%dT%H:%M:%SZ")
                 obj["lastTimestamp"] = last if last is not None else (first + dt.timedelta(seconds=span)).strftime("%Y-%m-%dT%H:%M:%SZ")
             db.load([da.log_row(now, {"type": typ, "object": obj}, "", "k8s-events")])
@@ -142,17 +151,17 @@ def main():
         da.check(planted("BackOff", bo, fields=False) == 1, "a row without firstTimestamp is counted as before")
         da.check(planted("BackOff", bo, last="not a time") == 1, "a row whose lastTimestamp does not parse is counted as before")
         da.check(planted("BackOff", bo, last="") == 1, "a row with an empty lastTimestamp is counted")
-        da.check(planted("BackOff", bo, last="2026-12-25T00:59:00Z") == 1, "a row whose lastTimestamp is BEFORE the firstTimestamp is counted")
-        da.check(planted("BackOff", bo, last="2026-12-25T01:00:00Z") == 0, "a row whose last and first times are equal is not counted")
+        da.check(planted("BackOff", bo, last=at(-60)) == 1, "a row whose lastTimestamp is BEFORE the firstTimestamp is counted")
+        da.check(planted("BackOff", bo, last=at(0)) == 0, "a row whose last and first times are equal is not counted")
 
         def planted_first(first):
-            obj = {"type": "Warning", "reason": "BackOff", "message": bo, "count": 3, "firstTimestamp": first, "lastTimestamp": "2026-12-25T01:10:00Z",
+            obj = {"type": "Warning", "reason": "BackOff", "message": bo, "count": 3, "firstTimestamp": first, "lastTimestamp": at(600),
                    "involvedObject": {"kind": "Pod", "namespace": "lab", "name": "p-1"}}
             db.load([da.log_row(now, {"type": "ADDED", "object": obj}, "", "k8s-events")])
             return db.count(where, windowed=False)
 
         da.check(planted_first("") == 1 and planted_first("garbage") == 1, "an empty or unreadable firstTimestamp is counted")
-        da.check(planted_first("2026-12-25T01:00:00Z") == 1, "control: a readable firstTimestamp 10 minutes before the last is counted")
+        da.check(planted_first(at(0)) == 1, "control: a readable firstTimestamp 10 minutes before the last is counted")
         # one failure, two failures, 20 pods with one failure each: the first rows of a real failing pod
         failing = [(n, t, r) for n, t, r in rows if n.startswith("wrong-tag") and json.loads(r["Body"])["object"]["reason"] in ("Pulling", "Failed", "BackOff")]
         one = [r for n, t, r in failing if t <= 2.0]

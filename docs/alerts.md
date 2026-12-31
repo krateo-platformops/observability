@@ -112,6 +112,61 @@ thresholds and windows (the alerts with no rows in the window are left out):
 
 "Minutes ALERT" counts the minutes whose trailing window held at least the threshold.
 
+## Event alerts judge by when the event was last seen (0.1.139)
+
+An Event that nobody has seen for a while can be written again: a control plane that starts and
+copies its Events, a restored backup, a tool that changes a label. The collector then reads a
+`MODIFIED` or `ADDED` row whose stored time is now and whose own time is old. Counting it reports a
+fault that is over.
+
+`sre-pod-crashloop`, `sre-pod-oomkilled`, `sre-image-pull-failure`, `sre-pod-evicted`,
+`sre-probe-failing`, `sre-job-failed`, `sre-pod-unschedulable`, `sre-pod-sandbox-failure`,
+`sre-pvc-provisioning-failure`, `sre-loadbalancer-failure` and `sre-kubernetes-warning-burst`
+therefore carry `%SEEN_LATELY%`: a row counts when its Event was last seen at most **900 seconds**
+before the collector read it.
+
+- **Which time.** The newest of `series.lastObservedTime`, `lastTimestamp` and `eventTime`.
+- **No time.** An Event with none of the three, or with none that can be read, counts. So does one
+  dated ahead of the collector's clock, however far.
+- **Why 900.** `Timestamp` is the moment the collector READ the Event, not the moment the row
+  reached ClickHouse, so a row that waits in the exporter's queue keeps its age, for as long as the
+  exporter tries (6 hours). What makes a fresh Event old before it is read is short: the collector
+  starts its watch anew after 10 minutes, and until then it catches up on what it missed; the
+  program that writes an Event tries each one for 2 minutes. Together 12 minutes, and 3 more as a
+  margin. An Event of the newer kind (`events.k8s.io`) gets its last time up to 12 minutes late.
+- **What it does not see.** An Event that waited in its writer for more than 15 minutes because the
+  API server was away: a writer sends one after the other, so the later ones wait behind the first.
+  A fault that goes on writes new ones; one that happened once in that time (an eviction) is not
+  reported by these alerts. The same holds for the few Events that the collector still held when
+  ClickHouse came back after more than about 50 minutes: its queue has room for that long, then it
+  stops reading.
+- **What it still counts.** An old Event that is written again within 15 minutes of its last time.
+- **Clocks.** An Event's time comes from the clock of the program that writes it, for the kubelet the
+  node's. On a node whose clock is more than 15 minutes slow, every new Event looks old, and these
+  alerts are silent about what that kubelet reports; the same holds for every Event when the clock of
+  the collector's node is more than 15 minutes fast. No alert here reports a wrong clock: keep the
+  nodes' time synchronised. A clock that is fast on the writer's node hides nothing, but an old Event
+  written again then counts for longer.
+
+These event alerts do NOT carry it, on purpose:
+
+| alert | why |
+|---|---|
+| `sre-node-not-ready`, `sre-node-resource-pressure`, `sre-node-preempted` | most of their Events are written once, when the node's state changes, and the state can last. If that one row arrives late, it is the only sign. (`FreeDiskSpaceFailed` and `ImageGCFailed` repeat; the pressure Events beside them do not) |
+| `sre-volume-resize-issue` | `FileSystemResizeRequired` and `ExternalExpanding` are written once, and the volume can wait for days |
+| `sre-volume-attach-failure` | it has a condition of its own, 360 seconds, because its Event repeats every 2 minutes while the fault lasts |
+| the alerts on Krateo's own Events, `sre-kubernetes-events-missing` | they ask other questions |
+
+An old Event that is written again can open the first four; look at its last time before anything
+else. Where one of the eleven is about something that goes on (a pod, a claim or a load balancer that
+is tried again), a new try comes at least about every 5 minutes, so a fresh Event is never far. `sre-pod-unschedulable` fires at the start of the wait: the scheduler writes
+its Event at the first failed try and again at the second. After that it writes the same Event only
+every 30 minutes, with a last time of a few minutes before. Those rows count too, however long ago
+the wait began; between two of them the alert can return to OK while the pod still waits, as before.
+
+The runbooks that list Events show the Event's own time, not the stored one. An Event without a time of its own is shown with the time it was read; the column `time_is` says which of the two it is.
+`tests/event-seen-lately-docker.py` holds all of this.
+
 ## Measured behaviour
 
 Counts are matching rows over **7 days** on a live cluster (a production cluster). **A zero is not a
@@ -122,7 +177,7 @@ about whether your cluster has that problem.
 | alert | tier | source | threshold | window | rows in 7d |
 |---|---|---|---|---|---|
 | `sre-pod-crashloop` | core | events | above 0 | 5m | 69 |
-| `sre-pod-oomkilled` | core | events, `OOMKilling` and (0.1.137) the kubelet's `SystemOOM` | above 0 | 5m | 3 |
+| `sre-pod-oomkilled` | core | events, `OOMKilling` and (0.1.137) the kubelet's `SystemOOM`; (0.1.139) a gate on `otel_metrics_gauge`: a container's `k8s.container.restarts` rose and its last end has the reason `OOMKilled` | above 0 | 5m | 3 (events only) |
 | `sre-image-pull-failure` | core | events, the same event (pod and message) failing for 180 s or longer (0.1.128) | above 0 | 5m | 0 |
 | `sre-pod-unschedulable` | core | events | above 0 | 15m | 0 |
 | `sre-pod-evicted` | core | events | above 0 | 5m | 0 |
@@ -175,8 +230,11 @@ about whether your cluster has that problem.
 | `sre-volume-almost-full` | core | metric `k8s.volume.used_percent`, min per namespace and claim | above 90 | 15m | n/a (0.1.115, needs otel-collector-daemonset 0.1.60) |
 | `sre-alert-refused` | core | logs, alert-provider's refusal line, with a 24 h look-back gate | above 1 | 15m | n/a (0.1.115) |
 | `sre-widget-request-loop` | core | traces, the span `krateo.widget.read.loop` of `krateo-frontend` | above 1 | 15m | n/a (0.1.115, silent until the portal writes the span) |
-| `sre-audit-export-failing` | core | logs, a failure line newer than the recovery line of the same pod (paired by the pod's name, per signal, last 2 h) counted only once it is 5 minutes old, and not for a pod that is gone, or a `dropped: the export queue was full` line of the last 24 h | above 1 | 15m | n/a (0.1.115, silent until core-provider 2.13.185) |
+| `sre-audit-export-failing` | core | logs, a failure line newer than the recovery line of the same pod (paired by the pod's name, per signal, last 2 h) counted only once it is 5 minutes old, and not for a pod that is gone, or a `dropped: the export queue was full` line or an `otel export/sdk error` line about `/v1/logs` or a rest-dynamic-controller's plain line about a request given up or a `not delivered before the process exited` line (all three 0.1.139) of the last 24 h | above 1 | 15m | n/a (0.1.115, silent until core-provider 2.13.185) |
 | `sre-audit-queue-not-sent` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo.audit.queue.not_sent` (per program, namespace, pod and reason) rose in the last 24 h, or the program's own shutdown message `audit queue: records could not be sent before shutdown` (container log: the exact `msg` or `message` of a JSON line, or the message of a plain text line, never a text that contains it) is that new | above 1 | 15m | n/a (0.1.125). It reads the counter and the line of the audit library's queue (from v0.34.0 on). |
+| `sre-audit-records-waiting` | core | logs, a gate on `otel_metrics_gauge`: the newest reading of `krateo.audit.queue.waiting.oldest_age` of some program (not older than 3 minutes) is above 300 s | above 1 | 15m | only while `containerLogs` is `false` (0.1.139); needs the audit library v0.35.0 or later in the program |
+| `sre-audit-program-metrics-stopped` | core | logs, a gate on `otel_metrics_gauge` and `otel_metrics_sum`: snowplow or authn sent metrics in the last 24 h, none in the last 10 min, and a pod of it was Ready all that time | above 1 | 15m | only while `containerLogs` is `false` (0.1.139) |
+| `sre-audit-retention-too-short` | core | logs, the schema Job's line `schema: WARN table ...: expiry too short` or `... not as expected` about `krateo_audit` or `krateo_security_logs` in the last 49 h, from the release's own namespace | above 1 | 15m | n/a (0.1.139; fires at once where a table was made with a shorter limit) |
 | `sre-authn-not-running` | core | logs, no line `authn is running` of any authn pod for 130 minutes while other container logs of the namespace arrive | above 1 | 15m | n/a (off by default, `defaultAlerts.gates.authnRunningLine`) |
 | `sre-authn-signing-key-changed` | core | logs, a new `keyThumbprint` in authn's hourly line in the last 24 h, or pods that show different ones for two windows of 65 minutes | above 1 | 15m | n/a (off by default, `defaultAlerts.gates.authnRunningLine`) |
 | `sre-authn-certificates-not-issued` | core | logs, a gate: authn's line `certificate not issued in time` or a rise of `authn.certificate.wait.timed_out`, while `authn.certificate.issued` rose in no authn pod for about 9 minutes, or authn sends no metrics (0.1.138) | above 1 | 5m | n/a (0.1.137, off by default, `defaultAlerts.gates.authnCertificateTimeouts`, needs authn 0.108.0) |
@@ -303,8 +361,11 @@ in `values.yaml` and in this table:
 | `sre-incident-checks-unknown` | core | Medium | an incident cannot move on by itself and waits for a person; needs attention within a day. |
 | `sre-check-scripts-namespace-differs` | core | Medium | the settings of two charts disagree; nothing is broken, but the output of check scripts is not stored until they agree. |
 | `sre-alert-refused` | core | Medium | an Alert object exists but nobody evaluates it, so what it watches is unwatched and looks healthy. |
-| `sre-audit-export-failing` | core | High | a program's audit records do not reach the OTLP endpoint for more than 5 minutes; the records of that time may not be stored yet. |
+| `sre-audit-export-failing` | core | High | a program's audit records do not reach the OTLP endpoint for more than 5 minutes, or a program gave up a request with them or stopped before they were sent; the records of that time may not be stored. |
 | `sre-audit-queue-not-sent` | core | High | a program could not send audit records (its export queue counted them as not sent, by reason). |
+| `sre-audit-records-waiting` | core | High | only without container logs: audit records have waited in a program for more than 5 minutes. |
+| `sre-audit-program-metrics-stopped` | core | High | only without container logs: snowplow or authn runs, but nothing it sends has arrived for 10 minutes. It comes 10 to 25 minutes after the outage begins. |
+| `sre-audit-retention-too-short` | core | Medium | records are deleted earlier than set, or the table's limit cannot be read; the date on which the first one goes is known in advance, so it is a planned repair. |
 | `sre-nightly-review-partial` | core | Medium | the review ran with fewer sources, so its findings are incomplete; look within the day |
 | `sre-nightly-review-not-running` | core | Medium | nobody reviewed the platform last night; look within the day |
 | `sre-authn-sign-in-errors` | core | Medium | sign-ins fail at one address of authn; open sessions go on. When nobody gets a certificate, `sre-authn-certificates-not-issued` is the High one |
@@ -346,7 +407,7 @@ rendered. Such a rule declares it with `signal: containerLogs` in `defaultAlerts
 `templates/default-alerts.yaml` reads it, so a new rule needs the marker and nothing else.
 `tests/container-logs-gate.py` fails a rule that reads `ResourceAttributes['telemetry.source'] = ''`
 without it. An alert that has another source without container logs holds its container-log form under `fromContainerLogs`
-(0.1.137): `where`, and optionally `threshold`, `description`, `runbook` and `skipsForeignWorkloads`, take the place of the entry's
+(0.1.137): `where`, `evidenceWhere` (0.1.139), `threshold`, `description`, `runbook` and `skipsForeignWorkloads`, each optional, take the place of the entry's
 own fields while the switch is `true`; with `false` the entry renders as it stands. No Metric is dropped: none is read only by these rules. Pair `false` with the child collector's
 `mode: deployment`.
 
@@ -366,14 +427,16 @@ own fields while the switch is `true`; with `false` the entry renders as it stan
 | `sre-incident-checks-unknown` | core | container-log | `incident-provider`'s own `reason=ChecksUnknown` stdout line, whose fields filelog leaves in `Body`; no `telemetry.source` predicate, classified by its signal, so the guard cannot see it and the marker is set by hand |
 | `sre-check-scripts-namespace-differs` | core | container-log | the node collector's own mark `krateo.not_stored` = `namespace not configured` on a container's line (`telemetry.source = ''`) |
 | `sre-alert-refused` | core | container-log | alert-provider's own `[reconciler] Alert NAME refused: WHY` line (any service name: ServiceName is the instance label, so a hashed release name would blind the alert), `telemetry.source = ''`, with a 24 h look-back gate |
-| `sre-audit-export-failing` | core | container-log | a program's `audit records are not reaching the OTLP endpoint` line newer than its `audit records reach the OTLP endpoint again` line, the lines of one pod paired by the pod's name, per signal, `telemetry.source = ''`, any service name |
-| `sre-audit-queue-not-sent` | core | gate | a gate on `otel_metrics_sum` (a counter series of `krateo.audit.queue.not_sent` rose in the last 24 h, or the shutdown message of the queue was written in that time, the program's own message and not a text that contains it); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
+| `sre-audit-export-failing` | core | container-log | a program's `audit records are not reaching the OTLP endpoint` line newer than its `audit records reach the OTLP endpoint again` line, the lines of one pod paired by the pod's name, per signal; or `otel export/sdk error` with an address ending in `/v1/logs`; or `audit records were not delivered before the process exited` with `notDelivered` above 0, from the containers of core-provider and the composition controllers; or a plain line `DATE TIME ...` about a request given up (`Post ".../v1/logs": CAUSE` and the other wordings below) from the image `rest-dynamic-controller` (`container.image.name`); `telemetry.source = ''`, any service name |
+| `sre-audit-queue-not-sent` | core | both | a gate on `otel_metrics_sum` (a counter series of `krateo.audit.queue.not_sent` rose in the last 24 h) in both cases; with container logs also the queue's own shutdown message, without them the record `audit.gap` in `krateo_audit` (0.1.139, `fromContainerLogs`); the rows counted are any log rows |
+| `sre-audit-records-waiting`, `sre-audit-program-metrics-stopped` | core | stand-in | render only while the switch is `false` (`gate: withoutContainerLogs`, 0.1.139): gates on stored metrics, in place of the programs' own lines |
+| `sre-audit-retention-too-short` | core | gate | the schema Job's own line, `telemetry.source = ''`, container `apply`, the start of the line; the rows counted are any log rows. Without container logs nothing takes its place; with the schema applier off it is left out (`gate: schemaApplier`) |
 | `sre-llm-usage-not-accepted`, `sre-llm-usage-record-refused` | core | gate | the fixed lines of krateo-llm-usage-writer, `telemetry.source = ''`, the exact `msg` and `component`; the rows counted are any log rows |
-| `sre-collector-audit-records-lost`, `sre-collector-losing-data` | core | gate | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h); the rows counted are any log rows. Marked `containerLogs` so that an install with no log collection (a child cluster) does not render them (and, with the marker, they carry the container-log `evidenceWhere`) |
-| `sre-snowplow-register-filling`, `sre-snowplow-register-full` | core | gate | a gate on `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
+| `sre-collector-audit-records-lost`, `sre-collector-losing-data`, `sre-collector-queue-filling` | core | both | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h) or, for the queue, on `otel_metrics_gauge`: the collectors' own readings, stored with and without container logs, so the alerts render in both cases with the same condition (0.1.139, `fromContainerLogs`); the rows counted are any log rows. Only `evidenceWhere` differs: a container line, or without container logs a log row in the same five minutes as a reading of a collector's queue |
+| `sre-snowplow-register-filling`, `sre-snowplow-register-full` | core | gate | a gate on `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
 | `sre-snowplow-object-not-refreshed` | core | container-log | snowplow's line `cache.store.repair_unsupported`, `telemetry.source = ''`, the exact `msg`, any service name |
-| `sre-snowplow-api-server-unreachable` | core | gate | a gate on `otel_metrics_sum` and `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs` like the collector loss alerts |
-| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout (`403 Forbidden` too, a refused pass of a controller counted once, 0.1.130), and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
+| `sre-snowplow-api-server-unreachable` | core | gate | a gate on `otel_metrics_sum` and `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
+| `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout (`403 Forbidden` too, a refused pass of a controller counted once, 0.1.130, and with other words in front, 0.1.139), and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout, refused and `DNS lookup failed` text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
 | `sre-snowplow-credential-refused` | extended | container-log | snowplow's `err` object with status 401 or 403 and `err.deny_by` `apiserver` on a non-`customer` `work_origin` (0.1.76), without the message `prewarm.engine.seed.expected_deny` (0.1.120); or the message `prewarm.seed_loopback_token_unavailable` with an `err` text that begins `authn returned 401: ` or `authn returned 403: ` (0.1.120); no `telemetry.source` predicate |
 | `sre-telemetry-pipeline-stalled` | core | not | counts every log row of any source (k8s-objects and OTLP included), not container lines; `below 100` |
@@ -398,6 +461,7 @@ text can stand in many places: a program of another platform on the same cluster
 |---|---|
 | `%COLLECTED_LINE%` | the row is a line the node collector read from a container's log file. Such a row has no `ScopeName`, a record sent over OTLP has one; it does not carry `krateo.identity.unverified`; it is not dated more than 5 minutes ahead of now, so it cannot stay the newest line |
 | `%API_ROW%` | the row is one that the cluster collector made from the Kubernetes API, an event or a CompositionDefinition: it has no `ScopeName`, it is not a line of a log file, and it does not carry `krateo.identity.unverified` |
+| `%SEEN_LATELY%` | the event was last seen at most 900 seconds before the collector read it, or carries no time that can be read (above, "Event alerts judge by when the event was last seen") |
 | `%OWN_PROBE%`, `%OWN_USAGE_WRITER%`, `%OWN_COMPOSITION_CONTROLLER%` | the container that writes the line. The charts fix its name, while `ServiceName` is the name of the release |
 | `%OWN_AUTHN%` | authn's container. Its name follows the release's name, so `authn` counts as a whole word in it, and so does the pod's label `helm.sh/chart` |
 | `%LOG_NAMESPACE%` | the namespace in the path of the log file. The certificate alerts judge an address per namespace, and a refused composition is left out of `sre-krateo-composition-observe-failure` only beside the error lines of its own controller |
@@ -872,7 +936,13 @@ lets go, and a failure that has ended without a recovery line (the pod was repla
 carries the query that names service, namespace, endpoint and `since`. **The records written from `since` until the recovery line may not be stored yet; that period has to be named in the audit documents.**
 **A second vocabulary (authn 0.84.0, and any program that writes it).** JSON lines `OTLP export failed` (`signal` audit, traces or metrics, `endpoint`, `errorClass`, `failures`, `recordsLost`, `recordsRejected`; at most one a minute while it lasts) and `OTLP export works again` (`downFor`, `recordsLost`, `signal`, `endpoint`). The alert reads both vocabularies: a failure is core-provider's line OR `OTLP export failed` with `signal` = audit, a recovery is core-provider's line OR `OTLP export works again` with `signal` = audit, compared per pod and signal; a failing traces, metrics or logs export does not make it red. The sentence is read from `msg`, or from `message` in a line without `msg` (authn writes `message`); beside it only `signal` is read, so a program that writes the two sentences with other fields or another level counts the same. `audit records dropped: the export queue was full` (`recordsDropped`, `signal` always audit) has no recovery line: the alert is red for 24 hours after the last such line. **The sums in the runbook:** `recordsLost` is the total of the whole outage so far, so the query takes the highest value of each outage (per pod; the one in `works again` is the best) and never adds the lines of one outage together; `recordsDropped` counts since the line before, so those lines ARE added up; `failures` is not interesting; a line written right before a pod ended is real and counts. The numbers are approximate and belong in the audit documents. The metric `authn.audit.export.failed` is not used (it over-counts rejected records until authn 0.85.0). Tests: the failing, recovered, traces-only and dropped cases, and the two sums (an outage with `failed` lines 10, 25, 40 and `works again` 40 says 40, not 115; two `dropped` lines 5 and 7 say 12).
 
-**Until core-provider 2.13.185 is installed the programs write neither line and the alert stays silent;** this is stated here and not as a chart floor, because this chart does not install them. `tests/audit-export-failing-docker.py` runs the `where` in ClickHouse over
+**A third line (0.1.139): `otel export/sdk error`.** A program that sends with the OpenTelemetry SDK's own sender writes it when a request is given up; the cause is in `err`. The sender does not try such a request again and writes nothing when the next one works, so there is no pair to compare: one line whose `err` names an address that ends in `/v1/logs` counts at once, and holds the alert for 24 hours. Lines about `/v1/traces` or `/v1/metrics` do not count. The test uses seven lines as a program wrote them while its collector was replaced.
+
+**A fourth line (0.1.139): `audit records were not delivered before the process exited`.** core-provider and the composition controllers write it when they stop and records are left that no successful export carried; `notDelivered` is the number, an upper bound. There is no recovery line, so one line counts at once and holds the alert for 24 hours. It counts only with `notDelivered` above 0 and only from those containers, in any namespace, because a composition controller runs in the namespace of its definition. The line in the test is made from the program's source. The same case in a program with the shared audit queue, `audit queue: records could not be sent before shutdown`, is read by `sre-audit-queue-not-sent`.
+
+**A fifth line (0.1.139): the plain line of a rest-dynamic-controller.** It sends its audit records with the OpenTelemetry SDK's own sender and sets no error handler, so a request it gives up is only a line Go's log writes. Refused or no route: `2026/12/29 07:30:23 Post "http://.../v1/logs": CAUSE`. No answer: `processor export timeout: retry-able request failure: Post ...` after the date. The collector is busy (429, 502, 503, 504): `processor export timeout: retry-able request failure: body: ...`. A wrong address or another refusal: `failed to send logs to http://.../v1/logs: 404 ...`. Stored in part: `OTLP partial success: ... (3 logs rejected)`. There is no recovery line, so one line counts at once and holds the alert for 24 hours. core-provider writes the same line about its ordinary log export, so the alert counts it only from the image `rest-dynamic-controller`, whose OTLP logs are its audit records and nothing else. The test uses lines as both programs wrote them for the first form; the other forms are made from the sender's source. The runbook's query names the namespace.
+
+**Until core-provider 2.13.185 is installed the programs write neither of the first two lines and the alert stays silent about them;** this is stated here and not as a chart floor, because this chart does not install them. `tests/audit-export-failing-docker.py` runs the `where` in ClickHouse over
 failing only (silent for the first 5 minutes, then fires: a failure of seconds that is already over does not open it), failing then recovered, two services with one recovered, a failure line 3 hours old, the same service in two namespaces with one recovered, the hourly repeat, recovered then failed again, the lines on another source, and the pairing by the pod's name.
 
 ## `defaultAlerts.foreignWorkloads`: workloads of other platforms that run here (0.1.118)
@@ -895,7 +965,7 @@ HyperDX takes; past that it gives their number (0.1.130).
 **How long the list may be (0.1.133).** HyperDX refuses a condition of more than 10,000 characters, and an alert it refuses does not exist there. So the chart refuses to
 render when the list makes the condition of an alert longer than 9,000 characters, and names the alert. Entries with the same `name` and the same `exceptName` share one
 term in the condition: another namespace adds only the length of its pattern, and several hundred of them fit. An entry with a `name` or an `exceptName` of its own adds about 300
-characters, so about 16 of those fit. An entry whose namespace pattern contains `(?` or `\Q` always has a term of its own. One pattern for all customers
+characters, so about 16 of those fit; since 0.1.139 about 15, because `sre-pod-oomkilled` holds the list twice, for events and for the metrics of containers. An entry whose namespace pattern contains `(?` or `\Q` always has a term of its own. One pattern for all customers
 (`tenant-.+`) needs one entry.
 
 **`exceptName`.** The customer's own workloads are left out completely. The programs WE run inside the customer's platform (the platform's namespace, kyverno, certificate and secret operators) are not: nobody would notice if the alerting there is what fails. RE2 has no negative lookahead, so the exception is a field of its own: an event whose name matches `exceptName` is kept even when namespace and name match. An empty `exceptName` is refused (it is not read as "matches nothing"), and it needs `name`, which is required anyway. No names of ours are in the chart's defaults.
@@ -904,7 +974,7 @@ characters, so about 16 of those fit. An entry whose namespace pattern contains 
 
 | alert | filtered | why |
 |---|---|---|
-| `sre-pod-crashloop`, `sre-pod-oomkilled`, `sre-image-pull-failure`, `sre-probe-failing`, `sre-job-failed` | yes | a workload's own fault, read from its events |
+| `sre-pod-crashloop`, `sre-pod-oomkilled`, `sre-image-pull-failure`, `sre-probe-failing`, `sre-job-failed` | yes | a workload's own fault, read from its events; for `sre-pod-oomkilled` the metrics of a container are filtered by the same patterns |
 | `sre-pod-evicted` | yes | the node pressure behind it is `sre-node-resource-pressure`, which stays complete |
 | `sre-kubernetes-warning-burst` | yes | counts every Warning event, so a customer's fault would raise it |
 | `sre-container-not-ready` | no | a metric alert: its `labels` match a value, not a pattern, so it cannot take the filter |
@@ -932,6 +1002,7 @@ An ordinary customer order set two alerts to ALERT on the platform, and a third 
 - **The nightly review alerts** (0.1.138, off by default, `defaultAlerts.gates.nightlyReview`, both Medium) read the line a nightly review writes at its end, `[run] Completed: ...` or `[run] PartiallyCompleted: ...`, in one namespace (`defaultAlerts.nightlyReview.namespace`, empty = the release's) and from the container `review`. Turn them on after the first review has written that line, and only where a review runs every night. `sre-nightly-review-partial` judges the newest review: it fires when `degraded=[...]` names a source that `defaultAlerts.nightlyReview.expectedMissing` does not, and also when that list is empty or cannot be read. `expectedMissing` is empty by default: an installation without the assistants' database login adds `kagent-sessions` and `agent-analysis`, and takes both out again when the login comes. Check the review's value `config.clickhouseUrl` before you turn the alerts on: while it is empty, `clickhouse` is missing every night. `sre-nightly-review-not-running` fires when no review has finished for 27 hours. A review started by hand writes the same line, so it can hide a missed night.
 - **`sre-check-scripts-namespace-differs`** (0.1.138, Medium; otel-collector-daemonset 0.1.72 or later) fires when a pod with the name of a check or repair script ran in a namespace that the node collector's `scriptOutput.namespaces` does not hold. Its output was not stored. Most likely incident-provider's `checks.namespace` and that list differ; set both from one place. One row is one line of output, so the runbook's query counts the pods. It is silent for a script that prints nothing, and OK only says that no such pod wrote anything lately. A pod that merely has such a name fires it too. Tested by `tests/alert-line-source-docker.py`.
 - **`sre-assistant-crashed`** (0.1.138, High) fires when a container named `kagent` wrote a crash report or was restarted in the last hour. `sre-app-panic` and `sre-app-out-of-memory` leave `autopilot`, `agentiko` and `incident-agent` out by name, because their lines quote other programs' errors; this alert reads the node collector's mark for a line that is not JSON (otel-collector-daemonset 0.1.73), not what an assistant says. The two leave the marked rows out, so from that version on one crash does not set off this one and them. With an older collector the crash report is not seen here, restarts are counted without it, and a crash text still counts in the two, except for the programs they leave out by name; a container that keeps crashing also sets off `sre-pod-crashloop`. The restarts are compared with the last value from before that hour, up to a day old, so a restart while the collector was away counts, and an older pod with earlier restarts fires once when its readings begin. Every restart counts, also one after a failed health check. It doesn't see a pod that is replaced instead of restarted, a process that is stopped while its container goes on, or a crash report written as JSON. Until otel-collector-daemonset 0.1.73 only the restarts count here. Tested by `tests/assistant-crash-alert-docker.py` with made-up rows.
+- **The retention alert** (`sre-audit-retention-too-short`, 0.1.139, Medium) reads the line of the schema Job about the limit of `krateo_audit` and of `krateo_security_logs`. It fires for `too short` and for `not as expected` (a limit in another form); `too long` and `missing` stand in the log only, because nothing is deleted too early. It fires at once, with the first upgrade, on every installation whose table was made with a shorter limit, for example 365 or 730 days. After the repair it goes quiet up to 49 hours later. It needs container logs, the schema applier (`gate: schemaApplier`) and, for `krateo_audit`, `auditPage.enabled`. See [audit-retention](audit-retention.md).
 
 ## `sre-gateway-config-*`: a gateway that silently does without part of its configuration (0.1.114)
 
@@ -1384,20 +1455,22 @@ problem. Run in `tests/definition-alerts-docker.py` (case i) over real line shap
 whatever `sa_dial` says; refresher, cohort-seed and the other background origins count in no rule with `sa_dial` absent,
 false or true; other statuses count in neither; and a control shows the 0.1.74 where counted the background rows.
 
-## `sre-rbac-denied-burst` and the wording `403 Forbidden` (0.1.130)
+## `sre-rbac-denied-burst` and the wording `403 Forbidden` (0.1.130, 0.1.139)
 
-A denial is recognised as `is forbidden: User ...` and as `403 Forbidden[, <kind>]`, in two shapes:
+A denial is recognised as `is forbidden: User ...` and as `403 Forbidden[, <kind>]`, in three shapes:
 
-- with words in front, `<step> failed: 403 Forbidden`, anywhere in the line;
-- bare, as the beginning of the line's own `err` or `error` (or of a part of it after `; `), followed by nothing, a comma or a semicolon. A sentence such as
-  `HTTP error: 403 Forbidden` or `403 Forbidden by the gateway` does not count.
+- with `failed: ` in front, `<step> failed: 403 Forbidden`, anywhere in the line;
+- bare, as the beginning of the line's own `err` or `error` (or of a part of it after `; `), followed by nothing, a comma or a semicolon;
+- with other words in front (0.1.139), `<step>: 403 Forbidden`, in the line's own `err` or `error`, followed by the same.
+
+A sentence such as `403 Forbidden by the gateway` does not count, nor do the words `HTTP error: 403 Forbidden`; a web request that is refused in other words (`failed to fetch URL : 403 Forbidden`) counts. Another refusal in the same text still counts.
 
 **One refusal, one count.** A controller built on provider-runtime writes two lines for one refused pass: its own (`Cannot observe external resource`, with the
 key `request`) and controller-runtime's `Reconciler error`, which repeats the text with the step in front (`observe failed: 403 Forbidden, secrets`). The second is
-counted and the first is left out, by its `msg` and the key `request`, for the messages whose pass always returns the error. A line with no second one
+counted and the first is left out, by its `msg` and the key `request`, for the messages whose pass returns the error (after a failed create, a refused write of the annotations is not counted: that pass returns the create's error). A line with no second one
 (`Cannot disconnect from provider`, or a controller that writes no `Reconciler error`) counts by itself. The older wording is counted per line, as before. Limits: a pass
-whose status write fails as well returns that error instead, so its denial is not counted in that pass; a text with other words directly in front
-(`reading the settings: 403 Forbidden`) is not recognised. `tests/error-text-forms-docker.py` runs each pair, the controls and the counter-tests.
+whose status write fails as well returns that error instead, so its denial is not counted in that pass; words directly in front without a colon
+(`the answer was 403 Forbidden`) are not recognised. `tests/error-text-forms-docker.py` runs each pair, the controls and the counter-tests.
 
 ## `sre-snowplow-credential-refused` (0.1.76)
 
@@ -1522,7 +1595,18 @@ Core-provider and the providers that connect to a system also write `Reconciler 
 `sre-krateo-composition-observe-failure`; a composition's own controller writes only the one line.
 
 **`sre-pod-oomkilled`** also counts the kubelet's event `SystemOOM`: the node ran out of memory and stopped a process that belongs to no container. Kubernetes writes no event when a container passes its own limit; one that keeps doing so
-is reported by `sre-pod-crashloop`, a single stop is not reported.
+is reported by `sre-pod-crashloop`.
+
+**A single stop at a container's own limit.** From 0.1.139 on it is reported when Kubernetes gives OOMKilled as the reason. `sre-pod-oomkilled` also reads the metric `k8s.container.restarts`. It fires when the restarts of a container rose in the last 30 minutes and the reason of its last end
+(`k8s.container.status.last_terminated_reason`) is `OOMKilled`. The reason stays on the metric for as long as the container runs, so the rise is needed as well; both are read per pod uid, because a StatefulSet's new pod has the
+old one's name. The alert holds for about 30 minutes after the stop. While it does, the rows shown with it are any log rows, not the cause: query 2 of the runbook names the container.
+A container that keeps passing its limit is also reported by `sre-pod-crashloop`.
+
+- **It needs otel-collector-deployment 0.3.41 or later.** With an older one no reason is stored, only the events count, and the silence says nothing about containers.
+- **Not seen:** a process that is stopped while its container goes on, a container that is not started again (a Job's pod: `sre-job-failed`), and a stop before the first reading of a new pod, whose restarts then never rise.
+- The patterns of `defaultAlerts.foreignWorkloads` leave out the containers of the pods they match, as they do for events.
+
+`tests/container-memory-limit-docker.py` runs the condition over made-up readings, with a counter-test for each term.
 
 `tests/error-line-alerts-docker.py` runs the conditions over the lines and events that real controllers wrote in an hour (`tests/fixtures/controller-error-lines.jsonl`), over slower rhythms and short faults, with a counter-test for each term.
 
@@ -1668,8 +1752,10 @@ The alerts are Alert and Metric CRs only; no ClickHouse CR change.
 
 `sre-collector-audit-records-lost` (Critical) and `sre-collector-losing-data` (High) read the loss counters the collectors write about themselves (`config.selfTelemetry`, one definition for the daemonset, deployment, gateway and tailsampling charts). The counters are cumulative since the collector started, so "max at or above 1" alone would stay red until that collector restarted and hide the next loss. They are LOG alerts with a look-back gate, the shape of the gateway config alerts: the `where` is one scalar subquery over `otel_metrics_sum`, true while some series ROSE, and the alert counts the window's log rows while it holds. A series is all the attributes of a row (the pod and the other resource attributes, reason, exporter, receiver, the signal and transport the collector writes, from otel-collector-daemonset 0.1.65) plus the counter's start time, so a restart is a new series and each signal and each transport is a series of its own; it rose when its largest value in the last 24 hours is larger than its largest value before that (0 when it did not exist), looking back 48 hours. So the alert is red for 24 hours after the last loss and then off; a second loss turns it red again; a loss during a ClickHouse outage shows once the store is back, because the counter still holds it. Being log alerts they open an Incident. The rows HyperDX shows with the alert are not the cause: the first sentence of the description says so and the runbook holds the query that names the pod, reason, exporter and receiver, how many were lost and between which two readings; for audit records that is what belongs in the audit documents. `tests/collector-loss-window-docker.py` runs the `where` from values.yaml against rows of known ages in ClickHouse, and reports the rows the query reads.
 
+Without container logs (`defaultAlerts.containerLogs` false) the two, and `sre-collector-queue-filling`, render too from 0.1.139 on, with the same condition and severity. The alerts read the collector's own counters, as last stored by a running collector. That needs otel-collector-daemonset 0.1.60 or later with `config.selfTelemetry` on; from 0.1.64 on the queues in front of the store are sized in bytes and refuse when full, which is what the queue alert was written for. The runbook of `sre-collector-audit-records-lost` then names `sre-audit-queue-not-sent`, because `sre-audit-export-failing` does not render without container logs. An entry's `fromContainerLogs` must set `where` or `evidenceWhere`; without either the chart does not render. `tests/collector-alerts-without-logs-docker.py` runs them that way.
+
 Limits, stated and tested:
-- A log alert counts log rows, so it cannot fire while no log row arrives in its window (log collection down). It reads `otel_metrics_sum` with an unqualified name, which the `hyperdx` user may select.
+- A log alert counts log rows, so it cannot fire while no log row arrives in its window (log collection down). Without container logs those rows are events and what programs send over OTLP. It reads `otel_metrics_sum` with an unqualified name, which the `hyperdx` user may select.
 - A loss right before a collector restarts during a ClickHouse outage is in no counter: the counter lives in the collector's memory and a collector cannot start while ClickHouse is away (its exporters create their tables at start). Records dropped in that window are visible only in the senders' own counts (their recordsLost / recordsDropped log lines) and logs. The sealed audit table cannot show them: it seals only what arrived, so an intact chain says nothing about completeness.
 - `otel-collector-deployment` ships with `selfTelemetry.enabled: false`: its default image (ghcr.io/krateo-platformops/otel-collector up to 1.0.11, core v0.118.0) compiles in no otlp receiver, and the render fails when it is turned on with that image. **As long as that collector (the events collector) runs on that image its own losses are only on its port 8888: no alert and no table of this chart reads them.**
 - `otel-collector-export` has no ClickHouse and writes only to outside destinations, so its own statistics stay on its port 8888 and are not collected by this.

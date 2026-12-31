@@ -10,6 +10,7 @@
 # The same job also runs tests/audit-page-table-docker.py (0.1.129, docs/audit-page-table.md): the Audit page's prepared table, its views and its
 # alerts on the same server image (a step of this workflow, not a workflow of its own: GitHub allows 50 referenced workflows).
 # And tests/security-log-table-docker.py (0.1.134, docs/security-log-table.md): the table for security logs, its logins, its expiry and its check.
+# And tests/audit-retention-docker.py (0.1.139, docs/audit-retention.md): the line and the alert when krateo_audit has another limit than set.
 #
 # A separate workflow, like check-sandbox-verdict: lint.yaml is the org-wide canonical chart lint.
 
@@ -22,11 +23,13 @@ on:
       - "tests/billing-views-docker.py"
       - "tests/audit-page-table-docker.py"
       - "tests/security-log-table-docker.py"
+      - "tests/audit-retention-docker.py"
       - "tests/vendored.py"
       - "tests/sandbox-verdict-docker.py"
       - "docs/billing-views.md"
       - "docs/audit-page-table.md"
       - "docs/security-log-table.md"
+      - "docs/audit-retention.md"
       - ".github/workflows/check-billing-views.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
@@ -37,6 +40,7 @@ on:
       - "tests/billing-views-docker.py"
       - "tests/audit-page-table-docker.py"
       - "tests/security-log-table-docker.py"
+      - "tests/audit-retention-docker.py"
       - "tests/vendored.py"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
@@ -93,3 +97,5 @@ jobs:
         env:
           SECURITY_LOG_REPLICATED: "1"
         run: python3 tests/security-log-table-docker.py .
+      - name: The limit of krateo_audit, its line and its alert on ClickHouse 26.10.3.7
+        run: python3 tests/audit-retention-docker.py .

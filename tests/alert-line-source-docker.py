@@ -39,6 +39,7 @@ ALL = [x for g in GATES for x in ("--set", f"defaultAlerts.gates.{g}=true")] + [
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 HOUR, DAY = 60, 24 * 60
 CONTROLLER = "widgets-v1-controller"
+SDK_LINES = [json.loads(x) for x in (HERE / "fixtures/otel-export-error-lines.jsonl").read_text().splitlines()]  # as the program wrote them
 # these look for a text in the lines of any program, or read another table: no program to name
 ANY_PROGRAM = {"sre-krateo-composition-reconcile-error", "sre-app-panic", "sre-app-out-of-memory", "sre-certificate-expiry-warning", "sre-rbac-denied-burst", "sre-upstream-timeouts",
                "sre-maintenance-window-open-too-long", "sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-audit-page-check-stopped"}
@@ -154,8 +155,9 @@ LINES = {
     "sre-assistant-crashed": (RAISE, lambda: [crash(5)], None),
     "sre-check-scripts-namespace-differs": (RAISE, lambda: [script(5)], None),
     "sre-alert-refused": (RAISE, lambda: [line(5, "krateo-alert-provider", {"level": "INFO", "msg": "[reconciler] Alert krateo-system/made-up refused: made up"})], None),
-    "sre-audit-export-failing": (RAISE, lambda: [line(10, "snowplow", {"level": "ERROR", "msg": "audit records are not reaching the OTLP endpoint"})], None),
+    "sre-audit-export-failing": (RAISE, lambda: [line(10, "snowplow", saved) for saved in SDK_LINES if "/v1/logs" in saved["err"]], None),
     "sre-audit-queue-not-sent": (RAISE, lambda: [line(10, "snowplow", {"level": "WARN", "msg": "audit queue: records could not be sent before shutdown"})], None),
+    "sre-audit-retention-too-short": (RAISE, lambda: [line(10, "krateo-observability-clickhouse-schema", "schema: WARN table default.krateo_audit: expiry too short: found: made up", container="apply")], None),
     "sre-authn-not-running": (QUIET, lambda: [authn(10)], None),
     "sre-authn-signing-key-changed": (RAISE, lambda: [authn(m, "b" * 16) for m in (5, 65)], lambda: [authn(m) for m in range(125, 6 * DAY, HOUR)]),
     "sre-authn-certificates-not-issued": (RAISE, lambda: [line(3, "authn", {"level": "warn", "service": "authn", "message": "certificate not issued in time"})], None),
@@ -251,6 +253,25 @@ def main():
                     expect(name, "the same lines from another container", rows, not works)
                     expect(name, "control: the same, without the container", rows, works, without(name, " AND " + sql))
 
+        # sre-audit-export-failing reads several sentences; each one with the program that writes it
+        name = "sre-audit-export-failing"
+        at_exit = [json.loads(x) for x in (HERE / "fixtures/audit-export-shutdown-lines.jsonl").read_text().splitlines()]      # text from the source, no real line yet
+        for label, own in (("core-provider, stopped with records left", [line(10, "core-provider", at_exit[0])]),
+                           ("a composition controller, stopped with records left", [line(10, "widgets-v1-controller", at_exit[1])]),
+                           ("a composition controller", [controller(10, "audit records are not reaching the OTLP endpoint", error="made up")]),
+                           ("authn", [line(10, "authn", {"level": "error", "service": "authn", "signal": "audit", "message": "OTLP export failed"})]),
+                           ("authn, its queue was full", [line(10, "authn", {"level": "error", "service": "authn", "signal": "audit", "recordsDropped": 3, "message": "audit records dropped: the export queue was full"})])):
+            expect(name, f"the line of {label}", own, True)
+            expect(name, f"the line of {label}, sent over OTLP", changed(own, scope="example/library"), False)
+        plain = [json.loads(x) for x in (HERE / "fixtures/rest-controller-export-lines.jsonl").read_text().splitlines()]      # as the programs wrote them
+        plain += [json.loads(x) for x in (HERE / "fixtures/rest-controller-export-forms.jsonl").read_text().splitlines()]      # made from the source
+        bare = lambda x, **kw: line(10, "widgets-v1-controller", x["line"], **{"container.image.name": x["image"]}, **kw)
+        for x in plain:
+            own = x.get("want", x["image"].endswith("/rest-dynamic-controller"))
+            expect(name, f"the plain line {x['line'][20:60]} of {x['image'].split('/')[-1]}", [bare(x)], own)
+            expect(name, f"the plain line {x['line'][20:60]} of {x['image'].split('/')[-1]}, sent over OTLP", changed([bare(x)], scope="example/library"), False)
+        expect(name, "the lines about /v1/traces of the same program", [line(10, "snowplow", x) for x in SDK_LINES if "/v1/traces" in x["err"]], False)
+        expect(name, "the line of a stopped program, from another container", [line(10, "web", at_exit[0])], False)
         issued([])
 
         # the check scripts' namespace

@@ -5,7 +5,7 @@
 # Moving one to the marked side takes a measurement of what its rows do while the fault stands (evidence/ovh-2026-12-24-pull25 for image pull).
 sre-krateo-definition-waiting-for-controller: 'OK also comes when the pulls stop or the definition is deleted (the reading goes stale), not only when a pod is available'
 sre-pod-crashloop: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (BackOff rows back off up to 5 minutes)
-sre-pod-oomkilled: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
+sre-pod-oomkilled: 'a one-off fault: OK comes about 30 minutes after the stop, whether or not the cause is repaired, so it says only that no new one came'
 sre-image-pull-failure: 'the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (measured: 0.1.120 widens the where for that)'
 sre-pod-unschedulable: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists (FailedScheduling is retried with growing delay)
 sre-pod-evicted: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
@@ -50,9 +50,12 @@ sre-collector-audit-records-lost: 'reads an increase of a counter: OK means no n
 sre-llm-usage-not-accepted: 'OK also comes when the writer stops or has nothing to send for hours, not only when showback accepts the usage again'
 sre-llm-usage-record-refused: 'OK means that no such line came for 24 hours; a record older than 32 hours is not sent again and stays out'
 sre-audit-queue-not-sent: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
+sre-audit-records-waiting: 'OK also comes when the program ended with its records, or when its readings stopped'
+sre-audit-program-metrics-stopped: 'OK also comes 24 hours after the last reading, or when the pod is gone, not only when the program sends again'
 sre-authn-not-running: 'OK also comes when the other container logs of the namespace stop arriving (the alert then cannot judge), not only when authn writes its line again'
 sre-authn-certificates-not-issued: 'OK also comes when nobody tries to sign in, or when neither the line nor the counters arrive; a person closes it'
 sre-authn-certificates-delayed: 'OK also comes when nobody tries to sign in; a person closes it'
+sre-audit-retention-too-short: 'OK also comes when the schema Job''s line no longer arrives (one line a day), not only when the limit was raised'
 sre-authn-signing-key-changed: 'OK comes 24 hours after the change by itself; it does not say that the change was explained'
 sre-collector-losing-data: 'reads an increase of a counter: OK means no new increments, not that the cause is gone'
 sre-collector-audit-queue-copy-gone: 'goes quiet 24 hours after the last reading whether or not the volume was drained: OK is no proof that the records were delivered'

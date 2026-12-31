@@ -3,7 +3,7 @@
 
 Many conditions are a question: (SELECT count() ...) > 0. While the answer is yes, every log row of the interval matches, so the rows shown with the alert, and the workloads
 they name, say nothing about the fault. Such an alert carries the annotation observability.krateo.io/records: context. An alert that picks its own rows must not carry it: with it,
-two different faults would look like one. The chart is rendered with every alert switched on. It fails when
+two different faults would look like one. The chart is rendered with every alert switched on, and once more without container logs for the alerts that exist only there. It fails when
   - an alert looks back (its where has a subquery) and fires on a finding (thresholdType is not `below`), is not marked and not in OWN_ROWS;
   - an alert is marked and has no subquery, or is in OWN_ROWS, or the mark has another value than `context`;
   - a name in OWN_ROWS is not rendered;
@@ -21,7 +21,7 @@ import sys
 import yaml
 
 KEY, VALUE = "observability.krateo.io/records", "context"
-MARKED = 37
+MARKED = 41
 # these have a subquery and still pick their own rows: the subquery only leaves rows out or narrows them
 OWN_ROWS = {"sre-krateo-composition-reconcile-error", "sre-krateo-composition-refused", "sre-krateo-composition-observe-failure", "sre-krateo-provider-connection-failure",
             "sre-krateo-definition-stuck-converging", "sre-krateo-definition-waiting-for-controller"}
@@ -31,6 +31,11 @@ ON = [x for g in ("postgresBackupCheck", "certificateAuthorities", "authnRunning
 
 
 def render(root, *args):
+    """Every alert of the render, and those that render only where container logs are not collected."""
+    return {**rendered(root, *args, "--set", "defaultAlerts.containerLogs=false"), **rendered(root, *args)}
+
+
+def rendered(root, *args):
     out = subprocess.run(["helm", "template", "krateo-observability", str(root / CHART), "--namespace", "krateo-system", *args], check=True, capture_output=True, text=True).stdout
     return {d["metadata"]["name"]: d for d in yaml.safe_load_all(out) if d and d.get("kind") == "Alert"}
 

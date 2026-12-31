@@ -15,7 +15,9 @@ on:
       - "tests/alert-provider-stalled-docker.py"
       - "tests/alert-refused-docker.py"
       - "tests/audit-export-failing-docker.py"
+      - "tests/fixtures/otel-export-error-lines.jsonl"
       - "tests/audit-queue-alert-docker.py"
+      - "tests/audit-alerts-without-logs-docker.py"
       - "tests/alerts-own-text-docker.py"
       - "tests/runbook-queries-docker.py"
       - "tests/billing-views-docker.py"
@@ -47,7 +49,9 @@ on:
       - "tests/alert-provider-stalled-docker.py"
       - "tests/alert-refused-docker.py"
       - "tests/audit-export-failing-docker.py"
+      - "tests/fixtures/otel-export-error-lines.jsonl"
       - "tests/audit-queue-alert-docker.py"
+      - "tests/audit-alerts-without-logs-docker.py"
       - "tests/alerts-own-text-docker.py"
       - "tests/runbook-queries-docker.py"
       - "tests/billing-views-docker.py"
@@ -113,13 +117,17 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 tests/alert-refused-docker.py .
       # sre-audit-export-failing compares, per pod, the newest failure line with the newest recovery line; the where is run whole in ClickHouse.
-      - name: sre-audit-export-failing over the two lines a program writes
+      - name: sre-audit-export-failing over the lines programs write
         if: ${{ !cancelled() }}
         run: python3 tests/audit-export-failing-docker.py .
       # sre-audit-queue-not-sent: the 24-hour rule of the counter, and the program's own message in each form a program writes it.
       - name: sre-audit-queue-not-sent over the counter and the program's own message
         if: ${{ !cancelled() }}
         run: python3 tests/audit-queue-alert-docker.py .
+      # Where container logs are not collected: records not sent, records that wait, and a program that runs but sends nothing. Quiet and red cases, with counter-tests.
+      - name: The alerts about audit records without container logs
+        if: ${{ !cancelled() }}
+        run: python3 tests/audit-alerts-without-logs-docker.py .
       # The two alerts over authn's hourly line (off by default): quiet and red cases, and the runbooks' queries.
       - name: sre-authn-not-running and sre-authn-signing-key-changed over authn's line
         if: ${{ !cancelled() }}

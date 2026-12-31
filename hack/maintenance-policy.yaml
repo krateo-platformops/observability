@@ -58,9 +58,12 @@ sre-collector-losing-data: {policy: Ignore, why: "records lost after the retries
 sre-llm-usage-not-accepted: {policy: Suppress, why: "an upgrade of showback refuses or misses passes for a while, the usage is sent again, and a failure that stays fires after the window"}
 sre-llm-usage-record-refused: {policy: Suppress, why: "a record is not urgent within a window, and the line holds the alert for 24 hours, so it fires after it"}
 sre-audit-queue-not-sent: {policy: Ignore, why: "records a program could not send must be heard, inside a maintenance window too: planned work does not send them later"}
+sre-audit-records-waiting: {policy: Ignore, why: "records that wait are only in their program's memory, and planned work is what ends programs"}
+sre-audit-program-metrics-stopped: {policy: Suppress, why: "planned work on the collector or the store stops the metrics, and a state that stays fires after the window"}
 sre-authn-not-running: {policy: Suppress, why: "authn is down while its pod or its node is being restarted"}
 sre-authn-certificates-not-issued: {policy: Suppress, why: "planned work on the control plane stops the signer, and a state that stays fires after the window"}
 sre-authn-certificates-delayed: {policy: Suppress, why: "planned work on the control plane slows the signer, and a state that stays fires after the window"}
+sre-audit-retention-too-short: {policy: Ignore, why: "downtime never changes a table's limit, and records are deleted for good"}
 sre-authn-sign-in-errors: {policy: Suppress, why: "planned work on authn or its identity provider fails sign-ins, and a state that stays fires after the window"}
 sre-nightly-review-partial: {policy: Suppress, why: "planned work takes a source away for one night; the state is held until the next review, so it fires after the window"}
 sre-nightly-review-not-running: {policy: Suppress, why: "planned work can cost one night's review, and a state that stays fires after the window"}

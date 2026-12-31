@@ -47,6 +47,7 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [audit-page-table](./audit-page-table.md) — the narrow copy of krateo_audit that the Audit page reads, its two refreshable views, the switch, the rights and the three alerts
   into `showback.usage_records` and `cmp.health_records`: sources, exclusions, idempotence, the definer, ingestion safety, no backfill.
 - [security-log-table](./security-log-table.md) — an optional table of its own for security logs: database, logins, expiry and the check of its sources (off by default)
+- [audit-retention](./audit-retention.md) — how many days krateo_audit keeps its records, the line and the alert when a table has another limit, and how to raise it by hand
 - [log](./log.md) — curated history (incidents, renames, version-bump lessons).
 - [clickhouse-tls](./clickhouse-tls.md) — TLS between ClickHouse (and Keeper) and their clients, as an option, off by default: the values, the
   certificate (a Secret or cert-manager), the order to switch it on, the way back.

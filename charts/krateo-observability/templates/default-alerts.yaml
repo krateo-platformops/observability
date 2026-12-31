@@ -21,7 +21,7 @@
   install. Entries carry a `tier` (core | extended); extended ones ship only when
   defaultAlerts.extended is set. Entries with `signal: containerLogs` ship only when
   defaultAlerts.containerLogs is set (default true); an entry with `fromContainerLogs` always ships, and reads container logs only then. An entry with `gate: sessionRelay` ships only when
-  defaultAlerts.sessionRelay.enabled is set (default false). An entry with `gate: gates.<name>` ships only when defaultAlerts.gates.<name> is true (all default false).
+  defaultAlerts.sessionRelay.enabled is set (default false). An entry with `gate: withoutContainerLogs` ships only when defaultAlerts.containerLogs is false. An entry with `gate: gates.<name>` ships only when defaultAlerts.gates.<name> is true (all default false).
 
   DEPENDENCY: the Alert CRD comes from alert-provider-crd, so these must apply AFTER it. If you
   install THIS chart standalone without that CRD, set defaultAlerts.enabled=false.
@@ -72,8 +72,13 @@
 {{- $connectLines := false }}
 {{- $steadyJob := include "krateo-observability.maintenanceSyncIsSteady" . }}
 {{- range $all }}
+{{- /* A container-log form without a condition and without an evidence of its own (0.1.139) says nothing about container logs: most likely a forgotten where. Refused whether or not container logs are collected. */}}
+{{- if hasKey . "fromContainerLogs" }}{{ $form := .fromContainerLogs | default dict }}
+{{- if not (or $form.where $form.evidenceWhere) }}{{ fail (printf "default alert %q: fromContainerLogs sets neither where nor evidenceWhere; set one of them, or leave fromContainerLogs out" .name) }}{{ end }}
+{{- end }}
 {{- /* Gate `maintenanceSync` (0.1.121): an entry that reads krateo_maintenance_windows renders only where that table is made and filled: ClickHouse, the schema applier and
-       maintenanceSync, the three conditions templates/maintenance-sync.yaml has. */}}
+       maintenanceSync, the three conditions templates/maintenance-sync.yaml has. Gate `schemaApplier` (0.1.139): an entry that reads a line of the schema Job renders only
+       where the Job runs (ClickHouse and the schema applier); templates/NOTES.txt says so where it is left out. */}}
 {{- /* Tier gate: `core` always ships; `extended` only when defaultAlerts.extended is set. An entry
        with no tier is treated as core, so a values override that predates tiering keeps working. */}}
 {{- /* fromMaintenanceSync (0.1.138): the form of an entry where the maintenance-window sync starts a Job at least every 10 minutes. There its fields, the tier among them, replace
@@ -88,7 +93,7 @@
        (filelog), which a collector without logsCollection never ships, so with
        defaultAlerts.containerLogs false it is not rendered rather than false-firing (below) or
        blind (above). An entry with no signal is unaffected. */}}
-{{- if and (or (ne (.gate | default "") "sessionRelay") $.Values.defaultAlerts.sessionRelay.enabled) (or (not (hasPrefix "gates." (.gate | default ""))) (index ($.Values.defaultAlerts.gates | default dict) (trimPrefix "gates." .gate))) (or (ne (.tier | default "core") "extended") $.Values.defaultAlerts.extended) (or (ne (.signal | default "") "containerLogs") $.Values.defaultAlerts.containerLogs) (or (ne (.gate | default "") "maintenanceSync") (and $.Values.maintenanceSync.enabled $.Values.schemaApplier.enabled $.Values.clickstack.clickhouse.enabled)) (or (ne (.gate | default "") "auditPage") (and $.Values.auditPage.enabled $.Values.schemaApplier.enabled $.Values.clickstack.clickhouse.enabled)) }}
+{{- if and (or (ne (.gate | default "") "withoutContainerLogs") (not $.Values.defaultAlerts.containerLogs)) (or (ne (.gate | default "") "sessionRelay") $.Values.defaultAlerts.sessionRelay.enabled) (or (not (hasPrefix "gates." (.gate | default ""))) (index ($.Values.defaultAlerts.gates | default dict) (trimPrefix "gates." .gate))) (or (ne (.tier | default "core") "extended") $.Values.defaultAlerts.extended) (or (ne (.signal | default "") "containerLogs") $.Values.defaultAlerts.containerLogs) (or (ne (.gate | default "") "maintenanceSync") (and $.Values.maintenanceSync.enabled $.Values.schemaApplier.enabled $.Values.clickstack.clickhouse.enabled)) (or (ne (.gate | default "") "auditPage") (and $.Values.auditPage.enabled $.Values.schemaApplier.enabled $.Values.clickstack.clickhouse.enabled)) (or (ne (.gate | default "") "schemaApplier") (and $.Values.schemaApplier.enabled $.Values.clickstack.clickhouse.enabled)) }}
 {{- /* fromContainerLogs (0.1.137): the container-log form of an entry that has another source without container logs. Where they are collected its fields replace the entry's own
        and the entry is one with `signal: containerLogs` from here on (evidenceWhere, foreign workloads, the tokens); where they are not, the entry renders as it stands. */}}
 {{- $entry := . }}
@@ -105,13 +110,17 @@
        %COLLECTED_LINE%: a line the node collector read from a container's log file: no scope name, no mark of an unverified sender, not dated more than 5 minutes ahead.
        The %OWN_...% terms name the container: it is fixed in the charts, while ServiceName is the release's name. authn's container follows its release name, so the label
        of its chart counts too. %LOG_NAMESPACE% is the namespace in the path of the log file. An alert that looks for a text in any program's lines has none of them.
-       %API_ROW%: a row the cluster collector made from the Kubernetes API (an event, a CompositionDefinition): no scope name, and not a line of a log file. */}}
+       %API_ROW%: a row the cluster collector made from the Kubernetes API (an event, a CompositionDefinition): no scope name, and not a line of a log file.
+       %SEEN_LATELY% (0.1.139): the event was last seen at most 900 seconds before the collector read it (Timestamp), or it carries no time that can be read. The newest of
+       series.lastObservedTime, lastTimestamp and eventTime counts; one that cannot be read is 0. Why 900: docs/alerts.md, "Event alerts judge by when the event was last seen". */}}
 {{- $lineTokens := dict
   "%COLLECTED_LINE%" "ScopeName = '' AND ResourceAttributes['krateo.identity.unverified'] = '' AND Timestamp <= now() + INTERVAL 5 MINUTE"
   "%API_ROW%" "ScopeName = '' AND LogAttributes['log.file.path'] = '' AND ResourceAttributes['krateo.identity.unverified'] = ''"
+  "%SEEN_LATELY%" "arrayMax(arrayMap(t -> toUnixTimestamp(parseDateTimeBestEffortOrZero(t)), [JSONExtractString(Body, 'object', 'series', 'lastObservedTime'), JSONExtractString(Body, 'object', 'lastTimestamp'), JSONExtractString(Body, 'object', 'eventTime')])) NOT BETWEEN 1 AND toUnixTimestamp(Timestamp) - 901"
   "%OWN_PROBE%" "ResourceAttributes['k8s.container.name'] IN ('probe', 'jwks')"
   "%OWN_AUTHN%" "(match(ResourceAttributes['k8s.container.name'], '(^|-)authn(-|$)') OR startsWith(ResourceAttributes['helm.sh/chart'], 'authn-'))"
   "%OWN_USAGE_WRITER%" "ResourceAttributes['k8s.container.name'] IN ('writer', 'ensure-view')"
+  "%OWN_SCHEMA_JOB%" "ResourceAttributes['k8s.container.name'] = 'apply'"
   "%OWN_COMPOSITION_CONTROLLER%" "match(ResourceAttributes['k8s.container.name'], '(^|-)controller$')"
   "%OWN_NIGHTLY_REVIEW%" "ResourceAttributes['k8s.container.name'] = 'review'"
   "%LOG_NAMESPACE%" "extract(LogAttributes['log.file.path'], '^/var/log/pods/([^_/]+)_')" }}
@@ -180,7 +189,7 @@ spec:
          core-provider 2.13.164 / provider-runtime v1.31.0, only when a spec change is pending; otherwise
          Ready keeps an earlier value, e.g. True Available). Exactly those two triples. */}}
   {{- $notPaused := "NOT arrayExists(c -> (JSONExtractString(c, 'type') = 'Synced' AND JSONExtractString(c, 'status') = 'False' AND JSONExtractString(c, 'reason') = 'ReconcilePaused') OR (JSONExtractString(c, 'type') = 'Ready' AND JSONExtractString(c, 'status') = 'Unknown' AND JSONExtractString(c, 'reason') = 'ReconcilePaused'), JSONExtractArrayRaw(Body, 'status', 'conditions'))" }}
-  {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused | replace "%REFUSED_COMPOSITIONS_APART%" $refusedHere | replace "%CONNECT_FAILURES_APART%" $connectApart | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | replace "%CERT_PROBE_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.certificateProbe | default dict).maxAgeHours | default 13))) | replace "%CERT_PROBE_NAMESPACE%" ((($.Values.defaultAlerts.certificateProbe | default dict).namespace | default $.Release.Namespace) | replace "'" "")  | replace "%CERT_PROBE_EXPECTED%" (ternary "1" "0" (($.Values.defaultAlerts.certificateProbe | default dict).expected | default false)) | replace "%PAGE_CHECK_RUNS%" "10" | replace "%PAGE_CHECK_AGE_SECONDS%" (printf "%d" (mul 10 (int $.Values.auditPage.refreshSeconds))) | replace "%PAGE_FIRST_FILL_SECONDS%" (printf "%d" (mul 60 (int $.Values.auditPage.firstFillMinutes))) | replace "%MAINTENANCE_OPEN_MAX_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.maintenanceWindows | default dict).openMaxHours | default 24))) | replace "%POSTGRES_BACKUP_CHECK_NAMESPACE%" (($.Values.defaultAlerts.postgresBackupCheck | default dict).namespace | default $.Release.Namespace) | replace "%ALERT_PROVIDER_NAMESPACE%" (($.Values.defaultAlerts.alertProvider | default dict).namespace | default $.Release.Namespace) | replace "%NIGHTLY_REVIEW_NAMESPACE%" (($.Values.defaultAlerts.nightlyReview | default dict).namespace | default $.Release.Namespace) | replace "%NIGHTLY_REVIEW_EXPECTED_MISSING%" (join "," (($.Values.defaultAlerts.nightlyReview | default dict).expectedMissing | default list)) | replace "%NIGHTLY_REVIEW_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.nightlyReview | default dict).maxAgeHours | default 27))) | replace "%AUTHN_NAMESPACE%" (($.Values.defaultAlerts.authn | default dict).namespace | default $.Release.Namespace) }}
+  {{- $where := (.where | default "") | replace "%NOT_PAUSED%" $notPaused | replace "%REFUSED_COMPOSITIONS_APART%" $refusedHere | replace "%CONNECT_FAILURES_APART%" $connectApart | replace "%SESSION_RELAY_SERVICE%" $.Values.defaultAlerts.sessionRelay.serviceName | replace "%CERT_PROBE_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.certificateProbe | default dict).maxAgeHours | default 13))) | replace "%CERT_PROBE_NAMESPACE%" ((($.Values.defaultAlerts.certificateProbe | default dict).namespace | default $.Release.Namespace) | replace "'" "")  | replace "%CERT_PROBE_EXPECTED%" (ternary "1" "0" (($.Values.defaultAlerts.certificateProbe | default dict).expected | default false)) | replace "%PAGE_CHECK_RUNS%" "10" | replace "%PAGE_CHECK_AGE_SECONDS%" (printf "%d" (mul 10 (int $.Values.auditPage.refreshSeconds))) | replace "%PAGE_FIRST_FILL_SECONDS%" (printf "%d" (mul 60 (int $.Values.auditPage.firstFillMinutes))) | replace "%MAINTENANCE_OPEN_MAX_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.maintenanceWindows | default dict).openMaxHours | default 24))) | replace "%POSTGRES_BACKUP_CHECK_NAMESPACE%" (($.Values.defaultAlerts.postgresBackupCheck | default dict).namespace | default $.Release.Namespace) | replace "%ALERT_PROVIDER_NAMESPACE%" (($.Values.defaultAlerts.alertProvider | default dict).namespace | default $.Release.Namespace) | replace "%NIGHTLY_REVIEW_NAMESPACE%" (($.Values.defaultAlerts.nightlyReview | default dict).namespace | default $.Release.Namespace) | replace "%NIGHTLY_REVIEW_EXPECTED_MISSING%" (join "," (($.Values.defaultAlerts.nightlyReview | default dict).expectedMissing | default list)) | replace "%NIGHTLY_REVIEW_MAX_AGE_HOURS%" (printf "%d" (int (($.Values.defaultAlerts.nightlyReview | default dict).maxAgeHours | default 27))) | replace "%AUTHN_NAMESPACE%" (($.Values.defaultAlerts.authn | default dict).namespace | default $.Release.Namespace) | replace "%SCHEMA_JOB_NAMESPACE%" $.Release.Namespace }}
   {{- range $token, $sql := $lineTokens }}{{ $where = $where | replace $token $sql }}{{ end }}
   {{- range $token, $name := $syncTokens }}{{ $where = $where | replace $token $name }}{{ end }}
   {{- /* The foreign-workload clause (0.1.118), only on an alert that carries skipsForeignWorkloads and only when the list is not empty (an empty
@@ -198,6 +207,7 @@ spec:
   {{- $fwNs := "JSONExtractString(Body, 'object', 'involvedObject', 'namespace')" }}
   {{- $fwName := "JSONExtractString(Body, 'object', 'involvedObject', 'name')" }}
   {{- $fwRows := "Events about an object" }}
+  {{- if contains "%FOREIGN_LEFT_OUT%" $where }}{{ $fwRows = "Events about an object and readings of a pod's containers" }}{{ end }}
   {{- $fwThose := "Those objects belong" }}
   {{- $fwExceptNote := " (an entry with exceptName keeps the events whose name matches it)" }}
   {{- if $fromLines }}
@@ -238,6 +248,8 @@ spec:
   {{- $fwCond := "" }}
   {{- if .skipsForeignWorkloadsWhere }}{{ $fwCond = printf " AND (%s)" .skipsForeignWorkloadsWhere }}{{ end }}
   {{- $fwClause = printf " AND NOT (%s != '' AND %s != '' AND (%s)%s)" $fwNs $fwName (join " OR " $fwTerms) $fwCond }}
+  {{- /* A where that also reads the metrics of containers (0.1.139) holds %FOREIGN_LEFT_OUT% in that query, which names the columns namespace and name: the same clause on those two names. */}}
+  {{- $where = $where | replace "%FOREIGN_LEFT_OUT%" ($fwClause | replace $fwNs "namespace" | replace $fwName "name") }}
   {{- $where = print $where $fwClause }}
   {{- if .skipsForeignWorkloadsWhere }}
   {{- $descLong = printf "%s Of the events about an object whose namespace and name both match one of these full-match patterns%s, the ones %s are left out (defaultAlerts.foreignWorkloads): %s. Those objects belong to a customer platform that raises its own alerts, so silence here says nothing about them." $desc (ternary " (an entry with exceptName keeps the events whose name matches it)" "" $fwAnyExcept) (.skipsForeignWorkloadsNote | default "that match the alert's own condition") (join "; " $fwText) }}
@@ -247,6 +259,7 @@ spec:
   {{- $desc = printf "%s %s whose namespace and name both match one of the %d entries of defaultAlerts.foreignWorkloads%s are left out. %s to a customer platform that raises its own alerts, so silence here says nothing about them." $desc $fwRows (len $fwList) (ternary $fwExceptNote "" $fwAnyExcept) $fwThose }}
   {{- end }}
   {{- end }}
+  {{- $where = $where | replace "%FOREIGN_LEFT_OUT%" "" }}
   {{- /* THE LENGTH OF THE TEXTS (0.1.130). HyperDX takes a description, a blank line and a runbook of at most 4096 characters, and the Alert CRD a runbook of at most
          3072. The texts never make the chart refuse to render (only the length of the where does, below), so what the entries add gives way in two steps: the description says how many
          entries there are instead of listing them, then the runbook's query goes without the exclusion and a sentence says so. The where always keeps every entry.

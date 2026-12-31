@@ -121,7 +121,7 @@ def check_render(B, root, docs, docs_off, docs_src):
     cm = B.schema_cm(docs)
     sts = steps(cm)
     names = [s["name"] for s in page_steps(sts)]
-    want = ["table-krateo_audit_page_data", "table-page_check", "view-krateo_audit_page-source", "backfill-recent", "view-rv_page-create",
+    want = ["table-krateo_audit_page_data", "table-page_check", "expiry-krateo_audit", "view-krateo_audit_page-source", "backfill-recent", "view-rv_page-create",
             "view-rv_page-modify-query", "view-rv_page-modify-refresh", "view-rv_page-comment", "view-rv_check-create", "view-rv_check-modify-query",
             "view-rv_check-modify-refresh", "view-rv_check-comment", "backfill-depth", "view-krateo_audit_page-table", "report-page-doubled"]
     check(names == want, f"read auto: the page's steps, in this order: {want} (got {names})")
@@ -175,7 +175,7 @@ def check_render(B, root, docs, docs_off, docs_src):
     # the cm of the other renders
     sts_src = steps(B.schema_cm(docs_src))
     names_src = [s["name"] for s in page_steps(sts_src)]
-    check(names_src == ["table-krateo_audit_page_data", "table-page_check", "view-krateo_audit_page-back"],
+    check(names_src == ["table-krateo_audit_page_data", "table-page_check", "expiry-krateo_audit", "view-krateo_audit_page-back"],
           f"read source: tables and the view back over krateo_audit, no refresh views, no fill, no switch (got {names_src})")
     sts_off = steps(B.schema_cm(docs_off))
     off = [(s["name"], s["query"].strip()) for s in page_steps(sts_off)]

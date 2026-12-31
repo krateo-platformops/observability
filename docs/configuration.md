@@ -184,7 +184,8 @@ top-level `global` propagates into clickstack and all its subcharts
   cancel-on-close, with constraints so a query can't raise the limits: `portal_reader` 8 s, 2 threads,
   16 at a time; `portal_reader_snowplow` 15 s (9 s from `0.1.120`: snowplow's page step waits 10 s and then answers 504, and a 5xx GET is sent once more, so ClickHouse must stop first), 4 threads, 16 at a time (8 s, 2 and 8 up to `0.1.56`), and from `0.1.120` it holds an answer
   back until the query has finished (`http_wait_end_of_query: 1`, `http_response_buffer_size: 4194304`: up to 4 MiB in memory, more in a temporary
-  file), so a query stopped by its time limit gives a clean 408 instead of a 200 whose JSON breaks off.
+  file), so a query stopped by its time limit gives a clean 408 instead of a 200 whose JSON breaks off. From `0.1.139` it also writes out two of the server's
+  defaults, `http_write_exception_in_output_format: 0` and `timeout_overflow_mode: throw`, so a new default cannot change that.
   Each password hash comes from
   `containerTemplate.env` (`@from_env`), so overriding `containerTemplate.env` through
   componentValues must repeat the chart's two entries, or the render fails. Grants stay ONE
@@ -356,7 +357,8 @@ Days, written into the TTL of a table when the schema Job creates it. The expiry
 Health records expire after `global.otelRetention.healthDays` (400 days by default) in new installations. A `cmp.health_records` that exists without
 that expiry, or with another one, stays as it is: the schema Job, and the CronJob once a day, write one line that begins with
 `schema: WARN table cmp.health_records:`, with the expiry found, the one expected and the statement that sets it, and ends without an error. The
-statement deletes the rows that are older, so it is for a person to run, as a user that may alter the table. The other keys have no such line.
+statement deletes the rows that are older, so it is for a person to run, as a user that may alter the table. From `0.1.139` the same runs write a line about `krateo_audit` when its
+limit is not `auditDays` (not with `auditPage.enabled: false`), without a statement: [audit-retention](audit-retention.md). `krateo_security_logs` has its own line too; `days` has none.
 The CronJob writes it in the first run of a UTC day; the last line of its other runs ends with `not as expected 1 (named once a day)`. That holds for a
 `schemaApplier.cronjob.schedule` of the form `*/N * * * *`, like the default; with any other schedule every run writes the line.
 

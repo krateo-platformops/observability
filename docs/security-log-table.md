@@ -98,7 +98,8 @@ No other login of the chart reads the table. `default`, when it is open, reads e
 ## Another expiry
 
 A table that exists is not altered, because a shorter period deletes rows. When its expiry is not the one in the values, the schema Job, and the CronJob once a
-day, write one line that begins with `schema: WARN` and holds the statement to set it by hand.
+day, write one line that begins with `schema: WARN` and holds the statement to set it by hand. The word after `expiry` says what is wrong (`0.1.139`): `too short`, `too long`,
+`not as expected` (another form) or `missing`. The first and the third set off the alert `sre-audit-retention-too-short`.
 
 ## Switching it off
 

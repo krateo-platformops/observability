@@ -144,7 +144,7 @@ def main():
         count(two + silent, 3, "two Jobs fail in one window: one alert")
         out = ask(query)
         da.check(shape(out) == names, f"the query names both Jobs, the newest first: {shape(out)}")
-        da.check(all(list(r) == ["kind", "namespace", "name", "reason", "first_seen", "last_seen", "events"] for r in out) and "serviceaccount" not in json.dumps(out) and DEADLINE not in json.dumps(out),
+        da.check(all(list(r) == ["kind", "namespace", "name", "reason", "first_seen", "last_seen", "time_is", "events"] for r in out) and "serviceaccount" not in json.dumps(out) and DEADLINE not in json.dumps(out),
                  "the query returns fixed fields only, no message text")
         span = [(dt.datetime.fromisoformat(r["last_seen"]) - dt.datetime.fromisoformat(r["first_seen"])).total_seconds() for r in out]
         da.check(len(span) == 2 and span[0] == 0 and 178 <= span[1] <= 182, f"first and last time are those of the Job's own events: {span} seconds apart")
