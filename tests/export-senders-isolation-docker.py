@@ -26,13 +26,32 @@ again with the batch processors cut to 50 records / 50 ms, so batches are produc
 take them (the stress runs). Each run asserts, per table, that the rows are all there and none twice, that they equal the
 export-off run, and reads the agent's own metrics for the enqueue and send failures of otlp_grpc/export.
 
-Run: python3 tests/export-senders-isolation-docker.py [repo-root]   (env: KEEP_LOGS=1 prints the agent's log tail)
-Needs docker and helm. Exit 0 = all passed.
+The copy is repeated briefly (1 s to 5 s apart, at most 120 s) from a queue of 4 MiB for each signal. In these five runs the endpoint never comes back,
+so the proof that the exporter tried is what waits in its queue; the stress records carry 6000 bytes of filling, so that the queue does overflow.
+The FALSIFIER keeps the settings of before (one try, 100 batches) besides taking the batch step away: a client gets its answer in seconds there.
+
+THE INTERRUPTION RUNS ("away"): the same agent with the memory of its pod (512 MiB, GOMEMLIMIT as rendered), three kinds of input, each on a queue of
+its own (audit records, metric points, lines of a file), and a collector in the place of the export that writes down what it is given. It is taken
+away while records are sent, and comes back at the same address:
+  away-30s         stopped for 30 s: 0 missing at the export, 0 counted by the sender, the store complete and nothing in it twice;
+  away-30s-before  the control, the settings of before 0.1.74: some are missing at the export, and the store is complete all the same;
+  away-30s-store   the same 30 s while the store is stopped too (65 s around it): 0 missing at the export and in the store;
+  away-10m         stopped for 10 minutes with more than the queue holds: the store's rows and its delay as before, the queue full and never above
+                   its size, what is missing at the export is exactly what the sender counted, memory below 90 % of the limit;
+  frozen-10m       the same with an export that accepts connections and does not answer: nothing is missing that was not counted (a record can be
+                   counted and have arrived: the export took it and did not answer in time);
+  large            40 records of 90 kB in one request arrive at an export that takes 3 MiB; a single record of 3.4 MiB does not, the records around it do. The
+                   collector says so in its log and in no counter.
+
+Run: python3 tests/export-senders-isolation-docker.py [repo-root] [run,run,...]   (env: KEEP_LOGS=1 prints the agent's log tail)
+The first five runs and the falsifier take about 10 minutes, the interruption runs about 45. Needs docker and helm. Exit 0 = all passed.
 """
 import itertools
 import json
+import math
 import os
 import pathlib
+import re
 import sys
 import threading
 import time
@@ -53,6 +72,7 @@ REQS, RATE, PER_REQ = 300, 10, 5          # 30 s; 3 kinds x 10 req/s x 5 records
 FILE_LINES, FILE_RATE = 300, 10           # file lines, per second
 SCRAPE_SECONDS = 30
 STRESS_BATCH = {"send_batch_size": 50, "timeout": "50ms"}
+STRESS_FILL = "x" * 6000                 # so that a stress run sends more than the 4 MiB the export queue holds
 FAILS = []
 RESULTS = []
 
@@ -130,26 +150,27 @@ class Client:
             self.gave_up += 1
 
 
-def drive(client, kind, root, counter):
+def drive(client, kind, root, counter, fill=""):
     """One kind of OTLP input: REQS requests, RATE per second, PER_REQ records each, ids from the shared counter."""
     fixture = L.gateway_fixture(root)
+    more = [L.kv("fill", fill)] if fill else []
     start = time.time()
     for i in range(REQS):
         due = start + i / RATE
         time.sleep(max(0.0, due - time.time()))
         ids = [next(counter) for _ in range(PER_REQ)]
         if kind == "audit":
-            body = L.log_req("core-provider", "github.com/krateo-platformops/core-provider/audit", [L.audit_lr(f"a-{n}") for n in ids])
+            body = L.log_req("core-provider", "github.com/krateo-platformops/core-provider/audit", [dict(lr, attributes=lr["attributes"] + more) for lr in (L.audit_lr(f"a-{n}") for n in ids)])
             client.send("/v1/logs", body)
         elif kind == "gateway":
             # the three real records in turn: one refused hop, two acting hops (which logs/gateway-audit projects)
             rls = []
             for j, n in enumerate(ids):
                 res, scope, lr = fixture[(i * PER_REQ + j) % 3]
-                rls.append({"resource": res, "scopeLogs": [{"scope": scope, "logRecords": [L.gateway_lr(lr, f"g-{n}")]}]})
+                rls.append({"resource": res, "scopeLogs": [{"scope": scope, "logRecords": [dict(g, attributes=g["attributes"] + more) for g in [L.gateway_lr(lr, f"g-{n}")]]}]})
             client.send("/v1/logs", {"resourceLogs": rls})
         else:
-            dps = [{"timeUnixNano": L.now_ns(), "asDouble": float(n), "attributes": [L.kv("seq", str(n))]} for n in ids]
+            dps = [{"timeUnixNano": L.now_ns(), "asDouble": float(n), "attributes": [L.kv("seq", str(n))] + more} for n in ids]
             body = {"resourceMetrics": [{"resource": {"attributes": [L.kv("service.name", "export-test")]},
                                          "scopeMetrics": [{"scope": {"name": "export.test"},
                                                            "metrics": [{"name": "export.test.gauge", "gauge": {"dataPoints": dps}}]}]}]}
@@ -190,6 +211,8 @@ def run_scenario(root, label, mode, kind):
     relay, image, _ = L.render_chart(root, "otel-collector-" + CHART, values)
     cfg = L.reduce_config(relay, PIPES, file_sd={"prometheus/clickhouse": "2s"}, batch=STRESS_BATCH if stress else None,
                           no_batch=("logs/gateway",) if kind == "falsifier" else ())
+    if kind == "falsifier":
+        settings_before(cfg, batch=False)
     want_export = mode != "off"
     # Where the copy leaves: a pipeline with a batch processor of its own names the export exporter itself; one without (the ClickHouse
     # exporters batch) sends it through a forward connector into a pipeline of its own (processors [batch], then the exporter). Both
@@ -205,8 +228,8 @@ def run_scenario(root, label, mode, kind):
               f"[{label}] pipeline {p}: the copy leaves by otlp_grpc/export, {want} ({route})")
         if route is not None and route[0] == "shield":
             gone = kind == "falsifier" and p == "logs/gateway"
-            check(("batch" not in route[3]) == gone and (gone or route[3] == ["batch"]),
-                  f"[{label}] pipeline {p}: its export pipeline {route[2]} has processors {route[3]}" + (" (the falsifier took the batch out)" if gone else " (batch, as rendered)"))
+            check((L.EXPORT_BATCH not in route[3]) == gone and (gone or route[3] == [L.EXPORT_BATCH]),
+                  f"[{label}] pipeline {p}: its export pipeline {route[2]} has processors {route[3]}" + (" (the falsifier took the batch out)" if gone else " (batch/export, as rendered)"))
     with L.Rig("expiso") as rig:
         ch = L.ClickHouse(rig)
         ch.make_tables(root)
@@ -233,7 +256,7 @@ def run_scenario(root, label, mode, kind):
             time.sleep(3)
             client = Client(otlp_port)
             counter = itertools.count(1)
-            threads = [threading.Thread(target=drive, args=(client, k, root, counter)) for k in ("audit", "gateway", "metric")]
+            threads = [threading.Thread(target=drive, args=(client, k, root, counter, STRESS_FILL if stress and kind != "falsifier" else "")) for k in ("audit", "gateway", "metric")]
             threads.append(threading.Thread(target=write_file_logs, args=(pods, FILE_LINES, FILE_RATE)))
             t0 = time.time()
             for t in threads:
@@ -245,7 +268,7 @@ def run_scenario(root, label, mode, kind):
             load_s = time.time() - t0
             served = int(rig.logs(src).strip().splitlines()[-1].split()[-1]) if rig.logs(src).strip() else 0
             time.sleep(8 if stress else 14)
-            if want_export:
+            if kind == "falsifier":
                 # let the export queue drain (a black hole takes timeout x queue depth / consumers) before reading counters
                 def drained():
                     q = [v for n, l, v in L.telemetry(tel_port) if n == "otelcol_exporter_queue_size" and l.get("exporter", "").startswith("otlp_grpc/export")]
@@ -257,6 +280,10 @@ def run_scenario(root, label, mode, kind):
             time.sleep(2)
             rows = L.telemetry(tel_port)
             ctr = exporter_counters(rows)
+            waiting = {l["exporter"]: 0 for n, l, v in rows if n == "otelcol_exporter_queue_size" and l.get("exporter", "").startswith("otlp_grpc/export")}
+            for n, l, v in rows:
+                if n == "otelcol_exporter_queue_size" and l.get("exporter") in waiting:
+                    waiting[l["exporter"]] += v
             refused_by_receiver = sum(v for n, l, v in rows if n.startswith("otelcol_receiver_refused_") and l.get("receiver", "").startswith("otlp"))
             n_audit = REQS * PER_REQ
             r = {"label": label, "mode": mode, "kind": kind, "load_s": load_s, "requests": client.sent, "retries": client.retries,
@@ -264,7 +291,7 @@ def run_scenario(root, label, mode, kind):
                  "enqueue_failed": total(ctr, "otelcol_exporter_enqueue_failed_"), "send_failed": total(ctr, "otelcol_exporter_send_failed_"),
                  "enqueue_failed_audit": total(ctr, "otelcol_exporter_enqueue_failed_", "otlp_grpc/export-audit"),
                  "send_failed_audit": total(ctr, "otelcol_exporter_send_failed_", "otlp_grpc/export-audit"),
-                 "sent_ok": total(ctr, "otelcol_exporter_sent_"), "receiver_refused": refused_by_receiver, "counters": ctr}
+                 "waiting": waiting, "sent_ok": total(ctr, "otelcol_exporter_sent_"), "receiver_refused": refused_by_receiver, "counters": ctr}
             q = ch.q
             r["audit"] = tuple(int(x) for x in q("SELECT count(), uniqExact(LogAttributes['t']) FROM krateo_audit WHERE LogAttributes['t'] LIKE 'a-%'").split())
             r["gateway"] = tuple(int(x) for x in q("SELECT count(), uniqExact(LogAttributes['t']) FROM otel_logs WHERE LogAttributes['t'] LIKE 'g-%'").split())
@@ -312,25 +339,28 @@ def report(r, n):
               f"[{lab}] krateo_audit holds the projected gateway rows (the 2 acting hops of every 3) as the export-off run ({r['gw_audit_rows']} vs {base['gw_audit_rows']})")
     print(f"     numbers [{lab}]: records over OTLP {r['records_otlp']} in {r['load_s']:.1f}s = {r['rate']:.0f}/s; "
           f"enqueue_failed {r['enqueue_failed']:.0f} (audit exporter {r['enqueue_failed_audit']:.0f}); send_failed {r['send_failed']:.0f} (audit exporter {r['send_failed_audit']:.0f}); "
-          f"sent_ok {r['sent_ok']:.0f}; receiver_refused {r['receiver_refused']:.0f}; client resends {r['retries']}"
+          f"waiting {r['waiting']}; sent_ok {r['sent_ok']:.0f}; receiver_refused {r['receiver_refused']:.0f}; client resends {r['retries']}"
           + (f"; sink accepted {r['accepted']} connections" if 'accepted' in r else "")
           + f"; rows audit {r['audit']}, gateway {r['gateway']}, metric {r['metric']}, file {r['file']}, scrape {r['scrape']}", flush=True)
     if r["mode"] == "off":
         check(not r["counters"], f"[{lab}] there is no otlp_grpc/export exporter: no counter for it ({len(r['counters'])})")
         return
-    check(r["send_failed"] > 0, f"[{lab}] the exporter did try and fail: send_failed {r['send_failed']:.0f} (a run that never reached the exporter proves nothing)")
+    if falsifier:
+        check(r["send_failed"] > 0, f"[{lab}] the exporter did try and fail: send_failed {r['send_failed']:.0f} (a run that never reached the exporter proves nothing)")
+    else:
+        # the copies are repeated for 120 s, longer than this run: what proves that they reached the exporter and did not leave is what waits
+        check(len(r["waiting"]) == 2 and min(r["waiting"].values()) > 0 and r["sent_ok"] == 0,
+              f"[{lab}] copies wait in the queue of both export exporters and none was handed over ({r['waiting']}, sent {r['sent_ok']:.0f}; a run that never reached the exporter proves nothing)")
     if r["mode"] == "blackhole":
         check(r.get("accepted", 0) > 0, f"[{lab}] the black hole accepted connections ({r.get('accepted', 0)}), so the exports waited rather than being refused")
     if kind == "normal":
-        check(r["enqueue_failed"] == 0, f"[{lab}] otelcol_exporter_enqueue_failed_* for otlp_grpc/export stayed 0 ({r['enqueue_failed']:.0f})")
+        # the gateway's records in this load are large (up to 20 kB) and can fill the 4 MiB; the audit exporter's are not
+        check(r["enqueue_failed_audit"] == 0, f"[{lab}] otelcol_exporter_enqueue_failed_* for otlp_grpc/export-audit stayed 0 ({r['enqueue_failed_audit']:.0f})")
         check(r["receiver_refused"] == 0, f"[{lab}] the agent's otlp receiver refused nothing, so no client was told to resend ({r['receiver_refused']:.0f})")
     elif kind == "stress":
-        # The stress batches arrive faster than a black hole can take them (consumers / timeout = 5 per second per signal), so the
-        # export queue DOES overflow there: that is what makes the run a test. What must hold is that it stays the export's problem.
-        if r["mode"] == "blackhole":
-            check(r["enqueue_failed"] > 0, f"[{lab}] the stress really overflowed the export queue ({r['enqueue_failed']:.0f} records refused at enqueue)")
-        else:
-            check(r["enqueue_failed"] == 0, f"[{lab}] a refusing endpoint never fills the queue, even at stress ({r['enqueue_failed']:.0f})")
+        # The stress sends more than the queue holds while nobody takes it, so the export queue DOES overflow, whether the endpoint refuses or
+        # hangs: that is what makes the run a test. What must hold is that it stays the export's problem.
+        check(r["enqueue_failed"] > r["enqueue_failed_audit"] > 0, f"[{lab}] the stress really overflowed both export queues ({r['enqueue_failed']:.0f} records refused at enqueue, {r['enqueue_failed_audit']:.0f} of them audit)")
         check(r["receiver_refused"] == 0, f"[{lab}] the batch processor kept the refusal from the otlp receiver: it refused nothing and no client resent ({r['receiver_refused']:.0f}, resends {r['retries']})")
     else:
         # Without the batch processor in front of the exporters the refusal goes straight back to the receiver: the client resends and
@@ -343,6 +373,324 @@ def report(r, n):
               f"[{lab}] the pipelines that keep their batch processor are untouched in the same run: audit {r['audit']}, metric {r['metric']}")
 
 
+# ------------------------------------------------------------------------------------------ the interruption runs --
+AWAY_PIPES = ["logs", "logs/audit", "metrics/otlp"]        # audit, points and file lines: three queues, and no pipeline that makes records of its own
+KINDS = {"audit": ("otlp_grpc/export-audit", "log_records"), "points": ("otlp_grpc/export", "metric_points"), "lines": ("otlp_grpc/export", "log_records")}
+QUEUE = L.EXPORT_QUEUE["queue_size"]
+POD_MIB = 512
+EXPORT_CFG = {
+    "receivers": {"otlp": {"protocols": {"grpc": {"endpoint": "0.0.0.0:4317"}}}, "otlp/audit": {"protocols": {"grpc": {"endpoint": "0.0.0.0:4319"}}}},
+    "exporters": {"file/main": {"path": "/out/main.jsonl", "append": True}, "file/audit": {"path": "/out/audit.jsonl", "append": True}},
+    "service": {"telemetry": {"metrics": {"level": "none"}},
+                "pipelines": {"logs": {"receivers": ["otlp"], "exporters": ["file/main"]}, "metrics": {"receivers": ["otlp"], "exporters": ["file/main"]},
+                              "logs/audit": {"receivers": ["otlp/audit"], "exporters": ["file/audit"]}}}}
+
+
+def settings_before(cfg, batch=True):
+    """The export exporters as they were before 0.1.74: one try of 2 s, 100 batches, and the batch step of the store's size."""
+    for name, e in cfg["exporters"].items():
+        if name.startswith("otlp_grpc/export"):
+            e.update({"timeout": "2s", "retry_on_failure": {"enabled": False}, "sending_queue": {"enabled": True, "queue_size": 100}})
+    if batch:
+        cfg["processors"][L.EXPORT_BATCH] = {"send_batch_size": 10000, "timeout": "5s"}
+
+
+class Load:
+    """10 requests a second of 5 records for each kind (50 lines a second in the file), until it is stopped. Every record has a number of its own."""
+
+    def __init__(self, client, pods, fill):
+        self.client, self.fill, self.end, self.sent = client, "x" * fill, threading.Event(), {k: 0 for k in KINDS}
+        d = pods / "testns_filepod_6f1c8a52-0b3d-4c1e-9a77-2d5e8b1f0a11" / "app"
+        d.mkdir(parents=True)
+        self.file = open(d / "0.log", "a")
+        self.threads = [threading.Thread(target=self.go, args=(k,)) for k in KINDS]
+        self.start = time.time()
+        for t in self.threads:
+            t.start()
+
+    def go(self, kind):
+        i = 0
+        while not self.end.wait(max(0.0, self.start + i / 10 - time.time())):
+            i += 1
+            ids = range(self.sent[kind] + 1, self.sent[kind] + 6)
+            if kind == "lines":
+                now = time.time()
+                ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now % 1 * 1e9):09d}Z"
+                self.file.write("".join(f"{ts} stdout F fl-{n} {self.fill}\n" for n in ids))
+                self.file.flush()
+            elif kind == "audit":
+                lrs = [L.audit_lr(f"a-{n}") for n in ids]
+                self.client.send("/v1/logs", L.log_req("core-provider", "github.com/krateo-platformops/core-provider/audit",
+                                                       [dict(x, attributes=x["attributes"] + [L.kv("fill", self.fill)]) for x in lrs]))
+            else:
+                dps = [{"timeUnixNano": L.now_ns(), "asDouble": float(n), "attributes": [L.kv("fill", self.fill)]} for n in ids]
+                self.client.send("/v1/metrics", {"resourceMetrics": [{"resource": {"attributes": [L.kv("service.name", "export-test")]}, "scopeMetrics": [
+                    {"scope": {"name": "export.test"}, "metrics": [{"name": "export.test.gauge", "gauge": {"dataPoints": dps}}]}]}]})
+            self.sent[kind] += 5
+
+    def stop(self):
+        self.end.set()
+        for t in self.threads:
+            t.join()
+        self.file.close()
+
+
+STORE_ROWS = ("SELECT (SELECT count() FROM krateo_audit WHERE LogAttributes['t'] LIKE 'a-%'), (SELECT uniqExact(LogAttributes['t']) FROM krateo_audit WHERE LogAttributes['t'] LIKE 'a-%'), "
+              "(SELECT count() FROM otel_metrics_gauge WHERE MetricName = 'export.test.gauge'), (SELECT uniqExact(Value) FROM otel_metrics_gauge WHERE MetricName = 'export.test.gauge'), "
+              "(SELECT count() FROM otel_logs WHERE Body LIKE 'fl-%'), (SELECT uniqExact(splitByChar(' ', Body)[1]) FROM otel_logs WHERE Body LIKE 'fl-%')")
+STORE_DELAY = ("SELECT toUnixTimestamp64Milli(now64(3)) / 1000 - least((SELECT max(toUnixTimestamp64Milli(toDateTime64(Timestamp, 3))) FROM krateo_audit), "
+               "(SELECT max(toUnixTimestamp64Milli(toDateTime64(TimeUnix, 3))) FROM otel_metrics_gauge), (SELECT max(toUnixTimestamp64Milli(toDateTime64(Timestamp, 3))) FROM otel_logs)) / 1000")
+
+
+class Watch(threading.Thread):
+    """Every 2 s: the store's delay (the oldest of the newest rows of the three kinds), the export queues, the memory of the agent's container."""
+
+    def __init__(self, rig, ch, agent, port):
+        super().__init__(daemon=True)
+        self.rig, self.ch, self.agent, self.port, self.end = rig, ch, agent, port, threading.Event()
+        self.delay, self.queue, self.memory = [], [], []
+        self.start()
+
+    def run(self):
+        while not self.end.wait(2):
+            now = time.time()
+            try:
+                self.delay.append((now, float(self.ch.q(STORE_DELAY))))
+            except Exception:  # noqa: BLE001 - the store is stopped in one run
+                pass
+            try:
+                self.queue += [(now, l["exporter"], l.get("data_type", ""), v) for n, l, v in L.telemetry(self.port)
+                               if n == "otelcol_exporter_queue_size" and l.get("exporter", "").startswith("otlp_grpc/export")]
+            except OSError:
+                pass
+            m = re.match(r"([0-9.]+)(KiB|MiB|GiB)", L.sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", self.agent, check=False).stdout.strip())
+            if m:
+                self.memory.append((now, float(m[1]) * {"KiB": 1 / 1024, "MiB": 1, "GiB": 1024}[m[2]]))
+
+    def stop(self):
+        self.end.set()
+        self.join(60)
+
+    def delays(self, a, b):
+        got = sorted(d for t, d in self.delay if a <= t < b)
+        return got[min(len(got) - 1, math.ceil(0.95 * len(got)) - 1)] if got else math.inf, len(got)
+
+
+def export_up(rig, image, take_mib=None):
+    """The collector in the place of the export. A container that does nothing holds the address and the name; the collector lives in its network, so it can go
+    and come back at the same address, as behind a Service."""
+    work, out = rig.tmpdir(), rig.tmpdir(True)
+    cfg = json.loads(json.dumps(EXPORT_CFG))
+    if take_mib:
+        for r in cfg["receivers"].values():
+            r["protocols"]["grpc"]["max_recv_msg_size_mib"] = take_mib
+    (work / "export.yaml").write_text(yaml.safe_dump(cfg))
+    holder = rig.run("export-address", L.PY_IMAGE, "sleep", "100000", alias=L.EXPORT_HOST)
+    name = f"{rig.id}-export"
+    L.sh("docker", "run", "-d", "--name", name, "--network", f"container:{holder}", "--user", "10001:10001", "-v", f"{work}:/cfg:ro", "-v", f"{out}:/out", image, "--config=/cfg/export.yaml")
+    rig.containers.append(name)
+    return name, out
+
+
+def arrived(out):
+    """{kind: {number: how often}} of what the export wrote down."""
+    got = {k: {} for k in KINDS}
+
+    def one(kind, n):
+        got[kind][n] = got[kind].get(n, 0) + 1
+    for f in ("main.jsonl", "audit.jsonl"):
+        for line in (out / f).read_text().splitlines() if (out / f).exists() else ():
+            d = json.loads(line)
+            for sl in (sl for rl in d.get("resourceLogs", []) for sl in rl.get("scopeLogs", [])):
+                for lr in sl.get("logRecords", []):
+                    body = (lr.get("body") or {}).get("stringValue", "")
+                    t = next((a["value"].get("stringValue", "") for a in lr.get("attributes", []) if a["key"] == "t"), "")
+                    if t.startswith("a-"):
+                        one("audit", int(t[2:]))
+                    elif body.startswith("fl-"):
+                        one("lines", int(body.split(" ")[0][3:]))
+            for m in (m for rm in d.get("resourceMetrics", []) for sm in rm.get("scopeMetrics", []) for m in sm.get("metrics", [])):
+                if m["name"] == "export.test.gauge":
+                    for dp in m["gauge"]["dataPoints"]:
+                        one("points", int(dp["asDouble"]))
+    return got
+
+
+def agent_up(root, rig, ch, before=False):
+    """The node agent as rendered with the copy on, cut to three pipelines, with the memory limit and GOMEMLIMIT of its pod."""
+    relay, image, docs = L.render_chart(root, "otel-collector-" + CHART, L.export_values())
+    pod = next(d for d in docs if d["kind"] == "DaemonSet")["spec"]["template"]["spec"]["containers"][0]
+    limit = pod["resources"]["limits"]["memory"]
+    gomem = next(e["value"] for e in pod["env"] if e["name"] == "GOMEMLIMIT")
+    check(limit == f"{POD_MIB}Mi", f"the agent's container has the memory of its pod ({limit}, GOMEMLIMIT {gomem})")
+    cfg = L.reduce_config(relay, AWAY_PIPES)
+    want = L.export_exporter("otel-collector-" + CHART, L.EXPORT_HOST + ":4317")
+    check(cfg["exporters"]["otlp_grpc/export"] == want and {L.export_route(cfg, p)[0] for p in AWAY_PIPES} == {"shield"}, "the export exporter and the way to it are as rendered")
+    if before:
+        settings_before(cfg)
+    work, pods = rig.tmpdir(), rig.tmpdir()
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg))
+    agent = rig.run("agent", image, "--config=/cfg/otel.yaml", ports=(4318, 8888), env=dict(L.collector_env(ch), GOMEMLIMIT=gomem), mounts=[f"{work}:/cfg:ro", f"{pods}:/var/log/pods:ro"],
+                    extra=["--memory", f"{POD_MIB}m", "--memory-swap", f"{POD_MIB}m"])
+    port, tel = rig.host_port(agent, 4318), rig.host_port(agent, 8888)
+    L.wait_until(lambda: L.port_open(port), "the agent's OTLP port", 60)
+    time.sleep(3)
+    return agent, image, port, tel, pods
+
+
+def sender_counts(tel):
+    """({kind: (given up, no room)}, refused by the otlp receiver, waiting)"""
+    rows = L.telemetry(tel)
+    pick = lambda e, what, s: round(sum(v for n, l, v in rows if n.startswith(f"otelcol_exporter_{what}_{s}") and l.get("exporter") == e))  # noqa: E731
+    return ({k: (pick(e, "send_failed", s), pick(e, "enqueue_failed", s)) for k, (e, s) in KINDS.items()},
+            sum(v for n, l, v in rows if n.startswith("otelcol_receiver_refused_")),
+            sum(v for n, l, v in rows if n == "otelcol_exporter_queue_size" and l.get("exporter", "").startswith("otlp_grpc/export")))
+
+
+def run_away(root, label, seconds, freeze=False, before=False, fill=400, store=False):
+    print(f"--- {label}", flush=True)
+    long = seconds >= 300
+    with L.Rig("expaway") as rig:
+        ch = L.ClickHouse(rig)
+        ch.make_tables(root)
+        _, image, _ = L.render_chart(root, "otel-collector-" + CHART, L.export_values())
+        export, out = export_up(rig, image)
+        agent, _, port, tel, pods = agent_up(root, rig, ch, before)
+        client = Client(port)
+        load = Load(client, pods, fill)
+        watch = Watch(rig, ch, agent, tel)
+        store_gone = 0.0
+        try:
+            time.sleep(70 if long else 25)
+            check(all(min(len(v), load.sent[k]) > 0 for k, v in arrived(out).items()), f"[{label}] before the interruption records of all three kinds arrive at the export")
+            if store:
+                store_gone = time.time()
+                rig.stop(ch.container)
+                time.sleep(5)
+            a = time.time()
+            L.sh("docker", *(("pause", export) if freeze else ("stop", "-t", "30", export)))
+            down = time.time()
+            time.sleep(seconds)
+            L.sh("docker", "unpause" if freeze else "start", export)
+            b = time.time()
+            if store:
+                time.sleep(30)
+                L.sh("docker", "start", ch.container)
+                L.wait_until(lambda: ch.q("SELECT 1") == "1", "the store again", 120)
+            print(f"     the export was away for {b - down:.0f} s ({'frozen' if freeze else 'stopped'})", flush=True)
+            time.sleep(30)
+            load.stop()
+            sent = dict(load.sent)
+
+            def stored():
+                n = [int(x) for x in ch.q(STORE_ROWS).split()]
+                return {k: (n[2 * i], n[2 * i + 1]) for i, k in enumerate(KINDS)}
+
+            def complete():
+                return all(stored()[k][1] == sent[k] for k in KINDS)
+            for what, fn, limit in (("the store to have every record", complete, 240), ("the export queues to be empty", lambda: sender_counts(tel)[2] == 0, 420)):
+                try:
+                    L.wait_until(fn, what, limit, 2)
+                except SystemExit as e:
+                    print(f"     NOTE {e}", flush=True)
+            time.sleep(8)
+            counts, refused, waiting = sender_counts(tel)
+            watch.stop()
+            rows = stored()
+            state = json.loads(L.sh("docker", "inspect", "-f", "{{json .State}}", agent).stdout)
+            L.sh("docker", "stop", "-t", "30", export)
+            got = arrived(out)
+            peak = max((m for _, m in watch.memory), default=0)
+            check(client.gave_up == 0 and client.retries == 0 and refused == 0, f"[{label}] the agent refused nothing and no client sent anything again (refused {refused:.0f}, sent again {client.retries}, gave up {client.gave_up})")
+            check(len(watch.memory) >= 10 and 0 < peak < 0.9 * POD_MIB and state["Running"] and not state["OOMKilled"],
+                  f"[{label}] the agent's memory stayed at {peak:.0f} MiB at most, below 90 % of {POD_MIB} ({len(watch.memory)} readings), and it was never ended")
+            check(waiting == 0, f"[{label}] nothing waits for the export at the end ({waiting:.0f} bytes)")
+            for k in KINDS:
+                n, (up, full) = sent[k], counts[k]
+                missing = n - len(got[k])
+                twice = sum(c - 1 for c in got[k].values())
+                print(f"     numbers [{label}] {k}: sent {n}; store {rows[k][0]} rows, {rows[k][1]} different; export {len(got[k])} different, {twice} extra copies, {missing} missing; "
+                      f"counted by the sender: given up {up}, no room {full}", flush=True)
+                check(n >= 500 and rows[k][1] == n, f"[{label}] {k}: the store has all {n} records ({rows[k][1]})")
+                if store:
+                    # An insert that the stop of the store itself cut off is repeated by the store's own exporter; only rows of that moment may be there twice.
+                    late = twice_in_store(ch, k, store_gone - 15, a + 5)
+                    check(late == 0, f"[{label}] {k}: nothing is in the store twice, but for an insert that the store's own stop cut off ({rows[k][0] - rows[k][1]} rows twice, {late} of another time)")
+                else:
+                    check(rows[k][0] == rows[k][1], f"[{label}] {k}: nothing is in the store twice ({rows[k][0]} rows, {rows[k][1]} different)")
+                check(not set(got[k]) - set(range(1, n + 1)), f"[{label}] {k}: nothing arrived that was not sent")
+                if before:
+                    check(missing > 0, f"[{label}] CONTROL {k}: with the settings of before {missing} are missing at the export ({up + full} counted)")
+                elif not long:
+                    check(missing == 0 and up == full == 0, f"[{label}] {k}: 0 missing at the export and 0 counted by the sender ({missing}, {up}, {full})")
+                elif freeze:
+                    check(0 < missing <= up + full and full > 0, f"[{label}] {k}: every one of the {missing} missing records is counted ({up + full}; {up + full - missing} of the counted ones did arrive)")
+                else:
+                    check(missing == up + full and full > 0, f"[{label}] {k}: what is missing is exactly what was counted ({missing} missing, {up} given up, {full} without room)")
+            sizes = {}
+            for _, e, t, v in watch.queue:
+                sizes[(e, t)] = max(v, sizes.get((e, t), 0))
+            if long:
+                check(len(sizes) == 3 and all(QUEUE / 2 < v <= QUEUE for v in sizes.values()), f"[{label}] each of the three queues filled up and stayed within its {QUEUE} bytes ({ {' '.join(k): int(v) for k, v in sizes.items()} })")
+                delay_there, n0 = watch.delays(load.start + 20, a)
+                delay_away, n1 = watch.delays(a, b)
+                check(n0 >= 10 and n1 >= 100 and delay_away <= delay_there + 2, f"[{label}] the store's delay is as before: {delay_away:.1f} s with the export away, {delay_there:.1f} s with it there (95 % of {n1} and {n0} readings; 2 s more are allowed)")
+            elif not before:
+                check(sizes and max(sizes.values()) <= QUEUE, f"[{label}] at most {max(sizes.values(), default=0) / 1048576:.1f} of 4 MiB waited in a queue ({b - down:.0f} s away, about 50 records a second for each kind)")
+        finally:
+            watch.end.set()
+            load.end.set()
+            if os.environ.get("KEEP_LOGS"):
+                print(rig.logs(agent, 40)[-5000:])
+
+
+def twice_in_store(ch, kind, a, b):
+    """Rows that are there more than once and were written outside [a, b]."""
+    key, table, where, t = {"audit": ("LogAttributes['t']", "krateo_audit", "LogAttributes['t'] LIKE 'a-%'", "Timestamp"),
+                            "points": ("Value", "otel_metrics_gauge", "MetricName = 'export.test.gauge'", "TimeUnix"),
+                            "lines": ("splitByChar(' ', Body)[1]", "otel_logs", "Body LIKE 'fl-%'", "Timestamp")}[kind]
+    return int(ch.q(f"SELECT count() FROM (SELECT {key} AS k, min({t}) AS at FROM {table} WHERE {where} GROUP BY k HAVING count() > 1 AND (at < toDateTime({int(a)}) OR at > toDateTime({int(b)})))"))
+
+
+def run_large(root, label):
+    """Requests stay below 3 MiB: the export here takes no more than that. A record that is larger by itself is left out, the ones beside it are not."""
+    print(f"--- {label}", flush=True)
+    with L.Rig("explarge") as rig:
+        ch = L.ClickHouse(rig)
+        ch.make_tables(root)
+        _, image, _ = L.render_chart(root, "otel-collector-" + CHART, L.export_values())
+        export, out = export_up(rig, image, take_mib=3)
+        agent, _, port, tel, _ = agent_up(root, rig, ch)
+        client = Client(port)
+
+        def send(ids, size):
+            lrs = [dict(x, attributes=x["attributes"] + [L.kv("fill", "x" * size)]) for x in (L.audit_lr(f"a-{n}") for n in ids)]
+            client.send("/v1/logs", L.log_req("core-provider", "github.com/krateo-platformops/core-provider/audit", lrs))
+        send(range(1, 41), 90000)                  # 3.6 MB: over 3 MiB together, below the 4 MiB of the queue
+        time.sleep(9)
+        send(range(41, 46), 100)
+        send([46], int(3.4 * 1048576))             # over 3 MiB by itself
+        send(range(47, 52), 100)
+        L.wait_until(lambda: int(ch.q("SELECT uniqExact(LogAttributes['t']) FROM krateo_audit WHERE LogAttributes['t'] LIKE 'a-%'")) == 51, "the store to have all 51 records", 60)
+        time.sleep(12)
+        counts, refused, _ = sender_counts(tel)
+        log = rig.logs(agent)
+        L.sh("docker", "stop", "-t", "30", export)
+        got = set(arrived(out)["audit"])
+        check(set(range(1, 41)) <= got, f"[{label}] 40 records of 90 kB, sent as one request, arrive at an export that takes 3 MiB ({len(got & set(range(1, 41)))} of 40)")
+        check(got == set(range(1, 52)) - {46}, f"[{label}] the record of 3.4 MiB does not arrive, every other one does (missing: {sorted(set(range(1, 52)) - got)})")
+        check("Failed to split request." in log, f"[{label}] the collector's log says so")
+        check(counts["audit"] == (0, 0) and refused == 0 and client.gave_up == 0, f"[{label}] and no counter does, as docs/export.md says ({counts['audit']}): if this turns red, the collector counts it now and the text can go")
+
+
+AWAY = {
+    "away-30s": lambda r: run_away(r, "export away for 30 s", 30),
+    "away-30s-before": lambda r: run_away(r, "CONTROL export away for 30 s, the settings of before", 30, before=True),
+    "away-30s-store": lambda r: run_away(r, "export away for 30 s while the store is away", 30, store=True),
+    "away-10m": lambda r: run_away(r, "export away for 10 minutes", 600, fill=6000),
+    "frozen-10m": lambda r: run_away(r, "export frozen for 10 minutes", 600, freeze=True, fill=6000),
+    "large": lambda r: run_large(r, "large records"),
+}
 SCENARIOS = {
     "off": ("export off", "off", "normal"),
     "refused": ("export on, endpoint refusing", "refused", "normal"),
@@ -355,11 +703,17 @@ SCENARIOS = {
 
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
-    only = (sys.argv[2].split(",") if len(sys.argv) > 2 else list(SCENARIOS))
-    if only[0] != "off":
+    names = sys.argv[2].split(",") if len(sys.argv) > 2 else [*SCENARIOS, *AWAY]
+    unknown = [n for n in names if n not in SCENARIOS and n not in AWAY]
+    if unknown:
+        raise SystemExit(f"no such run: {unknown}")
+    only = [n for n in names if n in SCENARIOS]
+    if only and only[0] != "off":
         only = ["off"] + only  # the export-off run is the baseline every other run is compared with
     for key in only:
         run_scenario(root, *SCENARIOS[key])
+    for key in (n for n in names if n in AWAY):
+        AWAY[key](root)
     print("\nsummary (rows found / expected, enqueue failures, send failures):")
     for r in RESULTS:
         print(f"  {r['label']:42s} audit {r['audit'][0]}/{REQS * PER_REQ} gw {r['gateway'][0]}/{REQS * PER_REQ} metric {r['metric'][0]}/{REQS * PER_REQ} "

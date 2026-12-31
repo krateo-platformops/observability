@@ -358,17 +358,21 @@ opentelemetry-collector:
     # metrics, metrics/slo, metrics/agentgateway, metrics/clickhouse, metrics/gateway-audit-excluded and
     # metrics/gateway-refused-hop. Never `traces` (the sampled spans are forwarded by otel-collector-tailsampling) and never
     # metrics/gateway. Which of it leaves the cluster, and where to, is decided by the export collector alone.
-    # The exporter keeps a slow or dead export collector from touching the ClickHouse writes: no retry (a failed batch is
-    # dropped at once), a 2s timeout and a 100-batch queue; see the note on withExportCollector in the template.
+    # The exporter keeps a slow or dead export collector from holding back or repeating a ClickHouse write:
+    # copies for the export are repeated briefly: 1s to 5s apart, for at most 120s, from a queue of their own that refuses
+    # when it is full, so a short replacement of the export's pod normally leaves no gap; see withExportCollector in the template.
     # Not valid with krateoGateway.forwardOnly, in child mode (mode: deployment) or with tenantShipper.enabled: that
     # telemetry belongs to a child or a sandbox run and never leaves through this path; the render fails.
     # auditEndpoint: host:port of the export collector's audit port (4319). Empty = audit records are NOT forwarded.
     # Set, exporter `otlp_grpc/export-audit` is appended to logs/audit and logs/gateway-audit only, so audit reaches the export
     # collector on a port of its own and never through the logs port. Needs endpoint. auditCollector (the replicated audit
     # Deployment) is cut from this same config, so it forwards the same way once senders point at it.
+    # queueBytes: how much of the copy, for each signal (audit records are one of their own), may wait for the export, in bytes (4 MiB; 4 to 8 MiB). It adds to this pod's
+    # memory: a full queue is estimated at five times its size (hack/check-queue-budget.py). 4 MiB last about 50s at 80 kB/s for a signal.
     exportCollector:
       endpoint: ""
       auditEndpoint: ""
+      queueBytes: 4194304
     # THE COLLECTOR'S OWN STATISTICS (0.1.60). This chart's own key, like krateoGateway: templates/_collector-config.tpl reads it and
     # removes it before the collector config is built. templates/_self-telemetry.tpl is the ONE definition every collector chart
     # shares (hack/templates/ holds the source). The SDK pushes the collector's own metrics over OTLP to a receiver of its own,

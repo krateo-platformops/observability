@@ -23,12 +23,15 @@
 #   render      helm template only: every chart renders byte for byte what the branch point rendered with the key
 #               unset, exactly the intended pipelines gain the exporter with it set, every guard fails with its
 #               message, and the schema types the keys and sets no default.
+#               tests/export-off-bytes-render.py: with the export off no shape of the charts renders anything of the copy.
 #   routing     the node agent's and the tail sampler's rendered configs run in their pinned image against a
 #               stand-in export collector: each pipeline's data arrives on the right port (audit on its own port and
 #               nowhere else), k8s.namespace.name is read per pipeline, and every rendered config passes `validate`.
 #   isolation   the node agent's rendered config writes to a real ClickHouse while the export endpoint refuses
 #               connections and while it accepts them and never answers: the rows are complete, none twice, and the
 #               same as with the export off; the agent's own enqueue and send failure counters are read.
+#   interruption the same agent, with the memory of its pod, while the export is away for 30 seconds, for 10 minutes, frozen, and together with ClickHouse:
+#               copies for the export are repeated briefly; what is missing at the export is what the agent counted, record by record.
 #
 #   identity    (kind) pods push OTLP claiming other namespaces, another pod's IP and uid: what ClickHouse and the export copy
 #               hold carries the pod's own identity; an unresolvable sender keeps its claim and is marked
@@ -58,6 +61,8 @@ on:
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "tests/export-senders-render.py"
+      - "tests/export-off-bytes-render.py"
+      - "hack/collector_shapes.py"
       - "tests/export-copy-names-render.py"
       - "charts/krateo-observability/values.yaml"
       - "tests/export-senders-routing-docker.py"
@@ -88,6 +93,8 @@ on:
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "tests/export-senders-render.py"
+      - "tests/export-off-bytes-render.py"
+      - "hack/collector_shapes.py"
       - "tests/export-copy-names-render.py"
       - "charts/krateo-observability/values.yaml"
       - "tests/export-senders-routing-docker.py"
@@ -206,6 +213,8 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Off by default, the intended pipelines when on, every guard, the schema
         run: python3 tests/export-senders-render.py .
+      - name: With the export off nothing of the copy is rendered, in every shape of the charts
+        run: python3 tests/export-off-bytes-render.py .
       - name: The alerts name the export exporters the templates write
         run: python3 tests/export-copy-names-render.py .
 
@@ -244,7 +253,26 @@ jobs:
       - name: Install PyYAML
         run: pip install --quiet pyyaml
       - name: A refusing and a black-holed export endpoint leave the ClickHouse rows complete and not duplicated
-        run: python3 tests/export-senders-isolation-docker.py .
+        run: python3 tests/export-senders-isolation-docker.py . off,refused,blackhole,stress-refused,stress-blackhole,falsifier
+
+  interruption:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The export away for 30 seconds and for 10 minutes, the copies and the ClickHouse rows counted one by one
+        run: python3 tests/export-senders-isolation-docker.py . away-30s,away-30s-before,away-30s-store,away-10m,frozen-10m,large
 
   identity:
     runs-on: ubuntu-latest

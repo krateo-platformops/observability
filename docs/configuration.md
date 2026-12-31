@@ -599,12 +599,15 @@ All under `opentelemetry-collector:` (the upstream dep):
 
 - **Export copy (`exportCollector`, 0.3.32).** `opentelemetry-collector.config.exportCollector.endpoint` (empty by
   default; this chart's own key, removed before the collector config is built) appends exporter `otlp/export`
-  (plaintext OTLP/gRPC, no retry, `timeout: 2s`, a 100-batch queue) after the ClickHouse exporter of `logs`,
+  (plaintext OTLP/gRPC; since 0.3.42 repeated after 1 to 5 seconds for at most 120, from a queue of 24 batches for each signal) after the ClickHouse exporter of `logs`,
   `logs/definitions` and `metrics`, so a copy goes to the export collector (`krateo-otel-export`). Empty: the render
   differs from 0.3.31's only by the image tag and the chart label. It needs an image with the `otlp` exporter, which the
   default image `1.0.11` has: the Krateo collector build up to `1.0.10` lists only the `clickhouse` and `debug` exporters,
   so the render fails on those tags with the key set. It also fails when a
-  forwarded pipeline does not end in `batch`. The reasoning, the measurements and the namespace attribute are in the
+  forwarded pipeline does not end in `batch`. This image counts batches, not bytes: a batch above 4 MiB is refused by the
+  export and counted. While the export is away up to 26 batches for each signal stay in this pod's memory. By calculation the memory
+  limiter begins to refuse, for ClickHouse too, when a batch has more than about 1 MiB on average. In a cluster that large raise the memory limit, or
+  unset the endpoint while the export is away for long. The reasoning, the measurements and the namespace attribute are in the
   daemonset's section ("The export copy"); `k8s.namespace.name` is set by the receivers themselves here (k8sobjects on
   namespaced objects, k8s_cluster on pod metrics, read from their source, not run: both need an API server), and
   node-level metrics have none.
@@ -1276,6 +1279,7 @@ opentelemetry-collector:
     exportCollector:
       endpoint: krateo-otel-export.krateo-system.svc:4317      # host:port, no scheme. Empty (the default) = off
       auditEndpoint: krateo-otel-export.krateo-system.svc:4319 # empty (the default) = audit records are not forwarded
+      queueBytes: 4194304                                      # the queue of the copies in memory, for each signal (0.1.74)
 ```
 
 - This chart's own key, like `krateoGateway`: `templates/_collector-config.tpl` reads it and removes it before the
@@ -1304,26 +1308,44 @@ opentelemetry-collector:
   one sandbox run's metrics), in child mode (`mode: deployment`: a child cluster's telemetry belongs to that child and
   does not leave through the host's export path), with `tenantShipper.enabled` (the shipper carries one child's logs),
   in any mode but `daemonset`, with `auditEndpoint` and no `endpoint`, and when a pipeline that would gain the exporter
-  does not end its processors in `batch` (next paragraph). A malformed endpoint (a scheme, no port) fails the schema.
-- **A dead or slow export collector does not touch the ClickHouse writes.** The exporter has `retry_on_failure`
-  off (a failed batch is dropped at once, never retried or kept), `timeout: 2s` and `sending_queue` enabled with
-  `queue_size: 100` (default consumers, 10). A pipeline hands each batch to every exporter in it, and an error from
-  any of them goes back up the pipeline; if it reached an OTLP receiver, the client would send the batch again and
-  ClickHouse, which had already written it, would write it twice. A full sending queue does refuse a batch, but the
-  refusal stops at the `batch` processor that ends every one of these pipelines: it is logged, the export copy of
-  that batch is lost, and no receiver sees an error. That is why the render fails on a pipeline without `batch` last.
-  Measured by `tests/export-senders-isolation-docker.py` (a real ClickHouse, the rendered config; 4,500 OTLP records
-  at about 140 per second for 32 s with a client that resends until it gets a 200, 300 file-log lines, a scrape every
-  2 s): with the export endpoint refusing connections, and with it accepting them and never answering, every table
-  held every record once and the same rows as with the export off, the receiver refused nothing, no client resent
-  anything, and `otelcol_exporter_enqueue_failed_*` for `otlp_grpc/export` stayed 0. With the batch processors cut to 50
-  records and 50 ms, so that batches come faster than a black hole takes them (10 consumers / 2 s = 5 per second per
-  signal), the queue did overflow (1,459 records refused at enqueue in one run, 634 of them audit; the figures vary from run to run) and the ClickHouse rows were
-  still complete and single, the receiver still refused nothing. With `batch` taken out of `logs/gateway` as well, the
-  refusal reached the receiver (385 refusals, 77 resends) and 1,500 gateway records were in `otel_logs` as 1,885 rows.
+  does not end its processors in `batch` (below). A malformed endpoint (a scheme, no port) fails the schema.
+- **Copies for the export are repeated briefly (0.1.74).** While the export's pod is replaced nobody listens for some seconds. A copy that could not be
+  handed over is sent again after 1 second, then at growing intervals of at most 5 seconds, for at most 120 seconds (`retry_on_failure`; one try has 5
+  seconds). Meanwhile it waits in a queue in memory, one for each signal and exporter, of `exportCollector.queueBytes` (default 4194304, 4 MiB; 4 to 8 MiB
+  are allowed). A copy that finds the queue full is refused and counted, and so is one that was given up. What still waits when the export is back is sent. What still waits when the
+  collector itself is stopped is tried once; what fails then is not delivered, and no
+  counter that reaches the store says so.
+  - **How long the queue lasts** is its size divided by what the collector sends in that signal: 4 MiB are about 50 seconds at 80 kB/s and 7 minutes
+    at 10 kB/s. The connection comes back later than the export: gRPC waits longer after each failed
+    dial, about 20 seconds after a short interruption and up to two minutes after a long one. Read your rate from `otelcol_exporter_queue_size`, which is
+    in bytes for these exporters, while the export is away.
+  - **Memory.** `hack/check-queue-budget.py` adds the queues up for ClickHouse and the export both away and every queue full: 400 of the node agent's 512
+    MiB with 4 MiB for each queue, 448 MiB with 8 MiB. That is above `GOMEMLIMIT` (409 MiB), so with 8 MiB raise the memory limit too. In that case the
+    copies also take room that the ClickHouse queues could use before the memory limiter refuses: about 41 MiB are left for them instead of 61.
+    For the tail sampler about 54 MiB are left instead of 61; for the audit collector nothing changes. With a wrong address the queues stay full, and
+    the smaller share stays until the address is corrected.
+    These figures are calculated.
+  - **Requests have at most 3 MiB**; the export takes 4 MiB. A batch between 3 MiB and the queue's size is cut; one above the queue's size (200 records
+    of more than 21 kB on average) is refused whole and counted. A single record above 3 MiB is left out of the copy, and the collector
+    says so only in its log (`Failed to split request.`), in no counter.
+  - **A batch step of their own.** A queue counted in bytes refuses a batch that is larger than itself, so the copies are batched in small portions
+    (`batch/export`: 200 records, or 5 seconds) in the pipeline that carries them. Three metric pipelines that end in `batch` (`metrics/slo` and the
+    two gateway counts) hand their batches over directly.
+  - **The chart's names.** While an endpoint is set, a `batch/export` processor or an `otlp_grpc/export` exporter of your own is overwritten without a
+    message, and a pipeline of yours that names `batch/export` gets the batches of 200 records.
+  - **The export can receive a copy twice**, when it took the copy and its answer did not arrive in time. ClickHouse is not affected.
+- **A dead or slow export collector does not hold back or repeat a ClickHouse write.** Two limits: with ClickHouse away as well, the copies take room
+  in memory (above); and a collector that is stopped while the export accepts connections and does not answer needs up to its whole grace period
+  (30 seconds, the audit collector 60). A pipeline hands each batch to every exporter in it, and an error from any
+  of them goes back up the pipeline; if it reached an OTLP receiver, the client would send the batch again and ClickHouse, which had already written it,
+  would write it twice. A full queue does refuse a batch, but the refusal stops at the batch step in front of the export exporter (`batch/export`, or
+  the `batch` that ends the pipeline): it is logged and counted, and no receiver sees an error. That is why the render fails on a pipeline without one.
+  `tests/export-senders-isolation-docker.py` holds this with a real ClickHouse and the rendered config: with the endpoint refusing connections, and
+  with it accepting them and never answering, every table has every record once and the same rows as with the export off, also when the export's queue
+  overflows; without the batch step the refusal reaches the receiver and rows are stored twice (the control). The same test takes the export away for 30
+  seconds, for 10 minutes, and together with ClickHouse, and compares what arrives with what the collector counts.
   Watch `otelcol_exporter_enqueue_failed_*`, `otelcol_exporter_send_failed_*` and `otelcol_exporter_queue_size` with
-  `exporter="otlp_grpc/export"` (and `otlp_grpc/export-audit`): they count the copy that did not leave. They do not mean lost
-  rows.
+  `exporter="otlp_grpc/export"` (and `otlp_grpc/export-audit`): they count the copy that did not leave, not rows in ClickHouse.
 - **`k8s.namespace.name`** is what the export collector filters on, and the senders stamp nothing new. Per forwarded pipeline, as
   measured by `tests/export-senders-routing-docker.py` (the agent's rendered config, `k8sattributes` read from the config because it
   needs the API server): `logs` (filelog's container parser) and `metrics/agentgateway`, `metrics/clickhouse` (the scrape's
@@ -1466,8 +1488,8 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   daemonset used. The exporter creates a signal's tables only when that signal's exporter starts, so
   once the daemonset routes traces here it no longer creates them.
 - **Export copy (`exportCollector`, 0.1.24).** `opentelemetry-collector.config.exportCollector.endpoint` (empty by
-  default; this chart's own key) appends exporter `otlp_grpc/export` (plaintext OTLP/gRPC, no retry, `timeout: 2s`, a
-  100-batch queue) after the ClickHouse exporter of the `traces` pipeline, which is after `tail_sampling`: the export
+  default; this chart's own key) appends exporter `otlp_grpc/export` (plaintext OTLP/gRPC; since 0.1.33 repeated
+  with the settings of the daemonset, `queueBytes` included) after the ClickHouse exporter of the `traces` pipeline, which is after `tail_sampling`: the export
   collector receives the traces the sampler keeps, as ClickHouse does. Empty: byte-identical to 0.1.23's, the chart
   label aside. The spans keep the resource attributes the node agent's `k8sattributes` set before `loadbalancing`
   (so `k8s.namespace.name` arrives intact; the browser spans, which `transform/browser-resource` trims to `service.name`,

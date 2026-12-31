@@ -129,11 +129,14 @@ opentelemetry-collector:
     # krateo-otel-export, e.g. krateo-otel-export.krateo-system.svc:4317) and the traces pipeline also sends a copy of the traces
     # this sampler KEEPS (the exporter comes after tail_sampling) there: exporter `otlp_grpc/export`, plaintext (the hop is
     # inside the cluster), appended after the ClickHouse exporter. Which of it leaves the cluster, and where to, is decided
-    # by the export collector alone. The exporter keeps a slow or dead export collector from touching the ClickHouse
-    # writes: no retry (a failed batch is dropped at once), a 2s timeout and a 100-batch queue; see withExportCollector in
-    # the template.
+    # by the export collector alone. The exporter keeps a slow or dead export collector from holding back or repeating a ClickHouse write:
+    # copies for the export are repeated briefly: 1s to 5s apart, for at most 120s, from a queue of their own that refuses
+    # when it is full, so a short replacement of the export's pod normally leaves no gap; see withExportCollector in the template.
+    # queueBytes: how much of the copy, for each signal, may wait for the export, in bytes (4 MiB; 4 to 8 MiB). It adds to this pod's
+    # memory: a full queue is estimated at five times its size (hack/check-queue-budget.py). 4 MiB last about 50s at 80 kB/s for a signal.
     exportCollector:
       endpoint: ""
+      queueBytes: 4194304
     # THE COLLECTOR'S OWN STATISTICS. This chart's own key, read and removed by templates/_collector-config.tpl; the one definition is
     # templates/_self-telemetry.tpl (hack/templates/ holds the source; see otel-collector-daemonset's values.yaml for the full note).
     # The loss counters (krateo_collector_records_lost, queue size and capacity) are written to `sink` (empty: clickhouse/metrics when

@@ -165,7 +165,9 @@ type: application
 # 0.3.39: THE PARAMETERS OF A SIGN-IN ARE MASKED IN ADDRESSES, with the statements of otel-collector-daemonset 0.1.71. The masked query parameters also hold session_state, session_code and id_token_hint, and `state` is masked when the same text also holds code= or session_state= after a separator; `state` alone (/items?state=open) stays as it is. In an attribute value with several `state` parameters in a row on the same side of a code= or session_state=, only the first of them is masked. The pods restart on the roll (new config). Way back: the previous chart version.
 # 0.3.40: incident-provider's event with the reason ChecksUnknown keeps the script, the runs and the exit code; the output quoted after them reads "(text not stored)", with the rule of otel-collector-daemonset 0.1.72. The pods restart on the roll (new config). Way back: the previous chart version.
 # 0.3.41: the points of a container that has ended before carry the resource attribute k8s.container.status.last_terminated_reason (OOMKilled, Error, Completed). No further rows; group by namespace, pod and container, because a container's series change with the reason. tests/container-end-reason-kind.py. The pods restart on the roll (new config). Way back: the previous chart version.
-version: 0.3.41
+# 0.3.42: copies for the export are repeated briefly (exportCollector.endpoint set, off by default): again after 1 to 5 seconds, for at most 120 seconds, from a queue of 24 batches for each signal. This image (core v0.118.0) counts batches, not bytes, so a batch above 4 MiB is refused by the export and counted, as before. The ClickHouse exporters are unchanged.
+# 0.3.42 (also): no value changes. With the export off the config is the same as in 0.3.41; with it on the pod restarts on the roll (new config). Way back: the previous chart version.
+version: 0.3.42
 appVersion: "1.0.11"
 dependencies:
   - name: opentelemetry-collector

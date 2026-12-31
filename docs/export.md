@@ -259,7 +259,7 @@ bounded.
   exporters. Measured in the test: 30 s of input into a collector whose destinations were dead, with a queue of 2, gave
   the sender no error, dropped more than a thousand records at the queue, and kept the queue at its bound.
 - **Memory.** `memory_limiter` refuses data from 45% of the memory limit on (80%, less 35% kept free for what is on its way; the receiver then answers with a
-  retryable error; the senders are configured not to retry). It is the only way this collector pushes back on a sender.
+  retryable error, and the senders try again for at most 120 seconds). It is the only way this collector pushes back on a sender.
   It looks every second (every 5 seconds before chart 0.1.10). Three more limits keep what it can't see small: `GOMEMLIMIT` is 80% of the memory
   limit, so the runtime collects before the container's limit is reached (only for a limit in Mi or Gi); with the queue in memory an exporter sends
   requests of at most 4 MiB, because each consumer makes a second copy of what it sends; and one incoming request may have at most 4 MiB
@@ -282,8 +282,9 @@ bounded.
   whole; there `queueBytes` is the bound for each kind.
 - **A request above 4 MiB** is refused before the receiver sees it: the sender gets the gRPC code ResourceExhausted, does not repeat it, and counts it
   as a failed send (`otelcol_exporter_send_failed_<k>` of the sender). This collector does not count it. The limit is the collector's default, so it is
-  not new. A sender whose batches can grow above it needs a limit in bytes on its own exporter.
-- **This collector down.** The senders' copies fail at their own exporter; what they write to ClickHouse is not affected
+  not new. The node agent and the tail sampler send at most 3 MiB in a request
+  (otel-collector-daemonset 0.1.74, otel-collector-tailsampling 0.1.33); another sender whose batches can grow above 4 MiB needs a limit in bytes on its own exporter.
+- **This collector down.** The senders repeat their copies briefly (below, "While the pod is replaced"), then give them up and count them; what they write to ClickHouse is not affected
   (that is the senders' side of the contract).
 - **A signal nobody lists** is refused (above); a destination that is added later takes effect with the next rollout.
 - **A restart** empties the queue in memory: what waits there for a destination that is away is not sent. The queue on disk (next section) keeps it.
@@ -292,6 +293,7 @@ bounded.
   trace and span id, metric points by program, pod, metric name, attributes and time; log records carry no id, so two equal lines with the same
   time can't be told apart. If the receiver is away or hangs for longer, records are given up and counted; the counter can also include
   records that did arrive. For longer outages raise the retry time and keep the queue on disk (`delivery.queueStorage`).
+  The platform's collectors can also hand over a copy twice, when this collector's answer did not arrive in time.
 - A batch that was given up, or found no room, is **not sent again later**. It is a copy of data that is also in ClickHouse.
 
 ## The queue on disk
@@ -313,10 +315,13 @@ delivery:
 step (up to 5 seconds of data) when the process was killed; a normal stop empties that step first. Not what goes with the volume itself: there is
 no second copy.
 
-**While the pod is replaced.** The senders do not repeat a copy, so what they send while no pod listens is missing, with or without a disk. A
-StatefulSet stops the old pod before it starts the new one, so with one replica there is such a gap at every update; with `replicaCount: 2` or
-more, each with its own volume and its own queues, the others go on; the senders connected to the replaced pod miss copies until they have connected
-again. When a node dies, Kubernetes replaces a StatefulSet's pod only once the node is confirmed gone, or is removed. A replica taken away (`replicaCount` lowered) leaves its volume, with what
+**While the pod is replaced.** A StatefulSet stops the old pod before it starts the new one, so with one replica nobody listens for some seconds at
+every update. Copies for the export are repeated briefly: the platform's collectors (otel-collector-daemonset 0.1.74, otel-collector-deployment
+0.3.42, otel-collector-tailsampling 0.1.33) keep them in a small queue in memory and send them again; each request is tried for at most 120 seconds. What
+does not fit into that queue, or is given up after its 120 seconds, is missing at the destination and counted by the sender. Not counted: what waits in
+a collector that is itself stopped or replaced meanwhile, and a single record above 3 MiB (a line in the collector's log). Earlier versions of these charts do not repeat a copy, so what they send while no
+pod listens is missing, with or without a disk. With `replicaCount: 2` or
+more, each with its own volume and its own queues, the others go on, and the senders connected to the replaced pod connect again. When a node dies, Kubernetes replaces a StatefulSet's pod only once the node is confirmed gone, or is removed. A replica taken away (`replicaCount` lowered) leaves its volume, with what
 was waiting on it, until the replica comes back.
 
 **Which interruption it covers.** The shorter of two times:
@@ -336,7 +341,7 @@ are not encrypted by the collector, the credentials are not in them, and only th
 
 **A full queue, or a volume that fills up while the collector runs,** drops the new batch and counts it in `otelcol_exporter_enqueue_failed_<k>`, as the queue in memory does. The
 sender gets no error and the collector goes on. **A disk that hangs** is different: a write to the queue waits for it, the batch step fills up,
-and then a sender waits until its own time limit (the platform's collectors: 2 seconds, from a queue of their own for the copies).
+and then a sender waits until its own time limit (the platform's collectors: 5 seconds, from a queue of their own for the copies).
 
 **Starting on a full volume.** A collector that starts with no room on the volume drops batches it was sending when it ended, and doesn't count them.
 So the init container `queue-file-check` starts nothing while less than `queueBytes` for each queue file is free: the pod waits, what is in the queue stays, and the

@@ -83,7 +83,7 @@ def docs_of(r):
 
 def flatten_shields(cfg):
     """The export copy of a pipeline that has no batch processor travels through a forward connector into a pipeline of its own
-    (forward/export-<pipeline>: batch, then the export exporter). Folded back into the plain form (the export exporter appended to the
+    (forward/export-<pipeline>: batch/export, then the export exporter). Folded back into the plain form (the export exporter appended to the
     pipeline) so the comparisons with the branch point and with the key-unset render read the same; the shape itself is checked by shields()."""
     cfg = copy.deepcopy(cfg)
     pipes = cfg["service"]["pipelines"]
@@ -103,7 +103,7 @@ def flatten_shields(cfg):
 
 def shields(cfg):
     """(problems, count): every forward/export-* connector is fed by exactly one pipeline and read by exactly one pipeline, whose processors
-    are [batch] and whose exporter is an export exporter; no pipeline that has no batch processor names an export exporter directly."""
+    are [batch/export] and whose exporter is an export exporter; no pipeline that has no batch processor names an export exporter directly."""
     bad, pipes = [], cfg["service"]["pipelines"]
     conns = [c for c in (cfg.get("connectors") or {}) if c.startswith("forward/export-")]
     for c in conns:
@@ -113,7 +113,7 @@ def shields(cfg):
             bad.append(f"{c}: fed by {feeders}, read by {readers}")
             continue
         q = pipes[readers[0]]
-        if q["processors"] != ["batch"] or len(q["exporters"]) != 1 or not q["exporters"][0].startswith(("otlp/export", "otlp_grpc/export")):
+        if q["processors"] != [L.EXPORT_BATCH] or len(q["exporters"]) != 1 or not q["exporters"][0].startswith(("otlp/export", "otlp_grpc/export")):
             bad.append(f"{readers[0]}: {q['processors']} -> {q['exporters']}")
     for n, p in pipes.items():
         direct = [e for e in p["exporters"] if e.startswith(("otlp/export", "otlp_grpc/export"))]
@@ -183,6 +183,7 @@ def schema_has_default(node, path=""):
 def strip_export(cfg):
     """The config with every trace of the export copy taken out."""
     cfg = copy.deepcopy(cfg)
+    cfg["processors"].pop(L.EXPORT_BATCH, None)
     for k in [k for k in cfg.get("exporters", {}) if k.startswith(("otlp/export", "otlp_grpc/export"))]:
         del cfg["exporters"][k]
     for p in cfg["service"]["pipelines"].values():
@@ -455,16 +456,21 @@ def on(base):
         check("traces" not in g and "traces/slo" not in g, f"{DS} [{label}] the traces pipelines gained nothing (traces leave through the tail sampler)")
         check(strip_export(cfg) == off, f"{DS} [{label}] with the otlp*/export* exporters taken out the config equals the key-unset config")
         e = cfg["exporters"][X]
-        check(e == {"endpoint": EP, "tls": {"insecure": True}, "timeout": "2s", "retry_on_failure": {"enabled": False},
-                    "sending_queue": {"enabled": True, "queue_size": 100}}, f"{DS} [{label}] exporter {X}: {json.dumps(e, sort_keys=True)}")
+        check(e == L.export_exporter(DS, EP), f"{DS} [{label}] exporter {X}: {json.dumps(e, sort_keys=True)}")
         check((XA in cfg["exporters"]) == want_audit, f"{DS} [{label}] exporter {XA} is declared only with auditEndpoint")
         ae = cfg["exporters"].get(XA)
         if ae:
-            check(ae["endpoint"] == AUD and ae["retry_on_failure"] == {"enabled": False} and ae["tls"] == {"insecure": True},
-                  f"{DS} [{label}] {XA} dials the audit port, plaintext, no retry")
+            check(ae == L.export_exporter(DS, AUD), f"{DS} [{label}] {XA} dials the audit port with the same settings: {json.dumps(ae, sort_keys=True)}")
         check("exportCollector" not in ottl_text.dump(cfg), f"{DS} [{label}] the chart-own key does not reach the collector config")
         declared = set(cfg["exporters"]) | set(cfg.get("connectors", {}))
         check(all(e in declared for p in cfg["service"]["pipelines"].values() for e in p["exporters"]), f"{DS} [{label}] every exporter a pipeline names is declared")
+    size = lambda n: {"opentelemetry-collector": {"config": {"exportCollector": {"queueBytes": n}}}}  # noqa: E731
+    for c in (DS, TS):
+        got = relay(helm(ROOT / "charts" / c, [ex(), size(6291456)]))["exporters"][L.export_id(c)]["sending_queue"]["queue_size"]
+        check(got == 6291456, f"{c}: queueBytes sets the queue ({got})")
+        a, b = helm(ROOT / "charts" / c, []), helm(ROOT / "charts" / c, [size(6291456)])
+        check(a.returncode == b.returncode == 0 and a.stdout == b.stdout and not re.search(r"batch/export|otlp(_grpc)?/export", a.stdout),
+              f"{c}: without an endpoint queueBytes changes nothing, byte for byte, and nothing of the copy is rendered")
     # without the extra-sources list there is no logs/otlp-sources pipeline to gain it
     cfg = relay(helm(chart, [ex()]))
     check("logs/otlp-sources" not in cfg["service"]["pipelines"], f"{DS}: no logs/otlp-sources pipeline unless extraOtlpLogSources makes it")
@@ -498,8 +504,8 @@ def on(base):
         g, changed = gained(cfg, off)
         check(g == {p: [L.export_id(chart_name)] for p in pipes}, f"{chart_name} pipelines that gained otlp/export: {json.dumps(g, sort_keys=True)}")
         check(not changed and strip_export(cfg) == off, f"{chart_name} nothing else changed (with otlp/export taken out the config equals the key-unset config)")
-        check(cfg["exporters"][L.export_id(chart_name)] == {"endpoint": EP, "tls": {"insecure": True}, "timeout": "2s", "retry_on_failure": {"enabled": False},
-                                                  "sending_queue": {"enabled": True, "queue_size": 100}}, f"{chart_name} exporter otlp/export as the contract says")
+        check(cfg["exporters"][L.export_id(chart_name)] == L.export_exporter(chart_name, EP),
+              f"{chart_name} exporter {L.export_id(chart_name)}: {json.dumps(cfg['exporters'][L.export_id(chart_name)], sort_keys=True)}")
         check("exportCollector" not in ottl_text.dump(cfg), f"{chart_name} the chart-own key does not reach the collector config")
         for p in pipes:
             check(cfg["service"]["pipelines"][p]["exporters"][-1] == L.export_id(chart_name) and len(cfg["service"]["pipelines"][p]["exporters"]) == 2,
@@ -526,6 +532,9 @@ def guards():
     fails("scheme in the endpoint", DS, [ex("http://krateo-otel-export:4317")], "endpoint")
     fails("port missing", TS, [ex("krateo-otel-export")], "endpoint")
     fails("unknown key", TS, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": EP, "retries": 3}}}}], "exportCollector")
+    for n in (4194303, 8388609, "4Mi", None):
+        fails(f"queueBytes {n}", TS, [ex(), {"opentelemetry-collector": {"config": {"exportCollector": {"queueBytes": n}}}}], "queueBytes")
+    fails("queueBytes on the chart whose image can't count bytes", DEP, [ex(), {"opentelemetry-collector": {"config": {"exportCollector": {"queueBytes": 4194304}}}}], "queueBytes")
     fails("audit endpoint on a chart that has no audit path", DEP, [{"opentelemetry-collector": {"config": {"exportCollector": {"endpoint": EP, "auditEndpoint": AUD}}}}], "auditEndpoint")
     fails("a Krateo collector image without the otlp exporter (1.0.10)", DEP, [ex(), {"opentelemetry-collector": {"image": {"tag": "1.0.10"}}}], "no otlp exporter", "ghcr.io/krateo-platformops/otel-collector:")
     nobatch = lambda procs: {"opentelemetry-collector": {"config": {"service": {"pipelines": {"traces": {"processors": procs}}}}}}  # noqa: E731
@@ -551,11 +560,11 @@ def schema():
         node = doc["properties"]["opentelemetry-collector"]["properties"]["config"]["properties"]["exportCollector"]
         check(node.get("additionalProperties") is False and node["type"] == "object", f"{chart}: exportCollector is a closed object")
         check(not schema_has_default(node), f"{chart}: the schema sets no default under exportCollector ({schema_has_default(node)})")
-        want = {"endpoint", "auditEndpoint"} if chart == DS else {"endpoint"}
-        check(set(node["properties"]) == want, f"{chart}: exportCollector keys {sorted(node['properties'])}")
-        check(all(p["type"] == "string" for p in node["properties"].values()), f"{chart}: both keys are typed strings")
+        want = {DS: {"endpoint": "", "auditEndpoint": "", "queueBytes": 4194304}, DEP: {"endpoint": ""}, TS: {"endpoint": "", "queueBytes": 4194304}}[chart]
+        check(set(node["properties"]) == set(want), f"{chart}: exportCollector keys {sorted(node['properties'])}")
+        check(all(p["type"] == ("integer" if k == "queueBytes" else "string") for k, p in node["properties"].items()), f"{chart}: the endpoints are strings, queueBytes is a whole number")
         vals = yaml.safe_load((ROOT / "charts" / chart / "values.yaml").read_text())["opentelemetry-collector"]["config"]["exportCollector"]
-        check(vals == {k: "" for k in want}, f"{chart}: values.yaml carries the defaults ({vals})")
+        check(vals == want, f"{chart}: values.yaml carries the defaults ({vals})")
 
 
 def a2a_undo_controls():
