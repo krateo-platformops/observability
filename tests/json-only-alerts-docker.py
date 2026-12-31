@@ -66,8 +66,8 @@ NOT_NAMED = {
     "dynamic_source.go": "part of a NOT: a line of the API server's own", '"Certificate needs renewal"': "part of a NOT: the same line",
     "netlink_metrics.go": "part of a NOT: a line of netd", "pods are:": "part of a NOT: the same line",
 }
-# Conditions that read a field of a JSON text; a line that is not JSON has none.
-JSON_ONLY = {"(^|; )403 Forbidden($|[,;])"}
+# Patterns for a field of a JSON text; a line that is not JSON has none. The same pattern over the whole line is a finding.
+JSON_ONLY = {"(^|[:;] )403 Forbidden($|[,;])"}
 # Every other alert that searches the whole text of a line: what it searches for, and why the collector's list needs no phrase for it.
 OTHERS = {
     ASSISTANT: ({"tokens: text not stored json", '^text not stored, not a JSON line; it contains ("[^"]+", )*"(panic: |Traceback [(]most recent call last[)]|Unhandled exception|out of memory|OutOfMemoryError|cannot allocate memory)"'},
@@ -78,8 +78,16 @@ OTHERS = {
     "sre-audit-queue-not-sent": ({"tokens: audit queue records could not sent before shutdown", "^[0-9/]+ [0-9:.]+ WARN audit queue: records could not be sent before shutdown( |$)",
                                   '^time=[^ ]+ level=WARN msg="audit queue: records could not be sent before shutdown"( |$)'},
                                  "a line of the programs that write audit records, whose containers are not in jsonOnlyContainers"),
-    "sre-audit-export-failing": ({"tokens: audit records otlp endpoint", "tokens: otlp export", "tokens: audit records dropped queue full"}, "only a filter: the next condition compares a field of the JSON line"),
+    "sre-audit-export-failing": ({"tokens: audit records otlp endpoint", "tokens: otlp export", "tokens: audit records dropped queue full", "tokens: otel export sdk error v1 logs",
+                                  "tokens: v1 logs", "tokens: able request failure body", "tokens: otlp partial success",
+                                  '^[0-9/]+ [0-9:]+ (((processor export timeout|context deadline exceeded|context canceled|max retry time elapsed|max retry time would elapse): retry-able request failure: )?'
+                                  'Post "https?://[^" ]+/v1/logs": |(processor export timeout|context deadline exceeded|context canceled|max retry time elapsed|max retry time would elapse): '
+                                  'retry-able request failure: body: |failed to send logs to https?://[^ ]+/v1/logs: |OTLP partial success: .*[(][1-9][0-9]* logs rejected[)])'},
+                                 "the first four are only a filter, a field of the JSON line is compared too; the others are for a plain line of a rest-dynamic-controller, whose container is not in jsonOnlyContainers"),
+    "sre-audit-retention-too-short": ({"tokens: schema warn expiry", "^schema: WARN table (?:default[.]krateo_audit|krateo_security[.]krateo_security_logs): expiry (?:too short|not as expected): "},
+                                      "a line of the schema Job, whose container is not in jsonOnlyContainers"),
 }
+CONTAINERS = ["kagent"]  # the default of jsonOnlyContainers; the reasons above hold for this list
 FAILS = []
 
 
@@ -95,7 +103,8 @@ def looked_for(where):
     unquote = lambda s: s.replace("\\'", "'").replace("''", "'")
     text = r"'((?:[^'\\]|\\.|'')*)'"
     plain = {(unquote(m[1]), m[0] != "") for m in re.findall(r"\bposition(CaseInsensitive)?\(Body, " + text + r"\)", where)}
-    return plain, {unquote(x) for x in re.findall(r"\bmatch\((?:Body|e), " + text + r"\)", where)}
+    # e: a field of the JSON line, also with some words taken out of it first
+    return plain, {unquote(x[-1]) for x in re.findall(r"\bmatch\((?:Body|e|replaceAll\(e, " + text + ", " + text + r"\)), " + text + r"\)", where)}
 
 
 def named(statements):
@@ -149,7 +158,11 @@ def every_alert(root):
     values = yaml.safe_load((root / "charts/krateo-observability/values.yaml").read_text())["defaultAlerts"]
     on = [y for g in values["gates"] for y in ("--set", f"defaultAlerts.gates.{g}=true")]
     out = da.render(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", *on)
-    missing = sorted({a["name"] for a in values["alerts"]} - set(out))
+    # an alert that stands in where container logs are not collected renders only there
+    stand_in = {a["name"] for a in values["alerts"] if a.get("gate") == "withoutContainerLogs"}
+    both = sorted(stand_in & set(out))
+    out.update({n: a for n, a in da.render(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", *on, "--set", "defaultAlerts.containerLogs=false").items() if n in stand_in})
+    missing = sorted({a["name"] for a in values["alerts"]} - set(out)) + [f"{n} stands in for container logs and renders with them" for n in both]
     for chart, (args, _) in own.OTHERS.items():
         got = own.render_other(root, chart, args)
         if not got or set(got) & set(out):
@@ -186,6 +199,8 @@ def findings(wheres, phrases):
                 want.update({x: False for x in PATTERNS[p]})
             elif p not in JSON_ONLY:
                 bad.append(f"{rule}: a pattern nobody mapped: {p}")
+            elif f"match(Body, '{p}')" in where:
+                bad.append(f"{rule}: a pattern for a field of the JSON line is looked for in the whole line: {p}")
     bad += [f"an entry of this test's tables is in no alert: {x!r}" for x in [*PATTERNS, *BOTH, *NOT_NAMED, *JSON_ONLY] if x not in seen]
     bad += [f"an alert looks for {x!r}, the collector's list has no such phrase" for x in want if x not in phrases]
     bad += [f"the collector's list has {x!r}, no alert looks for it" for x in phrases if x not in want]
@@ -211,7 +226,7 @@ def lines(phrases):
     out += [(f"both {a!r} and {b!r}", f"{P}{in_line(a)}{P}{in_line(b)}{P}") for a, b in itertools.combinations(phrases, 2)]
     out += [(f"near miss {x!r}", f"{P} {x} {P}") for x in (
         "panic:at once", "panicked", "Traceback", "unhandled exception", "out of  memory", "outofmemoryerror", "context deadline", "403 Forbidden", "failed:403 Forbidden",
-        "was refused: Conflict (403)", "was refused (404)", "was refused 403", "a certificate", "it will expire", "x509:certificate", "a TLS certificate", "accessdenied")]
+        "a step: 403 Forbidden, secrets", "was refused: Conflict (403)", "was refused (404)", "was refused 403", "a certificate", "it will expire", "x509:certificate", "a TLS certificate", "accessdenied")]
     out += [("other form", f"{P} x was refused: Forbidden (403) {P}"), ("the phrase first", f"panic: {P}"), ("the phrase last", f"{P} permission denied"),
             ("no phrase", f"{P} a plain line"), ("a JSON text that is not the runtime's", f'{{"msg":"{P} permission denied"}}')]
     return out
@@ -283,6 +298,9 @@ def main():
     bad = nobody_decided(every)
     check(not bad, f"1. an alert that searches the whole text of a line is one of the five or has its entry ({bad})")
 
+    names = yaml.safe_load((root / "charts/otel-collector-daemonset/values.yaml").read_text())["opentelemetry-collector"]["config"]["jsonOnlyContainers"]
+    check(names == CONTAINERS, f"1. the containers whose lines are stored without their text are the ones the reasons of OTHERS are written for ({names})")
+
     print("--- 2. rows and lines")
     cases = lines(list(phrases))
     texts = [x for _, x in cases]
@@ -341,6 +359,8 @@ def main():
     check(len(findings(wheres, fewer)) == 1, f"4. CONTROL: a phrase taken out of the list ({findings(wheres, fewer)})")
     spaceless = {("panic:" if k == "panic: " else k): v for k, v in phrases.items()}
     check(len(findings(wheres, spaceless)) == 2, f"4. CONTROL: a phrase without its last space ({findings(wheres, spaceless)})")
+    whole = {**wheres, RBAC: wheres[RBAC] + f" OR match(Body, '{min(JSON_ONLY)}')"}
+    check(len(findings(whole, phrases)) == 1, f"4. CONTROL: a pattern for a field of the JSON line, looked for in the whole line ({findings(whole, phrases)})")
     twice = {**wheres, OOM: wheres[OOM] + " OR position(Body, 'connection refused') > 0"}
     check([x for x in findings(twice, phrases) if "than in an alert before it" in x], f"4. CONTROL: a phrase in two alerts, with and without upper and lower case ({findings(twice, phrases)})")
     for form in ("position(Body, 'made-up phrase') > 0", "startsWith(Body, 'made-up phrase')", "Body LIKE '%made-up phrase%'", "hasAllTokens(lower(Body), ['made', 'up'])",
