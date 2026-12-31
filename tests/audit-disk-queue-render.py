@@ -127,12 +127,34 @@ def main():
     check((need, trig) == (9, 1) and need <= mx, f"32 MiB queue (the schema's limit): thresholds {need}/{trig} MiB inside the {mx} MiB file")
     r = render(root, "auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.queueBytes=33554431")
     check(r.returncode != 0, "refused: one byte below the limit")
-    # MEMORY (0.1.65): the limit, GOMEMLIMIT and the limiter's interval change ONLY with the queue on disk.
+    # MEMORY: the limit, GOMEMLIMIT and the limiter's interval, with the queue in memory (auditCollector.resources, auditCollector.memory; 0.1.73) and on disk (queue.disk.memory; 0.1.65).
     def pod(ds):
         w = [d for d in ds if d["kind"] in ("Deployment", "StatefulSet") and d["metadata"]["name"].endswith("-audit")][0]
         c = w["spec"]["template"]["spec"]["containers"][0]
         return c["resources"]["limits"]["memory"], [e["value"] for e in c["env"] if e["name"] == "GOMEMLIMIT"], relay(ds)["processors"]["memory_limiter"]["check_interval"]
-    check(pod(od) == ("512Mi", [], "1s"), f"memory OFF: limit 512Mi, no GOMEMLIMIT, limiter 1s, as before ({pod(od)})")
+    check(pod(od) == ("1Gi", ["800MiB"], "100ms"), f"memory OFF: limit 1Gi, GOMEMLIMIT 800MiB, limiter 100ms ({pod(od)})")
+    agents = [d for d in od if d["kind"] == "ConfigMap" and "agent" in d["metadata"]["name"] and "relay" in d["data"]]
+    check(len(agents) == 1 and yaml.safe_load(agents[0]["data"]["relay"])["processors"]["memory_limiter"]["check_interval"] == "1s", "the node agents' own limiter is not changed by it")
+    for sets, want, label in (
+        (("auditCollector.resources.limits.memory=2Gi", "auditCollector.memory.goMemLimit=1600MiB", "auditCollector.memory.limiterCheckInterval=250ms"), ("2Gi", ["1600MiB"], "250ms"), "values changed"),
+        (("auditCollector.resources.limits.memory=512Mi", "auditCollector.memory.goMemLimit=", "auditCollector.memory.limiterCheckInterval=1s"), ("512Mi", [], "1s"), "no GOMEMLIMIT"),
+        (("auditCollector.resources.limits.memory=1073741824",), (1073741824, ["800MiB"], "100ms"), "a limit as a plain number of bytes"),
+        (("auditCollector.resources.limits.memory=0.8Gi",), ("0.8Gi", ["800MiB"], "100ms"), "819.2 MiB, just above GOMEMLIMIT"),
+    ):
+        r = render(root, *sets)
+        got = pod(docs(r)) if r.returncode == 0 else r.stderr[-200:]
+        check(got == want, f"memory OFF, {label}: {want} ({got})")
+    disk_on = "auditCollector.queue.disk.enabled=true"
+    for sets, needle, label in (
+        (("auditCollector.resources.limits.memory=512Mi",), "auditCollector.memory.goMemLimit", "queue in memory, GOMEMLIMIT above the limit"),
+        (("auditCollector.resources.limits.memory=800Mi",), "auditCollector.memory.goMemLimit", "queue in memory, GOMEMLIMIT equal to the limit"),
+        (("auditCollector.resources.limits.memory=838860800",), "auditCollector.memory.goMemLimit", "the same limit as a plain number of bytes"),
+        ((disk_on, "auditCollector.queue.disk.memory.limit=512Mi"), "auditCollector.queue.disk.memory.goMemLimit", "queue on disk, GOMEMLIMIT above the limit"),
+    ):
+        r = render(root, *sets)
+        check(r.returncode != 0 and "must be below" in r.stderr and needle in r.stderr, f"refused: {label}")
+    r = render(root, "auditCollector.resources.limits.memory=1e9x")
+    check(r.returncode != 0 and "can't be compared" in r.stderr, "refused: a limit that can't be read")
     on = render(root, "auditCollector.queue.disk.enabled=true")
     check(on.returncode == 0 and pod(docs(on)) == ("1Gi", ["800MiB"], "100ms"), f"memory ON: limit 1Gi, GOMEMLIMIT 800MiB, limiter 100ms ({pod(docs(on)) if on.returncode == 0 else on.stderr[-200:]})")
     on2 = render(root, "auditCollector.queue.disk.enabled=true", "auditCollector.queue.disk.memory.limit=2Gi", "auditCollector.queue.disk.memory.goMemLimit=", "auditCollector.queue.disk.memory.limiterCheckInterval=250ms")

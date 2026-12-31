@@ -176,7 +176,7 @@ def render(root):
     audit = cm.pop(f"{REL}-audit")
     agent = next(iter(cm.values()))
     check(set(audit["service"]["pipelines"]) == {"logs/audit", "logs/gateway", "logs/gateway-audit", "logs/gateway-audit-excluded", "metrics/gateway-audit-excluded",
-                                                      "logs/gateway-refused-hop", "metrics/gateway-refused-hop",
+                                                      "logs/gateway-refused-hop", "metrics/gateway-refused-hop", "logs/gateway-senders", "metrics/gateway-senders",
                                                       "metrics/self-audit", "metrics/self-loss", "metrics/self-queue",
                                                       "metrics/self-refused"}  # the last four: its own statistics (0.1.60; metrics/self-refused 0.1.65)
           and all(audit["service"]["pipelines"][n] == agent["service"]["pipelines"][n] for n in audit["service"]["pipelines"]), "its pipelines are the agents' own")
@@ -190,9 +190,10 @@ def render(root):
           and "clickhouse/audit" in audit["exporters"],
           "its own statistics: four pipelines from the loopback receiver to an exporter it has, the audit one keeps clickhouse/audit's counters")
     diff = [(kind, n) for kind in ("receivers", "processors", "exporters", "connectors") for n in audit[kind] if audit[kind][n] != agent[kind][n]]
-    check(diff == [("processors", "k8sattributes")] and "filter" not in audit["processors"]["k8sattributes"]
+    check(sorted(diff) == [("processors", "k8sattributes"), ("processors", "memory_limiter")] and "filter" not in audit["processors"]["k8sattributes"]
+          and {**agent["processors"]["memory_limiter"], "check_interval": "100ms"} == audit["processors"]["memory_limiter"]  # 0.1.73: looks more often
           and {**{k_: v for k_, v in agent["processors"]["k8sattributes"].items() if k_ != "filter"}, **WAIT} == audit["processors"]["k8sattributes"],
-          f"its components are the agents' own, less k8sattributes' node filter, plus its wait for the list of pods ({diff})")
+          f"its components are the agents' own, less k8sattributes' node filter, plus its wait for the list of pods and a memory limiter that looks every 100 ms ({diff})")
     spec = next(d for d in extra if d["kind"] == "Deployment")["spec"]["template"]["spec"]
     c = spec["containers"][0]
     refs = set(re.findall(r"\$\{env:(\w+)", yaml.safe_dump(audit)))

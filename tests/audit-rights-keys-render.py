@@ -16,6 +16,8 @@ import subprocess
 import sys
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 
 root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 failures = []
@@ -39,7 +41,7 @@ SURVIVE = ["access.role_kind", "access.recipients_count", "access.recipients_bef
 r = subprocess.run(["helm", "template", "x", str(root / "charts/otel-collector-daemonset"), "-n", "krateo-system", "--set", "auditCollector.enabled=true"], capture_output=True, text=True)
 check(r.returncode == 0, "renders")
 docs = [d for d in yaml.safe_load_all(r.stdout) if d]
-cfgs = {d["metadata"]["name"]: yaml.safe_load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {})}
+cfgs = {d["metadata"]["name"]: ottl_text.load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {})}
 check(len(cfgs) == 2, f"two collector configs (the agent and the audit copies): {sorted(cfgs)}")
 CONDITION = 'attributes["event.name"] != "audit"'
 pattern = None

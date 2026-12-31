@@ -22,8 +22,21 @@ on:
       - "tests/collector-queue-filling-docker.py"
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
+      - "tests/event-name-docker.py"
+      - "tests/gateway-span-bounds-docker.py"
       - "tests/gateway-proxy-warning-docker.py"
       - "tests/script-output-docker.py"
+      - "tests/console-entries-docker.py"
+      - "tests/json-only-alerts-docker.py"
+      - "tests/collector-startup-lines-docker.py"
+      - "hack/ottl_text.py"
+      - "hack/collector_shapes.py"
+      - "tests/hyperdx_lines.py"
+      - "tests/alerts-own-text-docker.py"
+      - "tests/fixtures/agentgateway-1.8.1-json.log.jsonl"
+      - "tests/pushed-logs-docker.py"
+      - "tests/intake-counts-docker.py"
+      - "tests/platform-names-docker.py"
       - "tests/error-full-docker.py"
       - "tests/collector-image-compare-docker.py"
       - "tests/export_senders_lib.py"
@@ -34,6 +47,7 @@ on:
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-1.8.1-methods.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-otlp-sources-values.yaml"
@@ -52,8 +66,21 @@ on:
       - "tests/collector-queue-filling-docker.py"
       - "tests/gateway-forwarded-chain-docker.py"
       - "tests/gateway-row-bounds-docker.py"
+      - "tests/event-name-docker.py"
+      - "tests/gateway-span-bounds-docker.py"
       - "tests/gateway-proxy-warning-docker.py"
       - "tests/script-output-docker.py"
+      - "tests/console-entries-docker.py"
+      - "tests/json-only-alerts-docker.py"
+      - "tests/collector-startup-lines-docker.py"
+      - "hack/ottl_text.py"
+      - "hack/collector_shapes.py"
+      - "tests/hyperdx_lines.py"
+      - "tests/alerts-own-text-docker.py"
+      - "tests/fixtures/agentgateway-1.8.1-json.log.jsonl"
+      - "tests/pushed-logs-docker.py"
+      - "tests/intake-counts-docker.py"
+      - "tests/platform-names-docker.py"
       - "tests/error-full-docker.py"
       - "tests/collector-image-compare-docker.py"
       - "tests/export_senders_lib.py"
@@ -64,6 +91,7 @@ on:
       - "hack/templates/_self-telemetry.tpl"
       - "tests/vendored.py"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
+      - "tests/fixtures/agentgateway-1.8.1-methods.otlp.jsonl"
       - "tests/agentgateway_access_log_v16.py"
       - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/collector-otlp-sources-values.yaml"
@@ -128,6 +156,12 @@ jobs:
       - name: The bounds on the gateway's access-log row (a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/gateway-row-bounds-docker.py .
+      - name: The event name as an attribute, only when there is one and the attribute is not there
+        if: ${{ !cancelled() }}
+        run: python3 tests/event-name-docker.py .
+      - name: The bounds on the gateway's spans (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/gateway-span-bounds-docker.py .
       # The gateway proxy's warnings: the log files of two proxies and of another program through the chart's own receiver; with the control that takes the rule out.
       - name: The gateway proxy's warnings are stored without the answer's text (a real collector)
         if: ${{ !cancelled() }}
@@ -136,6 +170,29 @@ jobs:
       - name: Texts that are not stored with the pod logs (a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/script-output-docker.py .
+      # How the file reader joins the lines of a text in the proxy's log, and containers that write only JSON lines; with the controls that take each step out.
+      - name: Joined entries and containers that write only JSON lines (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/console-entries-docker.py .
+      # A line that is not JSON is stored without its text, and its row still opens the alert the line would have opened: both charts rendered, the rows in ClickHouse.
+      - name: Rows without their text and the alerts that look for a phrase (a real collector, ClickHouse)
+        if: ${{ !cancelled() }}
+        run: python3 tests/json-only-alerts-docker.py .
+      # Every collector config is started, and what it writes until it is ready goes through every alert that reads the text of a line; with the control in the short form.
+      - name: What a collector writes at its start opens no alert (every shape, a real collector, ClickHouse)
+        if: ${{ !cancelled() }}
+        run: python3 tests/collector-startup-lines-docker.py .
+      # Log rows sent over OTLP, as node agent and in child mode: time, scope and sender; with the controls that take each step out.
+      - name: Time, scope and sender of pushed log rows (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/pushed-logs-docker.py .
+      # The platform's names on pushed metrics are stored or deleted, and counted; with the control that takes the deleting step out.
+      - name: The platform's names on pushed metrics and their count (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/platform-names-docker.py .
+      - name: The count of who sends the gateway's access log (a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/intake-counts-docker.py .
       - name: error_full reaches neither the store nor an export (the rendered node-agent and export collectors, a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/error-full-docker.py .

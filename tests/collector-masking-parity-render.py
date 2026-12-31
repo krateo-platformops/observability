@@ -20,6 +20,8 @@ import subprocess
 import sys
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 
 DS, DEP = "charts/otel-collector-daemonset", "charts/otel-collector-deployment"
 failures = []
@@ -37,7 +39,7 @@ def relay(root, chart, *args):
         raise SystemExit(f"helm template {chart}: {r.stderr[-400:]}")
     for d in yaml.safe_load_all(r.stdout):
         if d and d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            return yaml.safe_load(d["data"]["relay"])
+            return ottl_text.load(d["data"]["relay"])
     raise SystemExit(f"{chart}: no relay ConfigMap")
 
 

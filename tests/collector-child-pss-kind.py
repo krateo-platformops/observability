@@ -25,6 +25,7 @@ CONTROL, so a pass is not a namespace that enforces nothing: the chart installed
 (the daemonset) in the same namespace creates no pod, and the DaemonSet's events carry the API
 server's refusal, naming the baseline standard and hostPath.
 
+  7. (0.1.73) a pod of another namespace sends a record that names other pods: the row carries the names of the pod that sent it.
 Not covered: vcluster itself (its syncer, DNS, fake nodes). Run once on a real child after the pin.
 
 Run: python3 tests/collector-child-pss-kind.py [repo-root] [--keep]
@@ -211,6 +212,38 @@ def main():
         check(len(addrs) >= 1, f"the {REL}-local Service has {len(addrs)} endpoint(s): the apps' OTLP exporters have a target")
         tables = ch("SHOW TABLES FROM default").split()
         check("krateo_audit" in tables, f"the clickhouse/audit exporter created krateo_audit in the child's ClickHouse ({sorted(tables)})")
+
+        # 7. (0.1.73) Who sent a row is read from the connection: a pod of another namespace sends one record through the -local Service and names
+        # this namespace, another pod and another pod's address in its resource. The row carries the pod's own names, and no mark.
+        claimed = {"service.name": "made-up-app", "k8s.namespace.name": NS, "k8s.pod.name": "made-up-pod", "k8s.pod.ip": addrs[0]["ip"] if addrs else "10.0.0.1",
+                   "telemetry.source": "made-up-source"}
+        # Several tries, one row each: a pod's very first record can arrive before the collector has seen the pod.
+        rec_ = json.dumps({"resourceLogs": [{"resource": {"attributes": [{"key": k, "value": {"stringValue": v}} for k, v in claimed.items()]},
+                                             "scopeLogs": [{"logRecords": [{"timeUnixNano": "TIME", "body": {"stringValue": "pushed TRY"}}]}]}]})
+        # The ClickHouse image is in the cluster already; bash speaks HTTP by itself.
+        send = ("sleep 20; for n in 1 2 3 4 5 6; do sed -e \"s/TRY/$n/\" -e \"s/TIME/$(date +%s)000000000/\" /cfg/record.json > /tmp/r.json; "
+                f"exec 3<>/dev/tcp/{REL}-local.{NS}.svc/4318; printf 'POST /v1/logs HTTP/1.1\\r\\nHost: c\\r\\nContent-Type: application/json\\r\\nConnection: close\\r\\nContent-Length: %s\\r\\n\\r\\n' "
+                "$(wc -c < /tmp/r.json) >&3; cat /tmp/r.json >&3; head -1 <&3; exec 3>&-; sleep 5; done; sleep 600")
+        kc("create", "ns", "sender-ns", ns="default")
+        kc("apply", "-f", "-", ns="sender-ns", input=json.dumps({"apiVersion": "v1", "kind": "List", "items": [
+            {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "record"}, "data": {"record.json": rec_}},
+            {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "sender"}, "spec": {
+                "containers": [{"name": "s", "image": CH, "imagePullPolicy": "IfNotPresent", "command": ["bash", "-c", send], "volumeMounts": [{"name": "c", "mountPath": "/cfg"}]}],
+                "volumes": [{"name": "c", "configMap": {"name": "record"}}]}}]}))
+        q = ("SELECT Body, ResourceAttributes['k8s.namespace.name'] AS ns, ResourceAttributes['k8s.pod.name'] AS pod, ResourceAttributes['k8s.pod.ip'] AS ip, "
+             "ResourceAttributes['telemetry.source'] AS src, ResourceAttributes['krateo.identity.unverified'] AS mark, ScopeName AS scope "
+             "FROM default.otel_logs WHERE startsWith(Body, 'pushed ') ORDER BY Body FORMAT JSONEachRow")
+        got = []
+        for _ in range(40):
+            got = [json.loads(x) for x in ch(q).splitlines() if x]
+            if len(got) >= 6:
+                break
+            time.sleep(3)
+        if len(got) < 6:
+            print(kc("logs", "sender", ns="sender-ns", check=False)[-1500:])
+        want = {"ns": "sender-ns", "pod": "sender", "ip": "", "src": "", "mark": "", "scope": "otlp"}
+        check(len(got) == 6 and {k: v for k, v in got[-1].items() if k != "Body"} == want, f"a pushed row carries the names of the pod that sent it ({len(got)} rows, the last {got[-1:]})")
+        check(all(g["mark"] == "true" or g["ns"] == "sender-ns" for g in got), "a row whose sender is not known yet carries the mark krateo.identity.unverified")
 
         # Control: the daemonset, in the same namespace.
         helm("install", CTRL, str(root / CHART))

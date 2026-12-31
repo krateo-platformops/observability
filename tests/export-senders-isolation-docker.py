@@ -40,6 +40,8 @@ import time
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 import export_senders_lib as L  # noqa: E402
 
 CHART = "daemonset"
@@ -210,7 +212,7 @@ def run_scenario(root, label, mode, kind):
         ch.make_tables(root)
         work = rig.tmpdir()
         pods = rig.tmpdir()
-        (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (work / "otel.yaml").write_text(ottl_text.dump(cfg))
         (work / "targets-prometheus-clickhouse.json").write_text(json.dumps([{"targets": ["metrics-src:9363"], "labels": {
             "__meta_kubernetes_pod_ip": "metrics-src", "__meta_kubernetes_pod_container_port_name": "prometheus",
             "__meta_kubernetes_namespace": "krateo-system", "__meta_kubernetes_pod_name": "ch-0"}}]))

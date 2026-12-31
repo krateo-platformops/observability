@@ -18,6 +18,7 @@ Every other key, including the CEL fields agentgateway-policies adds, is unchang
 1.6+ shape from it so both shapes run through the same checks.
 """
 import copy
+import json
 import re
 
 SCOPE_V15 = "request"
@@ -71,6 +72,20 @@ def convert_scope(scope):
     if scope.get("name") == SCOPE_V15:
         scope["name"] = SCOPE_V16
     return scope
+
+
+def one_packet(reqs, size=None):
+    """The same records with several in one OTLP request: those with the same resource and scope share one scope entry, in the order given. `size`: at most so many records in a request."""
+    out = []
+    for i in range(0, len(reqs), size or max(1, len(reqs))):
+        groups = {}
+        for req in reqs[i:i + (size or len(reqs))]:
+            for rl in req["resourceLogs"]:
+                for sl in rl["scopeLogs"]:
+                    key = json.dumps([rl.get("resource"), sl.get("scope")], sort_keys=True)
+                    groups.setdefault(key, (rl.get("resource") or {}, sl.get("scope") or {}, []))[2].extend(sl["logRecords"])
+        out.append({"resourceLogs": [{"resource": r, "scopeLogs": [{"scope": s, "logRecords": lrs}]} for r, s, lrs in groups.values()]})
+    return out
 
 
 def convert_request(req):

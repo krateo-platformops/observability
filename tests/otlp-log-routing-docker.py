@@ -57,8 +57,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests fo
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from agentgateway_access_log_v16 import SCOPE_V16, convert_request  # noqa: E402
+from agentgateway_access_log_v16 import SCOPE_V16, convert_request, one_packet  # noqa: E402
 from vendored import require as require_vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
@@ -88,7 +90,7 @@ def render(root, child, values_file=None):
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     ds = next(d for d in docs if d["kind"] == ("Deployment" if child else "DaemonSet"))
-    return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
+    return ottl_text.load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 def test_config(relay, pipe_names):
@@ -233,8 +235,8 @@ def source_cases(root):
     ]
 
 
-def run(root, child, sources=False):
-    print("--- " + ("extra sources (daemonset)" if sources else "child (deployment)" if child else "parent (daemonset)"))
+def run(root, child, sources=False, packed=False):
+    print("--- " + ("all records in one request, " if packed else "") + ("extra sources (daemonset)" if sources else "child (deployment)" if child else "parent (daemonset)"))
     relay, image = render(root, child, SOURCES_VALUES if sources else None)
     cfg = test_config(relay, PIPES + (["logs/otlp-pods"] if child else []) + (["logs/otlp-sources"] if sources else []))
     # In a child the records the daemonset sends nowhere (pods' own logs come by filelog there) land
@@ -245,7 +247,7 @@ def run(root, child, sources=False):
     work = pathlib.Path(tempfile.mkdtemp(prefix="otlproute-"))
     os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
     name = "otlproute-" + uuid.uuid4().hex[:8]
     port = free_port()
     try:
@@ -263,7 +265,7 @@ def run(root, child, sources=False):
                 time.sleep(0.5)
         if not up:
             raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
-        for tid, req, _ in cases:
+        for req in one_packet([req for _, req, _ in cases]) if packed else [req for _, req, _ in cases]:
             r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
                                        headers={"content-type": "application/json"}, method="POST")
             urllib.request.urlopen(r, timeout=10).read()
@@ -340,7 +342,7 @@ def test_created_ttl(root):
               "the audit exporter is the chart's, writes krateo_audit, creates no table and carries no ttl")
         cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "exporters": exporters,
                "service": {"pipelines": {"logs": {"receivers": ["otlp"], "exporters": ["clickhouse", "clickhouse/audit"]}}}}
-        (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+        (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
         sh("docker", "run", "-d", "--name", col, "--network", net, "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
         got = {}
         for _ in range(60):
@@ -733,7 +735,7 @@ def start_ch(net):
 
 def start_collector(net, image, cfg, work, name):
     work.mkdir(exist_ok=True); os.chmod(work, 0o755)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
     port = free_port()
     sh("docker", "run", "-d", "--name", name, "--network", net, "-p", f"127.0.0.1:{port}:4318", "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")
     ip = f"127.0.0.1:{port}"
@@ -1010,7 +1012,7 @@ def bench_masking(root, records=200_000, per_post=1000, repeats=3):
                "service": {"telemetry": {"metrics": {"level": "normal", "readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
                            "pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["nop"]}}}}
         work = pathlib.Path(tempfile.mkdtemp(prefix="bench-")); os.chmod(work, 0o755)
-        (work / "otel.yaml").write_text(yaml.safe_dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
+        (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
         name = "maskbench-" + uuid.uuid4().hex[:6]
         try:
             sh("docker", "run", "-d", "--name", name, "--cpus=2", "-p", f"127.0.0.1:{ports[0]}:4318", "-p", f"127.0.0.1:{ports[1]}:8888",
@@ -1063,6 +1065,8 @@ def main():
     for child in (False, True):
         run(root, child)
     run(root, False, sources=True)
+    for sources in (False, True):
+        run(root, False, sources=sources, packed=True)
     test_created_ttl(root)
     test_guard_coverage(render(root, False)[0])
     test_url_masking(root)

@@ -759,7 +759,9 @@ Wraps the same upstream chart in `daemonset` mode, stock
   Send each record to one of the two, never both. **Still lost:** what a crashed copy holds, and what is
   refused until its endpoint is removed. Not tested: a node failure, ClickHouse being away, or a
   cluster's NetworkPolicies, which must allow the senders and the copies' way to ClickHouse.
-- `config.receivers`: `filelog` with a container parser + multiline recombine;
+  Memory: a limit of 1 GiB per copy, `memory.goMemLimit` and `memory.limiterCheckInterval`, see
+  [audit-collector-memory](audit-collector-memory.md).
+- `config.receivers`: `filelog` with a container parser + multiline recombine (a step of its own for the gateway proxy's container, 0.1.73);
   `hostmetrics`/`kubeletstats` at 60s (kubeletstats adds pod/container cpu+memory
   limit/request utilization and uptime metrics).
   From 0.1.70 `container.cpu.usage`, `k8s.pod.cpu.usage` and `k8s.node.cpu.usage`, and the utilization metrics derived from
@@ -1086,8 +1088,10 @@ could claim another namespace, or another pod's IP and uid, and the claim stood.
   not workload telemetry. `transform/identity-strip` deletes the identity keys a sender set and sets nothing, so the data carries no
   namespace (and no marker: no claim is kept). It does not add identity there. `traces/slo` keeps only `service.name` already.
 - In `traces` the verify step runs before `transform/browser-resource`, which still trims a browser span to `service.name`.
-- The replicated audit collector is cut from the same config and carries the same transforms; child mode and forward-only do not
-  get them (not the agent's senders, and the export copy is refused there).
+- The replicated audit collector is cut from the same config and carries the same transforms. **Child mode** has them from 0.1.73 in
+  `logs/otlp-pods`, `logs/gateway`, `traces`, `metrics` and the two counter branches; `metrics` keeps its name there, because OTLP is its
+  only receiver. A program that forwards the telemetry of others is the connection the collector sees: its rows carry the forwarder's
+  namespace and pod, on the node agent and in child mode. Forward-only does not get the transforms.
 - **What changes in ClickHouse for senders that were honest:** nothing, except that a `k8s.pod.ip` claimed by a sender whose pod
   resolved is no longer kept (`k8sattributes` does not set it, and the claim cannot be told from a forged one). Namespace, pod name
   and uid are the pod's own, which an honest claim already equalled. Measured on kind against the base revision:
@@ -1095,6 +1099,78 @@ could claim another namespace, or another pod's IP and uid, and the claim stood.
 - Tests: `tests/export-senders-render.py` (where the transforms sit, the render guard, the intended diff against the base),
   `tests/export-senders-routing-docker.py` (claims restored and marked for an unresolved sender, deleted on the pipelines without
   `k8sattributes`, never on filelog or scrapes) and `tests/export-identity-kind.py` (a real cluster, workflow `check-export`).
+
+### Time and scope of pushed log rows (0.1.73)
+
+- **Time:** a log record sent over OTLP whose time is more than five minutes ahead of the collector's clock is stored with the time of
+  arrival. This holds for the gateway's access log, the sources of `config.extraOtlpLogSources` and, in child mode, `logs/otlp-pods`; both
+  time fields of the record are treated the same way. A time in the past stays as sent.
+- **Scope:** in child mode a record without an instrumentation scope is stored with the scope `otlp`, so `ScopeName != ''` means "sent over
+  OTLP" there too.
+
+Tests: `tests/pushed-logs-docker.py` and `tests/collector-child-pss-kind.py`.
+
+### The platform's names on pushed metrics, and two counters (0.1.73)
+
+`krateo.tenant`, `krateo.org` and `krateo.blueprint` are set by the platform, in the host's gateway collector. The node agent counts metrics sent to it
+over OTLP that carry one of these three resource attributes. `opentelemetry-collector.config.platformNamesOnPushedMetrics` decides what else happens:
+
+- `count` (default): the names are stored as sent, and the counter says `would_remove`.
+- `remove`: the names are deleted before the metric is stored, and the counter says `removed`.
+
+**Switch to `remove` in a second step**, when the counter names no program that needs them. Such a program sends its metrics to
+the gateway collector. Child mode only counts, whatever the setting says.
+
+This lists every sender since the upgrade:
+
+```sql
+SELECT Attributes['name'] AS name, Attributes['action'] AS action, Attributes['sender_namespace'] AS namespace, Attributes['sender_pod'] AS pod, sum(Value) AS metrics
+FROM otel_metrics_sum WHERE MetricName = 'krateo.collector.intake.platform_name' GROUP BY name, action, namespace, pod ORDER BY metrics DESC
+```
+
+Both counters are delta sums in `otel_metrics_sum`, with the service name `otel-collector-daemonset`. Add the values up. They are not forwarded to the export collector.
+
+| Metric | Attributes | Counts |
+|---|---|---|
+| `krateo.collector.intake.platform_name` | `name` (one of the three), `action`, `sender_namespace`, `sender_pod` | each metric of a request whose resource has the name; the counter has no value of a name |
+| `krateo.collector.intake.checked` | `kind` (`gateway`), `result` | each record of the gateway's access log |
+
+- The sender is the pod the connection comes from, never what the data says. `unknown` and `sender unknown` mean that the collector knows no pod for the connection.
+- `result` is `ok` when the pod's namespace is in `opentelemetry-collector.config.gatewayLogNamespaces` and `other namespace` when it is not. While the list is empty (the default) it is `no list set`.
+- **The list only counts.** No record is refused, and what is stored doesn't change. With `auditCollector.enabled` the audit collector counts the records it receives.
+- In child mode both counters are written to the child's own store.
+
+Tests: `tests/platform-names-docker.py`, `tests/intake-counts-docker.py`.
+
+### Paths in transform statements (0.1.73)
+
+The chart renders every path of a transform statement with the context of its group: `set(attributes["a"], "x")` in a group with `context: log` becomes
+`set(log.attributes["a"], "x")`. The meaning is the same, and the collector has nothing to rewrite when it starts. Statements you add in values can be written either way.
+`conditions` stay as you write them; write their paths without the group's own context. `otel-collector-deployment` renders the statements as they are written: its image reads only the form without the context.
+
+### Which namespaces may send to the collectors (`networkPolicy`, 0.1.73)
+
+Off by default. With `networkPolicy.enabled: true` the chart adds a NetworkPolicy for the node agent, and one for the audit collector when that is on. Ports 4317
+and 4318 then take connections only from pods in the collectors' own namespace and in `networkPolicy.namespaces`:
+
+```yaml
+networkPolicy:
+  enabled: true
+  namespaces: [my-apps, my-gateways]
+```
+
+- **A program whose namespace is not in the list cannot deliver to this collector, audit records included.** List the namespaces first, then switch the rule on.
+- **Test it with your network plugin.** Many senders connect to their node's address (`status.hostIP`), not to a Service. Whether a policy applies on that way,
+  and which sender it sees, depends on the plugin. Try one sender from a listed namespace and one from another, by the way your programs use.
+- **The address of another node.** Under Cilium 1.20 (its own replacement of kube-proxy, tunnel routing) a listed sender too got no answer at another node's address. Its own node's address, the collectors'
+  pod addresses and the Services stayed open. A program has to dial its own node (`status.hostIP`) or a Service, never the fixed address of one node.
+- **Programs on the node's own network** (`hostNetwork`) have no pod address, and the rule does not hold them back reliably. Under the same Cilium one in a namespace that is not listed still
+  reached the collector of its own node, by the node's address, the pod's address and the Service; the collectors of other nodes were closed to it. So this rule is no
+  protection against programs with `hostNetwork`: limit who may start such pods.
+- Only incoming connections are limited. Policies for the same pods add up: another one that admits a sender still admits it.
+- The render refuses this setting together with `opentelemetry-collector.networkPolicy.enabled` or with the tenant shipper.
+
+Tests: `tests/otlp-network-policy-render.py` and `tests/otlp-network-policy-kind.py`.
 
 ### Resource names of the platform are set by the collector (0.1.72)
 
@@ -1111,7 +1187,7 @@ The names the platform sets or reads itself (`telemetry.source`, `k8s.*`, `krate
 - **Pushed telemetry:** `telemetry.source` is deleted from what a sender sends to the node agent. `otel-collector-deployment` sets it on the
   events and objects it reads.
 
-This holds in every mode (node agent, audit collector, child mode; the deletion on pushed telemetry is the node agent's and the audit collector's).
+This holds in every mode (node agent, audit collector, child mode; the deletion on pushed telemetry holds where the identity transforms run, see above).
 Tests: `tests/resource-names-kind.py` (workflow `check-export`) and `tests/export-senders-render.py`.
 
 ### Texts that are not stored with the pod logs (`scriptOutput`, 0.1.72)
@@ -1120,7 +1196,7 @@ The output of check and repair scripts is not stored with the pod logs. incident
 
 - `opentelemetry-collector.config.scriptOutput.namespaces` (default `[krateo-incident-checks]`) must name incident-provider's `checks.namespace`. Set both from one place. The render refuses an empty list, a name that isn't a namespace, `krateo-system`, `kube-*` and the release's own namespace.
 - A pod with exactly the name of a script pod in another namespace stores no text either. It reads `text not stored, namespace not configured`, and `sre-check-scripts-namespace-differs` fires (krateo-observability 0.1.138).
-- These rows carry the log attribute `krateo.not_stored`, with the value `script` or `namespace not configured`. Only the collector sets it: a record that arrives with it loses it.
+- These rows carry the log attribute `krateo.not_stored`, with the value `script` or `namespace not configured` (and `not a JSON line` for the containers below). Only the collector sets it: a record that arrives with it loses it.
 - The pods of a virtual cluster are recognised by the name vcluster gives them on this cluster. That name is cut at 63 characters, so the beginning of the namespace is enough; the tenant shipper reads vcluster's annotations and compares the whole name.
 - `scriptOutput.enabled: false` stores the output again.
 
@@ -1131,6 +1207,18 @@ Three more texts are left out, by the message of the line, compared whole:
 | an assistant's `Tool execution started`, `Tool execution failed`, `Tool execution completed with error` | the values of `args`, `error`, `errorVerbose` | tool, call id, session id, `argKeys`, `reason`, `durationMs` |
 | an assistant's `Found memories`, `Searching memory`, `Failed to parse summary as JSON, using original content` | the values of `query`, `output`, `error` | everything else |
 | incident-provider's line and event with the reason `ChecksUnknown` | the output quoted after the exit code | script, runs, exit code, `reason` |
+
+**Containers that write only JSON lines** (`opentelemetry-collector.config.jsonOnlyContainers`, default `[kagent]`, 0.1.73). `kagent` is the container of the assistants' runtime, whose lines all begin with `{"level":"`.
+
+- The file reader passes a line above 100 KiB on in parts, and only the first part has the message the table above goes by. In these containers a row that does not begin with `{"level":"` reads `text not stored, not a JSON line`, without severity and trace ids. The row stays, so you can see how many there are.
+- **The alerts still see such a row.** When the line contains a phrase that `sre-app-panic`, `sre-app-out-of-memory`, `sre-upstream-timeouts`, `sre-rbac-denied-burst` or `sre-certificate-expiry-warning` looks for, the row names it: `text not stored, not a JSON line; it contains "panic: "`. Several stand with a comma between them. The phrases are a fixed list in the chart; nothing else of the line is stored.
+- Everything after the first line break of a row reads `(text not stored)`. The runtime's own lines have no line break.
+- **A line that begins with two spaces or `}`** is joined to the JSON line before it, as in every container. It counts as text after a line break: it is not stored, and no phrase in it is named.
+- **A crash report is not a JSON line**, so it is not stored. Read it with `kubectl logs --previous` while the pod is there.
+- **If you build your own assistant:** an assistant's image should write its log as JSON lines; the text of other lines is not stored. To read them, use `kubectl logs`.
+- `kagent` is the name of the main container of **every** assistant, also of one with its own image. Taking it out of the list, or setting `[]`, switches the rule off for all of them.
+- **Before you add a container:** in a container of this list, the alerts `sre-krateo-composition-reconcile-error` and `sre-audit-queue-not-sent` don't see a line that is not JSON. Do not add a Krateo controller or a program that writes audit records unless all its lines are JSON.
+- The list takes container names in every namespace. The render refuses `agentgateway`, which writes text lines and has the rules described under the gateway proxy.
 
 Rows stored before the upgrade stay as they are.
 
@@ -1149,7 +1237,7 @@ An address that cannot be shortened with certainty (a broken value, `unknown`, a
 
 Limits, on purpose: `ipv4Prefix` is 8, 16 or 24 and `ipv6Prefix` 16, 32, 48 or 64 (the cut is on an octet or group boundary; another value fails the render). In an attribute field every CIDR of `internalRanges` is honoured (IsInCIDR); in free text only what a regular expression can say (any IPv4 range, `::1/128`, IPv6 ranges of 16 bits or fewer whose first group has four hex digits), and another range is simply shortened there too, which is the safe side. An internal address in an attribute field loses its port. The node agent (`mode: daemonset`) and a child cluster's collector (`mode: deployment`) run the same processors, and the tenant shipper the ordinary-log one; a test fails if a pipeline of either mode that writes logs or traces to a store lacks the one that fits it. The rules are statement groups with a condition the collector checks once per record, so a line without an address costs a few checks (the attribute fields set, `source_xff` set, the body holding the lower-case text `src.addr` or `client.address`: the proxy writes its keys in lower case, and a key spelled in capitals is not found); in free text a port follows an IPv6 address only inside brackets; the keys that name an address in free text are a value (`textKeys`, default `src.addr` and `client.address`, forms `key=address`, `key="address"`, `"key":"address"`; letters, digits, dot, underscore and hyphen only, matched at a boundary, so `myipAddress=` is not `ipAddress=`), one more text search per line for each key; a line that DOES carry an address costs more: measured about 130 microseconds per line (CPU 9.3 s to 34.7 s for 200,000 lines each with an address in the body and in `client.address`, one OVH `small` machine, 2026-12-22), against about 1.5 microseconds for a line without one, so a very busy gateway that logs an address on every line, or a flood of bad connections, pays that rate; a line of one program logged inside the JSON string of another (`\"src.addr\":\"203.0.113.9\"`, a backslash before each quote) is handled too; `tests/address-shortening-cost-docker.py` prints the measured cost on 200,000 lines without an address, in CI.
 
-The gateway's access-log row (0.1.68) is bounded in two ways. The labels of the excluded-hop counter `krateo.gateway_audit.excluded` (`mcp.method.name`, `a2a.method`, `http.method`) come from fixed lists, taken from the protocol specifications named in `values.yaml` next to the processor `transform/gateway-excluded-labels`; any other value is written as `other`, an empty one stays empty, and the row in `otel_logs` keeps its text. Every text of the row named here has a length limit: `a2a.method`, `tool`, `mcp.method.name`, `gen_ai.tool.name` and `gen_ai.prompt.name` 128 bytes, `gen_ai.request.model` and `agw.ai.original_model` 256, `error` 1024, `mcp.resource.uri` 1024 after its query is removed, each cut with `...TRUNCATED`; a value that ends with the mark and has at most 4 x limit + 12 bytes (what a cut by characters gives) is left as it is; `mcp.session.id` is replaced by `sha256:` and the first 16 hex characters of its SHA-256 (a value of exactly that form is left). The limits are in one block of the shared log `transform` in `values.yaml`. The error text of the row is masked, then cut: the credential and URL masks run over it, the detail of a parse error (a text with `failed to parse` or `response body failed`: everything after the first `:` that follows) is replaced by `(detail withheld)`, and the cut to 1024 comes last. The `error` field of the console line is treated the same way, its cut counted in characters. The stored console line of the gateway (text or JSON) is cut at 16384 bytes with the same mark, by the last block of the shared log `transform`, so every masking has run on the whole line first; a shorter line is not touched.
+The gateway's access-log row (0.1.68) is bounded in two ways. The labels of the excluded-hop counter `krateo.gateway_audit.excluded` (`mcp.method.name`, `a2a.method`, `http.method`) come from fixed lists, taken from the protocol specifications named in `values.yaml` next to the processor `transform/gateway-excluded-labels`; any other value is written as `other`, an empty one stays empty, and the row in `otel_logs` keeps its text. Every text of the row named here has a length limit: `tool`, `mcp.method.name`, `gen_ai.tool.name` and `gen_ai.prompt.name` 128 bytes, `gen_ai.request.model` and `agw.ai.original_model` 256, `error` 1024, `mcp.resource.uri` 1024 after its query is removed, each cut with `...TRUNCATED`; the HTTP method (`http.method`, `http.request.method`, `http.request.method_original`, and the method the record's title begins with) 32 characters, with the same mark (0.1.73); `a2a.method`, `a2a.result.kind` and `a2a.context.id` 64 characters with the mark (0.1.73); `a2a.task.state` is one of the protocol's states or `other`; the gateway's spans have the same limits on these fields and on the method in the span's name, and a span's name has at most 256 characters (0.1.73); a value that ends with the mark and has at most 4 x limit + 12 bytes (what a cut by characters gives) is left as it is; `mcp.session.id` is replaced by `sha256:` and the first 16 hex characters of its SHA-256 (a value of exactly that form is left). The limits are in one block of the shared log `transform` in `values.yaml`. The error text of the row is masked, then cut: the credential and URL masks run over it, the detail of a parse error (a text with `failed to parse` or `response body failed`: everything after the first `:` that follows) is replaced by `(detail withheld)`, and the cut to 1024 comes last. The `error` field of the console line is treated the same way, its cut counted in characters. The stored console line of the gateway (text or JSON) is cut at 16384 bytes with the same mark, by the last block of the shared log `transform`, so every masking has run on the whole line first; a shorter line is not touched.
 
 The gateway's console line (text and JSON format) carries the forwarded chain as `source_xff`: one address, a list, an address with a port. From 0.1.68 the value is replaced whole by `<REDACTED>` in the console line (empty stays empty); the exported record keeps the chain, shortened as above. The chart never applies `source_xff` as a text key, whatever the list holds; an entry for it does no harm. `src.addr`, `client.address` and `raw_peer_address` (the TCP peer the gateway writes when the PROXY protocol is on) are always applied, and a values file that sets `textKeys` replaces the default list, so it only adds keys.
 
@@ -1159,13 +1247,13 @@ The gateway proxy's warnings about unreadable answers are stored without the ans
 - `error` reads `(detail withheld)` beside such a field and in a line that says `failed to parse`, `failed to deserialize`, `failed to marshal` or `failed to decode`.
 - In a message, in the request line's `error` and in the exported record's `error`, the text after such a sentence and its `:`, after `, body=`, and after a decoder's `invalid type:`, `invalid value:`, `unknown variant` or `unknown field` reads `(detail withheld)`; what stands before it stays, and a text that was withheld before it was written is stored as it is.
 - Any other error text is stored, with the masks for credentials, tokens and sign-in parameters applied to it as to every line. A provider's free text that has none of these beginnings is therefore still readable.
-- A text with several lines arrives as several log lines. In that container a stdout line that does not begin with the proxy's time and level, each followed by a tab (or `{"level":...,"time":...`), is stored as `(detail withheld)`: the row stays, so the number of lines can be seen. This also holds for the further lines of any other message with several lines.
+- A text with several lines arrives as several log lines. In that container a stdout line that does not begin with the proxy's time (six digits of a second) and level, each followed by a tab (or `{"level":...,"time":...`), belongs to the line before it: the file reader joins them, and the row keeps its first line and one `(detail withheld)` for everything after it (0.1.73). So such a text is one row, however many lines it has, and the row does not say how many there were. A text above 128 KiB becomes a few rows. This also holds for any other message with several lines.
 - stderr isn't changed. A crash report of the proxy (a Rust panic) goes there and is stored whole; its message can hold a value the program was working on.
 
 Every line of the proxy's container is masked and cut, whatever fields it has (0.1.72). The collector goes by the container's name, which it takes from the path of the log file.
 
 - `http.path` and a referer are stored without their query, `url.query` and `mcp.session.id` read `<REDACTED>`, in text and in JSON. The exported record of the same request keeps the session's handle (`sha256:` and 16 hex characters): search by it there.
-- The file reader joins a line that begins with two spaces or with `}` to the line before it. On stdout everything after the first line break of such an entry reads `(detail withheld)`.
+- On stdout everything after the first line break of a row reads `(detail withheld)`.
 - A row that is withheld has no severity, and the severity text is one of the proxy's five levels or empty.
 - Every line is cut at 16384 bytes with the mark `...TRUNCATED`, not only a request line.
 - For what a request did, read the exported record; the console line is for a person looking into the proxy.
@@ -1194,7 +1282,7 @@ opentelemetry-collector:
   collector config is built. Both empty (the default): the export adds nothing, and the render is the same as with the key
   absent. Against 0.1.52 the node agent's render differs only by the pushed-identity change above (`tests/export-senders-render.py`
   compares the default, child, gateway-forwarding, forward-only, extra-sources, audit-collector and tenant-shipper renders with the
-  branch point's, with that change undone; child mode, forward-only and the tenant shipper are byte for byte the branch point's).
+  branch point's, with that change undone; forward-only and the tenant shipper are byte for byte the branch point's).
 - The exporter's TYPE name follows the image: the daemonset and the tail sampler run the contrib 0.167.0 image, which lists the gRPC OTLP
   exporter as `otlp_grpc` (`otlp` is a deprecated alias there that the components gate does not match), so their exporters are
   `otlp_grpc/export` and `otlp_grpc/export-audit`; the deployment chart's Krateo collector calls it `otlp`, so it keeps `otlp/export`.

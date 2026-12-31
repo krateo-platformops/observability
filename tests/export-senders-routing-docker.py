@@ -35,6 +35,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests fo
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 import export_senders_lib as L  # noqa: E402
 
 FAILS = []
@@ -141,7 +143,7 @@ def run_sender(root):
     cfg["connectors"]["span_metrics"]["metrics_flush_interval"] = "2s"
     with L.Rig("exprout") as rig:
         work, out, pods = rig.tmpdir(), rig.tmpdir(True), rig.tmpdir()
-        (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (work / "otel.yaml").write_text(ottl_text.dump(cfg))
         (work / "targets-prometheus-clickhouse.json").write_text(json.dumps([{"targets": ["metrics-src:9363"], "labels": {
             "__meta_kubernetes_pod_ip": "metrics-src", "__meta_kubernetes_pod_container_port_name": "prometheus",
             "__meta_kubernetes_namespace": "krateo-system", "__meta_kubernetes_pod_name": "ch-0"}}]))
@@ -307,7 +309,7 @@ def run_tailsampling(root):
     cfg["service"].pop("telemetry", None)
     with L.Rig("exprts") as rig:
         work, out, sdir = rig.tmpdir(), rig.tmpdir(True), rig.tmpdir()
-        (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (work / "otel.yaml").write_text(ottl_text.dump(cfg))
         (sdir / "stand-in.yaml").write_text(yaml.safe_dump(STAND_IN))
         rig.run("stand-in", image, "--config=/cfg/stand-in.yaml", alias=L.EXPORT_HOST, mounts=[f"{sdir}:/cfg:ro", f"{out}:/out"], user="10001")
         agent = rig.run("sampler", image, "--config=/cfg/otel.yaml", ports=(4318,), env=L.collector_env(None), mounts=[f"{work}:/cfg:ro"])
@@ -332,7 +334,7 @@ def run_tailsampling(root):
 def validate(image, cfg, label, env=True):
     with L.Rig("expval") as rig:
         d = rig.tmpdir()
-        (d / "c.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (d / "c.yaml").write_text(ottl_text.dump(cfg))
         host, store = rig.tmpdir(), rig.tmpdir(True)  # the paths the node agent's hostmetrics receiver and file_storage check exist
         # kubeletstats reads the service account's CA bundle when the pipelines are built: a throwaway self-signed one
         L.sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(d / "k.pem"), "-out", str(d / "ca.crt"),

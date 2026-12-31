@@ -27,6 +27,8 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 
 CH_IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (tests/clickhouse-image-pin.py)
 PY_IMAGE = "python:3.12-alpine"
@@ -65,7 +67,7 @@ def render_chart(root, chart, values=None, extra=()):
 def relay_of(docs, name_part=None):
     for d in docs:
         if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}) and (name_part is None or name_part in d["metadata"]["name"]):
-            return yaml.safe_load(d["data"]["relay"])
+            return ottl_text.load(d["data"]["relay"])
     raise SystemExit("no collector ConfigMap in the render")
 
 
@@ -722,6 +724,24 @@ def undo_clickhouse_ca_pod(doc):
     return doc
 
 
+# otel-collector-daemonset 0.1.73: the audit collector's memory limits. The declared change, undone as exactly these three values; any other value stays
+# and shows as a difference.
+def undo_audit_memory(doc):
+    if not doc["metadata"]["name"].endswith("-audit"):
+        return doc
+    if doc["kind"] == "ConfigMap":
+        limiter = ((doc["data"].get("relay") or {}).get("processors") or {}).get("memory_limiter") or {}
+        if limiter.get("check_interval") == "100ms":
+            limiter["check_interval"] = "1s"
+    if doc["kind"] == "Deployment":
+        for c in doc["spec"]["template"]["spec"]["containers"]:
+            c["env"] = [e for e in c.get("env") or [] if e != {"name": "GOMEMLIMIT", "value": "800MiB"}]
+            limits = (c.get("resources") or {}).get("limits") or {}
+            if limits.get("memory") == "1Gi":
+                limits["memory"] = "512Mi"
+    return doc
+
+
 # otel-collector-deployment 0.3.38: transform/definitions keeps status.scaleToZero and narrows it to waitingSince. The declared change, undone as
 # exactly those two statements; nothing else is touched.
 def undo_definition_waiting_since(relay):
@@ -758,11 +778,11 @@ def undo_gateway_bounds(relay):
     transform/gateway-excluded-labels with its place in the pipeline logs/gateway-audit-excluded. Applied to BOTH sides, so a base that has the change
     loses the same parts. Anything else stays a difference."""
     cfg = copy.deepcopy(relay)
-    keys = ("16384", "FFFD", "agw.ai.original_model", "error", "detail withheld", "a2a.method", "mcp.method.name", "gen_ai.tool.name", "gen_ai.prompt.name", "gen_ai.request.model", "mcp.resource.uri", "mcp.session.id", 'attributes["tool"]')
+    keys = ("a2a.", "{32})", "16384", "FFFD", "agw.ai.original_model", "error", "detail withheld", "a2a.method", "mcp.method.name", "gen_ai.tool.name", "gen_ai.prompt.name", "gen_ai.request.model", "mcp.resource.uri", "mcp.session.id", 'attributes["tool"]')
     tr = (cfg.get("processors") or {}).get("transform")
     if isinstance(tr, dict) and isinstance(tr.get("log_statements"), list):
         tr["log_statements"] = [b for b in tr["log_statements"]
-                                if not (b.get("statements") and all(any(k in x for k in keys) and ("TRUNCATED" in x or "SHA256" in x or "mcp.resource.uri" in x or "detail withheld" in x) for x in b["statements"]))]
+                                if not (b.get("statements") and all(any(k in x for k in keys) and ("TRUNCATED" in x or "SHA256" in x or "mcp.resource.uri" in x or "detail withheld" in x or 'set(attributes["a2a.task.state"], "other")' in x) for x in b["statements"]))]
     (cfg.get("processors") or {}).pop("transform/gateway-excluded-labels", None)
     for p in ((cfg.get("service") or {}).get("pipelines") or {}).values():
         if isinstance(p.get("processors"), list):
@@ -863,6 +883,116 @@ def undo_script_output(relay):
     return cfg
 
 
+GATEWAY_BOTH_NAMES = '(instrumentation_scope.name == "request" or instrumentation_scope.name == "agentgateway.access")'
+GATEWAY_RENAME = 'set(instrumentation_scope.name, "request") where instrumentation_scope.name == "agentgateway.access" and attributes["gateway"] != nil'
+GATEWAY_OWN_KEYS = r'delete_matching_keys(attributes, "^(server\\.address|http\\.request\\.method|http\\.request\\.method_original|http\\.response\\.status_code)$")'
+GATEWAY_REWRITTEN = {  # the statement of 0.1.73, whole: the one it replaces
+    'append(cache["ips"], cache["peer"]) where cache["peer"] != nil and cache["peer"] != ""': 'append(cache["ips"], cache["peer"]) where cache["peer"] != nil',
+    'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where cache["peer"] == nil or cache["peer"] == "" or (attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true")':
+        'set(cache["gaps"], Concat([cache["gaps"], ",source_ips"], "")) where attributes["source_xff_omitted"] != nil and String(attributes["source_xff_omitted"]) == "true"'}
+GATEWAY_SCOPE_GROUP = {"context": "scope", "statements": ['set(name, "github.com/krateo-platformops/observability/gateway-audit")', 'set(version, "")']}
+GATEWAY_SCOPE_BEFORE = [x.replace("set(", "set(instrumentation_scope.") for x in GATEWAY_SCOPE_GROUP["statements"]]
+
+
+def undo_gateway_scope_name(relay):
+    """0.1.73 (otel-collector-daemonset): the statements that sort the gateway's rows take both names of the scope and leave the name as it is; the audit record's
+    scope is written in a group of its own, its keys are the record's own, and a row without a peer is marked; on span events the exception text goes before the content keys.
+    Each of them is put back to the statement of before, and only where the whole statement (or the whole group) is the one written here: any other form stays a difference.
+    Applied to BOTH sides; a base without them is unchanged. What they do is proved by tests/gateway-audit-docker.py, tests/gateway-refused-hop-docker.py and
+    tests/agent-failure-text-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for b in (procs.get("transform/gateway-audit-classify") or {}).get("log_statements") or []:
+        s = b["statements"]
+        at = [i for i, x in enumerate(s) if x.count(GATEWAY_BOTH_NAMES) == 1]
+        if len(at) == 3 and GATEWAY_RENAME not in s:
+            s[:] = [x.replace(GATEWAY_BOTH_NAMES, 'instrumentation_scope.name == "request"') for x in s]
+            s.insert(at[0], GATEWAY_RENAME)
+    audit = procs.get("transform/gateway-audit") or {}
+    groups = audit.get("log_statements") or []
+    if len(groups) == 2 and groups[1] == GATEWAY_SCOPE_GROUP and groups[0]["statements"][-1].startswith("keep_keys(attributes, "):
+        groups[0]["statements"][-1:-1] = GATEWAY_SCOPE_BEFORE
+        del groups[1]
+    for b in groups[:1]:
+        s = b["statements"]
+        if s[0] == GATEWAY_OWN_KEYS:
+            del s[0]
+        s[:] = [GATEWAY_REWRITTEN.get(x, x) for x in s]
+    for name in ("transform", "transform/definitions"):
+        for b in (procs.get(name) or {}).get("trace_statements") or []:
+            s = b["statements"]
+            at = [i for i, x in enumerate(s) if x.startswith(FAILURE_TEXT_KEYS)] if b.get("context") == "spanevent" else []
+            if len(at) == 3 and at[2] == at[0] + 2 and all(x.startswith('delete_matching_keys(attributes, "^') for x in s[at[2] + 1:at[2] + 4]):  # the order alone; the texts stay
+                s[at[0]:at[0] + 6] = s[at[0] + 3:at[0] + 6] + s[at[0]:at[0] + 3]
+    return cfg
+
+
+def undo_method_limit(relay):
+    """0.1.73 (otel-collector-daemonset): the statements that cut the HTTP method of the gateway's row at 32 characters, those on its a2a fields (which replace
+    the two on a2a.method), the two names added to the counter's list, and the block for the gateway's spans. Applied to BOTH sides. What they do
+    is proved by tests/gateway-row-bounds-docker.py and tests/gateway-span-bounds-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    tr = (cfg.get("processors") or {}).get("transform") or {}
+    if tr.get("trace_statements"):
+        tr["trace_statements"] = [b for b in tr["trace_statements"] if b.get("conditions") != ['instrumentation_scope.name == "agentgateway"']]
+    for b in ((cfg.get("processors") or {}).get("transform/gateway-excluded-labels") or {}).get("log_statements") or []:
+        b["statements"] = [x.replace("|tasks/list|", "|").replace("|unknown)$", ")$") if x.startswith('set(attributes["a2a.method"]') else x for x in b["statements"]]
+    for b in ((cfg.get("processors") or {}).get("transform") or {}).get("log_statements") or []:
+        if isinstance(b, dict) and b.get("statements"):
+            b["statements"] = [x for x in b["statements"] if not ("TRUNCATED" in x and ("{32})" in x or 'attributes["a2a.' in x)) and not x.startswith('set(attributes["a2a.task.state"]')]
+    return cfg
+
+
+PUSHED_LOG_PROCESSORS = ("transform/pushed-time", "transform/pushed-scope")
+
+
+def undo_pushed_logs(relay):
+    """0.1.73 (otel-collector-daemonset): the two processors that set the time and the scope of pushed log rows, with their places in the pipelines. Applied to
+    BOTH sides. What they do is proved by tests/pushed-logs-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    for name in PUSHED_LOG_PROCESSORS:
+        (cfg.get("processors") or {}).pop(name, None)
+    for p in ((cfg.get("service") or {}).get("pipelines") or {}).values():
+        if isinstance(p.get("processors"), list):
+            p["processors"] = [x for x in p["processors"] if x not in PUSHED_LOG_PROCESSORS]
+    return cfg
+
+
+def undo_console_entries(relay):
+    """0.1.73 (otel-collector-daemonset): the file reader's step that joins the lines of a text in the gateway proxy's log, and the condition that keeps those
+    lines out of the general step. Applied to BOTH sides. What they do is proved by tests/console-entries-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    flog = (cfg.get("receivers") or {}).get("filelog") or {}
+    if flog.get("operators"):
+        flog["operators"] = [o for o in flog["operators"] if o.get("id") != "recombine-gateway"]
+        for o in flog["operators"]:
+            if o.get("id") == "recombine-multiline" and '"agentgateway"' in o.get("if", ""):
+                del o["if"]
+    return cfg
+
+
+INTAKE_COUNT_PIPELINES = ("metrics/platform-names", "metrics/platform-names-counted", "logs/gateway-senders", "metrics/gateway-senders")
+INTAKE_COUNT_PROCESSORS = ("transform/platform-names", "filter/platform-names", "transform/platform-names-sender", "transform/platform-names-counted", "transform/gateway-senders")
+INTAKE_COUNT_CONNECTORS = ("count/platform-names", "count/gateway-senders")
+
+
+def undo_intake_counts(relay):
+    """0.1.73 (otel-collector-daemonset): the step that deletes the platform's names from pushed metrics (setting `remove`), the count of these names and the count of
+    who sends the gateway's access log. Applied to BOTH sides. What they do is proved by tests/platform-names-docker.py and tests/intake-counts-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    pipes = (cfg.get("service") or {}).get("pipelines") or {}
+    for name in INTAKE_COUNT_PIPELINES:
+        pipes.pop(name, None)
+    for name in INTAKE_COUNT_PROCESSORS:
+        (cfg.get("processors") or {}).pop(name, None)
+    for name in INTAKE_COUNT_CONNECTORS:
+        (cfg.get("connectors") or {}).pop(name, None)
+    for p in pipes.values():
+        if isinstance(p.get("processors"), list):
+            p["processors"] = [x for x in p["processors"] if x not in INTAKE_COUNT_PROCESSORS]
+    return cfg
+
+
 def undo_end_reason(relay):
     """0.3.41 (otel-collector-deployment): the reason a container last ended on the points of k8s_cluster. Applied to BOTH sides, so a base that has it
     loses the same key. What it does is proved by tests/container-end-reason-kind.py, not here."""
@@ -879,6 +1009,16 @@ FILE_SCOPE = "github.com/open-telemetry/opentelemetry-collector-contrib/receiver
 
 LABEL_COPY = ('set(attributes["krateo.io/composition-id"], resource.attributes["k8s.pod.labels.krateo.io/composition-id"]) '
               'where resource.attributes["k8s.pod.labels.krateo.io/composition-id"] != nil')
+
+
+def undo_event_name(relay):
+    """0.1.73 (otel-collector-daemonset): the conditions of transform/event-name are one entry, joined with `and`. Applied to BOTH sides, so a base with two entries reads the
+    same. What it does is proved by tests/event-name-docker.py, not here."""
+    cfg = copy.deepcopy(relay)
+    for g in ((cfg.get("processors") or {}).get("transform/event-name") or {}).get("log_statements") or []:
+        if set(g.get("conditions") or []) == {'event_name != ""', 'attributes["event.name"] == nil'}:
+            g["conditions"] = ['event_name != "" and attributes["event.name"] == nil']
+    return cfg
 
 
 def undo_stored_names(relay):

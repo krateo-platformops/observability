@@ -2,10 +2,10 @@
 """Many large requests at once against the audit collector (otel-collector-daemonset 0.1.65): who dies, how much memory, and what stops it.
 
 Measured: 20 senders at once, each one request of 7.5 MB, kill the collector with the queue on DISK (container exit 137, OOMKilled);
-with the memory queue it stays alive and refuses the rest with 503. One after the other, all 40 requests of that size are accepted.
+with the memory queue it stays alive and refuses the rest with 503. Every request here holds ONE large record; many small records in a request need more memory. One after the other, all 40 requests of that size are accepted.
 
-The same render as audit-disk-queue-docker.py (the chart's own exporter, queue, memory limiter, receiver limits; the pod's memory limit, 512m), many variants:
-  memq         the memory queue (control: does not die)
+The same render as audit-disk-queue-docker.py (the chart's own exporter, queue, memory limiter, receiver limits), many variants:
+  memq         the memory queue with the memory limit and GOMEMLIMIT the chart renders (control: does not die)
   disk         the disk queue as shipped (the MUTANT: without any remedy; must die at 20 x 7.5 MB, or the test did not reproduce the fault)
   disk-gomem   disk, GOMEMLIMIT=400MiB in the same 512m container
   disk-1g      disk, container limit 1g, GOMEMLIMIT=800MiB
@@ -52,7 +52,7 @@ def mut_lim(cfg):
     cfg["processors"]["memory_limiter"].update({"check_interval": "100ms", "limit_percentage": 60, "spike_limit_percentage": 20})
 
 
-VARIANTS["memq"] = (False, "512m", [], add_pprof, "control")
+VARIANTS["memq"] = (False, None, None, add_pprof, "control")  # None: the memory limit and GOMEMLIMIT as the chart renders them
 VARIANTS["disk"] = (True, "512m", [], add_pprof, "mutant")
 VARIANTS["disk-gomem"] = (True, "512m", ["GOMEMLIMIT=400MiB"], add_pprof, "remedy")
 VARIANTS["disk-1g"] = (True, "1g", ["GOMEMLIMIT=800MiB"], add_pprof, "remedy")
@@ -178,7 +178,9 @@ def variant(name):
     disk, mem, env, mut, kind = VARIANTS[name]
     print(f"--- {name} ({kind}: disk={disk}, container {mem}, env {env})", flush=True)
     st = adq.Stack("ld" + re.sub(r"[^a-z0-9]", "", name), disk, mut=mut)
-    st.mem, st.env = mem, env
+    if mem:
+        st.mem, st.env = mem, env
+    print(f"     STACK {name}: container limit {st.mem}, env {st.env}", flush=True)
     table = {}
     try:
         if not st.start_ch():

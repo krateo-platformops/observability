@@ -57,6 +57,8 @@ import yaml
 from vendored import require as require_vendored
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 
 CHART = "charts/otel-collector-daemonset"
 HELPER = "python:3.12-alpine"
@@ -116,7 +118,7 @@ def render(root, tenant_ns, child, composition="0a1b2c3d-1111-2222-3333-44445555
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap")
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
-    return yaml.safe_load(cm["data"]["relay"]), cm["data"]["relay"], ds["spec"]["template"]["spec"]
+    return ottl_text.load(cm["data"]["relay"]), cm["data"]["relay"], ds["spec"]["template"]["spec"]
 
 
 def stub_statements(mapping, hostile=True):
@@ -231,7 +233,7 @@ class Env:
             self.vol(k)
         self.helper("import os;os.chmod('/o',0o755);os.chmod('/c',0o755)", mounts=[(out, "/o"), (ckpt, "/c")])
         self.helper("open('/conf/relay.yaml','w').write(__import__('sys').stdin.read())", mounts=[(f"conf-{name}", "/conf")],
-                    stdin=yaml.safe_dump(cfg))
+                    stdin=ottl_text.dump(cfg))
         sc, args = self.sc, []
         if "runAsUser" in sc:
             args += ["--user", f"{sc['runAsUser']}:{sc.get('runAsGroup', 0)}"]

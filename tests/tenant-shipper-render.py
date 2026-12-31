@@ -48,6 +48,8 @@ import tempfile
 import yaml
 
 import vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 
 CHART = "charts/otel-collector-daemonset"
 CHILD = "tests/fixtures/collector-child-values.yaml"
@@ -152,7 +154,7 @@ def pod_specs(docs):
 
 def relay_of(docs, name):
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == name)
-    return yaml.safe_load(cm["data"]["relay"]), cm["data"]["relay"]
+    return ottl_text.load(cm["data"]["relay"]), cm["data"]["relay"]
 
 
 # --- 1: nothing existing moves --------------------------------------------------------------------
@@ -185,7 +187,7 @@ def without_metrics_exporter(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            relay = yaml.safe_load(d["data"]["relay"])
+            relay = ottl_text.load(d["data"]["relay"])
             relay["exporters"].pop("clickhouse/metrics", None)
             for p in relay["service"]["pipelines"].values():
                 p["exporters"] = ["clickhouse" if e == "clickhouse/metrics" else e for e in p["exporters"]]
@@ -206,7 +208,7 @@ def without_pushed_identity(text, undo=True):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            relay = yaml.safe_load(d["data"]["relay"])
+            relay = ottl_text.load(d["data"]["relay"])
             d["data"]["relay"] = undo_pushed_identity(relay) if undo else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
@@ -225,9 +227,12 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-# None now: the entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
-# undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, in without_this_release below.
-INTENDED_ADDED, INTENDED_REMOVED = {}, {}
+# The entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
+# undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, and what 0.1.73 changes by
+# undo_method_limit, undo_pushed_logs, undo_console_entries, undo_intake_counts and undo_event_name, in without_this_release below; child mode's identity transforms (0.1.73) are undone in the new render while the base has none there.
+INTENDED_ADDED = {"auditCollector on": [  # 0.1.73: the audit collector's memory limits
+    "        check_interval: 100ms", "        - name: GOMEMLIMIT", "          value: 800MiB", "            memory: 1Gi"]}
+INTENDED_REMOVED = {"auditCollector on": ["        check_interval: 1s", "            memory: 512Mi"]}
 
 
 def without_url_masking(text):
@@ -239,7 +244,7 @@ def without_url_masking(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            d["data"]["relay"] = undo_gateway_bounds(undo_forwarded_chain(undo_agent_content(undo_address_form(undo_error_full(undo_collector_statistics(undo_url_masking(undo_stored_names(yaml.safe_load(d["data"]["relay"])))))))))
+            d["data"]["relay"] = undo_gateway_bounds(undo_forwarded_chain(undo_agent_content(undo_address_form(undo_error_full(undo_collector_statistics(undo_url_masking(undo_stored_names(ottl_text.load(d["data"]["relay"])))))))))
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -247,16 +252,18 @@ def without_url_masking(text):
     return out
 
 
-def without_this_release(text):
+def without_this_release(text, identity=False):
     """The render as objects, minus the config changes of 0.1.71 (sign-in parameters, the gateway proxy's warnings, the span of a dropped live list) and of
     0.1.72 (the outcome of a gateway record, the platform's resource names, the texts that are not stored) and the config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
-    from export_senders_lib import undo_gateway_error_fields, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
+    from export_senders_lib import undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_gateway_scope_name, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
     out = []
     for d in yaml.safe_load_all(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            d["data"]["relay"] = undo_script_output(undo_resource_names(undo_gateway_error_fields(undo_sign_in_parameters_and_live_list(yaml.safe_load(d["data"]["relay"])))))
+            relay = undo_script_output(undo_resource_names(undo_gateway_error_fields(undo_sign_in_parameters_and_live_list(ottl_text.load(d["data"]["relay"])))))
+            relay = undo_event_name(undo_gateway_scope_name(undo_intake_counts(undo_console_entries(undo_pushed_logs(undo_method_limit(relay))))))
+            d["data"]["relay"] = undo_pushed_identity(relay) if identity else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -271,7 +278,7 @@ def without_exporter_batching(text):
         if not d:
             continue
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
-            d["data"]["relay"] = undo_exporter_batching(yaml.safe_load(d["data"]["relay"]))
+            d["data"]["relay"] = undo_exporter_batching(ottl_text.load(d["data"]["relay"]))
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
@@ -313,7 +320,7 @@ def test_identity(root, new, tmp):
             # The base has every earlier change, so only what THIS revision declares is undone, on both sides. The earlier releases' undo functions are not used here:
             # they take whole processors and statements out of both renders, and a change inside one of those would go unseen.
             al = yaml.safe_dump_all(without_this_release(a.stdout.replace(str(base.path), "X")), sort_keys=True).splitlines()
-            bl = yaml.safe_dump_all(without_this_release(b.stdout.replace(str(new.path), "X")), sort_keys=True).splitlines()
+            bl = yaml.safe_dump_all(without_this_release(b.stdout.replace(str(new.path), "X"), identity="transform/identity-claim" not in a.stdout), sort_keys=True).splitlines()
         if rendered and "min_size: 1048576" not in a.stdout and "min_size: 1048576" in b.stdout:
             # This revision's intended change (0.1.64, the ClickHouse exporters batch and no batch processor stands in front of them), undone on both
             # sides through the one definition export_senders_lib.undo_exporter_batching; any other difference still shows.

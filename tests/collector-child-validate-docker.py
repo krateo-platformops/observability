@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The child collector's rendered config passes the pinned image's own `validate`.
+"""The child collector's rendered config passes the pinned image's own `validate`. Every shape of the chart: tests/collector-config-validate-docker.py.
 
 `helm template` renders a config the collector would refuse perfectly cleanly (the repo's history:
 otel-collector-deployment 0.3.9 crash-looped on a component the image lacked). hack/check-collector-components.py
@@ -9,8 +9,8 @@ kubernetes discovery takes `namespaces.own_namespace`, not `own_namespaces`, and
 config check names the line.
 
 `validate` needs no Kubernetes API and starts nothing, so it runs on the child config as rendered
-(the child has no host path for the daemonset's receivers to stat). The daemonset's config is not run
-here: its filelog, hostmetrics and file_storage check that /hostfs and /var/lib/otelcol exist.
+(the child has no host path for the daemonset's receivers to stat). The node agent's config
+needs folders of the host: tests/collector-config-validate-docker.py.
 
 Controls, which must FAIL validation, so a pass is not a collector that checks nothing:
   - the child config with the unknown key own_namespaces in prometheus/clickhouse's discovery;
@@ -33,7 +33,7 @@ import docker_guard  # noqa: E402,F401  (every docker call has a time limit and 
 CHART = "charts/otel-collector-daemonset"
 CHILD = "tests/fixtures/collector-child-values.yaml"
 # The environment the pod gives the collector (env of the rendered Deployment, minus the secrets).
-ENV = {"MY_POD_IP": "127.0.0.1", "CH_USERNAME": "u", "CH_PASSWORD": "p", "OTEL_K8S_NODE_NAME": "n",
+ENV = {"MY_POD_IP": "127.0.0.1", "CH_USERNAME": "u", "CH_PASSWORD": "p", "OTEL_K8S_NODE_NAME": "n", "K8S_NODE_NAME": "n",
        "OTEL_K8S_NODE_IP": "10.0.0.1", "OTEL_K8S_NAMESPACE": "krateo-system", "OTEL_K8S_POD_NAME": "p",
        "OTEL_K8S_POD_IP": "10.0.0.2"}
 failures = []
@@ -45,14 +45,19 @@ def check(ok, what):
         failures.append(what)
 
 
-def validate(image, relay):
+def validate(image, relay, folders=()):
     with tempfile.TemporaryDirectory() as d:
         os.chmod(d, 0o755)
+        mounts = []
+        for i, path in enumerate(folders):
+            (pathlib.Path(d) / f"f{i}").mkdir()
+            os.chmod(pathlib.Path(d) / f"f{i}", 0o777)
+            mounts += ["-v", f"{d}/f{i}:{path}"]
         f = pathlib.Path(d) / "relay.yaml"
         f.write_text(yaml.safe_dump(relay))
         os.chmod(f, 0o644)
         env = [x for k, v in ENV.items() for x in ("-e", f"{k}={v}")]
-        r = subprocess.run(["docker", "run", "--rm", *env, "-v", f"{d}:/v:ro", image, "validate", "--config=/v/relay.yaml"],
+        r = subprocess.run(["docker", "run", "--rm", *env, *mounts, "-v", f"{d}:/v:ro", image, "validate", "--config=/v/relay.yaml"],
                            capture_output=True, text=True)
     return r.returncode, (r.stdout + r.stderr).strip()
 

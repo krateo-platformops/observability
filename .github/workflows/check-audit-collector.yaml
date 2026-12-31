@@ -1,7 +1,7 @@
 # The replicated audit collector (0.1.38) keeps every record through a roll and a pod deletion, in kind
 # with a real ClickHouse; one copy must lose some. A sender's identity (namespace, pod, uid, no unverified mark)
 # is the same through the collector's Service as through its node's agent (kind's own network plugin here;
-# the test also runs on canal and cilium by hand, see its head).
+# the test also runs on canal and cilium by hand, see its head). The job network-policy holds the setting networkPolicy.
 #
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
@@ -13,6 +13,10 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
       - "tests/audit-identity-service-kind.py"
+      - "tests/otlp-network-policy-render.py"
+      - "tests/otlp-network-policy-kind.py"
+      - "tests/export-identity-kind.py"
+      - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/vendored.py"
       - ".github/workflows/check-audit-collector.yaml"
@@ -25,6 +29,10 @@ on:
       - "charts/otel-collector-daemonset/**"
       - "tests/audit-collector-kind.py"
       - "tests/audit-identity-service-kind.py"
+      - "tests/otlp-network-policy-render.py"
+      - "tests/otlp-network-policy-kind.py"
+      - "tests/export-identity-kind.py"
+      - "tests/fixtures/collector-child-values.yaml"
       - "tests/fixtures/gateway-access-log.otlp.jsonl"
       - "tests/vendored.py"
       - ".github/actions/install-kind/**"
@@ -71,3 +79,25 @@ jobs:
       - name: Identity through the Service, same as through the node agent
         timeout-minutes: 25
         run: PHASES=identity,controls,churn CHART_REF=work CNI=kindnet python3 tests/audit-identity-service-kind.py .
+  network-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: What the setting renders, and what is refused
+        run: python3 tests/otlp-network-policy-render.py .
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: Which namespaces get through, by every way (kind's own network plugin)
+        timeout-minutes: 30
+        run: CNI=kindnet python3 tests/otlp-network-policy-kind.py .

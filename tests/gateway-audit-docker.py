@@ -43,10 +43,12 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests fo
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from agentgateway_access_log_v16 import convert_request  # noqa: E402
+from agentgateway_access_log_v16 import convert_request, one_packet  # noqa: E402
 
 import yaml
 from vendored import require as require_vendored
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
@@ -74,7 +76,7 @@ def render(root):
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
-    return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
+    return ottl_text.load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 def test_config(relay):
@@ -134,6 +136,7 @@ def wrap(resource, scope, lr):
 # Documentation addresses (RFC 5737), unlike any peer the other cases use: searched for in the WHOLE audit row.
 VISITOR_SRC = "198.51.100.77:5555"
 VISITOR_VERIFIED = "203.0.113.99"
+CALLER_HOST = "caller-host.example"
 
 
 GROUPS_SAMPLES = pathlib.Path(__file__).resolve().parent / "fixtures" / "agentgateway-0.8.30-groups-samples.txt"
@@ -301,9 +304,12 @@ def build_cases(base):
 
     tc = find(lambda a: a.get("mcp.method.name") == "tools/call" and a.get("principal") == "human" and "act" not in a)
     lr = add("unknown-mcp-method", tc, "projected"); set_attr(lr, "mcp.method.name", "tools/frobnicate")
+    for method in ("GET", "DELETE"):  # a session's stream and its end: transport, not a call
+        lr = add(f"mcp-{method.lower()}", tc, "excluded"); set_attr(lr, "mcp.method.name", None); set_attr(lr, "http.method", method)
     a2a = find(lambda a: a.get("protocol") == "a2a" and a.get("principal") == "human" and "act" not in a and a.get("baggage_session"))
     lr = add("denied-authz", a2a, "projected"); set_attr(lr, "reason", "Authorization"); set_attr(lr, "http.status", 403)
     llm = find(lambda a: a.get("protocol") == "llm" and a.get("principal") == "human" and "act" not in a)
+    lr = add("llm-models", llm, "excluded"); set_attr(lr, "http.method", "GET")  # the list of models
     lr = add("denied-ratelimit", llm, "projected"); set_attr(lr, "reason", "RateLimit"); set_attr(lr, "http.status", 429)
     lr = add("backend-500", a2a, "projected"); set_attr(lr, "http.status", 500)
     lr = add("gateway-failure", a2a, "projected"); set_attr(lr, "reason", "UpstreamFailure"); set_attr(lr, "http.status", 503)
@@ -321,6 +327,13 @@ def build_cases(base):
         lr = add(tid, a2a, "projected")
         for key in keys:
             set_attr(lr, key, None)
+        if tid == "drop-src":
+            set_attr(lr, "source_xff", None); set_attr(lr, "user_agent", "facts-test/no-peer")
+    # A peer that is empty, and a forwarded chain without a peer: the last entry would not be the peer, so both are marked.
+    lr = add("peer-blank", a2a, "projected"); set_attr(lr, "src.addr", ""); set_attr(lr, "source_xff", None); set_attr(lr, "user_agent", "facts-test/no-peer-blank")
+    lr = add("chain-no-peer", a2a, "projected"); set_attr(lr, "src.addr", None); set_attr(lr, "source_xff", "203.0.113.9"); set_attr(lr, "user_agent", "facts-test/no-peer-chain")
+    # No target in the row, but the name of the host the caller asked for: that is not the target.
+    lr = add("host-only", a2a, "projected"); set_attr(lr, "endpoint", None); set_attr(lr, "backend_host", None); set_attr(lr, "http.host", CALLER_HOST); set_attr(lr, "user_agent", "facts-test/host-only")
     # A dialed hop whose endpoint DIFFERS from the configured target (on a production cluster the proxy reports the
     # resolved pod IP, e.g. 10.40.4.22:8083): server.address must be the configured target. Every
     # real fixture record has endpoint == backend_host, so without this a swapped precedence passes.
@@ -406,12 +419,12 @@ def run_check(binary, record, work, name):
     return r.returncode, r.stdout + r.stderr
 
 
-def run(image, cfg, cases, binary, verifier=None):
-    """One collector, these cases sent to it, the checks on what it writes. Returns verify()'s reads."""
+def run(image, cfg, cases, binary, verifier=None, packets=None):
+    """One collector, these cases sent to it (packets: the same records, packed otherwise), the checks on what it writes. Returns verify()'s reads."""
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwaudit-"))
     os.chmod(work, 0o755)
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
     name = "gwaudit-" + uuid.uuid4().hex[:8]
     port = free_port()
     try:
@@ -429,7 +442,7 @@ def run(image, cfg, cases, binary, verifier=None):
                 time.sleep(0.5)
         if not up:
             raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
-        for tid, req, _ in cases:
+        for req in packets or [req for _, req, _ in cases]:
             r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/logs", data=json.dumps(req).encode(),
                                        headers={"content-type": "application/json"}, method="POST")
             urllib.request.urlopen(r, timeout=10).read()
@@ -479,6 +492,61 @@ def main():
     check(old_counts == new_counts and sum(old_counts.values()) > 0,
           f"the 1.6+ shape counts exactly the excluded hops the < 1.6 shape does, per protocol, route and method "
           f"({sum(old_counts.values())} vs {sum(new_counts.values())})")
+    # SEVERAL ROWS IN ONE REQUEST, in both orders: every check above again, and the same records and counts as with one row in each request.
+    for label, shaped in shapes:
+        for order, some in (("in order", shaped), ("reversed", shaped[::-1])):
+            LABEL = f"{label}, all rows in one request, {order}"
+            packets = one_packet([req for _, req, _ in some])
+            most = max(len(sl["logRecords"]) for p in packets for rl in p["resourceLogs"] for sl in rl["scopeLogs"])
+            check(len(packets) == 1 and most > 20, f"{len(some)} rows in {len(packets)} request, up to {most} in one scope")
+            got_out, got_counts = run(image, cfg, some, binary, packets=packets)
+            sig = projection_signature(got_out)
+            check(sig == a and got_counts == old_counts, f"the same records and counts as with one row in each request ({len(sig)} and {len(a)} records, {len(set(sig) ^ set(a))} differ; "
+                  f"{sum(got_counts.values())} and {sum(old_counts.values())} counted)")
+    # CONTROL for the mark of a missing peer: with a condition that asks for the left-out chain alone, the rows without a peer carry no mark.
+    LABEL = "control: the mark asks for the chain alone"
+    mut = copy.deepcopy(cfg)
+    stmts = mut["processors"]["transform/gateway-audit"]["log_statements"][0]["statements"]
+    at = [i for i, x in enumerate(stmts) if ',source_ips"]' in x and x.count('cache["peer"] == nil or cache["peer"] == "" or ') == 1]
+    check(len(at) == 1, f"the statement is found ({len(at)})")
+    stmts[at[0]] = stmts[at[0]].replace('cache["peer"] == nil or cache["peer"] == "" or ', "")
+
+    def marked(work, *_):
+        rows = [attrs_of(lr) for _, _, lr in read_out(work / "out" / "audit.jsonl")]
+        rows = [a for a in rows if "/no-peer" in a.get("user_agent.original", "")]
+        return len(rows), sum("source_ips" in a.get("krateo.audit.incomplete", "").split(",") for a in rows)
+    some = [c for c in shapes[1][1] if c[2] == "projected"]
+    good, bad = run(image, cfg, some, binary, verifier=marked), run(image, mut, some, binary, verifier=marked)
+    check(good == (3, 3) and bad == (3, 0), f"rows without a peer and how many are marked: {good} as rendered, {bad} without that part")
+    # A row whose own server.address reaches the projection: it is not the target. CONTROL: the statement that deletes it taken out.
+    LABEL = "a server.address of the row's own"
+    some = [c for c in shapes[1][1] if c[2] == "projected"]
+    named = lambda work, *_: sum(CALLER_HOST in x for x in projection_signature(read_out(work / "out" / "audit.jsonl")))  # noqa: E731
+    mut = copy.deepcopy(cfg)
+    stmts = mut["processors"]["transform/gateway-audit-classify"]["log_statements"][0]["statements"]
+    drop = [x for x in stmts if x.startswith("delete_matching_keys(attributes, ")]
+    stmts[:] = [x for x in stmts if x not in drop]
+    own = mut["processors"]["transform/gateway-audit"]["log_statements"][0]["statements"]
+    first = [x for x in own if x.startswith('delete_matching_keys(attributes, "^(server')]
+    check(len(drop) == 1 and len(first) == 1 and own[0] == first[0], "both places are found, and the projection begins with its own")
+    n = run(image, mut, some, binary, verifier=named)
+    check(n == 0, f"it is in no record ({n})")
+    own[:] = own[1:]
+    n = run(image, mut, some, binary, verifier=named)
+    check(n > 0, f"control: the statement taken out turns the check red ({n})")
+    # CONTROL: a row that writes the shared scope turns the test red.
+    mut = copy.deepcopy(cfg)
+    stmts = mut["processors"]["transform/gateway-audit-classify"]["log_statements"][0]["statements"]
+    at = [i for i, x in enumerate(stmts) if x.startswith("delete_matching_keys(attributes, ")]
+    LABEL = "control: a row writes the scope"
+    check(len(at) == 1, f"the place is found ({len(at)})")
+    stmts.insert(at[0] + 1, 'set(instrumentation_scope.name, "request") where instrumentation_scope.name == "agentgateway.access" and attributes["gateway"] != nil')
+    some = [c for c in shapes[1][1] if c[2] == "projected"]
+    one = run(image, mut, some, binary, verifier=lambda work, *_: projection_signature(read_out(work / "out" / "audit.jsonl")))
+    many = run(image, mut, some, binary, verifier=lambda work, *_: projection_signature(read_out(work / "out" / "audit.jsonl")), packets=one_packet([req for _, req, _ in some]))
+    check(one == a, f"with one row in each request the check stays green ({len(set(one) ^ set(a))} differ)")
+    check(len(set(many) - set(a)) > 20, f"with all rows in one request the check turns red ({len(set(many) - set(a))} of {len(many)})")
+    LABEL = ""
     # MUTATION: the statement that prefers raw_peer_address removed from the rendered config. The peer cases must then go red (the last
     # entry is the visitor's src.addr), so the checks above can fail at all.
     mut = copy.deepcopy(cfg)
@@ -569,7 +637,7 @@ def verify(work, cases, binary, logs):
         a = attrs_of(lr)
         if "server.address" not in a:
             continue  # the target falsifier: checked below
-        if "xff-omitted" in (a.get("user_agent.original") or ""):
+        if any(x in (a.get("user_agent.original") or "") for x in ("xff-omitted", "/no-peer")):
             continue  # the pinned checker (v0.13.0) predates the source_ips marker for the gateway writer (allowed from v0.34.0): asserted by its own case
         code, msg = run_check(binary, wrap(res, sc, lr), work, f"rec{i}")
         # The checker REPORTS a marked gap (`<key>: incomplete`, exit 1): that is the schema's own
@@ -728,6 +796,13 @@ def verify(work, cases, binary, logs):
             code, msg = run_check(binary, wrap(res, sc, lr), work, f"notarget{i}")
             check(code == 1 and "server.address" in msg and "target" in a.get("krateo.audit.incomplete", ""),
                   "falsifier: no endpoint -> target marked, and auditschema reports server.address")
+    for ua, ips in (("facts-test/no-peer", [None]), ("facts-test/no-peer-blank", [None]), ("facts-test/no-peer-chain", [["203.0.113.0/24"]])):
+        got = recs(lambda a, ua=ua: a.get("user_agent.original") == ua)
+        check(len(got) == 1 and "source_ips" in got[0].get("krateo.audit.incomplete", "").split(",") and [g.get("krateo.request.source_ips") and ips_of(ua)[0] for g in got] == ips,
+              f"{ua}: a row that names no peer is marked source_ips ({[g.get('krateo.audit.incomplete') for g in got]})")
+    got = recs(lambda a: a.get("user_agent.original") == "facts-test/host-only")
+    check(len(got) == 1 and "server.address" not in got[0] and "target" in got[0].get("krateo.audit.incomplete", "").split(","), "a row without a target: no server.address, marked target")
+    check(not any(CALLER_HOST in json.dumps(x) for x in out), "the host the caller asked for is in no record")
     marks = [a.get("krateo.audit.incomplete") for a in recs(lambda a: a.get("krateo.audit.incomplete"))]
     check("verb,method" in marks or any(m and m.endswith("verb,method") for m in marks), f"dropping http.method marks verb,method in the library's order ({marks})")
     check(any(m and "target" in m for m in marks), "dropping endpoint AND backend_host marks target")
@@ -738,7 +813,7 @@ def verify(work, cases, binary, logs):
     for i, (res, sc, lr) in enumerate(out):
         a = attrs_of(lr)
         # the pinned checker (v0.13.0) does not know the gateway writer may carry the source_ips marker (the library allows it from v0.34.0): the xff-omitted rows are left out here
-        if a.get("krateo.audit.incomplete") and "xff-omitted" not in a.get("user_agent.original", ""):
+        if a.get("krateo.audit.incomplete") and not any(x in a.get("user_agent.original", "") for x in ("xff-omitted", "/no-peer")):
             code, msg = run_check(binary, wrap(res, sc, lr), work, f"inc{i}")
             check("bad_format" not in msg and "order" not in msg.lower(), f"auditschema accepts the marker list {a['krateo.audit.incomplete']!r}")
 

@@ -13,6 +13,7 @@ tests/gateway-row-bounds-docker.py). Checks:
      "sha256:" and 16 hex characters, mcp.resource.uri has no query; a text that was longer than its limit is cut and ends with the mark (an error text may instead carry "(detail withheld)" in place of the detail of a parse error).
   2. SECOND FORM. Every attribute of every row is the one that was sent, byte for byte, unless its text is longer than the limit and not already cut;
      the attributes that are changed are listed.
+     In both forms a2a.method, a2a.result.kind and a2a.context.id have at most 64 characters: a longer text is its first 52 and the mark, exactly.
   3. Every row is found in otel_logs in both forms (matched by user_agent: fewer is red). Both forms give the same audit record (krateo_audit) for the
      requests that are projected in both; exactly two requests are projected in one form only, len/a2a-empty and len/a2a-missing, each with the a2a.method
      of the two forms written in the test; any other request projected in one form only is red.
@@ -55,6 +56,11 @@ def within(key, value):
     return n is None or len(value.encode()) <= n + len(MARK)
 
 
+def in_characters(value):
+    """a2a.method, a2a.result.kind and a2a.context.id: 64 characters in all, a longer text keeps 52 and gets the mark"""
+    return value if len(value) <= 64 else value[:52] + MARK
+
+
 def audit_view(rec):
     res, lr = rec
     return {"resource": sorted((k, json.dumps(v, sort_keys=True)) for k, v in B.attrs_of({"attributes": res.get("attributes", [])}).items()),
@@ -72,16 +78,21 @@ def main():
     relay, image = B.render(root)
     print(f"chart {root.name}: {len(B.bounds_blocks(relay['processors']['transform']))} block(s) of the bounds; {len(first)} rows in each form")
 
-    def go(rows, drop, label):
+    def go(rows, drop, label, size=None):
         B.LABEL = label
         reqs = [(ua, req) for ua, req, _ in rows]
-        out, audit, series, log = B.run(image, B.build_config(relay, drop), reqs, min_series=0, key="user_agent")
+        out, audit, series, log = B.run(image, B.build_config(relay, drop), reqs, min_series=0, key="user_agent", size=size)
         B.check("Everything is ready" in log and not B.errors(log), "the collector started the chart's pipelines without error" + ("" if not B.errors(log) else f": {B.errors(log)[:2]}"))
         B.check(len(out) == len(rows), f"every row reached otel_logs ({len(out)} of {len(rows)})")
         return out, {ua: audit.get(ts) for ua, _, ts in rows}, series
 
     rows1, audit1, _ = go(first, False, "first form: no limit of the gateway's own")
     rows2, audit2, _ = go(second, False, "second form: limits of the gateway's own")
+
+    for name, rows, one, aud in (("first", first, rows1, audit1), ("second", second, rows2, audit2)):
+        ten, aud10, _ = go(rows, False, f"{name} form: ten rows in one request", size=10)
+        views = [{ua: r and audit_view(r) for ua, r in x.items()} for x in (aud, aud10)]
+        B.check(ten == one and views[0] == views[1], f"the rows and the audit records are the same as with one row in each request ({len(ten)} rows, {sum(v is not None for v in views[1].values())} records)")
 
     B.LABEL = "first form: no limit of the gateway's own"
     sent1 = {ua: B.attrs_of(req["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]) for ua, req, _ in first}
@@ -114,8 +125,13 @@ def main():
         for key in a:
             if key not in sent2[ua] and not key.startswith(("krateo", "k8s", "event")):
                 changed.append((ua, key + " (added)"))
+    for form, sent, rows in (("first", sent1, rows1), ("second", sent2, rows2)):
+        texts = [(ua, k, a[k], rows[ua].get(k)) for ua, a in sent.items() if ua in rows for k in B.FREE if isinstance(a.get(k), str)]
+        wrong = [(ua, k, str(got)[-24:]) for ua, k, v, got in texts if got != in_characters(v)]
+        long = [f"{ua}:{k}" for ua, k, v, _ in texts if len(v) > 64]
+        B.check(not wrong and len(long) >= 1, f"2. {form} form: the a2a texts have at most 64 characters, a longer one is its first 52 and the mark ({len(texts)} texts, longer: {long}, wrong: {wrong[:3]})")
     allowed = [c for c in changed if c[1] in LIMITS]
-    other = [c for c in changed if c[1] not in LIMITS]
+    other = [c for c in changed if c[1] not in LIMITS and not (c[1] in B.FREE and len(sent2[c[0]][c[1]]) > 64)]  # the a2a texts are judged above, exactly
     B.check(not other, f"2. every attribute that is not a bounded text is the one that was sent ({len(other)} differ{': ' + str(other[:4]) if other else ''})")
     for ua, key in allowed:
         v = sent2[ua][key]
@@ -150,6 +166,7 @@ def main():
     rows3, _, _ = go(first, True, "control: the block of the bounds taken out")
     longs = [(ua, k) for ua, a in rows3.items() for k in LIMITS if isinstance(a.get(k), str) and len(a[k].encode()) > LIMITS[k] + 12]
     B.check(len(longs) >= 6, f"4. without the block the long texts are stored whole ({len(longs)} texts)")
+    B.check(rows3.get("len/a2a-long", {}).get("a2a.method") == sent1["len/a2a-long"]["a2a.method"], "4. without the block the a2a method is stored whole")
     B.check(any(not SESSION_FORM.match(a.get("mcp.session.id", "sha256:0000000000000000")) for a in rows3.values()), "4. without the block the session id is stored as sent")
 
     print(f"\n{len(B.FAILS)} failed")

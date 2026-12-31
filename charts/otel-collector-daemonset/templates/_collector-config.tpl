@@ -81,6 +81,15 @@ upstream rendered the ConfigMap.
 {{- /* config.scriptOutput is this chart's own key too: read it, take it out of the copy. Its groups run before every other one of `transform`. */}}
 {{- $so := include "otel-collector-daemonset.scriptOutput.groups" (dict "so" $ctx.Values.config.scriptOutput "own" $ctx.Release.Namespace "shipper" false) | fromYamlArray }}
 {{- $_ := unset $ctx.Values.config "scriptOutput" }}
+{{- /* config.jsonOnlyContainers is this chart's own key too: read it, take it out of the copy. Its groups follow the ones above. */}}
+{{- $so = concat $so (include "otel-collector-daemonset.jsonOnly.groups" (dict "names" $ctx.Values.config.jsonOnlyContainers) | fromYamlArray) }}
+{{- $_ := unset $ctx.Values.config "jsonOnlyContainers" }}
+{{- /* config.gatewayLogNamespaces is this chart's own key too: read it, take it out of the copy. */}}
+{{- $gln := $ctx.Values.config.gatewayLogNamespaces }}
+{{- $_ := unset $ctx.Values.config "gatewayLogNamespaces" }}
+{{- /* config.platformNamesOnPushedMetrics is this chart's own key too: read it, take it out of the copy. */}}
+{{- $pnm := $ctx.Values.config.platformNamesOnPushedMetrics }}
+{{- $_ := unset $ctx.Values.config "platformNamesOnPushedMetrics" }}
 {{- $tr := (($ctx.Values.config.processors).transform) | default dict }}
 {{- if and $so $tr.log_statements }}{{ $_ := set $tr "log_statements" (concat $so $tr.log_statements) }}{{ end }}
 {{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
@@ -181,10 +190,14 @@ upstream rendered the ConfigMap.
 {{- end }}
 {{- /* The platform's resource names are set by the collector (see withResourceNames), in every mode. */}}
 {{- $base = include "otel-collector-daemonset.withResourceNames" (dict "config" $base) }}
-{{- /* The identity of pushed telemetry is the connection's (see withPushedIdentity). Node agent only: child mode and forwardOnly
-       are not the agent's senders and export is refused there. */}}
-{{- if and (eq $ctx.Values.mode "daemonset") (not $gw.forwardOnly) }}
-{{- $base = include "otel-collector-daemonset.withPushedIdentity" (dict "config" $base) }}
+{{- /* The identity of pushed telemetry is the connection's (see withPushedIdentity): node agent and, from 0.1.73, child mode. Not forwardOnly. */}}
+{{- if and (or (eq $ctx.Values.mode "daemonset") (eq $ctx.Values.mode "deployment")) (not $gw.forwardOnly) }}
+{{- $base = include "otel-collector-daemonset.withPushedIdentity" (dict "config" $base "child" (eq $ctx.Values.mode "deployment")) }}
+{{- $base = include "otel-collector-daemonset.withPushedLogs" (dict "config" $base) }}
+{{- end }}
+{{- /* The platform's names on pushed metrics, and the count of who sends the gateway's access log (see withIntakeCounts). Node agent and child mode; child mode only counts. */}}
+{{- if and (or (eq $ctx.Values.mode "daemonset") (eq $ctx.Values.mode "deployment")) (not $gw.forwardOnly) }}
+{{- $base = include "otel-collector-daemonset.withIntakeCounts" (dict "config" $base "namespaces" $gln "names" $pnm "child" (eq $ctx.Values.mode "deployment")) }}
 {{- end }}
 {{- $base = include "otel-collector-daemonset.withImageTag" (dict "config" $base) }}
 {{- /* Visitors' addresses, shortened (0.1.59). Node agent only, like the pushed identity. */}}
@@ -208,6 +221,8 @@ upstream rendered the ConfigMap.
 {{- $base = include "otel-collector-daemonset.withRefusedRequests" (dict "config" $base) }}
 {{- end }}
 {{- end }}
+{{- /* Last: every statement of a transform processor gets its context (templates/_context-prefix.tpl). */}}
+{{- $base = include "krateo-collector.withContextPrefix" (dict "config" $base) }}
 {{- include "krateo-collector.withClickhouseTls" (dict "config" $base "ct" $cht "oc" $ctx.Values "names" (list "CH_USERNAME" "CH_PASSWORD") "where" "opentelemetry-collector.config.clickhouseTls") }}
 {{- end }}
 
@@ -279,7 +294,7 @@ telemetry.source on pushed telemetry: see withPushedIdentity. tests/resource-nam
 
 {{/*
 IDENTITY OF PUSHED TELEMETRY IS THE CONNECTION'S (0.1.54), always, node agent (mode daemonset) and the replicated audit collector
-cut from its config. Not in child mode or forwardOnly (not the agent's senders; the export copy is refused there).
+cut from its config, and child mode (0.1.73, see CHILD MODE below). Not forwardOnly.
 
 WHY. k8sattributes fills a resource attribute only when the resource does not already carry it (contrib 0.158.0,
 processor.go setResourceAttribute: written "if !found || value == \"\""), and it reads the pod to look up from the resource's own
@@ -313,6 +328,8 @@ identity keys (and the marker) a sender set, and sets nothing. The data is then 
 "no namespace", and the unverified marker is not set because no claim is kept. traces/slo keeps only service.name already
 (transform/slo-resource). In the traces pipeline the verify step runs before transform/browser-resource, which still trims a
 browser span to service.name (marker included: a browser span has no identity to export either way).
+CHILD MODE (0.1.73, argument child): the same steps in logs/otlp-pods, logs/gateway, traces, metrics and the two counter branches.
+logs/audit and logs/gateway-audit are as before there. `metrics` keeps its name while otlp is its only receiver.
 */}}
 {{- define "otel-collector-daemonset.withPushedIdentity" -}}
 {{- $cfg := .config | fromYaml }}
@@ -357,16 +374,23 @@ browser span to service.name (marker included: a browser span has no identity to
 {{- $_ := set $cfg "processors" $processors }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
 {{- /* metrics: the OTLP half becomes its own pipeline, with the same processors and exporters. */}}
+{{- $metrics := "metrics/otlp" }}
 {{- if hasKey $pipelines "metrics" }}
   {{- $m := index $pipelines "metrics" }}
   {{- if has "otlp" $m.receivers }}
+    {{- $rest := without $m.receivers "otlp" }}
+    {{- if and .child (not $rest) }}
+    {{- $metrics = "metrics" }}
+    {{- else }}
     {{- $_ := set $pipelines "metrics/otlp" (deepCopy $m) }}
     {{- $_ := set (index $pipelines "metrics/otlp") "receivers" (list "otlp") }}
-    {{- $rest := without $m.receivers "otlp" }}
     {{- if $rest }}{{ $_ := set $m "receivers" $rest }}{{ else }}{{ $_ := unset $pipelines "metrics" }}{{ end }}
+    {{- end }}
   {{- end }}
 {{- end }}
-{{- range $name := list "logs/audit" "logs/gateway" "logs/otlp-sources" "traces" "metrics/otlp" "logs/gateway-audit" "logs/gateway-audit-excluded" "logs/gateway-refused-hop" }}
+{{- $names := list "logs/gateway" "logs/otlp-sources" "logs/otlp-pods" "traces" $metrics "logs/gateway-audit-excluded" "logs/gateway-refused-hop" }}
+{{- if not .child }}{{ $names = concat $names (list "logs/audit" "logs/gateway-audit") }}{{ end }}
+{{- range $name := $names }}
   {{- if hasKey $pipelines $name }}
   {{- $p := index $pipelines $name }}
   {{- $procs := $p.processors | default list }}
@@ -387,6 +411,153 @@ browser span to service.name (marker included: a browser span has no identity to
   {{- $_ := set $p "processors" $new }}
   {{- end }}
 {{- end }}
+{{- toYaml $cfg }}
+{{- end }}
+
+{{/*
+TIME AND SCOPE OF PUSHED LOG ROWS (0.1.73), node agent and child mode, right after the shared `transform`.
+  transform/pushed-time, in logs/gateway, logs/otlp-sources and logs/otlp-pods: a time more than five minutes ahead of the collector's clock becomes the
+  time of arrival, in both time fields of the record (a row takes the observed time when the first is empty). A value beyond the range of a signed 64-bit
+  number is read as a negative one, so a negative time is replaced too. Past times are left: a sender that was cut off sends late.
+  transform/pushed-scope, in logs/otlp-pods: a record with no instrumentation scope gets the scope `otlp`, so ScopeName != '' goes on meaning "sent
+  over OTLP". After `transform`, which empties the file receiver's own scope name.
+tests/pushed-logs-docker.py.
+*/}}
+{{- define "otel-collector-daemonset.withPushedLogs" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail "pushed logs: opentelemetry-collector.config is not valid YAML" }}{{ end }}
+{{- $processors := $cfg.processors | default dict }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- $steps := dict "logs/gateway" (list "transform/pushed-time") "logs/otlp-sources" (list "transform/pushed-time") "logs/otlp-pods" (list "transform/pushed-time" "transform/pushed-scope") }}
+{{- $used := list }}
+{{- range $name, $add := $steps }}
+  {{- if hasKey $pipelines $name }}
+  {{- $p := index $pipelines $name }}
+  {{- $new := list }}
+  {{- range $x := ($p.processors | default list) }}
+    {{- $new = append $new $x }}
+    {{- if eq $x "transform" }}{{ $new = concat $new $add }}{{ end }}
+  {{- end }}
+  {{- if not (has "transform" $new) }}{{ $new = concat $new $add }}{{ end }}
+  {{- $_ := set $p "processors" $new }}
+  {{- $used = concat $used $add }}
+  {{- end }}
+{{- end }}
+{{- if has "transform/pushed-time" $used }}
+{{- $stmts := list }}
+{{- range $f := list "time_unix_nano" "observed_time_unix_nano" }}
+  {{- $stmts = append $stmts (printf "set(log.%s, UnixNano(Now())) where log.%s > UnixNano(Now()) + 300000000000 or log.%s < 0" $f $f $f) }}
+{{- end }}
+{{- $_ := set $processors "transform/pushed-time" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "statements" $stmts))) }}
+{{- end }}
+{{- if has "transform/pushed-scope" $used }}
+{{- $_ := set $processors "transform/pushed-scope" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "scope" "statements" (list "set(scope.name, \"otlp\") where scope.name == nil or scope.name == \"\"")))) }}
+{{- end }}
+{{- $_ := set $cfg "processors" $processors }}
+{{- toYaml $cfg }}
+{{- end }}
+
+{{/*
+THE PLATFORM'S NAMES ON PUSHED METRICS, AND WHO SENDS THE GATEWAY'S ACCESS LOG (0.1.73), node agent and child mode; the second also in the audit collector, which is cut
+from this config. Both counters are delta sums in otel_metrics_sum with service.name otel-collector-daemonset and no other resource attribute.
+  1. krateo.tenant, krateo.org and krateo.blueprint are set by the platform (the host gateway collector). config.platformNamesOnPushedMetrics:
+       count   (default) the names stay as sent; the counter says action="would_remove";
+       remove  transform/platform-names deletes them from the resource in metrics/otlp; the counter says action="removed". Not in child mode, which only counts.
+     The count is made in a pipeline of its own, which does not touch what is stored:
+       metrics/platform-names (otlp): only metrics whose resource has one of the names, the sender from the connection, then three fixed labels;
+       metrics/platform-names-counted: krateo.collector.intake.platform_name {name, action, sender_namespace, sender_pod}, one per metric of a request and name.
+     The value is never kept. A connection that belongs to no pod counts as sender_namespace and sender_pod `unknown`.
+  2. logs/gateway-senders (otlp) and metrics/gateway-senders: krateo.collector.intake.checked {kind="gateway", result}, one per record of the gateway's access
+     log. result: `sender unknown` (the connection belongs to no pod), `no list set` (config.gatewayLogNamespaces is empty), `ok`, `other namespace`.
+     It counts and nothing else: logs/gateway and logs/gateway-audit are as they were.
+The labels are written after every attribute of the sender is deleted (record, scope and resource: the count connector reads a label from the first of the three
+that has it). The count of a record carries the time of arrival, not the record's own. Not forwarded to the export collector. tests/platform-names-docker.py, tests/intake-counts-docker.py.
+*/}}
+{{- define "otel-collector-daemonset.withIntakeCounts" -}}
+{{- $cfg := .config | fromYaml }}
+{{- if hasKey $cfg "Error" }}{{ fail "intake counts: opentelemetry-collector.config is not valid YAML" }}{{ end }}
+{{- $where := "opentelemetry-collector.config.gatewayLogNamespaces" }}
+{{- $ns := .namespaces | default list }}
+{{- if not (kindIs "slice" $ns) }}{{ fail (printf "%s must be a list of namespaces." $where) }}{{ end }}
+{{- range $n := $ns }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" ($n | toString)) }}{{ fail (printf "%s: %q is not a namespace." $where ($n | toString)) }}{{ end }}
+{{- end }}
+{{- $processors := $cfg.processors | default dict }}
+{{- $connectors := $cfg.connectors | default dict }}
+{{- $pipelines := $cfg.service.pipelines | default dict }}
+{{- $identity := list "transform/identity-claim" "k8sattributes" "transform/identity-verify" }}
+{{- $empty := "delete_matching_keys(attributes, \"(?s)^.*$\")" }}
+{{- $service := "set(attributes[\"service.name\"], \"otel-collector-daemonset\")" }}
+{{- $known := "attributes[\"krateo.identity.unverified\"] == nil" }}
+{{- if not (has .names (list "count" "remove")) }}{{ fail "opentelemetry-collector.config.platformNamesOnPushedMetrics must be count or remove." }}{{ end }}
+{{- $remove := and (eq .names "remove") (not .child) }}
+{{- $pushed := ternary "metrics" "metrics/otlp" (not (not .child)) }}
+{{- if and (hasKey $pipelines $pushed) (has "otlp" (index $pipelines $pushed).receivers) }}
+{{- $names := list "tenant" "org" "blueprint" }}
+{{- $delete := list }}{{ $none := list }}{{ $flag := list }}{{ $label := list }}{{ $count := dict }}
+{{- range $n := $names }}
+  {{- $delete = append $delete (printf "delete_key(attributes, \"krateo.%s\")" $n) }}
+  {{- $none = append $none (printf "resource.attributes[\"krateo.%s\"] == nil" $n) }}
+  {{- $flag = append $flag (printf "set(attributes[\"named.%s\"], \"yes\") where attributes[\"krateo.%s\"] != nil" $n $n) }}
+  {{- $label = append $label (printf "set(datapoint.attributes[\"name\"], \"krateo.%s\") where metric.name == \"krateo.collector.intake.platform_name.%s\"" $n $n) }}
+  {{- $_ := set $count (printf "krateo.collector.intake.platform_name.%s" $n) (dict
+        "description" "Pushed metrics whose resource has a name that the platform sets."
+        "conditions" (list (printf "resource.attributes[\"named.%s\"] != nil" $n))) }}
+{{- end }}
+{{- $label = append $label (printf "set(datapoint.attributes[\"action\"], \"%s\")" (ternary "removed" "would_remove" $remove)) }}
+{{- /* the count connector takes no attributes for a count of metrics; it hands the resource on, so the sender is read from there before the resource is emptied */}}
+{{- range $k := list "sender_namespace" "sender_pod" }}
+  {{- $label = append $label (printf "set(datapoint.attributes[\"%s\"], \"unknown\")" $k) }}
+  {{- $label = append $label (printf "set(datapoint.attributes[\"%s\"], resource.attributes[\"%s\"]) where resource.attributes[\"%s\"] != nil" $k $k $k) }}
+{{- end }}
+{{- if $remove }}
+{{- $m := index $pipelines "metrics/otlp" }}
+{{- $new := list }}
+{{- range $x := $m.processors }}
+  {{- $new = append $new $x }}
+  {{- if eq $x "memory_limiter" }}{{ $new = append $new "transform/platform-names" }}{{ end }}
+{{- end }}
+{{- if not (has "transform/platform-names" $new) }}{{ $new = prepend $new "transform/platform-names" }}{{ end }}
+{{- $_ := set $m "processors" $new }}
+{{- $_ := set $processors "transform/platform-names" (dict "error_mode" "ignore" "metric_statements" (list (dict "context" "resource" "statements" $delete))) }}
+{{- end }}
+{{- $_ := set $processors "filter/platform-names" (dict "error_mode" "ignore" "metrics" (dict "metric" (list (join " and " $none)))) }}
+{{- $_ := set $processors "transform/platform-names-sender" (dict "error_mode" "ignore" "metric_statements" (list
+      (dict "context" "resource" "statements" (concat
+        (list "keep_matching_keys(attributes, \"^(?:krateo\\\\.(?:tenant|org|blueprint|identity\\\\.unverified)|k8s\\\\.(?:namespace|pod)\\\\.name)$\")")
+        $flag $delete
+        (list "set(attributes[\"sender_namespace\"], \"unknown\")" "set(attributes[\"sender_pod\"], \"unknown\")"
+              (printf "set(attributes[\"sender_namespace\"], attributes[\"k8s.namespace.name\"]) where %s and attributes[\"k8s.namespace.name\"] != nil" $known)
+              (printf "set(attributes[\"sender_pod\"], attributes[\"k8s.pod.name\"]) where %s and attributes[\"k8s.pod.name\"] != nil" $known))))
+      (dict "context" "scope" "statements" (list $empty)))) }}
+{{- $_ := set $connectors "count/platform-names" (dict "metrics" $count "datapoints" (dict "krateo.collector.intake.platform_name.none" (dict "conditions" (list "false")))) }}
+{{- /* datapoints: a section that is left out or empty counts every data point as metric.datapoint.count, so it has one entry that never counts */}}
+{{- $_ := set $processors "transform/platform-names-counted" (dict "error_mode" "ignore" "metric_statements" (list
+      (dict "context" "datapoint" "statements" $label)
+      (dict "context" "metric" "statements" (list "set(metric.name, \"krateo.collector.intake.platform_name\") where IsMatch(metric.name, \"^krateo\\\\.collector\\\\.intake\\\\.platform_name\\\\.\")"))
+      (dict "context" "resource" "statements" (list $empty $service)))) }}
+{{- $_ := set $pipelines "metrics/platform-names" (dict "receivers" (list "otlp") "processors" (concat (list "memory_limiter" "filter/platform-names") $identity (list "transform/platform-names-sender")) "exporters" (list "count/platform-names")) }}
+{{- $_ := set $pipelines "metrics/platform-names-counted" (dict "receivers" (list "count/platform-names") "processors" (list "memory_limiter" "transform/platform-names-counted" "batch") "exporters" (list "clickhouse/metrics")) }}
+{{- end }}
+{{- if hasKey $pipelines "logs/gateway" }}
+{{- $result := list "set(log.attributes[\"result\"], \"no list set\")" }}
+{{- if $ns }}
+{{- $result = list "set(log.attributes[\"result\"], \"other namespace\")" (printf "set(log.attributes[\"result\"], \"ok\") where resource.attributes[\"k8s.namespace.name\"] != nil and IsMatch(resource.attributes[\"k8s.namespace.name\"], \"^(?:%s)$\")" (join "|" $ns)) }}
+{{- end }}
+{{- $_ := set $processors "transform/gateway-senders" (dict "error_mode" "ignore" "log_statements" (list
+      (dict "context" "log" "statements" (concat
+        (list "set(log.time_unix_nano, UnixNano(Now()))" "delete_matching_keys(log.attributes, \"(?s)^.*$\")" "set(log.attributes[\"kind\"], \"gateway\")")
+        $result
+        (list "set(log.attributes[\"result\"], \"sender unknown\") where resource.attributes[\"krateo.identity.unverified\"] != nil or resource.attributes[\"k8s.namespace.name\"] == nil")))
+      (dict "context" "resource" "statements" (list $empty $service)))) }}
+{{- $_ := set $connectors "count/gateway-senders" (dict "logs" (dict "krateo.collector.intake.checked" (dict
+      "description" "Records of the gateway's access log, by whether the sending pod's namespace is one of config.gatewayLogNamespaces."
+      "attributes" (list (dict "key" "kind") (dict "key" "result"))))) }}
+{{- $_ := set $pipelines "logs/gateway-senders" (dict "receivers" (list "otlp") "processors" (concat (list "memory_limiter" "filter/gateway-access-log") $identity (list "transform/gateway-senders")) "exporters" (list "count/gateway-senders")) }}
+{{- $_ := set $pipelines "metrics/gateway-senders" (dict "receivers" (list "count/gateway-senders") "processors" (list "memory_limiter" "batch") "exporters" (list "clickhouse/metrics")) }}
+{{- end }}
+{{- $_ := set $cfg "processors" $processors }}
+{{- $_ := set $cfg "connectors" $connectors }}
 {{- toYaml $cfg }}
 {{- end }}
 

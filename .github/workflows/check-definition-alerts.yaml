@@ -39,6 +39,9 @@ on:
       - "charts/otel-collector-deployment/values.yaml"
       - "hack/core-provider-pin.yaml"
       - "tests/definition-alerts-docker.py"
+      - "tests/json-only-alerts-docker.py"
+      - "tests/hyperdx_lines.py"
+      - "tests/alerts-own-text-docker.py"
       - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/customer-order-alerts-docker.py"
@@ -73,6 +76,9 @@ on:
       - "charts/otel-collector-deployment/values.yaml"
       - "hack/core-provider-pin.yaml"
       - "tests/definition-alerts-docker.py"
+      - "tests/json-only-alerts-docker.py"
+      - "tests/hyperdx_lines.py"
+      - "tests/alerts-own-text-docker.py"
       - "tests/vendored.py"
       - "tests/reconcile-error-dedup-docker.py"
       - "tests/customer-order-alerts-docker.py"
@@ -159,6 +165,9 @@ jobs:
         run: python3 tests/snowplow-register-alerts-docker.py .
       - name: An object snowplow could not refresh, and snowplow without the API server, open an alert each
         run: python3 tests/snowplow-refresh-alerts-docker.py .
+      - name: The alerts that look for a phrase count a row the collector stored without its text
+        if: ${{ !cancelled() }}
+        run: python3 tests/json-only-alerts-docker.py .
       - name: A provider that cannot connect, and an object that cannot be observed, open an alert that holds; a short fault opens none
         if: ${{ !cancelled() }}
         run: python3 tests/error-line-alerts-docker.py .

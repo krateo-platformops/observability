@@ -41,7 +41,10 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from vendored import require as require_vendored  # noqa: E402
+from agentgateway_access_log_v16 import one_packet  # noqa: E402
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form and run in its long one)
 from free_ports import free_port  # noqa: E402  (tests take their ports from one helper)
 
 CHART = "charts/otel-collector-daemonset"
@@ -74,7 +77,7 @@ def render(root, *extra, chart=None):
     docs = [d for d in yaml.safe_load_all(out) if d]
     cm = next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
     ds = next(d for d in docs if d["kind"] == "DaemonSet")
-    return yaml.safe_load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
+    return ottl_text.load(cm["data"]["relay"]), ds["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 def xff_blocks(tr):
@@ -326,7 +329,7 @@ def read_out(path):
 
 def start(image, cfg, work):
     (work / "out").mkdir(); os.chmod(work / "out", 0o777)
-    (work / "otel.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False)); os.chmod(work / "otel.yaml", 0o644)
+    (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
     name = "gwxff-" + uuid.uuid4().hex[:8]
     p1, p2 = free_port(), free_port()
     sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{p1}:4318", "-p", f"127.0.0.1:{p2}:4319", "-v", f"{work}:/cfg:ro", "-v", f"{work / 'out'}:/out", image,
@@ -342,7 +345,7 @@ def start(image, cfg, work):
     raise SystemExit("collector never answered:\n" + sh("docker", "logs", "--tail", "60", name, check=False).stderr[-4000:])
 
 
-def run(image, cfg, text_cases, rows, peers):
+def run(image, cfg, text_cases, rows, peers, packed=False):
     work = pathlib.Path(tempfile.mkdtemp(prefix="gwxff-")); os.chmod(work, 0o755)
     name = None
     try:
@@ -353,8 +356,9 @@ def run(image, cfg, text_cases, rows, peers):
             post(p2, request(cid, body, base + i)); n_text += 1
         for j, (cid, body, _, _) in enumerate(peers):
             post(p2, request(cid, body, base + 500 + j)); n_text += 1
-        for k, (cid, chain, ex) in enumerate(rows):
-            post(p1, row_request(cid, chain, base + 900 + k, ex))
+        exported = [row_request(cid, chain, base + 900 + k, ex) for k, (cid, chain, ex) in enumerate(rows)]
+        for req in one_packet(exported) if packed else exported:
+            post(p1, req)
         for _ in range(60):
             time.sleep(1)
             txt, otel = read_out(work / "out" / "text.jsonl"), read_out(work / "out" / "otel.jsonl")
@@ -394,6 +398,8 @@ def main():
     check("Everything is ready" in log and not errors(log), "the collector started the chart's pipelines without error" + ("" if not errors(log) else f": {errors(log)[:2]}"))
     check(len(txt) == len(text_cases) + len(peers), f"every line reached otel_logs ({len(txt)} of {len(text_cases) + len(peers)})")
     check(len(otel) == len(rows), f"every exported record reached otel_logs ({len(otel)} of {len(rows)})")
+    _, together, log_t = run(image, build_config(relay, False), [], rows, [], packed=True)
+    check(together == otel and len(together) == len(rows) and not errors(log_t), f"with all exported records in one request the same is stored ({len(together)} of {len(rows)} records)")
     for cid, kind, body, want, pubs in text_cases:
         got = txt.get(cid)
         if got is None:
@@ -517,7 +523,7 @@ def bench(relay, image, records=200_000, per_post=1000, repeats=3):
                "service": {"telemetry": {"metrics": {"level": "normal", "readers": [{"pull": {"exporter": {"prometheus": {"host": "0.0.0.0", "port": 8888}}}}]}},
                            "pipelines": {"logs": {"receivers": ["otlp"], "processors": ["transform"], "exporters": ["nop"]}}}}
         work = pathlib.Path(tempfile.mkdtemp(prefix="xffbench-")); os.chmod(work, 0o755)
-        (work / "otel.yaml").write_text(yaml.safe_dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
+        (work / "otel.yaml").write_text(ottl_text.dump(cfg)); os.chmod(work / "otel.yaml", 0o644)
         name = "xffbench-" + uuid.uuid4().hex[:6]
         try:
             sh("docker", "run", "-d", "--name", name, "--cpus=2", "-p", f"127.0.0.1:{ports[0]}:4318", "-p", f"127.0.0.1:{ports[1]}:8888", "-v", f"{work}:/cfg:ro", image, "--config=/cfg/otel.yaml")

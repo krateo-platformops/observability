@@ -159,6 +159,23 @@ def test_child(root):
     otlp_pods = pipes.get("logs/otlp-pods", {})
     check(otlp_pods.get("receivers") == ["otlp"] and otlp_pods.get("exporters") == ["clickhouse"]
           and "filter/otlp-pods" in cfg["processors"], "child: logs/otlp-pods carries an app's other OTLP logs to otel_logs")
+    # 0.1.73: who sent a row is read from the connection, as on the node agent; the image tag's own two processors stand closest to k8sattributes.
+    claim, verify, strip = "transform/identity-claim", "transform/identity-verify", "transform/identity-strip"
+
+    def steps(pname):
+        return [x for x in pipes[pname]["processors"] if not x.startswith("transform/image-tag")]
+    for pname in ("logs/otlp-pods", "logs/gateway", "traces", "metrics"):
+        pr = steps(pname)
+        i = pr.index("k8sattributes")
+        check(pipes[pname]["receivers"] == ["otlp"] and pr[i - 1:i + 2] == [claim, "k8sattributes", verify] and pr.count(claim) == pr.count(verify) == 1,
+              f"child: {pname} takes the sender from the connection ({pr})")
+    for pname in ("logs/gateway-audit-excluded", "logs/gateway-refused-hop"):
+        check(steps(pname)[:2] == ["memory_limiter", strip], f"child: {pname} deletes the names a sender set")
+    check("k8s.pod.uid" in cfg["processors"]["k8sattributes"]["extract"]["metadata"], "child: k8sattributes extracts k8s.pod.uid, which says that the connection resolved")
+    pr = steps("logs/otlp-pods")
+    after = [x for x in pr[pr.index("transform"):] if not x.startswith("transform/address")]
+    check(after[:3] == ["transform", "transform/pushed-time", "transform/pushed-scope"], f"child: logs/otlp-pods sets time and scope after the shared transform ({after})")
+    check("transform/pushed-time" in steps("logs/gateway") and "transform/pushed-scope" not in steps("logs/gateway"), "child: logs/gateway sets the time, not the scope")
     check("clickhouse" in rec["prometheus/clickhouse"]["config"]["scrape_configs"][0]["job_name"]
           and "field" not in rec["prometheus/clickhouse"]["config"]["scrape_configs"][0]["kubernetes_sd_configs"][0]["selectors"][0],
           "child: the ClickHouse disk scrape is kept, without a node selector")
