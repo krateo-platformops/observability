@@ -1,0 +1,272 @@
+# Proof of hack/run-suites.sh and hack/run-suites-on-machine.sh, the scripts that run the heavy suites on a throwaway
+# Ubuntu machine instead of a workstation. Not a gate: release-candidate.yaml does not call it (it is listed in
+# hack/check-release-candidate-coverage.py's EXCLUDED), so it adds nothing to the 50 workflows one workflow may reference.
+#
+# Started by hand (workflow_dispatch) and by a pull request that changes one of the files it proves. GitHub can only
+# dispatch a workflow that already exists on the default branch, so the pull-request trigger is what lets a change to
+# these scripts run before it is merged; the paths below are the only ones.
+#
+#   logic            the runner's own behaviour, with no Docker: the suite list matches the tree and the workflows' pins,
+#                    a failing suite gives a non-zero exit and is listed first, a timeout and a crash are failures, an
+#                    unknown suite is refused, and the workstation script refuses --go unless the status file says LIVE,
+#                    never uploads untracked or uncommitted files or .git, and refuses an upload with a secret in it
+#   runner-host      a profile and a few suites, staged exactly as the workstation script stages them, run on this runner.
+#                    A runner has Docker, Helm, Go and Python preinstalled, so this proves the suites and the scheduler,
+#                    not the installation
+#   clean-container  the same runner script in a bare ubuntu:24.04 container (no tool of the runner's image), which
+#                    installs every tool from the pinned, checksummed downloads and starts its own Docker daemon. No
+#                    systemd and a nested daemon: what is proved is the installation and the daemon start-up, not a
+#                    machine's boot
+
+name: run-suites
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Profile or suites for the runner-host job (the first name picks the tree: backup uses origin/feat/store-backup)"
+        type: string
+        default: backup
+      ref:
+        description: "Tree to test in the runner-host job (empty: the profile's own, else this commit)"
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - ".github/workflows/run-suites.yaml"
+      - "hack/run-suites.sh"
+      - "hack/run-suites-on-machine.sh"
+      - "hack/run-suites-requirements.txt"
+      - "hack/final-counts-bench.py"
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  logic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks ${{ env.GITLEAKS_VERSION }} (pinned sha256)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/gitleaks.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gl" && tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/gl"
+          sudo install -m 0755 "$RUNNER_TEMP/gl/gitleaks" /usr/local/bin/gitleaks
+          gitleaks version
+      - name: shellcheck
+        run: shellcheck -x hack/run-suites.sh hack/run-suites-on-machine.sh
+      - name: The suite list matches the tree, and the pins match the workflows
+        run: bash hack/run-suites.sh --check
+      - name: Every suite resolves, and the profiles are what they say
+        run: |
+          set -euo pipefail
+          bash hack/run-suites.sh --list
+          for p in all docker kind helm4 final-counts url-masking-cpu selftest; do
+            plan="$(bash hack/run-suites.sh --dry-run "$p")"; printf '%s\n' "$plan" | sed -n 1p
+          done
+          # `backup` needs the tree that has the chart: on this tree it is refused, not run empty
+          if bash hack/run-suites.sh --dry-run backup; then echo "backup resolved on a tree without its tests"; exit 1; fi
+      - name: A failing suite fails the run and is listed first; a timeout and a crash are failures
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/selftest"
+          set +e; bash hack/run-suites.sh --out "$out" selftest; rc=$?; set -e
+          echo "exit code: $rc"
+          [ "$rc" -eq 1 ]
+          cat "$out/summary.tsv"
+          want=$'selftest-crash\tCRASH\nselftest-fail\tFAIL\nselftest-timeout\tTIMEOUT\nselftest-pass\tPASS'
+          got="$(awk -F'\t' 'NR>1{print $1"\t"$2}' "$out/summary.tsv")"
+          [ "$got" = "$want" ] || { echo "unexpected summary:"; echo "$got"; exit 1; }
+          # in summary.txt the failures come before the passes, each with its log
+          f="$(grep -n '^FAILED:' "$out/summary.txt" | head -1 | cut -d: -f1)"; p="$(grep -n '^PASSED:' "$out/summary.txt" | head -1 | cut -d: -f1)"
+          [ -n "$f" ] && [ -n "$p" ] && [ "$f" -lt "$p" ]
+          grep -q 'this one fails on purpose' "$out/summary.txt"
+          grep -q 'TIMED OUT' "$out/summary.txt"
+          test -s "$out/logs/selftest-fail.log.gz" && test -s "$out/versions.txt"
+      - name: An unknown suite is an error and nothing runs
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/unknown"
+          set +e; bash hack/run-suites.sh --out "$out" selftest-pass no-such-suite; rc=$?; set -e
+          [ "$rc" -eq 2 ]
+          [ ! -e "$out/summary.tsv" ]
+          set +e; bash hack/run-suites.sh --out "$out" --bogus-option selftest-pass; rc=$?; set -e
+          [ "$rc" -eq 2 ]
+      - name: Independent suites run together and a lock group runs one at a time
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/extra.cat" <<'EOF'
+          sleep-a|selftest|60|||date +%s%N > "$RS_RESULTS/a.start"; sleep 4; date +%s%N > "$RS_RESULTS/a.end"
+          sleep-b|selftest|60|||date +%s%N > "$RS_RESULTS/b.start"; sleep 4; date +%s%N > "$RS_RESULTS/b.end"
+          lock-c|selftest|60|one-cluster||date +%s%N > "$RS_RESULTS/c.start"; sleep 3; date +%s%N > "$RS_RESULTS/c.end"
+          lock-d|selftest|60|one-cluster||date +%s%N > "$RS_RESULTS/d.start"; sleep 3; date +%s%N > "$RS_RESULTS/d.end"
+          alone-e|alone|60|||date +%s%N > "$RS_RESULTS/e.start"; sleep 2; date +%s%N > "$RS_RESULTS/e.end"
+          EOF
+          sed -i 's/^ *//' "$RUNNER_TEMP/extra.cat"
+          out="$RUNNER_TEMP/sched"
+          RUN_SUITES_EXTRA_CATALOG="$RUNNER_TEMP/extra.cat" bash hack/run-suites.sh --out "$out" --jobs 4 sleep-a sleep-b lock-c lock-d alone-e
+          t() { cat "$out/$1"; }
+          # a and b overlap (both started before either ended)
+          [ "$(t a.start)" -lt "$(t b.end)" ] && [ "$(t b.start)" -lt "$(t a.end)" ]
+          # c and d, one lock group, do not
+          { [ "$(t c.end)" -le "$(t d.start)" ] || [ "$(t d.end)" -le "$(t c.start)" ]; }
+          # e, class alone, starts after everything else has ended
+          for x in a b c d; do [ "$(t e.start)" -ge "$(t $x.end)" ]; done
+          awk -F'\t' 'NR>1 && $2!="PASS"{bad=1} END{exit bad}' "$out/summary.tsv"
+      - name: The workstation script stages only what git archive writes, scans it, and refuses --go unless the status is LIVE
+        env:
+          GIT_AUTHOR_NAME: t
+          GIT_AUTHOR_EMAIL: t@example.invalid
+        run: |
+          set -euo pipefail
+          # an untracked file, a modified tracked file and a stray .git-looking directory in the working tree
+          echo canary > untracked-canary.txt
+          echo "uncommitted edit" >> README.md
+          mkdir -p "$RUNNER_TEMP/fake" && cat > "$RUNNER_TEMP/fake/tool" <<'EOF'
+          #!/usr/bin/env bash
+          printf '%s\n' "$@" > "$FAKE_TOOL_LOG"
+          EOF
+          sed -i 's/^ *//' "$RUNNER_TEMP/fake/tool"; chmod +x "$RUNNER_TEMP/fake/tool"
+          export RUN_SUITES_TOOL="$RUNNER_TEMP/fake/tool" RUN_SUITES_STATUS="$RUNNER_TEMP/status" FAKE_TOOL_LOG="$RUNNER_TEMP/tool.log"
+          # 1. not LIVE: refused (exit 4), the tool is never called, nothing is staged
+          for line in "NOT LIVE: tools being built" "LIVE with a trailing word" "live" ""; do
+            printf '%s\n' "$line" > "$RUN_SUITES_STATUS"; rm -f "$FAKE_TOOL_LOG"
+            set +e; bash hack/run-suites-on-machine.sh --owner o --go selftest; rc=$?; set -e
+            [ "$rc" -eq 4 ] || { echo "status '$line': exit $rc, wanted 4"; exit 1; }
+            [ ! -e "$FAKE_TOOL_LOG" ]
+          done
+          rm -f "$RUN_SUITES_STATUS"
+          set +e; bash hack/run-suites-on-machine.sh --owner o --go selftest; rc=$?; set -e
+          [ "$rc" -eq 4 ]; [ ! -e "$FAKE_TOOL_LOG" ]
+          # 2. without --go: prints the command, calls nothing, even when the status says LIVE
+          printf 'LIVE\n' > "$RUN_SUITES_STATUS"
+          bash hack/run-suites-on-machine.sh --owner o --runner-ref HEAD selftest | tee "$RUNNER_TEMP/printed"
+          grep -q -- ' run --owner o --size small --hours 3 --upload ' "$RUNNER_TEMP/printed"
+          [ ! -e "$FAKE_TOOL_LOG" ]
+          # 3. the upload is the commit, not the working tree
+          bash hack/run-suites-on-machine.sh --stage "$RUNNER_TEMP/up" --runner-ref HEAD selftest
+          [ ! -e "$RUNNER_TEMP/up/untracked-canary.txt" ]
+          [ -z "$(find "$RUNNER_TEMP/up" -name .git)" ]
+          if grep -q 'uncommitted edit' "$RUNNER_TEMP/up/README.md"; then echo 'an uncommitted edit reached the upload'; exit 1; fi
+          [ -x "$RUNNER_TEMP/up/hack/run-suites.sh" ] && [ -s "$RUNNER_TEMP/up/.run-suites-commit" ]
+          # 4. LIVE and --go: the tool is called, once, with the upload and the results mapping
+          printf 'LIVE\n' > "$RUN_SUITES_STATUS"
+          bash hack/run-suites-on-machine.sh --owner o --runner-ref HEAD --results "$RUNNER_TEMP/back" --go selftest
+          grep -qx run "$FAKE_TOOL_LOG"; grep -qx -- '--upload' "$FAKE_TOOL_LOG"; grep -qx -- "/tmp/results:$RUNNER_TEMP/back" "$FAKE_TOOL_LOG"
+          grep -q 'run-suites.sh --out /tmp/results selftest' "$FAKE_TOOL_LOG"
+          # 5. a secret in the upload refuses the run (the key is assembled here so this file holds none)
+          dashes="-----"; kind="RSA PRIVATE KEY"
+          printf '%s\n%s\n%s\n' "${dashes}BEGIN ${kind}${dashes}" "$(head -c 900 /dev/urandom | base64 -w 64)" "${dashes}END ${kind}${dashes}" > "$RUNNER_TEMP/planted.pem"
+          rm -f "$FAKE_TOOL_LOG"
+          set +e; bash hack/run-suites-on-machine.sh --owner o --runner-ref HEAD --extra "$RUNNER_TEMP/planted.pem" --go selftest; rc=$?; set -e
+          [ "$rc" -eq 4 ]; [ ! -e "$FAKE_TOOL_LOG" ]
+          git checkout -- README.md; rm -f untracked-canary.txt
+
+  runner-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks ${{ env.GITLEAKS_VERSION }} (pinned sha256)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/gitleaks.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gl" && tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/gl"
+          sudo install -m 0755 "$RUNNER_TEMP/gl/gitleaks" /usr/local/bin/gitleaks
+      - name: Stage the profile, as the workstation script does
+        env:
+          PROFILE: ${{ inputs.profile || 'backup' }}
+          TREE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          args=(--stage "$RUNNER_TEMP/up" --runner-ref HEAD)
+          [ -z "$TREE_REF" ] || args+=(--ref "$TREE_REF")
+          # shellcheck disable=SC2086
+          bash hack/run-suites-on-machine.sh "${args[@]}" $PROFILE
+      - name: Run the profile
+        env:
+          PROFILE: ${{ inputs.profile || 'backup' }}
+        run: |
+          # shellcheck disable=SC2086
+          bash "$RUNNER_TEMP/up/hack/run-suites.sh" --out "$RUNNER_TEMP/res-profile" $PROFILE
+      - name: Stage this commit for the other suites
+        if: ${{ !cancelled() }}
+        run: bash hack/run-suites-on-machine.sh --stage "$RUNNER_TEMP/up2" --ref HEAD --runner-ref HEAD filelog-checkpoint
+      - name: Run four suites of this tree (two at a time) and the benchmark at a small size
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/up2/hack/run-suites.sh" --out "$RUNNER_TEMP/res-suites" --jobs 2 filelog-checkpoint session-relay-alerts sli-span-metrics credential-keys
+      - name: The final-counts benchmark at two small sizes
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/up2/hack/final-counts-bench.py" --sizes 300000,600000 --runs 2 --out "$RUNNER_TEMP/final-counts.tsv"
+          column -t -s$'\t' "$RUNNER_TEMP/final-counts.tsv"
+          [ "$(wc -l < "$RUNNER_TEMP/final-counts.tsv")" -eq 9 ]
+          python3 "$RUNNER_TEMP/up2/hack/final-counts-bench.py" --stop-merges --sizes 300000 --runs 1 --out "$RUNNER_TEMP/final-counts-unmerged.tsv"
+          column -t -s$'\t' "$RUNNER_TEMP/final-counts-unmerged.tsv"
+      - name: Results
+        if: ${{ !cancelled() }}
+        run: |
+          for d in res-profile res-suites; do echo "=== $d"; cat "$RUNNER_TEMP/$d/summary.txt" 2>/dev/null | head -80; done
+          cat "$RUNNER_TEMP/res-profile/versions.txt" 2>/dev/null | head -60
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: runner-host-results
+          path: |
+            ${{ runner.temp }}/res-profile
+            ${{ runner.temp }}/res-suites
+            ${{ runner.temp }}/final-counts.tsv
+            ${{ runner.temp }}/final-counts-unmerged.tsv
+
+  clean-container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Stage this commit
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/gitleaks.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gl" && tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/gl"
+          sudo install -m 0755 "$RUNNER_TEMP/gl/gitleaks" /usr/local/bin/gitleaks
+          bash hack/run-suites-on-machine.sh --stage "$RUNNER_TEMP/up" --ref HEAD --runner-ref HEAD selftest
+          mkdir -p "$RUNNER_TEMP/out"
+      - name: A bare ubuntu:24.04 container installs every tool and runs two Docker suites and one kind suite
+        run: |
+          set -euo pipefail
+          # Nothing of the runner's image is visible in the container. --privileged and a volume for the nested
+          # daemon's storage are what a daemon inside a container needs; the machine itself has neither.
+          docker run --rm --privileged --cgroupns=host -v /var/lib/docker \
+            -v "$RUNNER_TEMP/up:/work" -v "$RUNNER_TEMP/out:/out" -w /work ubuntu:24.04 \
+            bash -c 'for t in docker kind helm go kubectl gitleaks python3 curl; do command -v $t >/dev/null 2>&1 && echo "ALREADY PRESENT: $t" && exit 1; done; echo "clean: none of the tools is present"; set -x; bash hack/run-suites.sh --out /out --jobs 2 filelog-checkpoint session-relay-alerts mongodb-skip-guard-kind'
+      - name: Results
+        if: ${{ !cancelled() }}
+        run: |
+          cat "$RUNNER_TEMP/out/summary.txt" | head -80
+          cat "$RUNNER_TEMP/out/versions.txt" | head -60
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: clean-container-results
+          path: ${{ runner.temp }}/out
