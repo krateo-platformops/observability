@@ -1,0 +1,48 @@
+suite: the pods that read the key service as one client carry one label, which a network policy in front of it can admit
+templates:
+  - templates/cronjob-seal.yaml
+  - templates/cronjob-verify.yaml
+release:
+  name: krateo-audit-worm
+  namespace: obs
+tests:
+  - it: the hourly and the full verifier carry the same app label, with checkpoints on
+    values:
+      - ../ci/checkpoints-values.yaml
+    template: templates/cronjob-verify.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels.app
+          value: krateo-audit-worm-verify
+
+  - it: and with checkpoints off
+    template: templates/cronjob-verify.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels.app
+          value: krateo-audit-worm-verify
+
+  - it: the two CronJobs keep their own names
+    template: templates/cronjob-verify.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-verify
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: krateo-audit-worm-verify-full
+        documentIndex: 1
+
+  - it: the seal pod is another client
+    values:
+      - ../ci/checkpoints-values.yaml
+    template: templates/cronjob-seal.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels.app
+          value: krateo-audit-worm-seal

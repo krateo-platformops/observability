@@ -134,6 +134,9 @@ check(not violations(verify, VERIFY), "verify pod: dump, crosscheck (the token o
 vfull = pod_of(docs, "verify-full")
 check(not violations(vfull, VERIFY_FULL), f"verify-full pod (the daily full pass, {BATCHES} batches): the four steps, and for every further batch a dump and a sig step that hold what dump and sig hold", violations(vfull, VERIFY_FULL))
 check(BATCHES > 1 and sorted(c["name"] for c in vfull["initContainers"] + vfull["containers"]) == sorted(VERIFY_FULL), "verify-full pod: exactly the containers of that many batches, none other", sorted(c["name"] for c in vfull["initContainers"] + vfull["containers"]))
+# a network policy in front of the key service admits a client by its pod label, and it is the same client in both passes
+app_of = lambda kind: next(d for d in docs if d.get("kind") == "CronJob" and d["metadata"]["name"].endswith("-" + kind))["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["labels"]["app"]
+check(app_of("verify") == app_of("verify-full") and app_of("verify").endswith("-verify") and app_of("verify") != app_of("seal"), "the hourly and the full verifier carry one pod label, the seal pod another", [app_of("verify"), app_of("verify-full"), app_of("seal")])
 docs_b3 = render("--set", "verify.copyBatches=3")
 vfull3 = pod_of(docs_b3, "verify-full")
 check(not violations(vfull3, with_batches(3)) and sorted(c["name"] for c in vfull3["initContainers"] + vfull3["containers"]) == sorted(with_batches(3)), "verify-full pod with 3 batches: dump-b1, dump-b2, sig-b1, sig-b2 and the four steps", violations(vfull3, with_batches(3)))

@@ -106,7 +106,8 @@ type: application
 # 0.2.9: the verifier checks that every signed head names the one before it. The compare's line has a new field, server_time_zone.
 # 0.2.10: the alerts and the query for a head's log line also name the namespace. checkpoint-invalid reads the seal Job's lines about the signed head only. Only the Alerts and texts change; no Job does.
 # 0.2.11: the seal table can take four more columns; they are not used yet (seal.periodDays and verify.pin stay at their defaults). Every status line is valid.
-version: 0.2.11
+# 0.2.12: the pods of the hourly and of the full verifier carry the same `app` label, `<name>-verify`, so one entry in a network policy in front of the key service admits both. README: which pods call the key service, and by which label a policy admits them.
+version: 0.2.12
 keywords:
   - audit
   - worm
