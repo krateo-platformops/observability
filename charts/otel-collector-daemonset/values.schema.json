@@ -510,6 +510,12 @@
                   "type": "string",
                   "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?:[0-9]{1,5}$",
                   "description": "host:port of the export collector's audit port (4319). Empty = audit records are not forwarded. Needs endpoint."
+                },
+                "queueBytes": {
+                  "type": "integer",
+                  "minimum": 4194304,
+                  "maximum": 8388608,
+                  "description": "Bytes of the copy that may wait for the export collector, for each signal. A full queue refuses new batches and counts them; the ClickHouse writes go on. It adds to the pod's memory (estimated at five times its size)."
                 }
               }
             },

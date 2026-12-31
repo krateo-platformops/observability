@@ -89,6 +89,21 @@ def export_id(chart, audit=False):
     return EXPORTER_TYPE[chart] + "/export" + ("-audit" if audit else "")
 
 
+# The settings of the export exporter (otel-collector-daemonset 0.1.74, -tailsampling 0.1.33, -deployment 0.3.42): the copy is repeated briefly,
+# from a small queue of its own that refuses when it is full. The deployment chart's image (core v0.118.0) can only count batches.
+EXPORT_BATCH = "batch/export"  # the batch step of the copy's own pipelines
+EXPORT_RETRY = {"enabled": True, "initial_interval": "1s", "max_interval": "5s", "max_elapsed_time": "120s"}
+EXPORT_QUEUE = {"enabled": True, "num_consumers": 2, "sizer": "bytes", "queue_size": 4194304, "block_on_overflow": False,
+                "batch": {"sizer": "bytes", "min_size": 0, "max_size": 3145728, "flush_timeout": "1s"}}
+EXPORT_QUEUE_BATCHES = {"enabled": True, "num_consumers": 2, "queue_size": 24}
+
+
+def export_exporter(chart, endpoint):
+    """The export exporter as the chart must render it."""
+    return {"endpoint": endpoint, "tls": {"insecure": True}, "timeout": "5s", "retry_on_failure": EXPORT_RETRY,
+            "sending_queue": EXPORT_QUEUE_BATCHES if chart == "otel-collector-deployment" else EXPORT_QUEUE}
+
+
 def export_values(endpoint=EXPORT_HOST + ":4317", audit=EXPORT_HOST + ":4319"):
     ec = {"endpoint": endpoint}
     if audit:
@@ -125,8 +140,8 @@ def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_st
     - filelog loses `storage` (no file_storage extension here); extensions are all dropped;
     - a prometheus receiver's kubernetes_sd_configs become file_sd_configs (file_sd: a dict of receiver name -> scrape interval), its relabel and metric_relabel rules untouched
       (the target file is /cfg/targets-<receiver name, / as ->.json);
-    - batch: a dict replacing the `batch` processor's settings (the stress variant); None keeps the rendered one;
-    - no_batch: pipelines whose `batch` processor is taken out (the falsifier run only: it shows what batch protects).
+    - batch: a dict replacing the settings of `batch` and `batch/export` (the stress variant); None keeps the rendered ones;
+    - no_batch: pipelines whose batch step is taken out (the falsifier run only: it shows what batch protects).
     Anything else, the exporters included, is exactly as rendered.
     """
     cfg = copy.deepcopy(relay)
@@ -150,7 +165,7 @@ def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_st
         p["processors"] = [x for x in p.get("processors", []) if x != "k8sattributes"]
         p["receivers"] = [r for r in p["receivers"] if r not in ("hostmetrics", "kubeletstats")]
         if name in no_batch:
-            p["processors"] = [x for x in p["processors"] if x != "batch"]
+            p["processors"] = [x for x in p["processors"] if x not in ("batch", EXPORT_BATCH)]
         if not p["receivers"]:
             raise SystemExit(f"pipeline {name} has no receiver left: leave it out of the list")
         pipes[name] = p
@@ -176,8 +191,9 @@ def reduce_config(relay, pipelines, *, file_sd=None, batch=None, keep_filelog_st
         job.pop("kubernetes_sd_configs", None)
         job["file_sd_configs"] = [{"files": [f"/cfg/targets-{rname.replace('/', '-')}.json"]}]
         job["scrape_interval"] = interval
-    if batch is not None and "batch" in out["processors"]:
-        out["processors"]["batch"] = dict(batch)
+    for name in ("batch", EXPORT_BATCH):
+        if batch is not None and name in out["processors"]:
+            out["processors"][name] = dict(batch)
     return out
 
 

@@ -151,18 +151,25 @@ Adds exporter otlp/export and appends it AFTER the ClickHouse exporter to the `e
 A SLOW OR DEAD EXPORT COLLECTOR MUST NEVER HOLD BACK, FAIL OR DUPLICATE A CLICKHOUSE WRITE. A pipeline hands a
 batch to every exporter in it and an error from any one goes back up the pipeline; if it reached the receiver, an
 OTLP client would send the batch again and ClickHouse, which had already written it, would write it twice. So:
-- retry_on_failure is off: a failed batch is dropped at once, never retried or kept;
-- the timeout is short (2s) and the sending queue is enabled, so the pipeline only hands a batch to a consumer
-  goroutine and does not wait for the export;
+- a pipeline only puts a batch into the exporter's queue and never waits for the export: the
+  queue refuses when it is full (it never blocks);
+- copies for the export are repeated briefly (0.3.42), behind that queue: retry_on_failure from 1s to 5s apart, for at
+  most 120s, then the batch is counted as a failed send. That covers a replacement of the export's pod;
 - every pipeline that gains the exporter ends in the `batch` processor, and the render FAILS when one does not. A FULL
   queue refuses a batch, and that refusal goes back up the pipeline, but only as far as `batch`: the processor logs it,
   drops the export copy of that batch and never passes the error to the receiver, so no client is told to resend.
   Without `batch` the refusal does reach the client (measured: tests/export-senders-isolation-docker.py, the
   falsifier run, where the rows are written twice).
-The queue refuses only when batches are produced faster than num_consumers / timeout (10 / 2s = 5 per second per
-signal) drain them, which a black-holed export collector makes the rate that matters; the test measures the refusing
-and the black-holed endpoint at the rendered batch settings and again with tiny batches, where the queue does overflow
-and only the export copy is lost.
+THE NUMBERS. This image is core v0.118.0: its queue counts BATCHES, not bytes, and holds the same objects as the
+ClickHouse exporters' queues beside it (neither exporter changes them), so while both are away the copy costs next to
+nothing on top. With ClickHouse there and only the export away the copies are held for the export alone: see
+docs/configuration.md. A pipeline makes one batch every 5s; logs and logs/definitions share one queue. 24 batches last a
+minute there, and about 12 minutes for metrics (one collection every 30s); gRPC waits longer after each failed dial (up
+to 20s after an interruption of 30s, up to 2 minutes after a long one), so a pod
+that is away for 24s needs about 50s. There is no limit in bytes here: a batch above the 4 MiB that the export takes is
+refused for good and counted, as before. The image's experimental `batcher` is not used: it copies every batch, and
+when the first part of a batch it cut is given up it drops the other parts without counting them.
+timeout 5s: a request that the export took and did not answer in time is sent again, so a copy can arrive twice.
 */}}
 {{- define "otel-collector-deployment.withExportCollector" -}}
 {{- $cfg := .config | fromYaml }}
@@ -172,9 +179,9 @@ and only the export copy is lost.
 {{- $_ := set $exporters "otlp/export" (dict
       "endpoint" $ec.endpoint
       "tls" (dict "insecure" true)
-      "timeout" "2s"
-      "retry_on_failure" (dict "enabled" false)
-      "sending_queue" (dict "enabled" true "queue_size" 100)) }}
+      "timeout" "5s"
+      "retry_on_failure" (dict "enabled" true "initial_interval" "1s" "max_interval" "5s" "max_elapsed_time" "120s")
+      "sending_queue" (dict "enabled" true "num_consumers" 2 "queue_size" 24)) }}
 {{- $_ := set $cfg "exporters" $exporters }}
 {{- $pipelines := $cfg.service.pipelines | default dict }}
 {{- range $name := list "logs" "logs/definitions" "metrics" }}

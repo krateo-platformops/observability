@@ -184,9 +184,10 @@ opentelemetry-collector:
     # krateo-otel-export, e.g. krateo-otel-export.krateo-system.svc:4317) and this collector also sends a copy of what it writes to
     # ClickHouse there: exporter `otlp/export`, plaintext (the hop is inside the cluster), appended after the ClickHouse
     # exporter of the pipelines logs, logs/definitions and metrics. Which of it leaves the cluster, and where to, is decided
-    # by the export collector alone. The exporter keeps a slow or dead export collector from touching the ClickHouse
-    # writes: no retry (a failed batch is dropped at once), a 2s timeout and a 100-batch queue; see withExportCollector in
-    # the template. NEEDS AN IMAGE THAT CARRIES THE otlp EXPORTER, which the default here (1.0.11) does:
+    # by the export collector alone. The exporter keeps a slow or dead export collector from holding back or repeating a ClickHouse write:
+    # copies for the export are repeated briefly: 1s to 5s apart, for at most 120s, from a queue of their own that refuses
+    # when it is full, so a short replacement of the export's pod normally leaves no gap; see withExportCollector in the template.
+    # (24 batches: this image can't count bytes.) NEEDS AN IMAGE THAT CARRIES THE otlp EXPORTER, which the default here (1.0.11) does:
     # ghcr.io/krateo-platformops/otel-collector up to 1.0.10 lists only the clickhouse and debug exporters, so the render
     # FAILS on those tags rather than start a collector that refuses its config.
     exportCollector:

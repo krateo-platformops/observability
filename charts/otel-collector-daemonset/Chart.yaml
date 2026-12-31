@@ -462,7 +462,10 @@ type: application
 # to rewrite at its start. A statement added in values can be written either way; conditions stay as written.
 # 0.1.73 (also): the audit collector's memory limits (auditCollector.enabled, queue in memory): limit 1Gi, GOMEMLIMIT 800MiB (auditCollector.memory.goMemLimit) and a memory limiter every 100 ms (auditCollector.memory.limiterCheckInterval), as with the queue on disk. The memory request stays. A GOMEMLIMIT that is not below the limit is refused. tests/audit-disk-queue-render.py, docs/audit-collector-memory.md.
 # 0.1.73 (all): the pods restart on the roll (new config). Five new values (auditCollector.memory is one), none renamed or removed; auditCollector.resources.limits.memory has a new default. Rows stored before stay as they are. Way back: the previous chart version, after taking the new values out of yours.
-version: 0.1.73
+# 0.1.74: copies for the export are repeated briefly (exportCollector.endpoint set, off by default). While the export's pod is replaced a copy is sent again after 1 to 5 seconds, for at most 120 seconds, from a queue of 4 MiB for each signal (exportCollector.queueBytes, 4 to 8 MiB). A full queue refuses the copy and counts it. A request has at most 3 MiB; the export takes 4 MiB.
+# 0.1.74 (also): the copies have a batch step of their own (batch/export, 200 records or 5 seconds), so that a batch stays small. A batch above queueBytes is refused whole and counted. The export can receive a copy twice when its answer did not arrive in time. The ClickHouse exporters and their queues are unchanged. docs/configuration.md, "The export copy". tests/export-senders-isolation-docker.py.
+# 0.1.74 (all): one new value, none renamed or removed. With the export off the config is the same as in 0.1.73; with it on the pods restart on the roll (new config). Way back: the previous chart version, after taking queueBytes out of your values.
+version: 0.1.74
 appVersion: "0.167.0"
 dependencies:
   - name: opentelemetry-collector

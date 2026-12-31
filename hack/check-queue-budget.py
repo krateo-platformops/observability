@@ -20,7 +20,14 @@ Renders the three collector charts that own ClickHouse exporters and asserts, pe
      memory limit (no out-of-memory kill). HEAP_FACTOR and BASE_MIB are estimates: the flood test of the release measures them;
   8. every ClickHouse exporter of every collector chart NAMES its batch setting (sending_queue.batch), in every shape that renders one: either complete
      (sizer, min_size, max_size, flush_timeout), or `enabled: false` with a batch processor in every pipeline that writes to it. The exporter's default
-     depends on its version. The deployment chart's Krateo build does not know the key: there it must be absent.
+     depends on its version. The deployment chart's Krateo build does not know the key: there it must be absent;
+  9. the copies for the export collector (exportCollector set, every collector, the replicated audit collector too): their queues refuse when full, are
+     repeated for at most 120 s, have requests of at most 3 MiB (the export takes 4 MiB) and a batch step of their own that never forms a batch of the
+     store's size. With ClickHouse AND the export away, every queue full: the estimate of 6 plus, for each export queue, HEAP_FACTOR times its size and
+     two more copies of what is being sent (the message and its compressed form) stays under 80 % of the container's limit, where GOMEMLIMIT stands.
+     NOT counted: the batch steps of the export's pipelines themselves, up to 199 records for each of 8 such pipelines in the node agent (below 1 MiB
+     with usual records, up to about 30 MiB with records of 20 kB). Not looked at: the three metric pipelines that end in `batch` and go to the
+     export directly.
 Needs helm. Run from the repository root."""
 import copy, pathlib, re, subprocess, sys
 import yaml
@@ -118,6 +125,59 @@ def audit_disk(root):
     check(3 * files <= size, f"audit disk queue: the sum of the files x 3 ({3 * files / 1048576:.0f} MiB) is at most the volume ({size / 1048576:.0f} MiB)")
 
 
+def export_heap(e, signals):
+    """MiB: what the queues of one export exporter are estimated to hold when they are full, one queue for each signal."""
+    q = e["sending_queue"]
+    size, sent = q["queue_size"] / 1048576, q["num_consumers"] * q["batch"]["max_size"] / 1048576
+    return signals * (HEAP_FACTOR * size + 2 * min(size, sent))
+
+
+def with_export(root):
+    host, key, up = "krateo-otel-export.krateo-system.svc", "opentelemetry-collector.config.exportCollector", 8388608
+    ds = ["--set", f"{key}.auditEndpoint={host}:4319", "--set", "auditCollector.enabled=true"]
+    for chart, more in (("otel-collector-daemonset", ds), ("otel-collector-tailsampling", [])):
+        for want in (None, up):
+            docs = collector_docs(root, chart, ["--set", f"{key}.endpoint={host}:4317", *more, *(["--set", f"{key}.queueBytes={want}"] if want else [])])
+            for name, cfg in sorted(relays(docs).items()):
+                exp = {n: e for n, e in cfg["exporters"].items() if "/export" in n}
+                pl = cfg["service"]["pipelines"]
+                wl = [d for d in docs if d["kind"] in ("Deployment", "DaemonSet") and (d["metadata"]["name"].endswith("-audit") == name.endswith("-audit"))]
+                lim = mib(wl[0]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"])
+                store = sum(int(e["sending_queue"]["queue_size"]) for n, e in cfg["exporters"].items() if is_ch(n)) / 1048576
+                copies = 0
+                for n, e in sorted(exp.items()):
+                    readers = {x: p for x, p in pl.items() if n in p["exporters"]}
+                    q, r = e["sending_queue"], e["retry_on_failure"]
+                    if not want:
+                        check(q["sizer"] == "bytes" and q["block_on_overflow"] is False and not q.get("wait_for_result") and "storage" not in q and r["enabled"] is True
+                              and r["max_elapsed_time"] == "120s", f"export: {name}/{n}: a byte queue that refuses when full, repeated for 120 s")
+                        check(0 < q["batch"]["max_size"] <= 3 * 1048576 < q["queue_size"], f"export: {name}/{n}: requests of at most 3 MiB, below the queue ({q['queue_size']})")
+                        shields = {x: p for x, p in readers.items() if all(c.startswith("forward/export-") for c in p["receivers"])}
+                        check(bool(shields) and all(p["processors"] == ["batch/export"] for p in shields.values()) and cfg["processors"]["batch/export"]["send_batch_max_size"] <= 200,
+                              f"export: {name}/{n}: {len(shields)} pipelines with the small batch step")
+                    copies += export_heap(e, len({x.split("/")[0] for x in readers}))
+                heap = BASE_MIB + HEAP_FACTOR * store + copies
+                ml = cfg["processors"]["memory_limiter"]
+                soft = lim * (ml["limit_percentage"] - ml["spike_limit_percentage"]) / 100
+                room = lambda c: max(0, min(store, (soft - BASE_MIB - c) / HEAP_FACTOR))  # noqa: E731
+                print(f"     export, queueBytes {(want or 4194304) // 1048576} MiB: {name}: ClickHouse queues {store:.0f} MiB, copies {copies:.0f} MiB of heap, all full {heap:.0f} MiB of {lim:.0f} MiB; "
+                      f"before the limiter refuses, the ClickHouse queues hold {room(copies):.0f} MiB (without copies {room(0):.0f})")
+                if not want:
+                    check(heap <= 0.8 * lim, f"export: {name}: with ClickHouse and the export away, all queues full: {heap:.0f} MiB, under 80 % of {lim:.0f} MiB")
+                elif name.endswith("-agent"):
+                    check(heap > 0.8 * lim, f"export: control: {name}: with 8 MiB a queue the same sum ({heap:.0f} MiB) is above 80 %: the default can't be 8 MiB with this limit")
+    docs = collector_docs(root, "otel-collector-deployment", ["--set", f"{key}.endpoint={host}:4317"])
+    cfg = next(iter(relays(docs).values()))
+    e = cfg["exporters"]["otlp/export"]
+    q, r = e["sending_queue"], e["retry_on_failure"]
+    check(q == {"enabled": True, "num_consumers": 2, "queue_size": 24} and r["max_elapsed_time"] == "120s" and "batcher" not in e,
+          f"export: otel-collector-deployment/otlp/export: at most 24 batches wait and 2 are being sent, for each signal; this image has no byte sizer ({q})")
+    lim, ml = mib("512Mi"), cfg["processors"]["memory_limiter"]
+    soft = lim * (ml["limit_percentage"] - ml["spike_limit_percentage"]) / 100
+    print(f"     export: otel-collector-deployment: with the export away (ClickHouse there) the copies stay below the limiter while a batch of 5 s is under "
+          f"{(soft - BASE_MIB) / (2 * (HEAP_FACTOR * 26 + 2 * 2)):.1f} MiB on average; with both away the queues hold the same objects")
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     for chart, bytes_sizer in CHARTS.items():
@@ -192,6 +252,7 @@ def main():
             print(f"     {chart}: queues {total:.0f} MiB, estimated heap when full {heap:.0f} MiB, soft limit {soft:.0f} MiB, container {lim:.0f} MiB")
             check(heap <= 0.9 * lim, f"{chart}: the full queues leave the pod under 90 % of its limit")
     audit_disk(root)
+    with_export(root)
     batch_named(root)
     sys.exit(1 if fails else 0)
 
