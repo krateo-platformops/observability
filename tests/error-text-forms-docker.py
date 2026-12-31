@@ -5,11 +5,13 @@ Four alerts (sre-krateo-composition-reconcile-error, sre-rbac-denied-burst, sre-
 whether its text is worded the way it always was or the new way, and leave out an ordinary conflict in both wordings. Every text below is made up.
 A case that expects silence stands beside one with another text on the same rows that the alert DOES count, so that zero rows cannot pass.
 
-The new wording comes in two shapes: with the step, the object and `failed: ` in front (`get Widget ns/name failed: 403 Forbidden, widgets`), and bare
-(`403 Forbidden, widgets`), which is the whole `err` of a line a controller writes about its provider's answer. One refused pass of such a controller
-is two lines, the bare one and controller-runtime's `Reconciler error` with `observe failed: ` in front: sre-rbac-denied-burst counts the pair ONCE.
-Counter-tests: the where without the term that leaves the first line out counts the pair twice, and the where without the bare term counts none of the
-lines that have no second one.
+The new wording comes in three shapes: with the step, the object and `failed: ` in front (`get Widget ns/name failed: 403 Forbidden, widgets`), bare
+(`403 Forbidden, widgets`), which is the whole `err` of a line a controller writes about its provider's answer, and with other words in front
+(`cannot read the settings: 403 Forbidden, secrets`, 0.1.139). The words `HTTP error: 403 Forbidden`, wherever they stand: silent.
+One refused pass of such a controller is two lines, its own one and controller-runtime's `Reconciler error` with the step in front:
+sre-rbac-denied-burst counts the pair ONCE. Counter-tests: the where without the term that leaves the first line out counts the pair twice, the where
+without the shapes in `err` and `error` counts none of the lines that have no second one, the one of 0.1.138 none of the third shape, and the one that
+does not take `HTTP error: ` out counts these words.
 
 Run: python3 tests/error-text-forms-docker.py [repo-root]       (needs Docker, like definition-alerts-docker.py)
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -85,6 +87,22 @@ BARE = {
     "x509": "TLS certificate is not valid",
     "not_tls": "TLS handshake failed: the peer does not speak TLS",
     "tls_alert": "TLS handshake failed: alert from the peer",
+}
+# The same with other words than `failed: ` in front (0.1.139). Made up: no recorded line of this shape is used here.
+SHORT = {
+    "kind": "cannot read the settings: 403 Forbidden, secrets",
+    "nokind": "cannot read the settings: 403 Forbidden",
+    "more": "cannot read the settings: 403 Forbidden, secrets; further errors are not shown here",
+    "two_steps": "cannot prepare the call: cannot read the settings: 403 Forbidden, secrets",
+    "after_part": "network timeout; cannot read the settings: 403 Forbidden, secrets",
+    "beside_web": "HTTP error: 403 Forbidden; cannot read the settings: 403 Forbidden, secrets",
+}
+WEB = {   # the words HTTP error: 403 Forbidden, wherever they stand: silent
+    "whole": "HTTP error: 403 Forbidden",
+    "kind": "HTTP error: 403 Forbidden, made-up-page",
+    "behind_step": "fetch failed: HTTP error: 403 Forbidden",
+    "second_part": "network timeout; HTTP error: 403 Forbidden; further errors are not shown here",
+    "twice": "HTTP error: 403 Forbidden; HTTP error: 403 Forbidden",
 }
 # The controller's own line of a refused pass, and the words `Reconciler error` puts in front of its text.
 PASS = {
@@ -180,7 +198,7 @@ def main():
         # 2. is forbidden: user
         fires(RBAC, "old form: is forbidden: User", OLD["forbidden"], True)
         fires(RBAC, "new form: 403 Forbidden", NEW["forbidden"], True)
-        fires(RBAC, "control: another program's refused web request (HTTP error: 403 Forbidden)", "HTTP error: 403 Forbidden", False)
+        fires(RBAC, "control: another program's words HTTP error: 403 Forbidden", "HTTP error: 403 Forbidden", False)
         fires(RBAC, "refused write, Forbidden (403) with a reason", MID["forbidden"], True)
         fires(RBAC, "refused write, (403) without a reason", MID["forbidden_noreason"], True)
         fires(RBAC, "refused write, Forbidden (403) behind a webhook sentence", MID["webhook"], True)
@@ -215,24 +233,46 @@ def main():
         for key in ("forbidden", "forbidden_nokind", "forbidden_more", "forbidden_second"):
             counted(f"a controller that writes no 'Reconciler error', {BARE[key]!r}",
                     [own_line(now, k, "Cannot observe external resource", BARE[key], request=False) for k in range(n)], n)
-        for label, text in (("a web request refused, as the whole text", "HTTP error: 403 Forbidden"), ("a longer sentence", "403 Forbidden by the vendor's gateway"),
+        # 2c. other words in front (0.1.139): each shape counts, a pair counts once, the words HTTP error: 403 Forbidden do not count
+        for key, text in SHORT.items():
+            counted(f"other words in front, {key}, in a line with no second one ({text!r})", [own_line(now, k, "made-up step failed", text, request=False) for k in range(n)], n)
+            counted(f"the same with the key error, {key}", [own_line(now, k, "made-up step failed", text, "error", request=False) for k in range(n)], n)
+        for msg, lead in {**PASS, **OWN}.items():
+            counted(f"a refused pass, other words in front in both lines, '{msg}' and 'Reconciler error'", pairs(msg, lead, SHORT["kind"]), n)
+        for msg, lead in OWN.items():
+            counted(f"a refused pass, bare in the first line and '{lead}' in front in the second, '{msg}'", pairs(msg, lead, BARE["forbidden"]), n)
+        for key, text in WEB.items():
+            counted(f"control: the words HTTP error: 403 Forbidden, {key} ({text!r})", [own_line(now, k, "made-up step failed", text, request=False) for k in range(n)], 0)
+            counted(f"control: the words HTTP error: 403 Forbidden, {key}, in both lines of a pass", pairs("Cannot observe external resource", "observe failed: ", text), 0)
+        for label, text in (("a longer sentence", "cannot read the page: 403 Forbidden by the vendor's gateway"), ("another number", "cannot read the page: 1403 Forbidden"),
+                            ("no space behind the colon", "code:403 Forbidden, secrets"), ("other words directly in front", "the answer was 403 Forbidden, secrets"),
+                            ("another case", "cannot read the settings: 403 forbidden, secrets"), ("a conflict", "cannot read the settings: 409 Conflict, secrets")):
+            counted(f"control: other words in front, {label} ({text!r})", [own_line(now, k, "made-up step failed", text, request=False) for k in range(n)], 0)
+        counted("control: other words in front, but in another field than err or error",
+                [da.log_row(now - dt.timedelta(seconds=20 + k), {"level": "INFO", "msg": SHORT["kind"], "note": SHORT["kind"]}, "made-up-provider") for k in range(n)], 0)
+        for label, text in (("the words HTTP error: 403 Forbidden, as the whole text", "HTTP error: 403 Forbidden"), ("a longer sentence", "403 Forbidden by the vendor's gateway"),
                             ("another number", "1403 Forbidden"), ("a conflict", BARE["conflict"]), ("a timeout", BARE["deadline"])):
             counted(f"control: {label} ({text!r})", [own_line(now, k, "Cannot observe external resource", text, request=False) for k in range(n)], 0)
         counted("control: the words in another field than err or error",
                 [da.log_row(now - dt.timedelta(seconds=20 + k), {"level": "INFO", "msg": "403 Forbidden", "note": "403 Forbidden, secrets"}, "made-up-provider") for k in range(n)], 0)
         # counter-tests: one changed term of the where gives another number on the same lines
-        five = ", ".join(f"'{m}'" for m in PASS)
-        both = where[RBAC].replace(f" AND NOT (JSONHas(Body, 'request') AND JSONExtractString(Body, 'msg') IN ({five}))", "")
-        da.check(both != where[RBAC], f"{RBAC}: the where holds the term that leaves out the first of the two lines (bare)")
-        counted("counter-test: without that term the pair counts twice", pairs("Cannot observe external resource", "observe failed: ", BARE["forbidden"]), 2 * n, both)
         ten = ", ".join(f"'{m}'" for m in [*PASS, *OWN])
         both = where[RBAC].replace(f" AND NOT (JSONHas(Body, 'request') AND JSONExtractString(Body, 'msg') IN ({ten}))", "")
-        da.check(both != where[RBAC], f"{RBAC}: the where holds the term that leaves out the first of the two lines (words in front)")
+        da.check(both != where[RBAC], f"{RBAC}: the where holds the term that leaves out the first of the two lines")
+        counted("counter-test: without that term the pair counts twice (bare)", pairs("Cannot observe external resource", "observe failed: ", BARE["forbidden"]), 2 * n, both)
+        counted("counter-test: without that term the pair counts twice (other words in front)", pairs("Cannot observe external resource", "observe failed: ", SHORT["kind"]), 2 * n, both)
         counted("counter-test: without that term the controller's own request counts twice", pairs("Cannot get managed resource", "cannot get managed resource: ", NEW["forbidden"]), 2 * n, both)
-        nobare = where[RBAC].replace("(^|; )403 Forbidden($|[,;])", "(^|; )000 Forbidden($|[,;])")
-        da.check(nobare != where[RBAC], f"{RBAC}: the where holds the bare form")
+        shape = "(^|[:;] )403 Forbidden($|[,;])"
+        nobare = where[RBAC].replace(shape, "(^|[:;] )000 Forbidden($|[,;])")
+        da.check(nobare != where[RBAC], f"{RBAC}: the where holds the shapes read in err and error")
         counted("counter-test: without the bare form a line with no second one is silent",
                 [own_line(now, k, "Cannot observe external resource", BARE["forbidden"], request=False) for k in range(n)], 0, nobare)
+        before = where[RBAC].replace(shape, "(^|; )403 Forbidden($|[,;])")
+        counted("counter-test: with the pattern of 0.1.138 other words in front are not seen",
+                [own_line(now, k, "made-up step failed", SHORT["kind"], request=False) for k in range(n)], 0, before)
+        web = where[RBAC].replace("replaceAll(e, 'HTTP error: 403 Forbidden', 'HTTP error')", "e")
+        da.check(web != where[RBAC], f"{RBAC}: the where takes the words HTTP error: 403 Forbidden out of the text")
+        counted("counter-test: without that the words HTTP error: 403 Forbidden count", [own_line(now, k, "made-up step failed", WEB["whole"], request=False) for k in range(n)], n, web)
 
         # 3. context deadline exceeded / connection refused
         for key in ("deadline", "iotimeout", "refused"):

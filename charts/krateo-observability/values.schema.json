@@ -1286,6 +1286,7 @@
           "type": "string",
           "enum": [
             "sessionRelay",
+            "withoutContainerLogs",
             "gates.gatewayRejectsMetric",
             "gates.postgresBackupCheck",
             "gates.gatewayWarningsMetric",
@@ -1294,9 +1295,10 @@
             "gates.authnCertificateTimeouts",
             "gates.nightlyReview",
             "maintenanceSync",
-            "auditPage"
+            "auditPage",
+            "schemaApplier"
           ],
-          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists); auditPage = ClickHouse, the schema applier and auditPage all enabled (the page's check table exists). Without the switch the entry is not rendered. Absent: not gated."
+          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; withoutContainerLogs = defaultAlerts.containerLogs is false; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists); auditPage = ClickHouse, the schema applier and auditPage all enabled (the page's check table exists); schemaApplier = ClickHouse and the schema applier enabled (the schema Job writes its lines). Without the switch the entry is not rendered. Absent: not gated."
         },
         "metricRef": {
           "type": "string",
@@ -1428,14 +1430,17 @@
         "fromContainerLogs": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "where"
-          ],
-          "description": "The container-log form of an entry that has another source without container logs: while defaultAlerts.containerLogs is true these fields replace the entry's own, and the entry counts as signal: containerLogs. While it is false they are ignored and the entry renders as it stands.",
+          "minProperties": 1,
+          "description": "The container-log form of an entry that also renders without container logs: while defaultAlerts.containerLogs is true these fields replace the entry's own (one that is not set here stays the entry's), and the entry counts as signal: containerLogs. While it is false they are ignored and the entry renders as it stands. It sets where or evidenceWhere (or both): without either of them the chart does not render.",
           "properties": {
             "where": {
               "type": "string",
               "minLength": 1
+            },
+            "evidenceWhere": {
+              "type": "string",
+              "minLength": 1,
+              "description": "As the entry's own evidenceWhere. Needed here when the entry sets one: otherwise that one stays."
             },
             "threshold": {
               "anyOf": [

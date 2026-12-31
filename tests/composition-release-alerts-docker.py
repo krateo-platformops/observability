@@ -57,7 +57,8 @@ UNCHECKED = "1 object(s) could not be looked at again, because this composition'
 
 
 def event(minutes, name="comp-a", namespace="team-a", reason="ReleaseLost", etype="Warning", component=CONTROLLER, change="ADDED",
-          message="2 object(s) stay", source="k8s-events", on_composition=False):
+          message="2 object(s) stay", source="k8s-events", on_composition=False, seen=None):
+    """Read by the collector `minutes` ago. seen: the event's own time in minutes ago (None: the same); False: it carries no time at all."""
     ts = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(minutes=minutes)
     composition = {"kind": "Widget", "apiVersion": "composition.example.invalid/v1-0-0", "namespace": namespace, "name": name}
     definition = {"kind": "CompositionDefinition", "apiVersion": "core.krateo.io/v1alpha1", "namespace": "definitions", "name": "widgets"}
@@ -65,6 +66,8 @@ def event(minutes, name="comp-a", namespace="team-a", reason="ReleaseLost", etyp
            "involvedObject": composition if on_composition else definition}
     if not on_composition:
         obj["related"] = composition
+    if seen is not False:
+        obj["lastTimestamp"] = (ts if seen is None else ts + dt.timedelta(minutes=minutes - seen)).strftime("%Y-%m-%dT%H:%M:%SZ")
     r = da.log_row(ts, {"type": change, "object": obj}, "", source)
     r["ResourceAttributes"] = {"telemetry.source": source}
     return r
@@ -157,11 +160,30 @@ def main():
             load(rows)
             return [json.loads(x) for x in da.ch(db.port, found.group(1) + " FORMAT JSONEachRow").strip().split("\n") if x] if found else []
 
+        def times(name, alert, s):
+            """The time shown is the event's own; without one it is when the row was read, and the answer says so. The newest text goes by the same time."""
+            own, read = "of the event", "when it was read"
+            for label, rows, text, ago, what in (
+                    ("with their own time", [event(50, message="older", **s), event(10, message="newest", **s)], "newest", 10, own),
+                    ("an old event read again after a newer one", [event(10, message="newest", **s), event(1, message="read again", seen=300, **s)], "newest", 10, own),
+                    ("without a time", [event(50, message="older", seen=False, **s), event(10, message="newest", seen=False, **s)], "newest", 10, read),
+                    ("the newer one without a time", [event(50, message="older", **s), event(10, message="newest", seen=False, **s)], "newest", 10, read),
+                    ("the older one without a time", [event(50, message="older", seen=False, **s), event(10, message="newest", **s)], "newest", 10, own),
+                    ("one event read late", [event(1, message="late", seen=300, **s)], "late", 300, own)):
+                got = query(alert, rows)
+                far = [abs((dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.datetime.strptime(x["last_event"], "%Y-%m-%d %H:%M:%S")).total_seconds() - ago * 60) for x in got if x["last_event"]]
+                check(len(got) == 1 and len(far) == 1 and far[0] < 30 and (got[0]["message"], got[0]["time_is"]) == (text, what), f"{name}: the query, events {label}: want {text!r}, {ago} minutes ago, {what!r}: {got}")
+            old = re.sub(r"argMax\((JSONExtractString\(Body, 'object', 'message'\)), seen\)", r"argMax(\1, Timestamp)", alert["runbook"])
+            check(old != alert["runbook"] and query({"runbook": old}, [event(10, message="newest", **s), event(1, message="read again", seen=300, **s)])[0]["message"] == "read again",
+                  f"{name}: counter-test: chosen by the stored time, the old event read again gives the text")
+
         got = query(lost, [event(50, message="first"), event(10, message="newest"), event(30, name="comp-b", namespace="team-b"), event(5, name="comp-c", etype="Normal"), event(10200, name="comp-d")])
         check([(r["kind"], r["namespace"], r["name"], r["definition_namespace"], r["definition"], r["message"]) for r in got]
               == [("Widget", "team-a", "comp-a", "definitions", "widgets", "newest"), ("Widget", "team-b", "comp-b", "definitions", "widgets", "2 object(s) stay")],
               f"{LOST}: the query lists each composition with its newest text: {got}")
+        times(LOST, lost, {})
         s = dict(reason="ObjectsShared", on_composition=True)
+        times(SHARED, shared, s)
         got = query(shared, [event(9000, message="first", **s), event(60, message="newest", **s), event(3000, name="comp-b", **s), event(5, name="comp-c")])
         check([(r["kind"], r["namespace"], r["name"], r["message"]) for r in got] == [("Widget", "team-a", "comp-a", "newest"), ("Widget", "team-a", "comp-b", "2 object(s) stay")],
               f"{SHARED}: the query lists each composition with its newest text: {got}")

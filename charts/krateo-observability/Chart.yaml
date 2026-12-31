@@ -830,14 +830,22 @@ type: application
 # 0.1.138 (also): sre-assistant-crashed (High, core): a container named kagent was restarted, or wrote a crash report (the crash report needs otel-collector-daemonset 0.1.73 or later; restarts are counted without it). sre-app-panic and sre-app-out-of-memory leave the rows marked by that version out, so one crash does not set off this one and them. One default Alert more.
 # 0.1.138 (also): the view krateo_audit_page has four columns more, for records of audit records that could not be sent (action audit.gap): c_gap_count, c_gap_first, c_gap_last, c_gap_reason. The table behind it keeps its columns; the schema Job changes rv_page and the view in place.
 # 0.1.138 (also): 37 default Alerts carry the annotation observability.krateo.io/records: context: their condition asks about other rows, so the rows shown with them are not the cause. The runbooks of seven certificate alerts say that an incident may cover more than one certificate.
-version: 0.1.138
+# 0.1.139: sre-pod-oomkilled reports a container that is stopped at its memory limit the first time, from the metric k8s.container.restarts and the reason of the last end, and gets a runbook. The reason needs otel-collector-deployment 0.3.41 or later; with an older one only the events count, as before. The patterns of defaultAlerts.foreignWorkloads stand in its condition twice, so the longest list of entries with nothing in common is about 15 instead of 16.
+# 0.1.139 (also): eleven alerts on Kubernetes events judge by when the event was last seen, so an old event that is written again no longer counts.
+# 0.1.139 (also): sre-audit-retention-too-short (Medium, core): krateo_audit or krateo_security_logs deletes rows earlier than set, or the limit cannot be read. The schema Job only reports it and never changes a limit. One default Alert more.
+# 0.1.139 (also): with defaultAlerts.containerLogs false six more alerts render: sre-audit-queue-not-sent, sre-audit-records-waiting, sre-audit-program-metrics-stopped, sre-collector-audit-records-lost, sre-collector-losing-data and sre-collector-queue-filling. With container logs these render as before. An alert entry's fromContainerLogs may set evidenceWhere, and needs a where or an evidenceWhere.
+# 0.1.139 (also): sre-audit-export-failing reads three more lines about audit records that were given up.
+# 0.1.139 (also): sre-rbac-denied-burst (extended tier) reads more shapes of a refused request: `403 Forbidden` behind other words in a line's err or error, for example `cannot read the settings: 403 Forbidden, secrets`. `HTTP error: 403 Forbidden` does not count, as before.
+# 0.1.139 (also): the portal's ClickHouse profile portal_reader_snowplow writes out two of the server's defaults: http_write_exception_in_output_format 0 and timeout_overflow_mode throw. No restart.
+# 0.1.139 (also): sre-pod-oomkilled and the three new alerts carry the annotation observability.krateo.io/records: context. The chart's icon is pinned to a commit.
+version: 0.1.139
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
     version: "3.8.0"
     repository: https://clickhouse.github.io/ClickStack-helm-charts
 home: https://krateo.io
-icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
+icon: https://raw.githubusercontent.com/krateo-platformops/.github/f3ec1b9a1b91c76c58a4957a17c19a72c1e852f1/brand/logo.svg
 keywords:
   - krateo
   - platformops

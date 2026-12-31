@@ -62,6 +62,7 @@ def alert():
     vals = yaml.safe_load((ROOT / "charts/krateo-observability/values.yaml").read_text())
     a = [x for x in vals["defaultAlerts"]["alerts"] if x["name"] == ALERT]
     assert len(a) == 1, "the alert is in values.yaml once"
+    a = [{**a[0], **a[0]["fromContainerLogs"]}]      # the form with container logs; the other one is in tests/audit-alerts-without-logs-docker.py
     a = {**a[0], "where": line_source.fill(ROOT, a[0]["where"])}
     assert "metricRef" not in a and "gate" not in a, "a log alert with no gate: silent until a program writes the counter"
     return a

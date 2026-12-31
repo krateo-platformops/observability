@@ -19,7 +19,7 @@ def tokens(root):
 def fill(root, where):
     for token, sql in tokens(root).items():
         where = where.replace(token, sql)
-    return where
+    return where.replace("%FOREIGN_LEFT_OUT%", "")   # nothing while defaultAlerts.foreignWorkloads is empty
 
 
 def container(service):

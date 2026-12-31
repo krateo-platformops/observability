@@ -1,0 +1,4 @@
+{"image": "ghcr.io/krateo-platformops/rest-dynamic-controller", "line": "2026/12/29 07:30:23 Post \"http://otel-collector-daemonset-audit.krateo-system.svc:4318/v1/logs\": dial tcp 10.96.66.202:4318: connect: connection refused"}
+{"image": "ghcr.io/krateo-platformops/rest-dynamic-controller", "line": "2026/12/29 07:30:25 Post \"http://otel-collector-daemonset-audit.krateo-system.svc:4318/v1/logs\": dial tcp 10.96.66.202:4318: connect: no route to host"}
+{"image": "ghcr.io/krateo-platformops/core-provider", "line": "2026/12/27 05:30:49 Post \"http://172.18.0.2:4318/v1/logs\": dial tcp 172.18.0.2:4318: connect: connection refused"}
+{"image": "ghcr.io/krateo-platformops/core-provider", "line": "2026/12/27 05:30:56 failed to upload metrics: Post \"http://172.18.0.2:4318/v1/metrics\": dial tcp 172.18.0.2:4318: connect: connection refused"}

@@ -205,7 +205,7 @@ def check_render(root, docs):
     # The collector tables (otel_*, krateo_audit, the trace-id lookup table and its view, their window and column steps) come from the same Job
     # since 0.1.122; tests/otel-dedup-window-docker.py holds their DDL. This test is about the billing and health objects.
     COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_",
-                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-", "report-collector-user-views", "expiry-cmp.health_records")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
+                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-", "report-collector-user-views", "expiry-cmp.health_records", "expiry-krateo_audit")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
     q = [s for s in scripts if not re.sub(r"^\d+-", "", s["name"]).startswith(COLLECTOR) and "non_replicated_deduplication_window" not in s["query"]
          and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"] and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
@@ -246,8 +246,8 @@ def check_render(root, docs):
     norm = lambda x: re.sub(r"\s+", " ", x).strip()
     check(norm(tbl["showback.usage_records"]) == SHOWBACK_DDL and norm(tbl["cmp.health_records"]) == HEALTH_DDL + HEALTH_TTL % 400,
           "the two target tables are created with exactly their owners' DDL (ReplacingMergeTree on ingested_at and checked_at), health_records with an expiry of 400 days")
-    check(sorted(k for k in cm["data"] if k.endswith(".warn")) == [k for k in cm["data"] if k.endswith("-expiry-cmp.health_records.warn")] != [],
-          "exactly one step only warns: the one about the expiry of cmp.health_records")
+    check(sorted(re.sub(r"^\d+-", "", k) for k in cm["data"] if k.endswith(".warn")) == ["expiry-cmp.health_records.warn", "expiry-krateo_audit.warn"],
+          "exactly two steps only warn: the ones about the expiry of cmp.health_records and of krateo_audit")
     u = users.get(DEFINER, {})
     g = u.get("grants") or []
     check(u.get("password_sha256_hex") == {"@from_env": DEFINER_ENV} and u.get("profile") == "default"
@@ -432,6 +432,8 @@ def run_checks(srv, sv, scripts, cm):
     check(srv.s("SELECT count() FROM system.databases WHERE name IN ('showback', 'cmp', 'llm_usage')") == "0", "(control) the server starts with none of the chart's databases: nothing is a startup script")
     rc, log = srv.apply()
     check(rc == 0 and "failed 0" in log, f"the applier exits 0 ({log.strip().splitlines()[-1] if log.strip() else ''})")
+    calm = lambda text: not any(x in text for x in ("WARN", "warnings", "not as expected"))
+    check(calm(log), "a fresh install: the run warns of nothing")
     check(srv.s("SELECT count() FROM system.databases WHERE name IN ('showback', 'cmp', 'llm_usage')") == "3", "the databases showback, cmp and llm_usage exist")
     check(srv.s("SELECT count() FROM system.tables WHERE (database, name) IN (('showback', 'usage_records'), ('cmp', 'health_records'))") == "2",
           "both target tables exist, made by the Job")
@@ -463,7 +465,9 @@ def run_checks(srv, sv, scripts, cm):
     for t in ("otel_logs", "krateo_audit", "otel_metrics_histogram"):  # real tables beside, so a refusal is ACCESS_DENIED
         if t == "otel_logs":  # window 0 still creates the real otel_logs at the first apply (0.1.89); this test wants its stand-in, with Timestamp for the chart's ADD COLUMN
             srv.cli("DROP TABLE IF EXISTS default.otel_logs SYNC")
-        ddl = sv.DDL.get(t) or f"CREATE TABLE default.{t} (" + ("Timestamp DateTime64(9), " if t in ("otel_logs", "krateo_audit") else "") + "x UInt8) ENGINE = MergeTree ORDER BY x"
+        ddl = sv.DDL.get(t) or f"CREATE TABLE default.{t} (" + ("Timestamp DateTime64(9), " if t == "otel_logs" else "Timestamp DateTime64(9) DEFAULT now64(9), " if t == "krateo_audit" else "") + "x UInt8) ENGINE = MergeTree ORDER BY x"
+        if t == "krateo_audit":  # with the chart's own expiry: this test is not about the line for another one (tests/audit-retention-docker.py)
+            ddl += re.search(r"\sTTL [^\n]+", next(s["query"] for s in scripts if s["name"].endswith("-table-krateo_audit")))[0]
         check(srv.cli(ddl)[0], f"(setup) default.{t}")
     pre = prow(sv, GAUGE, "svc-a", "before.views", "count", "gauge", T - dt.timedelta(hours=1), 9)
     check(all(ok for ok, _ in srv.plant([pre])), "a production row inserted before the views exist")
@@ -505,6 +509,7 @@ def run_checks(srv, sv, scripts, cm):
     time.sleep(1.1)
     rc, log = srv.apply()
     check(rc == 0 and "applied 0" in log and "failed 0" in log, f"the third apply applies nothing ({log.strip().splitlines()[-1] if log.strip() else ''})")
+    check(calm(log), "and it warns of nothing")
     check(ddl_since(srv, t_steady) == "0", "chart_ddl issued no CREATE, ALTER, DROP or RENAME in that run (SELECTs only)")
     check(srv.restart() and srv.s("SELECT arrayStringConcat(arraySort(groupArray(name)), ',') FROM system.tables WHERE database IN ('showback', 'cmp')") == ver,
           "a restart changes nothing either")

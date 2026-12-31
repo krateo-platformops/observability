@@ -198,6 +198,10 @@ After the upgrade it checks:
                     (`@from_env`, each ONE grants item that is exactly the fixture's statement; security_check localhost only) are added, and the ONE grants
                     item of hyperdx, and of backup, page_ddl and chart_ddl where the old release has them, gains its suffix; nothing else changes. The new
                     variables roll ClickHouse once. Name it FIRST: its suffixes are the outermost;
+      portal-error-settings
+                    ClickHouse (0.1.139, from any release with the profile portal_reader_snowplow, 0.1.45 and later): that profile gains exactly
+                    http_write_exception_in_output_format 0 and timeout_overflow_mode throw, the server's defaults written out; nothing else changes.
+                    It adds no variable and users.d is reloaded live, so it rides another named change's restart;
       collector-user-grants
                     ClickHouse (0.1.138, from any release): otelcollector's ONE grants item, upstream's statement on default.*, becomes exactly the fixture's
                     (otel_writer's rights, per table), and chart_ddl's, where the old release has that user, gains SHOW TABLES on
@@ -1763,6 +1767,29 @@ PORTAL_WAIT_END = {"http_wait_end_of_query": 1, "http_response_buffer_size": 419
 PORTAL_MAX_SECONDS = 9  # the third value of the class: max_execution_time and its constraint's max, which a page step of snowplow (10 s) must outlast
 
 
+PORTAL_ERRORS = {"http_write_exception_in_output_format": 0, "timeout_overflow_mode": "throw"}
+
+
+def _strip_portal_error_settings(old, new):
+    """0.1.139 (from a release with portal_reader_snowplow). The profile gains exactly the two settings of PORTAL_ERRORS, the server's defaults
+    written out; anything else in it is for the general comparison to find. No variable changes and users.d is reloaded live, so ClickHouse is not
+    rolled by it."""
+    problems = []
+    prof = lambda x: (((x.get("settings") or {}).get("extraUsersConfig") or {}).get("profiles") or {}).get("portal_reader_snowplow")
+    o, n = prof(old), prof(new)
+    if o is None or n is None:
+        return [f"profile portal_reader_snowplow missing (old {o is not None}, new {n is not None})"]
+    for key, want in PORTAL_ERRORS.items():
+        if key in o:
+            problems.append(f"the old portal_reader_snowplow already has {key} ({json.dumps(o[key])})")
+        if n.get(key) != want or isinstance(n.get(key), bool):
+            problems.append(f"portal_reader_snowplow.{key} is {json.dumps(n.get(key))}, want {json.dumps(want)}")
+    if not problems:
+        for key in PORTAL_ERRORS:
+            del n[key]
+    return problems
+
+
 def _strip_portal_wait_end(old, new):
     """0.1.120 (from a release with portal_reader_snowplow). The profile gains exactly http_wait_end_of_query 1 and http_response_buffer_size
     4194304, and its max_execution_time and that setting's constraint max are both 9 (snowplow's page step waits 10 s); nothing else changes in
@@ -2277,6 +2304,7 @@ CHANGES = {
     "audit-sealer-setting": ("clickhouse", _strip_audit_sealer_setting),
     "assistants-login-grant": ("clickhouse", _strip_assistants_login_grant),
     "portal-wait-end": ("clickhouse", _strip_portal_wait_end),
+    "portal-error-settings": ("clickhouse", _strip_portal_error_settings),
     "audit-immutability": ("clickhouse", _strip_audit_immutability),
     "maintenance-windows": ("clickhouse", _strip_maintenance_windows),
     "audit-page-table": ("clickhouse", _strip_audit_page_table),
@@ -2309,8 +2337,8 @@ def change_problems(cr, old, new, names):
             # The old release's startup scripts are not carried into 0.1.99; _strip_schema_job holds that the new spec has none.
             old = copy.deepcopy(old)
             ((old.get("settings") or {}).get("extraConfig") or {}).pop("startup_scripts", None)
-        # portal-wait-end adds keys to a profile that ops-users holds to its old key set, so it is taken out first, wherever it is named.
-        for n in sorted(names, key=lambda n: n != "portal-wait-end"):
+        # these two add keys to a profile that ops-users holds to its old key set, so they are taken out first, wherever they are named.
+        for n in sorted(names, key=lambda n: n not in ("portal-wait-end", "portal-error-settings")):
             if CHANGES[n][0] == cr:
                 problems += [f"{n}: {line}" for line in CHANGES[n][1](old, rest)]
         if problems:
@@ -2619,6 +2647,13 @@ def self_test():
     pwe_prof = lambda n: n["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"]
     ch47_noprof = copy.deepcopy(ch47)
     del ch47_noprof["settings"]["extraUsersConfig"]["profiles"]["portal_reader_snowplow"]
+    PES = ["portal-error-settings"]
+
+    def with_pes(fn=lambda n: None, base=None):
+        n = copy.deepcopy(base or with_pwe())
+        pwe_prof(n).update(PORTAL_ERRORS)
+        fn(n)
+        return n
     MW = ["maintenance-windows"]
     mw_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
     mw_grants = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]["maintenance_sync"]
@@ -3253,6 +3288,19 @@ def self_test():
         ("assistants-login-grant: a second grants item", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"]["grants"].append({"query": "GRANT SELECT ON default.krateo_audit"})), ALG, False),
         ("assistants-login-grant: the user changed beyond its grants", "clickhouse", alg_old, with_alg(lambda n: ai_users(n)["mcp_reader"].update({"profile": "analyst"})), ALG, False),
         ("assistants-login-grant: the old spec has no mcp_reader", "clickhouse", ch47, with_alg(base=alg_old), ALG, False),
+        ("portal-error-settings: exactly the two settings", "clickhouse", with_pwe(), with_pes(), PES, True),
+        ("portal-error-settings: beside portal-wait-end", "clickhouse", ch47, with_pes(), PES + PWE, True),
+        ("portal-error-settings: beside portal-wait-end, named after it", "clickhouse", ch47, with_pes(), PWE + PES, True),
+        ("portal-error-settings: with ops-users and portal-wait-end, named last", "clickhouse", ch45_old, with_pes(base=with_pwe(base=ch45_new(uc=False))), OU + PWE + PES, True),
+        ("portal-error-settings: changed, not named", "clickhouse", with_pwe(), with_pes(), [], False),
+        ("portal-error-settings: named, no change", "clickhouse", with_pwe(), with_pwe(), PES, False),
+        ("portal-error-settings: the old profile already has them", "clickhouse", with_pes(), with_pes(), PES, False),
+        ("portal-error-settings: only one of the two", "clickhouse", with_pwe(), with_pes(lambda n: pwe_prof(n).pop("timeout_overflow_mode")), PES, False),
+        ("portal-error-settings: errors in the answer's format (1)", "clickhouse", with_pwe(), with_pes(lambda n: pwe_prof(n).update({"http_write_exception_in_output_format": 1})), PES, False),
+        ("portal-error-settings: a boolean instead of 0", "clickhouse", with_pwe(), with_pes(lambda n: pwe_prof(n).update({"http_write_exception_in_output_format": False})), PES, False),
+        ("portal-error-settings: break instead of throw", "clickhouse", with_pwe(), with_pes(lambda n: pwe_prof(n).update({"timeout_overflow_mode": "break"})), PES, False),
+        ("portal-error-settings: a third key in the profile", "clickhouse", with_pwe(), with_pes(lambda n: pwe_prof(n).update({"max_memory_usage": 1})), PES, False),
+        ("portal-error-settings: the old spec has no portal_reader_snowplow", "clickhouse", ch47_noprof, with_pes(), PES, False),
         ("portal-wait-end: exactly the three values (two keys, 9 s)", "clickhouse", ch47, with_pwe(), PWE, True),
         ("portal-wait-end: with ops-users, from before both, named last", "clickhouse", ch45_old, with_pwe(base=ch45_new(uc=False)), OU + PWE, True),
         ("portal-wait-end: with ops-users, a further key in the profile", "clickhouse", ch45_old, with_pwe(lambda n: pwe_prof(n).update({"x": 1}), base=ch45_new(uc=False)), OU + PWE, False),

@@ -324,7 +324,9 @@ def caps(met, threads=None, conc=None, mem=None, ro=2, cancel=True):
 PROFILES = {
     "portal_reader": caps(8, 2, 16),
     # 0.1.120: the portal's login holds an answer back until the query has finished (a stopped query is a clean 408, not a broken 200)
-    "portal_reader_snowplow": {**caps(9, 4, 16), "http_wait_end_of_query": 1, "http_response_buffer_size": 4 * 1024 ** 2},
+    # 0.1.139: a failed or timed-out query is an error, never rows in the answer's format or a shortened result (the server's defaults, written out)
+    "portal_reader_snowplow": {**caps(9, 4, 16), "http_wait_end_of_query": 1, "http_response_buffer_size": 4 * 1024 ** 2,
+                               "http_write_exception_in_output_format": 0, "timeout_overflow_mode": "throw"},
     "analyst": caps(30, 4, 4, 4 * GiB),
     "mcp_reader": caps(30, 2, 4, 2 * GiB, ro=0, cancel=False),
     "batch_reader": caps(60, 2, 2),
@@ -533,12 +535,19 @@ DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
 
 
 SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ")
-# The one step that only warns, whole: anything else in it, or any other step of that kind, is refused.
+# The two steps that only warn, whole: anything else in them, or any other step of that kind, is refused.
 EXPIRY = "toDateTime(checked_at) + toIntervalDay(400)"
 FOUND = "extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')"
 EXPIRY_LINE = (f"SELECT concat('table cmp.health_records: expiry found: ', if({FOUND} = '', 'none', {FOUND}), ', expected: {EXPIRY} (global.otelRetention.healthDays). "
                "Nothing was changed. To set it by hand, as a user that may alter the table (rows older than 400 days are then deleted): "
                f"ALTER TABLE cmp.health_records MODIFY TTL {EXPIRY}') FROM system.tables WHERE database = 'cmp' AND name = 'health_records'")
+
+LIMIT = "toUInt32OrZero(extract(t, '^toDateTime[(]Timestamp[)] [+] toIntervalDay[(]([0-9]+)[)]$'))"
+AUDIT_LINE = ("SELECT concat('table default.krateo_audit: expiry ', multiIf(t = '', 'missing', d = 0, 'not as expected', d < 732, 'too short', 'too long'), ': found: ', if(t = '', 'none', t), "
+              "', expected: 732 days (global.otelRetention.auditDays). Nothing was changed. ', multiIf(t = '', 'No record is deleted by age.', d = 0, 'It may delete records too early: see "
+              "docs/audit-retention.md', d < 732, 'Records are deleted too early. To raise it by hand, see docs/audit-retention.md', 'Do not lower it by hand: that deletes records.')) "
+              f"FROM (SELECT {FOUND} AS t, {LIMIT} AS d FROM system.tables WHERE database = 'default' AND name = 'krateo_audit') FORMAT TSVRaw")
+WARN_LINES = {"expiry-cmp.health_records": EXPIRY_LINE, "expiry-krateo_audit": AUDIT_LINE}
 
 
 def schema_faults(data):
@@ -551,7 +560,7 @@ def schema_faults(data):
         if step + ".report" in data:
             ok = text.startswith("SELECT ")
         elif step + ".warn" in data:
-            ok = re.fullmatch(r"\d+-expiry-cmp\.health_records", step) is not None and text == EXPIRY_LINE
+            ok = WARN_LINES.get(re.sub(r"^\d+-", "", step)) == text
         else:
             ok = SCHEMA_STATEMENT.match(text) is not None
         if not ok:
@@ -561,7 +570,8 @@ def schema_faults(data):
 
 def schema_controls(data):
     """(what, the change to the ConfigMap, the key that must be refused)"""
-    warn = next((k[:-len(".warn")] for k in sorted(data) if k.endswith(".warn")), "none")
+    warn = next((k[:-len(".warn")] for k in sorted(data) if k.endswith("-expiry-cmp.health_records.warn")), "none")
+    audit = next((k[:-len(".warn")] for k in sorted(data) if k.endswith("-expiry-krateo_audit.warn")), "none")
     ttl = f"ALTER TABLE cmp.health_records MODIFY TTL {EXPIRY}"
     new = "999-control.sql"
     return [
@@ -571,6 +581,7 @@ def schema_controls(data):
         ("a step that deletes rows by DELETE", {new: "DELETE FROM cmp.health_records WHERE 1"}, new),
         ("the warning step with the ALTER as its statement", {warn + ".sql": ttl}, warn + ".sql"),
         ("the warning step with a second statement behind its own", {warn + ".sql": EXPIRY_LINE + "; " + ttl}, warn + ".sql"),
+        ("the line about krateo_audit with an ALTER as its statement", {audit + ".sql": "ALTER TABLE default.krateo_audit MODIFY TTL toDateTime(Timestamp) + toIntervalDay(732)"}, audit + ".sql"),
         ("another step that is marked as a warning", {new: EXPIRY_LINE, "999-control.warn": "true"}, new),
         ("the line as a step that is not marked as a warning", {new: EXPIRY_LINE}, new),
     ]

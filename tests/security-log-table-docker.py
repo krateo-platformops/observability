@@ -366,11 +366,27 @@ def run_server(B, root, on):
         cm_ttl = B.schema_cm(render(B, root, retention={"securityLogDays": 800, "securityLogOrdinaryDays": 400}))
         rc, log, ddl = apply(srv, cm_ttl)
         warn = [l for l in log.splitlines() if "schema: WARN" in l]
-        check(rc == 0 and ddl == "0" and engine() == e0 and len(warn) == 1 and "400 days for class B and 800" in warn[0], f"another expiry in the values: no DDL, the table as it was, one WARN line ({warn[:1]})")
+        check(rc == 0 and ddl == "0" and engine() == e0 and len(warn) == 1 and "400 days for class B and 800" in warn[0] and "krateo_security_logs: expiry too short: found: " in warn[0], f"another expiry in the values: no DDL, the table as it was, one WARN line ({warn[:1]})")
         by_hand = re.search(r"ALTER TABLE krateo_security\.krateo_security_logs MODIFY TTL .*$", warn[0]) if warn else None
         check(by_hand is not None and srv.cli(by_hand.group(0))[0], "the statement in that line runs as it is written")
         rc, log, ddl = apply(srv, cm_ttl)
         check(rc == 0 and "WARN" not in log and engine() != e0, "and after it the run warns of nothing")
+        # the word in the line, over tables of other periods: made anew with that expiry, empty of rows that count here
+        made = srv.s("SELECT create_table_query FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs' FORMAT TSVRaw")   # raw: the plain format escapes the quotes
+        step = next(s for s in B_steps(cm) if s["name"].endswith("-expiry-krateo_security_logs"))
+        ttl = re.search(r" TTL (.+?) SETTINGS ", made)
+        base = "toDateTime(Timestamp) + "
+        for label, expr, word in (("class B shorter", base + "toIntervalDay(if(Class = 'B', 365, 732))", "too short"), ("the rest shorter", base + "toIntervalDay(if(Class = 'B', 366, 731))", "too short"),
+                                  ("one shorter, one longer", base + "toIntervalDay(if(Class = 'B', 400, 700))", "too short"), ("both longer", base + "toIntervalDay(if(Class = 'B', 367, 733))", "too long"),
+                                  ("one period for all", base + "toIntervalDay(732)", "not as expected"), ("months", base + "toIntervalMonth(if(Class = 'B', 12, 24))", "not as expected"), ("no expiry", None, "missing")):
+            name = "krateo_security_logs_made_up"
+            srv.s(f"DROP TABLE IF EXISTS krateo_security.{name} SYNC")
+            ddl_ = made.replace("krateo_security.krateo_security_logs", f"krateo_security.{name}", 1).replace(ttl[0], f" TTL {expr} SETTINGS " if expr else " SETTINGS ") if ttl else ""
+            ddl_ = re.sub(r" UUID '[0-9a-f-]+'", "", ddl_)
+            ok, out = srv.cli(ddl_)
+            line = srv.s(step["query"].replace("name = 'krateo_security_logs'", f"name = '{name}'"))
+            check(ok and line.startswith(f"table krateo_security.krateo_security_logs: expiry {word}: found: ") and len(line) <= 800, f"{label}: the line says {word} ({out}; {line[:200]})")
+        srv.s("DROP TABLE IF EXISTS krateo_security.krateo_security_logs_made_up SYNC")
         # another source: the view changes in place
         rows = srv.s(f"SELECT count() FROM {TABLE}")
         cm_more = B.schema_cm(render(B, root, sources=SOURCES + [{"name": "added", "maxSilenceMinutes": 5}], retention={"securityLogDays": 800, "securityLogOrdinaryDays": 400}))

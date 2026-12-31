@@ -8,6 +8,16 @@ The alert fires while a failure line of the last 2 hours is NEWER than the lates
 A second vocabulary (authn 0.84.0): JSON lines "OTLP export failed" / "OTLP export works again" (only signal audit counts, compared per
 pod and signal; msg and signal are read and no other field, so any program that writes the two sentences counts) and "audit records dropped: the export queue was full" (red for 24 hours). The runbook's two sum queries
 are run too: recordsLost is the total of the whole outage (highest per outage, never added), recordsDropped is added up.
+A third one (0.1.139), of a program that sends with the OpenTelemetry SDK's own sender: "otel export/sdk error", with the cause in err. The sender gives the
+request up and writes no recovery line, so one line whose err names an address that ends in /v1/logs counts at once, for 24 hours. The lines are a program's own
+(tests/fixtures/otel-export-error-lines.jsonl: seven, written while its collector was replaced; three are about /v1/logs, four about /v1/traces).
+A fourth one (0.1.139): "audit records were not delivered before the process exited", written by core-provider and the composition controllers when they stop with records left. Bound to their containers, only with
+notDelivered above 0, for 24 hours. tests/fixtures/audit-export-shutdown-lines.jsonl is MADE FROM THE SOURCE (core-provider 2.13.203), not read from a running program: replace it when there is a real line.
+
+A fifth one (0.1.139): the plain line Go's log writes for an SDK sender without an error handler, 2026/12/29 07:30:23 Post "http://.../v1/logs": CAUSE. A rest-dynamic-controller sends only audit records over OTLP logs, so from its
+image the line counts at once, for 24 hours. core-provider writes the same line about its ordinary log export: that one must stay silent. tests/fixtures/rest-controller-export-lines.jsonl: two lines of a real rest-dynamic-controller 1.24.2
+whose collector was away, two of a real core-provider, as written. tests/fixtures/rest-controller-export-forms.jsonl: the other wordings (no answer, busy, a wrong address, stored in part) are MADE FROM THE SOURCE
+(otlploghttp v0.23.0 client.go and internal/retry, sdk/log v1.47.0 exporter.go, the versions of rest-dynamic-controller 1.24.2), not read from a running program; so are the forms of its traces and metrics, which must stay silent.
 
 1. Render: core tier, signal containerLogs, High, above 1 over 15m, a runbook HyperDX accepts, a description that starts by
    saying the evidence is the runbook query.
@@ -51,6 +61,10 @@ import docker_guard  # noqa: E402,F401  (every docker call has a time limit and 
 
 IMAGE = "clickhouse/clickhouse-server:26.10.3.7"  # SELECT version() on a production cluster (since 2026-11-11)
 DDL = "tests/fixtures/otel_logs.sql"
+SDK_LINES = "tests/fixtures/otel-export-error-lines.jsonl"  # as the program wrote them, not made up
+EXIT_LINES = "tests/fixtures/audit-export-shutdown-lines.jsonl"  # text from the source, no real line yet
+PLAIN_LINES = "tests/fixtures/rest-controller-export-lines.jsonl"  # as the programs wrote them
+PLAIN_FORMS = "tests/fixtures/rest-controller-export-forms.jsonl"  # made from the source
 CHART = "charts/krateo-observability"
 NAME = "sre-audit-export-failing"
 NS = "krateo-system"
@@ -223,6 +237,20 @@ def main():
                 raw_fail = '{"level":"WARN","msg":"OTLP export failed","work_origin":"unknown","signal":"audit","failed_for_seconds":0,"err":"x"}'
                 raw_ok = '{"level":"WARN","msg":"OTLP export works again","signal":"audit","failed_for_seconds":1805}'
                 raw_logs = raw_fail.replace('"signal":"audit"', '"signal":"logs"')
+                sdk = (root / SDK_LINES).read_text().splitlines()
+                sdk_logs, sdk_traces = [x for x in sdk if "/v1/logs" in x], [x for x in sdk if "/v1/traces" in x]
+                check(len(sdk) == 7 and len(sdk_logs) == 3 and len(sdk_traces) == 4, f"the saved lines: 7, of them 3 about /v1/logs and 4 about /v1/traces ({len(sdk)}, {len(sdk_logs)}, {len(sdk_traces)})")
+                def sdkline(ts, err, msg="otel export/sdk error"):
+                    return raw(ts, json.dumps({"time": "2026-12-28T22:27:33Z", "level": "WARN", "msg": msg, "work_origin": "unknown", "err": err}, separators=(",", ":")))
+                other_source = raw(ago(minutes=10), sdk_logs[0])
+                other_source["ResourceAttributes"]["telemetry.source"] = "k8s-events"
+                over_otlp = dict(raw(ago(minutes=10), sdk_logs[0]), ScopeName="example/library")
+                at_exit = (root / EXIT_LINES).read_text().splitlines()
+                def left(ts, k=0, container="core-provider", source="", scope="", mark="", **fields):
+                    """A line of a program that stops with records left, from the container that writes it."""
+                    r = raw(ts, json.dumps({**json.loads(at_exit[k]), **fields}))
+                    r["ResourceAttributes"].update({"k8s.container.name": container, "telemetry.source": source, **({"krateo.identity.unverified": mark} if mark else {})})
+                    return dict(r, ScopeName=scope)
                 def seen(pod, last, first=110, ns=NS, step=0.5):
                     """The cluster collector reports the pod (k8s.pod.phase) every 30 s, from `first` to `last` minutes ago."""
                     out, m = [], first
@@ -303,6 +331,24 @@ def main():
                     ("dropped lines: 23 hours ago still fires", [drop(ago(hours=23), 5)], True),
                     ("dropped lines: 25 hours ago does not fire", [drop(ago(hours=25), 5)], False),
                     ("dropped lines: the same text on another source", [drop(ago(minutes=10), 5, src="k8s-events")], False),
+                    # the OpenTelemetry SDK's own sender (0.1.139): the saved lines, then other shapes of the same line
+                    ("sdk sender: all seven saved lines", [raw(ago(minutes=10, seconds=-k), x) for k, x in enumerate(sdk)], True),
+                    *[(f"sdk sender: saved line about /v1/logs, number {k + 1} alone", [raw(ago(minutes=10), x)], True) for k, x in enumerate(sdk_logs)],
+                    *[(f"sdk sender: saved line about /v1/traces, number {k + 1} alone", [raw(ago(minutes=10), x)], False) for k, x in enumerate(sdk_traces)],
+                    ("sdk sender: the four saved lines about /v1/traces together", [raw(ago(minutes=10, seconds=-k), x) for k, x in enumerate(sdk_traces)], False),
+                    ("sdk sender: written 10 s ago (no 5 minutes)", [raw(ago(seconds=10), sdk_logs[0])], True),
+                    ("sdk sender: 23 hours ago", [raw(ago(hours=23), sdk_logs[0])], True),
+                    ("sdk sender: 25 hours ago", [raw(ago(hours=25), sdk_logs[0])], False),
+                    ("sdk sender: a recovery line of the same pod does not close it", [raw(ago(minutes=40), sdk_logs[0]), raw(ago(minutes=9), raw_ok)], True),
+                    ("sdk sender: the pod is gone", [raw(ago(minutes=40), sdk_logs[0])], True, seen("pod-1", 20) + seen("pod-9", 0)),
+                    ("sdk sender: the collector's answer, not a failed connection", [sdkline(ago(minutes=10), "the collector at http://collector.example:4318/v1/logs answered 404 Not Found")], True),
+                    ("sdk sender: the answer in the exporter's own words", [sdkline(ago(minutes=10), "failed to send logs to http://collector.example:4318/v1/logs: 400 Bad Request (body: (empty))")], True),
+                    ("sdk sender: an answer about /v1/metrics", [sdkline(ago(minutes=10), "the collector at http://collector.example:4318/v1/metrics answered 404 Not Found")], False),
+                    ("sdk sender: an address that only begins like it", [sdkline(ago(minutes=10), 'Post "http://collector.example:4318/v1/logs-other": connection refused')], False),
+                    ("sdk sender: a cause without an address does not count", [sdkline(ago(minutes=10), "the export ended: context deadline exceeded")], False),
+                    ("sdk sender: a text that quotes the line", [sdkline(ago(minutes=10), json.loads(sdk_logs[0])["err"], msg="seen: otel export/sdk error")], False),
+                    ("sdk sender: the same line on another source", [other_source], False),
+                    ("sdk sender: the same line sent over OTLP", [over_otlp], False),
                     # per pod (0.1.130): one instance's recovery does not hide another's failure
                     ("pods: pod-1 failing, pod-2 of the same program recovered", [fail(ago(minutes=40), "ctrl-a", pod="pod-1"), ok(ago(minutes=10), "ctrl-a", pod="pod-2")], True),
                     ("pods: both recovered", [fail(ago(minutes=40), "ctrl-a", pod="pod-1"), ok(ago(minutes=10), "ctrl-a", pod="pod-1"),
@@ -383,6 +429,85 @@ def main():
                 for case in cases:
                     label, rows, want = case[:3]
                     check(fires(port, where, rows, case[3] if len(case) > 3 else ()) == want, f"{label}: {'fires' if want else 'does not fire'}")
+                cases = [
+                    ("stopped with records left: core-provider", left(ago(minutes=10)), True),
+                    ("stopped with records left: a composition controller", left(ago(minutes=10), 1, "widgets-v1-0-0-controller"), True),
+                    ("stopped with records left: a controller of the pool", left(ago(minutes=10), 1, "controller"), True),
+                    ("stopped with records left: core-provider under a release's name", left(ago(minutes=10), container="main-core-provider"), True),
+                    ("stopped with records left: 10 s ago (no 5 minutes)", left(ago(seconds=10)), True),
+                    ("stopped with records left: 23 hours ago", left(ago(hours=23)), True),
+                    ("stopped with records left: 25 hours ago", left(ago(hours=25)), False),
+                    ("stopped, an error but nothing left (notDelivered 0)", left(ago(minutes=10), notDelivered=0), False),
+                    ("stopped with records left: another container writes the line", left(ago(minutes=10), container="web"), False),
+                    ("stopped with records left: a container that only ends like it", left(ago(minutes=10), container="mycontroller"), False),
+                    ("stopped with records left: a text that quotes the line", left(ago(minutes=10), msg="seen: audit records were not delivered before the process exited"), False),
+                    ("stopped with records left: sent over OTLP", left(ago(minutes=10), scope="example/library"), False),
+                    ("stopped with records left: with the mark of an unverified sender", left(ago(minutes=10), mark="true"), False),
+                    ("stopped with records left: on another source", left(ago(minutes=10), source="k8s-events"), False),
+                ]
+                for label, one, want in cases:
+                    check(fires(port, where, [one]) == want, f"{label}: {'fires' if want else 'does not fire'}")
+                check(fires(port, where, [left(ago(minutes=40)), raw(ago(minutes=9), raw_ok)]), "stopped with records left: a recovery line of the same pod does not close it")
+                for what, term, one in (("the containers", " AND match(ResourceAttributes['k8s.container.name'], '(^|-)(core-provider|controller)$')", left(ago(minutes=10), container="web")),
+                                        ("the number of records", " AND JSONExtractInt(Body, 'notDelivered') > 0", left(ago(minutes=10), notDelivered=0))):
+                    loose = where.replace(term, "")
+                    check(loose != where and fires(port, loose, [one]), f"counter-test: without {what} the where fires on the line it leaves out")
+                other_exit = where.replace("'audit records were not delivered before the process exited'", "'another sentence'")
+                check(other_exit != where and not fires(port, other_exit, [left(ago(minutes=10))]), "counter-test: with another sentence in the where the line is silent")
+                # the plain line of a sender without an error handler: the image decides whether it is about audit records
+                plain = [json.loads(x) for x in (root / PLAIN_LINES).read_text().splitlines()]
+                mine, others = [x["line"] for x in plain if x["image"].endswith("/rest-dynamic-controller")], [x["line"] for x in plain if x["image"].endswith("/core-provider")]
+                check(len(mine) == 2 and len(others) == 2 and all("/v1/logs" in x for x in mine) and "/v1/logs" in others[0] and "/v1/metrics" in others[1], "the saved plain lines: two of a rest-dynamic-controller, two of core-provider (its logs, its metrics)")
+                forms = [json.loads(x) for x in (root / PLAIN_FORMS).read_text().splitlines()]
+                check(sum(x["want"] for x in forms) == 6 and sum(not x["want"] for x in forms) == 11, f"the forms from the source: 6 that count, 11 that do not ({len(forms)} lines)")
+                RDC, CORE = "ghcr.io/krateo-platformops/rest-dynamic-controller", "ghcr.io/krateo-platformops/core-provider"
+                def bare(ts, text, image=RDC, source="", scope="", mark=""):
+                    r = raw(ts, text)
+                    r["ResourceAttributes"].update({"telemetry.source": source, **({"container.image.name": image} if image else {}), **({"krateo.identity.unverified": mark} if mark else {})})
+                    return dict(r, ScopeName=scope)
+                cases = [
+                    *[(f"plain line: a rest-dynamic-controller's saved line {k + 1}", bare(ago(minutes=10), x), True) for k, x in enumerate(mine)],
+                    ("plain line: 10 s ago (no 5 minutes)", bare(ago(seconds=10), mine[0]), True),
+                    ("plain line: 23 hours ago", bare(ago(hours=23), mine[0]), True),
+                    ("plain line: 25 hours ago", bare(ago(hours=25), mine[0]), False),
+                    ("plain line: the image from another registry", bare(ago(minutes=10), mine[0], "registry.example/mirror/rest-dynamic-controller"), True),
+                    *[(f"plain line, from the source: {x['form']}", bare(ago(minutes=10), x["line"], x["image"]), x["want"]) for x in forms],
+                    *[(f"plain line, from the source, quoted: {x['form']}", bare(ago(minutes=10), json.dumps({"level": "INFO", "msg": x["line"]})), False) for x in forms if x["want"]],
+                    ("plain line: core-provider's saved line about its ordinary logs", bare(ago(minutes=10), others[0], CORE), False),
+                    ("plain line: core-provider's saved line about its metrics", bare(ago(minutes=10), others[1], CORE), False),
+                    ("plain line: the same metrics line from a rest-dynamic-controller", bare(ago(minutes=10), others[1]), False),
+                    ("plain line: its traces", bare(ago(minutes=10), mine[0].replace("Post ", "traces export: Post ").replace("/v1/logs", "/v1/traces")), False),
+                    ("plain line: a composition controller's image", bare(ago(minutes=10), mine[0], "ghcr.io/krateo-platformops/composition-dynamic-controller"), False),
+                    ("plain line: an image that only ends like it", bare(ago(minutes=10), mine[0], "registry.example/my-rest-dynamic-controller"), False),
+                    ("plain line: no image known", bare(ago(minutes=10), mine[0], ""), False),
+                    ("plain line: an address that only begins like it", bare(ago(minutes=10), mine[0].replace("/v1/logs", "/v1/logs-other")), False),
+                    ("plain line: a text that quotes it", bare(ago(minutes=10), json.dumps({"level": "INFO", "service": "rest-dynamic-controller", "msg": "seen: " + mine[0]})), False),
+                    ("plain line: sent over OTLP", bare(ago(minutes=10), mine[0], scope="example/library"), False),
+                    ("plain line: with the mark of an unverified sender", bare(ago(minutes=10), mine[0], mark="true"), False),
+                    ("plain line: on another source", bare(ago(minutes=10), mine[0], source="k8s-events"), False),
+                ]
+                for label, one, want in cases:
+                    check(fires(port, where, [one]) == want, f"{label}: {'fires' if want else 'does not fire'}")
+                no_image = where.replace(" AND match(ResourceAttributes['container.image.name'], '(^|/)rest-dynamic-controller$')", "")
+                check(no_image != where and fires(port, no_image, [bare(ago(minutes=10), others[0], CORE)]), "counter-test: without the image the where fires on core-provider's line about its ordinary logs")
+                for x in (x for x in forms if x["image"] == CORE):
+                    check(fires(port, no_image, [bare(ago(minutes=10), x["line"], CORE)]), f"counter-test: without the image the where fires on {x['form']}")
+                loose = where.replace("^[0-9/]+ [0-9:]+ (((processor", "^[0-9/]+ [0-9:]+ .*(((processor")
+                for x in (x for x in forms if x["image"] != CORE and "busy" in x["form"] and not x["want"]):
+                    check(loose != where and fires(port, loose, [bare(ago(minutes=10), x["line"])]), f"counter-test: with anything allowed in front the where fires on {x['form']}")
+                other_verb = where.replace("Post \"https?", "Put \"https?")
+                check(where.count("Post \"https?") == 1, "the pattern names Post once")
+                check(other_verb != where and not fires(port, other_verb, [bare(ago(minutes=10), x) for x in mine]), "counter-test: with another word in the pattern both saved lines are silent")
+                if query:
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(x) for x in (bare(ago(minutes=10), mine[0]), bare(ago(minutes=9), others[0], CORE))))
+                    seen_rows = [x for x in ch(port, query + " FORMAT TSV").split("\n") if x]
+                    check(len(seen_rows) == 1 and "connection refused" in seen_rows[0] and "otel-collector-daemonset-audit" in seen_rows[0], f"plain line: the runbook query shows the rest-dynamic-controller's line with its cause, and not core-provider's ({len(seen_rows)} row(s))")
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(bare(ago(minutes=10), x["line"], x["image"])) for x in forms))
+                    seen_rows = [x for x in ch(port, query + " FORMAT TSV").split("\n") if x]
+                    missing = [x["form"] for x in forms if x["want"] and not any(json.dumps(x["line"])[1:-1].replace('\\"', '"') in r for r in seen_rows)]
+                    check(not missing and len(seen_rows) == 7, f"plain line: the runbook query shows every form that counts, and only the line with 0 rejected besides ({len(seen_rows)} row(s), missing {missing})")
                 # counter-tests: the where with one term changed gives the other answer on the same line, so the term is what decides
                 any_signal = where.replace(" AND JSONExtractString(Body, 'signal') = 'audit'", "")
                 check(any_signal != where and fires(port, any_signal, [raw(ago(minutes=10), raw_logs)]), "counter-test: without its signal terms the where fires on the line with signal logs")
@@ -391,6 +516,15 @@ def main():
                 only_msg = where.replace("if(JSONExtractString(Body, 'msg') = '', JSONExtractString(Body, 'message'), JSONExtractString(Body, 'msg'))", "JSONExtractString(Body, 'msg')")
                 check(only_msg != where and fires(port, only_msg, [axf(ago(minutes=10), 10)]) and not fires(port, only_msg, [zf(ago(minutes=10))])
                       and not fires(port, only_msg, [zd(ago(minutes=10), 5)]), "counter-test: a where that reads only msg does not see the lines with the text in message")
+                any_address = where.replace("'/v1/logs([\":]| answered |$)'", "'/v1/'")
+                # two terms hold the address: the word filter (it wants the word logs) and the pattern. Each alone keeps the line about traces out, both loosened let it in
+                any_word = lambda w: w.replace("['otel', 'export', 'sdk', 'error', 'v1', 'logs']", "['otel', 'export', 'sdk', 'error', 'v1']")
+                trace_line = [raw(ago(minutes=10), sdk_traces[0])]
+                check(any_address != where and not fires(port, any_address, trace_line), "counter-test: with the pattern loosened the word filter alone keeps a saved line about /v1/traces out")
+                check(any_word(where) != where and not fires(port, any_word(where), trace_line), "counter-test: with the word filter loosened the pattern alone keeps a saved line about /v1/traces out")
+                check(any_word(any_address) != any_address and fires(port, any_word(any_address), trace_line), "counter-test: without the address in both terms the where fires on a saved line about /v1/traces")
+                other_sdk = where.replace("'otel export/sdk error'", "'otel export failed'")
+                check(other_sdk != where and not fires(port, other_sdk, [raw(ago(minutes=10), x) for x in sdk]), "counter-test: with another sentence in the where the seven saved lines are silent")
                 per_service = where.replace("OVER (PARTITION BY pod, sig)", "OVER (PARTITION BY sig)")
                 check(per_service != where and not fires(port, per_service, [raw(ago(minutes=40), raw_fail), raw(ago(minutes=9), raw_ok, pod="pod-2")]),
                       "counter-test: without the pod in the partition one pod's recovery hides the other's failure")
@@ -448,6 +582,14 @@ def main():
                     ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", json.dumps(zf(ago(minutes=10))))
                     out = ch(port, query + " FORMAT TSV").strip().split("\n")
                     check(len(out) == 1 and "authn" in out[0] and "collector.example:4318" in out[0] and "connection" in out[0], f"the runbook query finds the line with the text in message ({out})")
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(raw(ago(minutes=10, seconds=-k), x)) for k, x in enumerate(sdk)))
+                    out = ch(port, query + " FORMAT TSV").strip().split("\n")
+                    check(len(out) == 3 and all("/v1/logs" in x and "connection refused" in x for x in out), f"the runbook query lists the 3 saved lines about /v1/logs with their cause, not the 4 others ({len(out)} rows)")
+                    ch(port, "TRUNCATE TABLE otel_logs")
+                    ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", json.dumps(left(ago(minutes=10))))
+                    out = ch(port, query + " FORMAT TSV").strip().split("\n")
+                    check(len(out) == 1 and "3" in out[0].split("\t") and "collector.example:4318" in out[0], f"the runbook query lists the line of a program that stopped, with its number ({out})")
                 if q_lost and q_drop:
                     def table(sql):
                         return [r.split("\t") for r in ch(port, sql + " FORMAT TSV").strip().split("\n") if r]

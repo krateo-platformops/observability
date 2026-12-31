@@ -1,0 +1,7 @@
+{"time":"2026-12-28T22:27:31.74983638Z","level":"WARN","msg":"otel export/sdk error","work_origin":"unknown","err":"traces export: Post \"http://172.18.0.3:4318/v1/traces\": dial tcp 172.18.0.3:4318: connect: connection refused"}
+{"time":"2026-12-28T22:27:33.90889718Z","level":"WARN","msg":"otel export/sdk error","work_origin":"unknown","err":"Post \"http://172.18.0.3:4318/v1/logs\": dial tcp 172.18.0.3:4318: connect: connection refused"}
+{"time":"2026-12-28T22:27:36.750445392Z","level":"WARN","msg":"otel export/sdk error","work_origin":"unknown","err":"traces export: Post \"http://172.18.0.3:4318/v1/traces\": dial tcp 172.18.0.3:4318: connect: connection refused"}
+{"time":"2026-12-28T22:27:37.948187367Z","level":"WARN","msg":"otel export/sdk error","work_origin":"unknown","err":"Post \"http://172.18.0.3:4318/v1/logs\": dial tcp 172.18.0.3:4318: connect: connection refused"}
+{"time":"2026-12-28T22:27:41.750997365Z","level":"WARN","msg":"otel export/sdk error","work_origin":"unknown","err":"traces export: Post \"http://172.18.0.3:4318/v1/traces\": dial tcp 172.18.0.3:4318: connect: connection refused"}
+{"time":"2026-12-28T22:27:42.926154965Z","level":"WARN","msg":"otel export/sdk error","work_origin":"unknown","err":"Post \"http://172.18.0.3:4318/v1/logs\": dial tcp 172.18.0.3:4318: connect: connection refused"}
+{"time":"2026-12-28T22:27:46.750774948Z","level":"WARN","msg":"otel export/sdk error","work_origin":"unknown","err":"traces export: Post \"http://172.18.0.3:4318/v1/traces\": dial tcp 172.18.0.3:4318: connect: connection refused"}

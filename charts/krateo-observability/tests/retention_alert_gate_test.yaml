@@ -1,0 +1,39 @@
+suite: the alert about the tables' limit is left out where the schema Job does not run, and the notes say so
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: schema applier on (default), the alert renders
+    template: templates/default-alerts.yaml
+    documentSelector:
+      path: metadata.name
+      value: sre-audit-retention-too-short
+    asserts:
+      - equal: {path: spec.severity, value: Medium}
+  - it: schema applier on (default), the notes say nothing about it
+    template: templates/NOTES.txt
+    asserts:
+      - notMatchRegexRaw:
+          pattern: The alert sre-audit-retention-too-short needs the schema Job
+  - it: schema applier off, the alert is left out and the others stay (72 Alerts)
+    template: templates/default-alerts.yaml
+    set:
+      schemaApplier.enabled: false
+    asserts:
+      - hasDocuments: {count: 72}
+      - notEqual: {path: metadata.name, value: sre-audit-retention-too-short}
+  - it: schema applier off, the notes say so
+    template: templates/NOTES.txt
+    set:
+      schemaApplier.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: The alert sre-audit-retention-too-short needs the schema Job
+  - it: schema applier off and the alert switched off by name, the notes say nothing about it
+    template: templates/NOTES.txt
+    set:
+      schemaApplier.enabled: false
+      defaultAlerts.disabled: [sre-audit-retention-too-short]
+    asserts:
+      - notMatchRegexRaw:
+          pattern: The alert sre-audit-retention-too-short needs the schema Job

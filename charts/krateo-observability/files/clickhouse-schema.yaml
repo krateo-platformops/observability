@@ -643,6 +643,17 @@
     ORDER BY (checked_at, d)
     TTL checked_at + INTERVAL 3 DAY
 
+# krateo_audit keeps the expiry it was made with: it is never altered here (lowering it deletes records, and one right covers raising and lowering). One WARN
+# line says what was found, in one of four words that sre-audit-retention-too-short reads: too short, not as expected (a limit in another form), too long, missing.
+# The first two set the alert off. No statement stands in the line: docs/audit-retention.md says how it is raised. page_ddl is the login that may see the table.
+- name: expiry-krateo_audit
+  when: auditPage
+  login: page_ddl
+  warn: true
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'krateo_audit' AND extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') != 'toDateTime(Timestamp) + toIntervalDay({{ .auditTtlDays }})'"
+  query: |
+    SELECT concat('table default.krateo_audit: expiry ', multiIf(t = '', 'missing', d = 0, 'not as expected', d < {{ .auditTtlDays }}, 'too short', 'too long'), ': found: ', if(t = '', 'none', t), ', expected: {{ .auditTtlDays }} days (global.otelRetention.auditDays). Nothing was changed. ', multiIf(t = '', 'No record is deleted by age.', d = 0, 'It may delete records too early: see docs/audit-retention.md', d < {{ .auditTtlDays }}, 'Records are deleted too early. To raise it by hand, see docs/audit-retention.md', 'Do not lower it by hand: that deletes records.')) FROM (SELECT extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') AS t, toUInt32OrZero(extract(t, '^toDateTime[(]Timestamp[)] [+] toIntervalDay[(]([0-9]+)[)]$')) AS d FROM system.tables WHERE database = 'default' AND name = 'krateo_audit') FORMAT TSVRaw
+
 # The view the page reads. Until the table is complete and checked it reads krateo_audit (the same answers); the switch below
 # replaces it. With auditPage.read source the view is put back to this text whenever it differs (the way back).
 - name: view-krateo_audit_page-source
@@ -819,13 +830,14 @@
     SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1{{ if gt (int .window) 0 }}, non_replicated_deduplication_window = {{ .window }}{{ end }}
 
 # A table that exists with other periods is not altered (a shorter one deletes rows): one WARN line says what was found and the statement to run by hand.
-# The two numbers of the expression are compared, not its text, which the server writes in its own form.
+# The two numbers of the expression are compared, not its text, which the server writes in its own form. The word after `expiry` is one of the four of
+# expiry-krateo_audit; too short = at least one of the two periods is shorter than set.
 - name: expiry-krateo_security_logs
   when: securityLogs
   warn: true
   guard: "SELECT count() = 1 FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs' AND extractAll(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)'), '[0-9]+') != ['{{ .secOrdinary }}', '{{ .secDays }}']"
   query: |
-    SELECT concat('table krateo_security.krateo_security_logs: expiry found: ', if(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') = '', 'none', extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')), ', expected: {{ .secOrdinary }} days for class B and {{ .secDays }} for every other row (global.otelRetention.securityLogOrdinaryDays, securityLogDays). Nothing was changed. To set it by hand, as a user that may alter the table (rows older than that are then deleted): ALTER TABLE krateo_security.krateo_security_logs MODIFY TTL toDateTime(Timestamp) + toIntervalDay(if(Class = \'B\', {{ .secOrdinary }}, {{ .secDays }}))') FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs' AND extractAll(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)'), '[0-9]+') != ['{{ .secOrdinary }}', '{{ .secDays }}'] FORMAT TSVRaw
+    SELECT concat('table krateo_security.krateo_security_logs: expiry ', multiIf(t = '', 'missing', NOT match(t, 'toIntervalDay[(]if[(][(]?Class = .B.[)]?, [0-9]+, [0-9]+[)][)]$'), 'not as expected', toUInt32OrZero(n[1]) < {{ .secOrdinary }} OR toUInt32OrZero(n[2]) < {{ .secDays }}, 'too short', 'too long'), ': found: ', if(t = '', 'none', t), ', expected: {{ .secOrdinary }} days for class B and {{ .secDays }} for every other row (global.otelRetention.securityLogOrdinaryDays, securityLogDays). Nothing was changed. To set it by hand, as a user that may alter the table (rows older than that are then deleted): ALTER TABLE krateo_security.krateo_security_logs MODIFY TTL toDateTime(Timestamp) + toIntervalDay(if(Class = \'B\', {{ .secOrdinary }}, {{ .secDays }}))') FROM (SELECT extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') AS t, extractAll(t, '[0-9]+') AS n FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs') WHERE n != ['{{ .secOrdinary }}', '{{ .secDays }}'] FORMAT TSVRaw
 
 # The check table: one row per EXPECTED source and run, names, times and counts only, no content of a log. It is in `default`, where the login that
 # evaluates the alerts reads.

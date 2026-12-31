@@ -61,6 +61,7 @@ MARKED = {
     "sre-kubernetes-warning-burst": ("FailedSomething", "Something warned", "Pod", "Warning"),
 }
 VOLUME = "sre-volume-attach-failure"
+OOM = "sre-pod-oomkilled"   # its where holds the clause twice: for the event, and for the container's metrics (tests/container-memory-limit-docker.py)
 LINES = {"sre-krateo-composition-observe-failure", "sre-krateo-provider-connection-failure"}
 # the kubelet's own wording (kubernetes v1.32.2: pkg/volume/util/operationexecutor generateVolumeMsg "%v for volume %q %v" with ": <err>"; pkg/kubelet/kubelet.go "Unable to attach or mount volumes: %v";
 # volume_manager.go "unmounted volumes=%v, unattached volumes=%v, failed to process volumes=%v: %w"); the pull25 run reads the same rows from a real node
@@ -122,6 +123,14 @@ def main():
     da.check(marked == sorted([*MARKED, VOLUME]), f"values.yaml: exactly the seven workload alerts and the volume alert carry skipsForeignWorkloads ({marked})")
     da.check(values["foreignWorkloads"] == [], "values.yaml: foreignWorkloads defaults to []")
     default = helm(root, {})
+    written = {a["name"]: a.get("where", "") for a in values["alerts"]}
+
+    def listed(n, entry):
+        """The where of values.yaml with a list of this one entry (no exceptName), before the clause on the event is appended: a query on a container's metrics (sre-pod-oomkilled) holds the clause on its own names."""
+        inner = f" AND NOT (namespace != '' AND name != '' AND ((match(namespace, '^(?:{entry['namespace']})$') AND match(name, '^(?:{entry['name']})$'))))"
+        return line_source.fill(root, written[n].replace("%FOREIGN_LEFT_OUT%", inner))
+
+    da.check([n for n in written if "%FOREIGN_LEFT_OUT%" in written[n]] == [OOM], f"values.yaml: only {OOM} also reads container metrics")
     explicit = helm(root, {"foreignWorkloads": []})
     da.check(default == explicit, "an explicit [] renders every Alert as the default does")
     for n in MARKED:
@@ -134,7 +143,7 @@ def main():
     da.check(all(with_list[n] == default[n] for n in default if n not in MARKED and n != VOLUME and n not in LINES), "every unmarked Alert renders the same with a list")
     for n in MARKED:
         w, d = with_list[n]["where"], with_list[n]["description"]
-        da.check(w.startswith(base[n]["where"] + " AND NOT ("), f"{n}: the clause is appended to the where, which is otherwise unchanged")
+        da.check(w.startswith(listed(n, ENTRY) + " AND NOT ("), f"{n}: the clause is appended to the where, which is otherwise unchanged")
         da.check("defaultAlerts.foreignWorkloads" in d and ENTRY["namespace"] in d and ENTRY["name"] in d and d.startswith(base[n]["description"]),
                  f"{n}: the description names the entries and says rows are left out")
         da.check(len(d) + 2 + len(with_list[n].get("runbook", "")) <= 4096, f"{n}: description and runbook still fit HyperDX's 4096 characters")
@@ -142,15 +151,17 @@ def main():
     def total(spec):
         return len(spec["description"]) + (2 + len(spec["runbook"]) if spec.get("runbook") else 0)
 
-    def one(extra):
-        return helm(root, {"foreignWorkloads": [{"namespace": "vcluster-.+", "name": "z" * extra}]})
+    def one(extra, n=OOM):
+        """One entry whose name is `extra` characters long. A name that fills the text of another alert (some 3,700) is longer than the condition of sre-pod-oomkilled takes, which holds the list twice,
+        so that alert is there only when it is the one looked at. How long a list may be is the part "the length of a condition" below."""
+        return helm(root, {"foreignWorkloads": [{"namespace": "vcluster-.+", "name": "z" * extra}], "disabled": [] if n == OOM else [OOM]})
 
     probe = one(1)
     for n in [*MARKED, VOLUME]:
         if n == "sre-job-failed":   # its runbook grows with the list too: tests/job-failed-alert-docker.py
             continue
         room = 4096 - total(probe[n]) + 1
-        under, over = one(room)[n], one(room + 1)[n]
+        under, over = one(room, n)[n], one(room + 1, n)[n]
         da.check(total(under) == 4096 and "z" * room in under["description"], f"{n}: a text of exactly 4096 characters names the entry")
         da.check(total(over) <= 4096 and "zzz" not in over["description"] and "one of the 1 entries of defaultAlerts.foreignWorkloads" in over["description"] and "left out" in over["description"],
                  f"{n}: one character more gives the number of entries ({total(over)} characters)")
@@ -171,7 +182,7 @@ def main():
         ns_p, nm_p = ENTRY["namespace"], ENTRY["name"]
         old_clause = (f" AND NOT (JSONExtractString(Body, 'object', 'involvedObject', 'namespace') != '' AND JSONExtractString(Body, 'object', 'involvedObject', 'name') != '' AND "
                       f"((match(JSONExtractString(Body, 'object', 'involvedObject', 'namespace'), '^(?:{ns_p})$') AND match(JSONExtractString(Body, 'object', 'involvedObject', 'name'), '^(?:{nm_p})$'))))")
-        da.check(with_list[n]["where"] == base[n]["where"] + old_clause, f"{n}: an entry without exceptName renders exactly the 6a990cc clause")
+        da.check(with_list[n]["where"] == listed(n, ENTRY) + old_clause, f"{n}: an entry without exceptName renders exactly the 6a990cc clause")
     extra = {"name": "x-extra", "displayName": "x", "where": "ResourceAttributes['telemetry.source'] = 'k8s-events'", "threshold": 1,
              "thresholdType": "above", "interval": "5m", "skipsForeignWorkloads": True}
     ex = helm(root, {"foreignWorkloads": [ENTRY], "extraAlerts": [extra]})
@@ -213,8 +224,8 @@ def main():
         fits = helm(root, {"foreignWorkloads": [make(i) for i in range(n)]})
         top = max(len(fits[a]["where"]) for a in [*MARKED, VOLUME, *LINES])
         p = helm(root, {"foreignWorkloads": [make(i) for i in range(n + 1)]}, fail=True)
-        step = 12 if form.startswith("namespaces") else 380   # the longest condition is the one on error lines: it reads the pod from the path of the log file
-        da.check(9000 - step <= top <= 9000 and p.returncode != 0 and "foreignWorkloads is too long" in p.stderr and any(a in p.stderr for a in LINES) and str(n + 1) in p.stderr,
+        step = 24 if form.startswith("namespaces") else 480   # the longest condition is the one that holds the clause twice
+        da.check(9000 - step <= top <= 9000 and p.returncode != 0 and "foreignWorkloads is too long" in p.stderr and OOM in p.stderr and str(n + 1) in p.stderr,
                  f"{form}: {n} entries render (the longest condition has {top} characters), {n + 1} are refused, with the alert's name")
     da.check(max(len(a.get("where", "")) for a in default.values()) <= 9000, "every default condition is far enough from the limit")
     plain = {"name": "x-long", "displayName": "x", "threshold": 1, "thresholdType": "above", "interval": "5m"}

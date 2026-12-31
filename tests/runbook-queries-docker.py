@@ -233,9 +233,13 @@ def main():
 
     values = yaml.safe_load((root / MAIN / "values.yaml").read_text())["defaultAlerts"]
     gates = [x for g in sorted(values["gates"]) for x in ("--set", f"defaultAlerts.gates.{g}=true")]
-    docs = B.render(root, "--set", "global.clickhouseDefaultUser.closed=false", "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true",
-                    "--set", "defaultAlerts.certificateProbe.expected=true", *gates)
+    every = ["--set", "global.clickhouseDefaultUser.closed=false", "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true",
+             "--set", "defaultAlerts.certificateProbe.expected=true", *gates]
+    docs = B.render(root, *every)
     main_alerts = alerts_of(docs)
+    # the rules that stand in where container logs are not collected render only there, so their texts come from that render
+    stand_in = {a["name"] for a in values["alerts"] if a.get("gate") == "withoutContainerLogs"}
+    main_alerts.update({n: a for n, a in alerts_of(B.render(root, *every, "--set", "defaultAlerts.containerLogs=false")).items() if n in stand_in})
     missing = sorted({a["name"] for a in values["alerts"]} - set(main_alerts))
     check(not missing, f"krateo-observability: all {len(values['alerts'])} alerts render with every gate on (missing: {missing})")
 

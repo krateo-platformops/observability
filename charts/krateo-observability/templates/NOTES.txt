@@ -14,3 +14,9 @@ notify alert-provider inside the cluster ("Webhook URL resolves to a private or 
 {{- if and $nsTls.enabled (not (dig "gates" "certificateAuthorities" false (.Values.defaultAlerts | default dict))) }}
 TLS is on for ClickHouse and defaultAlerts.gates.certificateAuthorities is off: nothing watches the end of the CA that every client trusts. See docs/clickhouse-tls.md, step 0.
 {{- end }}
+{{- /* The alert about the tables' limit reads a line of the schema Job: where the Job does not run it is left out, and that is said here (0.1.139). */}}
+{{- $da := .Values.defaultAlerts | default dict }}
+{{- $ran := and (dig "enabled" false (.Values.schemaApplier | default dict)) (dig "enabled" false ($nsCs.clickhouse | default dict)) }}
+{{- if and $da.enabled $da.containerLogs (not $ran) (not (has "sre-audit-retention-too-short" ($da.disabled | default list))) }}
+The alert sre-audit-retention-too-short needs the schema Job (schemaApplier.enabled) and is not installed. See docs/audit-retention.md.
+{{- end }}

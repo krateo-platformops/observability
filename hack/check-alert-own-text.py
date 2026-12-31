@@ -126,7 +126,7 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     alerts = yaml.safe_load((root / VALUES).read_text())["defaultAlerts"]["alerts"]
     wheres = [(a["name"], a["where"]) for a in alerts if a.get("where")]
-    wheres += [(f"{a['name']} ({form})", a[form]["where"]) for form in ("fromContainerLogs", "fromMaintenanceSync") for a in alerts if a.get(form)]
+    wheres += [(f"{a['name']} ({form})", a[form]["where"]) for form in ("fromContainerLogs", "fromMaintenanceSync") for a in alerts if (a.get(form) or {}).get("where")]
     body = [w for _, w in wheres if re.search(r"\bBody\b", w)]
     problems = [p for n, w in wheres for p in judge(n, w)]
     if len(body) < 20:

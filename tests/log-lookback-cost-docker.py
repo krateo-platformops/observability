@@ -97,7 +97,10 @@ SETTINGS max_insert_threads = 4, max_block_size = 100000""")
               ("[reconciler] Alert krateo-system/x refused: threshold 0 above is true for every window", "alert-provider-1a2b3c", {}),
               ("audit records are not reaching the OTLP endpoint", "core-provider-9z", {}),
               ("OTLP export failed", "authn", {"signal": "audit", "recordsLost": 5}),
-              ("audit records dropped: the export queue was full", "authn", {"recordsDropped": 3})]
+              ("audit records dropped: the export queue was full", "authn", {"recordsDropped": 3}),
+              ("otel export/sdk error", "svc-4", {"err": 'Post "http://collector.example:4318/v1/logs": connection refused'}),
+              ("audit records were not delivered before the process exited", "core-provider", {"notDelivered": 3})]
+    plain = json.loads((pathlib.Path(__file__).resolve().parent / "fixtures/rest-controller-export-lines.jsonl").read_text().splitlines()[0])
     # "ADS: CONFIG WARNING" without a policy, backend or route key is a near miss too (0.1.117: a listener whose certificate is not there yet does not count).
     near = ["ADS: CONFIG WARNING", "ADS: ACK", "ADS: CONFIG", "[reconciler] synced Alert krateo-system/x -> hyperdx 1 (OK)", "audit records written",
             "OTLP export started", "queue was full for traces"]
@@ -107,7 +110,10 @@ SETTINGS max_insert_threads = 4, max_block_size = 100000""")
             body = json.dumps({"timestamp": "2026-01-01T00:00:00Z", "level": "info", "msg": msg, **f})
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 60 * (len(out) % 600 + 1))) + ".000000"
             out.append({"Timestamp": ts, "ServiceName": svc, "Body": body,
-                        "ResourceAttributes": {"telemetry.source": "", "k8s.namespace.name": "krateo-system"}, "SeverityText": ""})
+                        "ResourceAttributes": {"telemetry.source": "", "k8s.namespace.name": "krateo-system", "k8s.container.name": svc}, "SeverityText": ""})
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 60 * (len(out) % 600 + 1))) + ".000000"
+        out.append({"Timestamp": ts, "ServiceName": "svc-5", "Body": plain["line"], "SeverityText": "",
+                    "ResourceAttributes": {"telemetry.source": "", "k8s.namespace.name": "krateo-system", "k8s.container.name": "svc-5", "container.image.name": plain["image"]}})
     ch(port, "INSERT INTO otel_logs FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in out))
     ch(port, "OPTIMIZE TABLE otel_logs FINAL")
 

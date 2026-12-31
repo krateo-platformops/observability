@@ -72,7 +72,7 @@ def main():
     values = yaml.safe_load((root / CHART / "values.yaml").read_text())
     da = values["defaultAlerts"]
     tier = lambda a: (a.get("fromMaintenanceSync") or {}).get("tier") or a.get("tier", "core")   # the sync is on by default, so an entry's form for it is what renders
-    core = [a["name"] for a in da["alerts"] if tier(a) != "extended" and a.get("gate", "maintenanceSync") in ("maintenanceSync", "auditPage")]  # a gated entry waits for its off-by-default switch; these two are on by default
+    core = [a["name"] for a in da["alerts"] if tier(a) != "extended" and a.get("gate", "maintenanceSync") in ("maintenanceSync", "auditPage", "schemaApplier")]  # a gated entry waits for its off-by-default switch; these three are on by default
     paused = next(a["name"] for a in da["alerts"]
                   if "%NOT_PAUSED%" in (a.get("where") or "") and a.get("tier", "core") != "extended")
     victim = core[0]
@@ -131,7 +131,12 @@ def main():
 
     print("\n== 6. severity")
     levels = ("Critical", "High", "Medium", "Low")
-    every = alerts(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true", "--set", "defaultAlerts.gates.nightlyReview=true")
+    everything = ["--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true", "--set", "defaultAlerts.gates.nightlyReview=true"]
+    every = alerts(root, *everything)
+    # the rules that stand in where container logs are not collected render only there, so they come from that render, and from no other
+    stand_in = {a["name"] for a in da["alerts"] if a.get("gate") == "withoutContainerLogs"}
+    check(not stand_in & set(every), f"no rule that stands in renders beside the container-log rules ({sorted(stand_in & set(every))})")
+    every.update({n: d for n, d in alerts(root, *everything, "--set", "defaultAlerts.containerLogs=false").items() if n in stand_in})
     check(len(every) == len(da["alerts"]), f"every defaultAlerts.alerts entry renders with extended, sessionRelay and the gates on ({len(every)})")
     bad = sorted(n for n, d in every.items() if d["spec"].get("severity") not in levels)
     check(not bad, f"every default alert renders a spec.severity of Critical, High, Medium or Low (bad: {bad})")
