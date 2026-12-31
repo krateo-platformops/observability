@@ -234,7 +234,7 @@ echo "== a restore brings numbers back that the fresh tables already used =="
 # the fresh platform wrote seals 1 and 2 (the chain above); a restore truncates the table and brings the OLD seals back, which are not the
 # same rows; the next seal is number 3 on top of the old seal 2, and must not be taken for a repeat of anything.
 CH -q "CREATE TABLE IF NOT EXISTS old_seals AS krateo_audit_seal"; CH -q "TRUNCATE TABLE old_seals"
-CH -q "INSERT INTO old_seals SELECT seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, lower(hex(SHA256(concat(seal_hash, 'old')))), sealed_at FROM krateo_audit_seal"
+CH -q "INSERT INTO old_seals (seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, seal_hash, sealed_at) SELECT seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, lower(hex(SHA256(concat(seal_hash, 'old')))), sealed_at FROM krateo_audit_seal"
 CH -q "TRUNCATE TABLE krateo_audit_seal"; CH -q "INSERT INTO krateo_audit_seal SELECT * FROM old_seals"
 insert 3; sleep 1.1
 OUT=$(script seal); RC=$?

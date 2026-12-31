@@ -23,11 +23,15 @@ type: application
 # 0.1.7 (also): a `scope.include` entry may name the kinds it applies to, `signals: [logs, metrics, traces]` (audit records follow logs). Without `signals` an entry applies to all kinds, as before. Added value path: scope.include[].signals. No value renamed or removed.
 # 0.1.8: a signal (logs, metrics or traces) that no destination lists is accepted and discarded: it gets a pipeline of its own that ends in the `nop` exporter (no filter, no pattern, no destination exporter), instead of having no pipeline and being answered with gRPC Unimplemented. The node agents forward logs and metrics whatever the destinations list, so each of those batches counted as a failed send. The render changes only where a signal is unlisted (it gains `exporters.nop` and one pipeline per unlisted signal; with all three listed it is byte-identical to 0.1.7 apart from this version in the labels and the checksum/config annotation); with only `audit` listed the `otlp` receiver on 4317 now exists too. The audit port is unchanged.
 # 0.1.9: update dependencies: the OpenTelemetry collector image is 0.167.0 (was 0.158.0). The pods restart on the roll; an image tag set in your values stays in force.
-version: 0.1.9
+# 0.1.10, for EVERY installation: the memory limiter looks every second (it was every 5 seconds), so a burst is refused sooner. The pods restart on the roll.
+# 0.1.10 (also), for EVERY installation: the export's memory limits. GOMEMLIMIT is 80% of the container's memory limit; the memory limiter refuses from 45% (it was 55%); an exporter with its queue in memory sends requests of at most 4 MiB, so the second copy each consumer makes is bounded; the receivers' limit of 4 MiB for one request, the collector's default until now, is written down. No value added, renamed or removed. See docs/export.md, "Memory".
+# 0.1.10: the export's queue can be kept on disk: `delivery.queueStorage` (default off: the render is that of 0.1.9 apart from the memory limits, the icon and this version in the labels and the checksum/config annotation they feed). true renders a StatefulSet (a volume per replica) instead of the Deployment, a headless Service, and a queue per destination and kind limited in bytes (`queueBytes`) in a file. An init container (the k8s-sidecar image krateo-observability runs) moves aside a queue file the collector could not open. Added value paths: delivery.queueStorage.{enabled,size,storageClassName,queueBytes,fsync,fileCheck.image.{repository,tag,pullPolicy}}. No value renamed or removed. See docs/export.md, "The queue on disk", for the way there and back.
+# 0.1.10 (also): the collector's own counters of records not delivered can go to the store, for an alert: `selfTelemetry.endpoint` (default empty: nothing is sent and the render is unchanged) names an OTLP/gRPC receiver of a collector that writes metrics to the store. One metric, krateo_export_records_lost. Added value paths: selfTelemetry.{enabled,endpoint,intervalSeconds,peers}.
+version: 0.1.10
 # The collector this chart runs: keep equal to the other collector charts' appVersion.
 appVersion: "0.167.0"
 home: https://krateo.io
-icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg
+icon: https://raw.githubusercontent.com/krateo-platformops/.github/f3ec1b9a1b91c76c58a4957a17c19a72c1e852f1/brand/logo.svg
 keywords:
   - krateo
   - platformops
@@ -40,4 +44,5 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0
+    quay.io/kiwigrid/k8s-sidecar:2.10.1
   krateo.io/display-name: OTel Export

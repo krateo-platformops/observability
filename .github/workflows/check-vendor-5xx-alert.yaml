@@ -21,6 +21,7 @@ on:
       - ".github/workflows/check-vendor-5xx-alert.yaml"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
   push:
     branches: [main]
     paths:
@@ -31,6 +32,7 @@ on:
       - "tests/fixtures/vendor-5xx-production.json"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
+      - "tests/line_source.py"
   workflow_dispatch:
   workflow_call:
     inputs:

@@ -17,8 +17,8 @@ from drifting apart:
    ownership metadata when it applies them).
 3. References. Every rendered metric Alert names a rendered Metric (alert-provider refuses one whose
    Metric is missing).
-4. Counts and gates. Default render: 73 Alerts (the core tier) and 13 Metrics; with defaultAlerts.extended,
-   80 Alerts; with defaultAlerts.gates.certificateAuthorities, 3 more of each (76 and 83); with defaultAlerts.gates.authnRunningLine, 2 more (75); with defaultAlerts.enabled=false, none of either.
+4. Counts and gates. How many Alerts and Metrics the default render has, and the render with each switch, is COUNTS below; with defaultAlerts.enabled=false
+   there are none.
 5. Threshold. The `threshold` of every rendered Alert is a YAML number, and only the ratio alert's is a
    fraction.
 
@@ -41,11 +41,13 @@ STANDARD_LABELS = {
     "krateo.io/defaults-set": "krateo-observability",
 }
 COUNTS = {  # (Alerts, Metrics)
-    "default": (73, 13),
-    "extended": (80, 13),
-    "authorities": (76, 13),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
-    "extended+authorities": (83, 13),
-    "authn": (75, 13),  # with defaultAlerts.gates.authnRunningLine: the two authn alerts
+    "default": (77, 13),
+    "extended": (83, 13),
+    "authorities": (80, 13),  # the default render with defaultAlerts.gates.certificateAuthorities: the three CA alerts
+    "extended+authorities": (86, 13),
+    "authn": (79, 13),  # with defaultAlerts.gates.authnRunningLine: the two authn alerts
+    "authn certificates": (79, 13),  # with defaultAlerts.gates.authnCertificateTimeouts: the two about certificates
+    "nightly review": (79, 13),  # with defaultAlerts.gates.nightlyReview
     "disabled": (0, 0),
 }
 
@@ -154,6 +156,8 @@ def main():
                         ("authorities", ("--set", "defaultAlerts.gates.certificateAuthorities=true")),
                         ("extended+authorities", ("--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.gates.certificateAuthorities=true")),
                         ("authn", ("--set", "defaultAlerts.gates.authnRunningLine=true")),
+                        ("authn certificates", ("--set", "defaultAlerts.gates.authnCertificateTimeouts=true")),
+                        ("nightly review", ("--set", "defaultAlerts.gates.nightlyReview=true")),
                         ("disabled", ("--set", "defaultAlerts.enabled=false"))):
         rendered = docs if label == "default" else render(root, *args)
         alerts = sum(1 for d in rendered if d["kind"] == "Alert")

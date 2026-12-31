@@ -1,0 +1,4 @@
+# The queue on disk, for the checks that render the chart with every ci/*-values.yaml together (the images it runs, the release's chart checks).
+delivery:
+  queueStorage:
+    enabled: true

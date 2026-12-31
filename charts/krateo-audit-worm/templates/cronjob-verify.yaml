@@ -213,6 +213,14 @@ spec:
                   value: {{ $.Values.verify.batchSleepSeconds | quote }}
                 - name: VERIFY_EXPIRY_RETENTION_DAYS
                   value: {{ $.Values.verify.expiry.retentionDays | quote }}
+                {{- if and $.Values.verify.pin.sealHash (not $.Values.verify.pin.seq) }}{{ fail "verify.pin.sealHash is set and verify.pin.seq is 0: name the pinned seal's number too" }}{{ end }}
+                {{- if $.Values.verify.pin.seq }}
+                {{- if not $.Values.verify.pin.sealHash }}{{ fail "verify.pin.seq is set and verify.pin.sealHash is empty: a pinned seal needs its hash" }}{{ end }}
+                - name: VERIFY_PIN_SEQ
+                  value: {{ $.Values.verify.pin.seq | int64 | quote }}
+                - name: VERIFY_PIN_HASH
+                  value: {{ $.Values.verify.pin.sealHash | quote }}
+                {{- end }}
                 - name: VERIFY_FAST_WINDOW_HOURS
                   value: {{ $.Values.verify.fastWindowHours | quote }}
                 {{- if $cp }}

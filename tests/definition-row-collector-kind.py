@@ -238,6 +238,22 @@ def main():
         lvl = re.compile(r"(\t|\"level\":\")(warn|error)\b", re.I)
         bad = [l for l in collector_log() if "failed to execute statement" in l.lower() or (lvl.search(l) and "transform/definitions" in l)]
         check(not bad, f"after the first pull the collector's log has no warn or error line naming transform/definitions or a failed statement ({len(bad)}): {[b[:200] for b in bad[:2]]}")
+        # an event made now, so that an event row must come whatever the cluster does by itself
+        kc("apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "Event", "metadata": {"name": "made-up", "namespace": NS}, "type": "Normal", "reason": "MadeUp", "message": "made-up event",
+                                                 "involvedObject": {"kind": "Pod", "name": "made-up", "namespace": NS}, "firstTimestamp": since, "lastTimestamp": since}))
+        kinds = {}
+        for _ in range(36):
+            kinds = {}
+            for line in ch("SELECT ResourceAttributes['telemetry.source'] AS s, ScopeName AS scope, LogAttributes['log.file.path'] AS file, ResourceAttributes['krateo.identity.unverified'] AS mark, count() AS n "
+                           "FROM default.otel_logs WHERE s LIKE 'k8s-%' GROUP BY ALL FORMAT JSONEachRow").split("\n"):
+                if line.strip():
+                    r = json.loads(line)
+                    kinds.setdefault(r["s"], []).append((r["scope"], r["file"], r["mark"]))
+            if {"k8s-events", "k8s-objects"} <= set(kinds):
+                break
+            time.sleep(5)
+        check(kinds == {"k8s-events": [("", "", "")], "k8s-objects": [("", "", "")]},
+              f"event rows and object rows are both there, and each has no scope name, no log file and no mark of an unverified sender, which %API_ROW% in the alerts relies on ({kinds})")
         n = names(where)
         check(n == ["waits"], f"the alert's where over the collector's rows counts exactly the definition that waits: {n}")
 

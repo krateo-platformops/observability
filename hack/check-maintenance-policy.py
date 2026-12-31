@@ -7,13 +7,17 @@ in hack/maintenance-policy.yaml, with one short reason each. This check reads th
   - a default alert has no line in the table (a new alert must be decided, with a reason);
   - a table line names no default alert, or its policy is not Ignore, Suppress or decide, or its reason is empty;
   - the table says Ignore and the alert does not set maintenancePolicy: Ignore, or the table says Suppress or decide and the alert sets Ignore;
-  - an alert sets a maintenancePolicy that is not Suppress or Ignore.
+  - an alert sets a maintenancePolicy that is not Suppress or Ignore;
+  - docs/maintenance-windows.md does not say how many default alerts there are and how many set Ignore, or says another number than values.yaml gives.
+    Two branches that each add an alert can write the same number, and git then joins them without a word;
+  - another page (README.md, docs/, not docs/log.md) names a total number of default alerts: nothing would keep it right.
 It prints how many alerts wait for a decision ("decide"): they set nothing, which is what Suppress is, until someone decides.
 
 Run: python3 hack/check-maintenance-policy.py [repo-root]      python3 hack/check-maintenance-policy.py --self-test
 Exit 0 = every alert is decided and agrees with its line.
 """
 import pathlib
+import re
 import sys
 
 import yaml
@@ -49,6 +53,25 @@ def judge(alerts, table):
     return problems
 
 
+SAYS = re.compile(r"Of the (\d+) default alerts, (\d+) set `Ignore`")
+TOTAL = re.compile(r"(?<![\d.])\b\d+ default alerts\b|\bdefault render has \d+ alerts\b", re.I)
+PAGE = "docs/maintenance-windows.md"
+
+
+def judge_docs(alerts, pages):
+    """pages: path -> text. The one sentence with the numbers is in PAGE; no other page has a total."""
+    problems = []
+    have = (len(alerts), sum(a.get("maintenancePolicy") == "Ignore" for a in alerts))
+    said = [tuple(map(int, x)) for x in SAYS.findall(" ".join(pages.get(PAGE, "").split()))]
+    if said != [have]:
+        problems.append(f"{PAGE}: must say once \"Of the {have[0]} default alerts, {have[1]} set `Ignore`\", says {said or 'nothing'}")
+    for path, text in sorted(pages.items()):
+        text = " ".join(text.split())
+        for m in TOTAL.finditer(SAYS.sub("", text) if path == PAGE else text):
+            problems.append(f"{path}: \"{m[0]}\" is a total that nothing keeps right; leave the number out")
+    return problems
+
+
 def self_test():
     a = [{"name": "x"}, {"name": "y", "maintenancePolicy": "Ignore"}]
     ok = {"x": {"policy": "Suppress", "why": "a restart is the cause"}, "y": {"policy": "Ignore", "why": "tampering is not downtime"}}
@@ -62,6 +85,17 @@ def self_test():
         (judge(a, {**ok, "x": {"policy": "decide", "why": ""}}), ["x: the reason"]),
         (judge([{"name": "x", "maintenancePolicy": "Never"}, a[1]], ok), ["x: maintenancePolicy is"]),
         (judge(a, {**ok, "x": {"policy": "decide", "why": "to be decided by the owner"}}), []),
+    ]
+    good = "Of the 2 default alerts, 1\n  set `Ignore`."
+    bad += [
+        (judge_docs(a, {PAGE: good, "docs/x.md": "about 80 alerts, and the default alerts"}), []),
+        (judge_docs(a + [{"name": "z"}], {PAGE: good}), ["must say once \"Of the 3 default alerts, 1 set"]),
+        (judge_docs(a, {PAGE: good.replace("1", "2")}), ["says [(2, 2)]"]),
+        (judge_docs(a, {PAGE: "no number"}), ["says nothing"]),
+        (judge_docs(a, {PAGE: good, "docs/x.md": "as on the 26\ndefault alerts"}), ["docs/x.md: \"26 default alerts\""]),
+        (judge_docs(a, {PAGE: good, "docs/x.md": "Of the 1 default alerts, 1 set `Ignore`."}), ["docs/x.md: \"1 default alerts\""]),
+        (judge_docs(a, {PAGE: good, "docs/x.md": "From 0.1.137 default alerts say so"}), []),
+        (judge_docs(a, {PAGE: good, "docs/x.md": "the default render has 41 Alerts"}), ["docs/x.md: \"default render has 41 Alerts\""]),
     ]
     failures = 0
     for got, want in bad:
@@ -79,7 +113,8 @@ def main():
     root = pathlib.Path(args[0] if args else ".")
     alerts = yaml.safe_load((root / "charts/krateo-observability/values.yaml").read_text())["defaultAlerts"]["alerts"]
     table = yaml.safe_load((root / "hack/maintenance-policy.yaml").read_text()) or {}
-    problems = judge(alerts, table)
+    pages = {str(p.relative_to(root)): p.read_text(encoding="utf-8") for p in [root / "README.md", *sorted((root / "docs").rglob("*.md"))] if p != root / "docs/log.md"}
+    problems = judge(alerts, table) + judge_docs(alerts, pages)
     kinds = [r.get("policy") for r in table.values() if isinstance(r, dict)]
     print(f"{len(alerts)} default alerts: {kinds.count('Ignore')} Ignore, {kinds.count('Suppress')} Suppress, "
           f"{kinds.count('decide')} waiting for a decision, {len(problems)} problem(s)")

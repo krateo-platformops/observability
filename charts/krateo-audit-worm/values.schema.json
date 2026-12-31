@@ -162,6 +162,12 @@
         "queryTimeoutSeconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "periodDays": {
+          "type": "integer",
+          "description": "Not for use yet: leave it 0. The number of days the sealer writes into new seals.",
+          "minimum": 0,
+          "maximum": 36500
         }
       }
     },
@@ -241,6 +247,21 @@
             "retentionDays": {
               "type": "integer",
               "minimum": 0
+            }
+          }
+        },
+        "pin": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Not for use yet: leave both as they are. Number and hash of a seal that the verifier compares the chain with.",
+          "properties": {
+            "seq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sealHash": {
+              "type": "string",
+              "pattern": "^([0-9a-f]{64})?$"
             }
           }
         }

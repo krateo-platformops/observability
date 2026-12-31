@@ -16,6 +16,10 @@
 #               traces listed and logs not: 0 log records and no planted word at the destination, no failed send counted by the agent,
 #               and the same run on the chart as it was before shows the failures.
 #               Docker only, no cluster.
+#   queue       the egress collector with its queue on disk (delivery.queueStorage), counted id by id: replaced and killed while the
+#               destination is away, a full queue, a full disk, damaged files, the way back; the queue in memory is the control.
+#   counters    the egress collector's own counters of records not delivered, through the node collector (this one and an older tag) into a real ClickHouse, and
+#               the alert on them: quiet while records are delivered, firing on each reason.
 #   render      helm template only: every chart renders byte for byte what the branch point rendered with the key
 #               unset, exactly the intended pipelines gain the exporter with it set, every guard fails with its
 #               message, and the schema types the keys and sets no default.
@@ -46,6 +50,10 @@ on:
       - "tests/export-docker.py"
       - "tests/export-fields-docker.py"
       - "tests/export-nop-agent-docker.py"
+      - "tests/export-queue-storage-docker.py"
+      - "tests/export-loss-counters-docker.py"
+      - "tests/fixtures/export-loss-alert.yaml"
+      - "tests/chart_schema.py"
       - "charts/otel-collector-daemonset/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
@@ -72,6 +80,10 @@ on:
       - "tests/export-docker.py"
       - "tests/export-fields-docker.py"
       - "tests/export-nop-agent-docker.py"
+      - "tests/export-queue-storage-docker.py"
+      - "tests/export-loss-counters-docker.py"
+      - "tests/fixtures/export-loss-alert.yaml"
+      - "tests/chart_schema.py"
       - "charts/otel-collector-daemonset/**"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
@@ -134,6 +146,46 @@ jobs:
         run: python3 tests/export-fields-docker.py .
       - name: A signal no destination lists is accepted and discarded; the node agent counts no failed send (and the control that it did before)
         run: python3 tests/export-nop-agent-docker.py .
+
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The queue on disk through a restart, a kill, a full queue, a full disk, damaged files and the way back
+        run: python3 tests/export-queue-storage-docker.py .
+
+  counters:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          # the test renders an older node collector from its tag
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The export collector's counters of records not delivered reach the store, and the alert on them
+        run: python3 tests/export-loss-counters-docker.py .
 
   render:
     runs-on: ubuntu-latest

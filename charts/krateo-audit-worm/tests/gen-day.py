@@ -8,6 +8,9 @@ tests/export-flow.py compares them with what the Job really wrote. The rules her
   * every day from the first to the last closed one has a manifest; a day no window starts in is kind=no_window
   * a rows part holds whole seals, sorted by (seal_seq, row_hash); gzip -n; manifest.json last
 
+Two forms of a seal: SECOND_FROM=N makes seal N and all after it seals of the second form (default 0: none). SECOND_BAD=NAME:N changes seal N for a test: first_again (it is of the
+first form), no_digest (it names no digest), digest_again (it names one), newest_off (it names another time).
+
     gen-day.py OUTDIR            writes the default chain below to OUTDIR/<YYYY-MM-DD>/
 """
 import datetime
@@ -48,7 +51,10 @@ def preimage_for(n):
 
 def make_chain(ends, rows_per_window):
     """ends: window_end in ns, ascending. rows_per_window: row count of each window. Returns the seals with their rows."""
-    seals, prev_hash, prev_end, n = [], GENESIS, 0, 0
+    second = int(os.environ.get("SECOND_FROM", "0"))
+    bad, _, bad_seq = os.environ.get("SECOND_BAD", "").partition(":")
+    bad = {bad: int(bad_seq)} if bad else {}
+    seals, figures, prev_hash, prev_end, n = [], [], GENESIS, 0, 0
     for seq, (end, count) in enumerate(zip(ends, rows_per_window), 1):
         rows = []
         for _ in range(count):
@@ -57,9 +63,18 @@ def make_chain(ends, rows_per_window):
             rows.append((sha(pre), pre))
         rows.sort(key=lambda r: r[0])
         segment = sha("".join(r[0] for r in rows).encode())
-        seal = sha((segment + prev_hash).encode())
+        newest = end - 5 * NS if rows else 0
+        more = {}
+        if second and seq >= second and bad.get("first_again") != seq:
+            digest = sha("\n".join(figures).encode()) if (seq == second and seq > 1 and bad.get("no_digest") != seq) or bad.get("digest_again") == seq else ""
+            named = newest + 1 if bad.get("newest_off") == seq else newest
+            more = dict(form=2, newest_ns=named, period_days=739, earlier_digest=digest)
+            seal = sha(f"krateo-audit-seal/2|{seq}|{prev_end}|{end}|{count}|{named}|739|{segment}|{prev_hash}|{digest}".encode())
+        else:
+            seal = sha((segment + prev_hash).encode())
+        figures.append(f"{seq}|{prev_end}|{end}|{count}|{newest}")
         seals.append(dict(seal_seq=seq, window_start_ns=prev_end, window_end_ns=end, row_count=count, segment_hash=segment,
-                          prev_seal_hash=prev_hash, seal_hash=seal, sealed_at_ns=end + NS, rows=rows))
+                          prev_seal_hash=prev_hash, seal_hash=seal, sealed_at_ns=end + NS, rows=rows, **more))
         prev_hash, prev_end = seal, end
     return seals
 

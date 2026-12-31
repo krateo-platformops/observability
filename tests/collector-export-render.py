@@ -22,6 +22,15 @@
      what is allowed), and with both unset or empty the render is byte-identical to the last release without them
      (BASELINE_FIELDS). Controls: the identity comparison fails once a kind is listed
 
+  7. `delivery.queueStorage`: off, the render is the last release's, byte for byte, except the version in the labels and
+     checksum/config (BASELINE_QUEUE); on, a StatefulSet with a volume per replica, a headless Service, a byte-limited queue
+     in a file for every exporter, and the file check before the collector; every size the render refuses, with a control
+
+  8. `selfTelemetry`: nothing without an endpoint; with one, a pipeline of its own that reaches no destination, and its egress rule
+
+  9. the memory limits: GOMEMLIMIT follows limits.memory, the limiter's room, a request's limit on every receiver of the senders, requests in bytes
+     for every destination while the queue is in memory, and the sum in docs/export.md is right for what is rendered
+
 Run: python3 tests/collector-export-render.py [repo-root]    (needs helm and PyYAML; nothing is downloaded)
 """
 import re
@@ -39,6 +48,7 @@ FIXTURE = "charts/otel-collector-export/ci/default-values.yaml"
 BASELINE_REF = "3803214"  # origin/main before externalSecrets: chart 0.1.2
 BASELINE_NO_SIGNALS = "8426a73"  # origin/main before scope.include[].signals: chart 0.1.6
 BASELINE_FIELDS = "0981306"  # origin/main before scope.include and fields: chart 0.1.3
+BASELINE_QUEUE = "82fa0c1"  # origin/main before delivery.queueStorage: chart 0.1.9
 failures = []
 
 
@@ -47,6 +57,23 @@ def check(ok, what):
     if not ok:
         failures.append(what)
     return ok
+
+
+def as_known(chart):
+    """What 0.1.10 changes for every installation (the memory limits), made in an older chart too, so that the comparisons show any OTHER difference."""
+    batch = '(dict "sizer" "bytes" "min_size" 0 "max_size" 4194304)'
+    for name, pairs in (("_helpers.tpl", (
+            ('"check_interval" "5s" "limit_percentage" 80 "spike_limit_percentage" 25', '"check_interval" "1s" "limit_percentage" 80 "spike_limit_percentage" 35'),
+            ('"queue_size" (int64 $q.queueSize))', f'"queue_size" (int64 $q.queueSize) "batch" {batch})'),
+            ('(dict "endpoint" "${env:MY_POD_IP}:4317")', '(dict "endpoint" "${env:MY_POD_IP}:4317" "max_recv_msg_size_mib" 4)'),
+            ('(dict "endpoint" "${env:MY_POD_IP}:4319")', '(dict "endpoint" "${env:MY_POD_IP}:4319" "max_recv_msg_size_mib" 4)'))),
+            ("deployment.yaml", (("                  fieldPath: metadata.name\n", '                  fieldPath: metadata.name\n            - name: GOMEMLIMIT\n              value: "409MiB"\n'),))):
+        f = pathlib.Path(chart) / "templates" / name
+        text = f.read_text()
+        for old, new in pairs:
+            check(text.count(old) == 1, f"the older chart has the old setting once (changed for the comparison): {old.strip()[:70]}")
+            text = text.replace(old, new)
+        f.write_text(text)
 
 
 def render(root, values, *extra):
@@ -233,9 +260,9 @@ def main():
 
     print("== 2. what a good render builds")
     cfg = relay(docs)
-    check(cfg["receivers"] == {"otlp": {"protocols": {"grpc": {"endpoint": "${env:MY_POD_IP}:4317"}}},
-                               "otlp/audit": {"protocols": {"grpc": {"endpoint": "${env:MY_POD_IP}:4319"}}}},
-          "receivers: otlp on 4317 and otlp/audit on 4319, gRPC only")
+    check(cfg["receivers"] == {"otlp": {"protocols": {"grpc": {"endpoint": "${env:MY_POD_IP}:4317", "max_recv_msg_size_mib": 4}}},
+                               "otlp/audit": {"protocols": {"grpc": {"endpoint": "${env:MY_POD_IP}:4319", "max_recv_msg_size_mib": 4}}}},
+          "receivers: otlp on 4317 and otlp/audit on 4319, gRPC only, one request at most 4 MiB")
     pipes = cfg["service"]["pipelines"]
     check(sorted(pipes) == ["logs", "logs/audit", "metrics", "traces"], f"pipelines: logs, metrics, traces, logs/audit ({sorted(pipes)})")
     check(all(pipes[p]["receivers"] == ["otlp"] for p in ("logs", "metrics", "traces")) and pipes["logs/audit"]["receivers"] == ["otlp/audit"],
@@ -459,6 +486,8 @@ def main():
         if arch.returncode != 0:
             check(False, f"the baseline chart at {BASELINE_REF} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
         else:
+            as_known(tmp / CHART)
+
             def without_error_full(text):
                 """The render as sorted YAML objects, minus the ONE intended difference of 0.1.6 against a base that predates it: the built-in
                 error_full condition at the end of the logs filter (so any other difference still shows)."""
@@ -615,6 +644,8 @@ def main():
         if arch.returncode != 0:
             check(False, f"the baseline chart at {BASELINE_FIELDS} is available (git history needed: fetch-depth 0): {arch.stderr.strip()[-200:]}")
         else:
+            as_known(tmp / CHART)
+
             def norm6(text, old):
                 text = re.sub(r"otel-collector-export-\d+\.\d+\.\d+", "otel-collector-export-VERSION", without_app_version(text))
                 return "\n".join(l for l in without_error_full(text).splitlines() if "checksum/config" not in l)
@@ -694,6 +725,130 @@ def main():
           "all three signals listed: no nop exporter, in no pipeline (the render is what it was)")
     two = relay(docs_of(render(root, {"destinations": [dest(name="a", signals=["logs"]), dest(name="b", signals=["metrics", "traces"])]})))
     check(all("nop" not in p["exporters"] for p in two["service"]["pipelines"].values()), "two destinations that together list all three: no nop")
+
+    print("== 7. delivery.queueStorage")
+    queue_on = {"delivery": {"queueStorage": {"enabled": True}}}
+    with tempfile.TemporaryDirectory() as tmp7:
+        arch = subprocess.run(f"git -C {root} archive {BASELINE_QUEUE} charts/otel-collector-export | tar -x -C {tmp7}", shell=True, capture_output=True, text=True)
+        check(arch.returncode == 0, f"the chart at {BASELINE_QUEUE} is available (git history needed: fetch-depth 0)" + arch.stderr.strip()[-200:])
+        as_known(pathlib.Path(tmp7) / CHART)
+
+        def plain(text):
+            text = re.sub(r"helm\.sh/chart: otel-collector-export-\d+\.\d+\.\d+", "helm.sh/chart: VERSION", text)
+            return re.sub(r"checksum/config: \"[0-9a-f]{64}\"", "checksum/config: SUM", text)
+        for label, vals in (("destinations only", {"destinations": [dest(), grpc(signals=["audit"])]}), ("the CI fixture", fixture),
+                            ("three replicas, scope, fields", {**fixture, "replicaCount": 3, "scope": {"namespaces": ["a-.*"]}, "fields": {"logs": {"body": True}}})):
+            old = render(pathlib.Path(tmp7), vals)
+            new = render(root, vals)
+            check(old.returncode == 0 and new.returncode == 0, f"{label}: the baseline and this chart render")
+            check(plain(old.stdout) == plain(new.stdout), f"{label}: with the option off the render is byte-identical except the version, checksum/config and the memory limiter's interval")
+        check(relay(docs_of(render(root, fixture)))["processors"]["memory_limiter"] == {"check_interval": "1s", "limit_percentage": 80, "spike_limit_percentage": 35},
+              "the memory limiter looks every second")
+        check(plain(render(pathlib.Path(tmp7), fixture).stdout) != plain(render(root, {**fixture, **queue_on}).stdout), "CONTROL: the comparison fails with the option on")
+
+    r7 = render(root, {**fixture, "replicaCount": 2, **queue_on})
+    check(r7.returncode == 0, "the option renders with two replicas" + ("" if r7.returncode == 0 else f": {r7.stderr[-300:]}"))
+    docs7 = docs_of(r7)
+    check(len(kind(docs7, "StatefulSet")) == 1 and not kind(docs7, "Deployment"), "a StatefulSet, and no Deployment")
+    ss = kind(docs7, "StatefulSet")[0]["spec"]
+    pod7 = ss["template"]["spec"]
+    check(ss["replicas"] == 2 and ss["volumeClaimTemplates"][0]["metadata"]["name"] == "queue"
+          and ss["volumeClaimTemplates"][0]["spec"] == {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "4Gi"}}},
+          "one volume per replica, 4Gi, of the cluster's default class")
+    head = [s for s in kind(docs7, "Service") if s["metadata"]["name"] == ss["serviceName"]]
+    check(len(head) == 1 and head[0]["spec"]["clusterIP"] == "None" and len(kind(docs7, "Service")) == 2, "its headless Service is rendered beside the senders' one")
+    check(pod7["securityContext"]["fsGroupChangePolicy"] == "OnRootMismatch" and pod7["securityContext"]["fsGroup"] == 10001, "fsGroup 10001, set on the volume once")
+    init7, main7 = pod7["initContainers"][0], pod7["containers"][0]
+    check(init7["securityContext"] == main7["securityContext"] and main7["securityContext"]["readOnlyRootFilesystem"] is True, "the file check runs as restricted as the collector")
+    check(all({"name": "queue", "mountPath": "/var/lib/otelcol"} in c["volumeMounts"] for c in (init7, main7)), "both mount the volume")
+    cm7 = kind(docs7, "ConfigMap")[0]["data"]
+    check(init7["command"][-2:] == ["/var/lib/otelcol/queue", str(6 * 67108864)], "it waits while less than queueBytes for each of the 6 queue files is free on the volume")
+    check(cm7["queue-file-check.py"].strip() == (root / CHART / "files/queue-file-check.py").read_text().strip(), "the script in the ConfigMap is the chart's file")
+    rl7 = relay(docs7)
+    fs7 = rl7["extensions"]["file_storage"]
+    q7 = [e["sending_queue"] for n, e in rl7["exporters"].items() if n != "nop"]
+    check(len(q7) == 2 and all(q["storage"] == "file_storage" and q["sizer"] == "bytes" and q["queue_size"] == 67108864 and q["block_on_overflow"] is False for q in q7),
+          "every exporter's queue is in a file, limited in bytes, and drops instead of blocking")
+    check(rl7["service"]["extensions"] == ["health_check", "file_storage"] and fs7["max_size"] == 3 * 67108864 and fs7["recreate"] is True and fs7["fsync"] is True
+          and fs7["compaction"]["rebound_needed_threshold_mib"] * 1048576 < fs7["max_size"], "the storage extension runs; a file may grow to three times its queue")
+    check(all(p["processors"][0] == "memory_limiter" and "filter/scope" in p["processors"] for p in rl7["service"]["pipelines"].values() if p["exporters"] != ["nop"]),
+          "every pipeline filters before its exporters, so before the queue")
+    own = render(root, {**fixture, "delivery": {"queueStorage": {"enabled": True, "storageClassName": "fast", "fsync": False}}})
+    check(kind(docs_of(own), "StatefulSet")[0]["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"] == "fast"
+          and relay(docs_of(own))["extensions"]["file_storage"]["fsync"] is False, "storageClassName and fsync are taken over")
+
+    # the fixture has 6 queue files (2 destinations x 3 kinds; audit shares the logs' file): 6 x 9 x queueBytes
+    def sized(size, qb):
+        return render(root, {**fixture, "delivery": {"queueStorage": {"enabled": True, "size": size, "queueBytes": qb}}})
+    for label, size, qb, want in (("a volume one Mi too small", "431Mi", 8388608, "is too small: 6 queue files"), ("a queue below 4 MiB", "4Gi", 1048576, "at least 4194304"),
+                                  ("a size without a unit", "4000000000", 8388608, "whole number of Mi, Gi or Ti"), ("a fraction", "1.5Gi", 8388608, "whole number of Mi, Gi or Ti"),
+                                  ("a decimal unit", "4G", 8388608, "whole number of Mi, Gi or Ti")):
+        b7 = sized(size, qb)
+        check(b7.returncode != 0 and want in b7.stderr, f"refused: {label}" + ("" if want in b7.stderr else f" (got: {b7.stderr[-200:]})"))
+    for size, qb in (("432Mi", 8388608), ("4Gi", 4194304)):
+        c7 = sized(size, qb)
+        check(c7.returncode == 0, f"CONTROL: {size} with queueBytes {qb} renders" + ("" if c7.returncode == 0 else f": {c7.stderr[-200:]}"))
+
+    print("== 8. selfTelemetry")
+    st8 = {"selfTelemetry": {"endpoint": "node-local.krateo-system.svc:4317"}}
+    none8 = render(root, {**fixture, "selfTelemetry": {"enabled": False, **st8["selfTelemetry"]}})
+    check(none8.returncode == 0 and none8.stdout == render(root, fixture).stdout, "no endpoint, or enabled false: nothing is rendered for it")
+    r8 = render(root, {**fixture, **st8})
+    check(r8.returncode == 0, "an endpoint renders" + ("" if r8.returncode == 0 else f": {r8.stderr[-300:]}"))
+    docs8 = docs_of(r8)
+    rl8 = relay(docs8)
+    dest8 = {n for n in rl8["exporters"] if n not in ("nop", "otlp_grpc/own.telemetry")}
+    own8 = rl8["service"]["pipelines"]["metrics/self"]
+    check(own8 == {"receivers": ["otlp/self"], "processors": ["filter/self", "transform/self", "batch/self"], "exporters": ["otlp_grpc/own.telemetry"]},
+          "the counters have a pipeline of their own, to the named collector and to no destination")
+    check(dest8 and all("otlp_grpc/own.telemetry" not in p["exporters"] and "otlp/self" not in p["receivers"] for n, p in rl8["service"]["pipelines"].items() if n != "metrics/self"),
+          "no other pipeline reads or sends them")
+    check(rl8["receivers"]["otlp/self"]["protocols"] == {"grpc": {"endpoint": "127.0.0.1:4327"}}, "their receiver listens on the loopback only")
+    check(any("krateo_export_records_lost" in c for c in rl8["processors"]["filter/scope"]["metrics"]["metric"]), "a copy of them that comes back does not leave")
+    check(rl8["processors"]["transform/self"]["metric_statements"][0]["statements"][-1] == 'keep_keys(attributes, ["reason", "signal", "exporter", "receiver", "transport", "error.type", "error.permanent"])',
+          "only named labels are kept: the collector's own server.address, server.port and url.path are not")
+    tm8 = rl8["service"]["telemetry"]["metrics"]
+    check('attributes["error.type"] == "Shutdown"' in rl8["processors"]["filter/self"]["metrics"]["datapoint"] and tm8["level"] == "detailed",
+          "a send that the collector's own stop interrupts is left out, and the level is the one that sets error.type")
+    check(len(tm8["views"]) == 9 and all(v["stream"] == {"aggregation": {"drop": {}}} for v in tm8["views"]) and not any("send_failed" in str(v) for v in tm8["views"]),
+          "the views drop what the normal level does not have, and none touches the counters of failed sends")
+    check(set(relay(docs_of(render(root, fixture)))["service"]["telemetry"]["metrics"]) == {"readers"}, "without selfTelemetry no level and no views are set")
+    disk8 = relay(docs_of(render(root, {**fixture, **st8, **queue_on})))
+    check("storage" not in disk8["exporters"]["otlp_grpc/own.telemetry"]["sending_queue"], "queue on disk: the counters' own queue is not on the disk")
+    egress8 = kind(docs8, "NetworkPolicy")[0]["spec"]["egress"][-1]
+    check(egress8 == {"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "opentelemetry-collector"}}}], "ports": [{"protocol": "TCP", "port": 4317}]},
+          "the NetworkPolicy lets them out to the node collector's pods, on that port")
+    peers8 = [{"namespaceSelector": {}, "podSelector": {"matchLabels": {"a": "b"}}}]
+    own_peers = render(root, {**fixture, "selfTelemetry": {**st8["selfTelemetry"], "peers": peers8}})
+    check(kind(docs_of(own_peers), "NetworkPolicy")[0]["spec"]["egress"][-1]["to"] == peers8, "selfTelemetry.peers replaces them")
+    for bad8 in ("http://node-local:4317", "node-local"):
+        b8 = render(root, {**fixture, "selfTelemetry": {"endpoint": bad8}})
+        check(b8.returncode != 0 and "must be host:port" in b8.stderr, f"refused: the endpoint {bad8}")
+
+    print("== 9. the memory limits")
+
+    def gomem(values):
+        c9 = (kind(docs_of(render(root, values)), "Deployment") + kind(docs_of(render(root, values)), "StatefulSet"))[0]["spec"]["template"]["spec"]["containers"][0]
+        return [e["value"] for e in c9["env"] if e["name"] == "GOMEMLIMIT"]
+    for limits, want in ((None, ["409MiB"]), ({"memory": "1Gi"}, ["819MiB"]), ({"memory": "1536Mi"}, ["1228MiB"]), ({"memory": "1G"}, []), ({"memory": None}, [])):
+        got9 = gomem({**fixture, **({"resources": {"limits": limits}} if limits else {})})
+        check(got9 == want, f"GOMEMLIMIT with limits {limits or 'by default'}: {got9}")
+    check(gomem({**fixture, **queue_on}) == ["409MiB"], "GOMEMLIMIT is set with the queue on disk too")
+    mem9 = relay(docs_of(render(root, {**fixture, **st8})))
+    mib = 1048576
+    rx9 = {n: r["protocols"]["grpc"].get("max_recv_msg_size_mib") for n, r in mem9["receivers"].items() if n != "otlp/self"}
+    check(rx9 == {"otlp": 4, "otlp/audit": 4}, f"one incoming request may have 4 MiB, on both ports ({rx9})")
+    out9 = {n: e["sending_queue"] for n, e in mem9["exporters"].items() if n not in ("nop", "otlp_grpc/own.telemetry")}
+    check(len(out9) == 2 and all(q["batch"] == {"sizer": "bytes", "min_size": 0, "max_size": 4 * mib} for q in out9.values()), "every destination gets requests of at most 4 MiB, and nothing waits for more")
+    check(all(q["batch"]["max_size"] >= max(rx9.values()) * mib for q in out9.values()), "a record that can come in fits into a request that goes out")
+    check(all("batch" not in e["sending_queue"] for e in disk8["exporters"].values() if "sending_queue" in e), "with the queue on disk the exporters' queues are as they were")
+    lim9 = mem9["processors"]["memory_limiter"]
+    soft9 = 512 * (lim9["limit_percentage"] - lim9["spike_limit_percentage"]) // 100
+    copies9 = 3 * max(q["num_consumers"] for q in out9.values()) * 2 * 4
+    data9 = soft9 + 9 + copies9 + 10 * 2 * 4
+    check((soft9, copies9, data9) == (230, 96, 415) and data9 + 40 < 512, f"calculated for 512Mi and one destination: {soft9} + 9 + {copies9} + 80 = {data9} MiB of data, with the process itself {data9 + 40}")
+    page9 = (root / "docs/export.md").read_text()
+    check(all(f"| {w} |" in page9 for w in (soft9, copies9, f"**{data9}**", f"**{data9 + 40}**")), "docs/export.md has these numbers")
 
     print(f"{len(failures)} failure(s)")
     return 1 if failures else 0

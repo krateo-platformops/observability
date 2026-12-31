@@ -1,0 +1,41 @@
+suite: the pinned seal reaches both runs of the verifier, and only when it is set
+templates:
+  - templates/cronjob-verify.yaml
+tests:
+  - it: nothing is pinned by default
+    documentIndex: 0
+    asserts:
+      - notExists:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "VERIFY_PIN_SEQ")]
+      - notExists:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "VERIFY_PIN_HASH")]
+  - it: a pin reaches the hourly run, its number never in scientific notation
+    documentIndex: 0
+    set:
+      verify.pin.seq: 12345678
+      verify.pin.sealHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    asserts: &pinned
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "VERIFY_PIN_SEQ")].value
+          value: "12345678"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env[?(@.name == "VERIFY_PIN_HASH")].value
+          value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  - it: and the daily full run
+    documentIndex: 1
+    set:
+      verify.pin.seq: 12345678
+      verify.pin.sealHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    asserts: *pinned
+  - it: a number without a hash is refused
+    set:
+      verify.pin.seq: 5
+    asserts:
+      - failedTemplate:
+          errorPattern: "a pinned seal needs its hash"
+  - it: a hash without a number is refused
+    set:
+      verify.pin.sealHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    asserts:
+      - failedTemplate:
+          errorPattern: "name the pinned seal's number too"

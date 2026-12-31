@@ -1,0 +1,26 @@
+{{- if (.Values.delivery.queueStorage | default dict).enabled }}
+{{- /* The StatefulSet's own Service. The senders use the other one (service.yaml), whose name is the contract. */}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "otel-collector-export.fullname" . }}-headless
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "otel-collector-export.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    {{- include "otel-collector-export.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: otlp
+      port: 4317
+      targetPort: otlp
+      protocol: TCP
+      appProtocol: grpc
+    - name: otlp-audit
+      port: 4319
+      targetPort: otlp-audit
+      protocol: TCP
+      appProtocol: grpc
+{{- end }}

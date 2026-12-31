@@ -49,7 +49,12 @@ data:
         segment_hash   String,
         prev_seal_hash String,
         seal_hash      String,
-        sealed_at      DateTime64(9)
+        sealed_at      DateTime64(9),
+        -- four more columns; a table made without them gets them from krateo-observability's schema Job
+        seal_form      UInt8 DEFAULT 1,
+        newest_ns      Int64 DEFAULT 0,
+        period_days    UInt32 DEFAULT 0,
+        earlier        Array(Tuple(UInt64, Int64)) DEFAULT []
     )
     ENGINE = MergeTree
     ORDER BY seal_seq
@@ -172,6 +177,139 @@ data:
     FROM checked
     FORMAT TSVRaw;
 
+  # The range check for a seal table with the four more columns (seal_form, newest_ns, period_days, earlier): same parameters and the same one line of output as the file above.
+  # lib.sh's chain_range picks the file by the table's columns. Problem names besides that file's: form, count, newest, period, earlier, figures.
+  verify-chain-range-2.sql: |
+    WITH
+        (SELECT min(seal_seq) FROM {{ .Values.sealTable }} WHERE seal_form = 2 AND seal_seq >= 1) AS first2,
+        (SELECT any(earlier) FROM {{ .Values.sealTable }} WHERE seal_form = 2 AND seal_seq = (SELECT min(seal_seq) FROM {{ .Values.sealTable }} WHERE seal_form = 2 AND seal_seq >= 1)) AS figures,
+        (
+            SELECT lower(hex(SHA256(arrayStringConcat(arrayMap(
+                r -> concat(toString(r.1), '|', toString(r.2), '|', toString(r.3), '|', toString(r.4), '|', toString(r.5)),
+                arraySort(groupArray((s.seal_seq, toUnixTimestamp64Nano(s.window_start), toUnixTimestamp64Nano(s.window_end), f.c, f.n)))), '\n'))))
+            FROM (SELECT seal_seq, window_start, window_end FROM {{ .Values.sealTable }}
+                  WHERE seal_seq >= 1 AND seal_seq < (SELECT min(seal_seq) FROM {{ .Values.sealTable }} WHERE seal_form = 2 AND seal_seq >= 1)) AS s
+            LEFT JOIN (SELECT toUInt64(i) AS seal_seq, e.1 AS c, e.2 AS n
+                       FROM (SELECT earlier FROM {{ .Values.sealTable }} WHERE seal_form = 2 AND seal_seq >= 1 ORDER BY seal_seq LIMIT 1)
+                       ARRAY JOIN earlier AS e, arrayEnumerate(earlier) AS i) AS f
+                ON s.seal_seq = f.seal_seq
+        ) AS earlier_digest,
+        seals AS
+        (
+            SELECT
+                seal_seq, window_start, window_end, row_count, segment_hash, prev_seal_hash, seal_hash, seal_form, newest_ns, period_days, length(earlier) AS earlier_n,
+                lagInFrame(seal_seq, 1, {prev_seq:UInt64}) OVER w AS expected_seq,
+                lagInFrame(seal_hash, 1, {prev_hash:String}) OVER w AS expected_prev,
+                lagInFrame(window_end, 1, toDateTime64({prev_end:String}, 9)) OVER w AS expected_start
+            FROM {{ .Values.sealTable }}
+            WHERE seal_seq > {prev_seq:UInt64} AND seal_seq <= {hi:UInt64}
+            WINDOW w AS (ORDER BY seal_seq ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        ),
+        segments AS
+        (
+            SELECT s.seal_seq AS seal_seq, arrayStringConcat(arraySort(groupArray(w.row_hash)), '') AS row_hashes,
+                count() AS found_rows, toUnixTimestamp64Nano(max(w.Timestamp)) AS found_newest
+            FROM (SELECT 0 AS k, ingested_at, Timestamp, row_hash FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64({prev_end:String}, 9)) AS w
+            ASOF INNER JOIN (SELECT 0 AS k, seal_seq, window_start, window_end FROM {{ .Values.sealTable }} WHERE seal_seq > {prev_seq:UInt64} AND seal_seq <= {hi:UInt64}) AS s
+                ON w.k = s.k AND w.ingested_at > s.window_start
+            WHERE w.ingested_at <= s.window_end
+            GROUP BY s.seal_seq
+        ),
+        checked AS
+        (
+            SELECT
+                seal_seq, window_end,
+                if(match(seal_hash, '^[0-9a-f]{64}$'), seal_hash, '') AS clean_hash,
+                lower(hex(SHA256(row_hashes))) AS segment,
+                if(seal_form = 2,
+                    {{ include "krateo-audit-worm.sealHash2" (dict "seq" "seal_seq" "start" "toUnixTimestamp64Nano(window_start)" "end" "toUnixTimestamp64Nano(window_end)" "count" "row_count" "newest" "newest_ns" "period" "period_days" "segment" "segment" "prev" "prev_seal_hash" "earlier" "if(seal_seq = first2 AND seal_seq > 1, earlier_digest, '')") }},
+                    lower(hex(SHA256(concat(segment, prev_seal_hash))))) AS expected_hash,
+                arrayFilter(x -> x != '', [
+                    if(seal_seq != expected_seq + 1, concat(toString(seal_seq), ':sequence'), ''),
+                    if(window_start != expected_start OR window_end < window_start, concat(toString(seal_seq), ':window'), ''),
+                    if(clean_hash = '', concat(toString(seal_seq), ':hash'), ''),
+                    if(segment != segment_hash, concat(toString(seal_seq), ':segment'), ''),
+                    if(expected_hash != seal_hash, concat(toString(seal_seq), ':seal'), ''),
+                    if(prev_seal_hash != expected_prev, concat(toString(seal_seq), ':linkage'), ''),
+                    if(seal_form NOT IN (1, 2) OR (seal_form = 1 AND ((first2 > 0 AND seal_seq > first2) OR newest_ns != 0 OR period_days != 0)), concat(toString(seal_seq), ':form'), ''),
+                    if(seal_form = 2 AND row_count != found_rows, concat(toString(seal_seq), ':count'), ''),
+                    if(seal_form = 2 AND newest_ns != found_newest, concat(toString(seal_seq), ':newest'), ''),
+                    if(seal_form = 2 AND period_days = 0, concat(toString(seal_seq), ':period'), ''),
+                    if(earlier_n != if(seal_form = 2 AND seal_seq = first2, seal_seq - 1, 0), concat(toString(seal_seq), ':earlier'), ''),
+                    if(seal_form = 1 AND first2 > 0 AND seal_seq < first2 AND (arrayElement(figures, seal_seq).1 != found_rows OR arrayElement(figures, seal_seq).2 != found_newest), concat(toString(seal_seq), ':figures'), '')
+                ]) AS problems
+            FROM seals LEFT JOIN segments USING (seal_seq)
+            ORDER BY seal_seq
+        )
+    SELECT concat(
+        toString(count()), '|',
+        toString(max(seal_seq)), '|',
+        argMax(clean_hash, seal_seq), '|',
+        toString(argMax(window_end, seal_seq)), '|',
+        toString(length(arrayFlatten(groupArray(problems)))), '|',
+        arrayStringConcat(arraySlice(arrayFlatten(groupArray(problems)), 1, 50), ' '))
+    FROM checked
+    FORMAT TSVRaw;
+
+  # The range check before the first seal of the second form, together with the figures that seal carries, from one read. Parameters as in verify-chain-range.sql. First line: that
+  # file's one line. Then one line per seal: seal_seq|window start ns|window end ns|rows found|time of the newest row found in ns. Problem names besides that file's: rows, form.
+  start-second-form.sql: |
+    WITH
+        seals AS
+        (
+            SELECT
+                seal_seq, window_start, window_end, segment_hash, prev_seal_hash, seal_hash,
+                seal_form != 1 OR newest_ns != 0 OR period_days != 0 OR length(earlier) != 0 AS not_plain,
+                lagInFrame(seal_seq, 1, {prev_seq:UInt64}) OVER w AS expected_seq,
+                lagInFrame(seal_hash, 1, {prev_hash:String}) OVER w AS expected_prev,
+                lagInFrame(window_end, 1, toDateTime64({prev_end:String}, 9)) OVER w AS expected_start
+            FROM {{ .Values.sealTable }}
+            WHERE seal_seq > {prev_seq:UInt64} AND seal_seq <= {hi:UInt64}
+            WINDOW w AS (ORDER BY seal_seq ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        ),
+        segments AS
+        (
+            SELECT s.seal_seq AS seal_seq, arrayStringConcat(arraySort(groupArray(w.row_hash)), '') AS row_hashes,
+                count() AS found_rows, toUnixTimestamp64Nano(max(w.Timestamp)) AS found_newest, countIf(w.changed) AS changed_rows
+            FROM (SELECT 0 AS k, ingested_at, Timestamp, row_hash, row_hash != {{ include "krateo-audit-worm.rowHash" . }} AS changed
+                  FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64({prev_end:String}, 9)) AS w
+            ASOF INNER JOIN (SELECT 0 AS k, seal_seq, window_start, window_end FROM {{ .Values.sealTable }} WHERE seal_seq > {prev_seq:UInt64} AND seal_seq <= {hi:UInt64}) AS s
+                ON w.k = s.k AND w.ingested_at > s.window_start
+            WHERE w.ingested_at <= s.window_end
+            GROUP BY s.seal_seq
+        ),
+        checked AS
+        (
+            SELECT
+                seal_seq, window_start, window_end, found_rows, found_newest,
+                if(match(seal_hash, '^[0-9a-f]{64}$'), seal_hash, '') AS clean_hash,
+                lower(hex(SHA256(row_hashes))) AS segment,
+                arrayFilter(x -> x != '', [
+                    if(seal_seq != expected_seq + 1, concat(toString(seal_seq), ':sequence'), ''),
+                    if(window_start != expected_start OR window_end < window_start, concat(toString(seal_seq), ':window'), ''),
+                    if(clean_hash = '', concat(toString(seal_seq), ':hash'), ''),
+                    if(segment != segment_hash, concat(toString(seal_seq), ':segment'), ''),
+                    if(lower(hex(SHA256(concat(segment, prev_seal_hash)))) != seal_hash, concat(toString(seal_seq), ':seal'), ''),
+                    if(prev_seal_hash != expected_prev, concat(toString(seal_seq), ':linkage'), ''),
+                    if(not_plain, concat(toString(seal_seq), ':form'), ''),
+                    if(changed_rows != 0, concat(toString(seal_seq), ':rows'), '')
+                ]) AS problems
+            FROM seals LEFT JOIN segments USING (seal_seq)
+            ORDER BY seal_seq
+        )
+    SELECT concat(
+        toString(count()), '|',
+        toString(max(seal_seq)), '|',
+        argMax(clean_hash, seal_seq), '|',
+        toString(argMax(window_end, seal_seq)), '|',
+        toString(length(arrayFlatten(groupArray(problems)))), '|',
+        arrayStringConcat(arraySlice(arrayFlatten(groupArray(problems)), 1, 50), ' '), '\n',
+        arrayStringConcat(arrayMap(
+            r -> concat(toString(r.1), '|', toString(r.2), '|', toString(r.3), '|', toString(r.4), '|', toString(r.5)),
+            arraySort(groupArray((seal_seq, toUnixTimestamp64Nano(window_start), toUnixTimestamp64Nano(window_end), found_rows, found_newest)))), '\n'))
+    FROM checked
+    FORMAT TSVRaw;
+
   lib.sh: |
     # Shared by seal.sh and verify.sh.
     # With CHERR set (seal.sh and verify.sh do, when /work is writable) a failed query leaves its error text there, so that finalize can say WHICH table could not be read and with what
@@ -183,11 +321,15 @@ data:
     CH_CONNECT_TIMEOUT=${CH_CONNECT_TIMEOUT:-30}
     # --handshake_timeout_ms: without it a server that accepts the connection and never greets waits past connect/send/receive limits (measured: the client sat until the other end
     # closed). The wall-clock cap below is the backstop for a server that greets and then goes silent (a paused container) or anything else the client's own limits miss.
-    CHT="--connect_timeout=$CH_CONNECT_TIMEOUT --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((CH_QUERY_TIMEOUT + 10)) --receive_timeout=$((CH_QUERY_TIMEOUT + 10)) --max_execution_time=$CH_QUERY_TIMEOUT"
-    CH_HARD=$(( (CH_QUERY_TIMEOUT > CH_CONNECT_TIMEOUT ? CH_QUERY_TIMEOUT : CH_CONNECT_TIMEOUT) + 15 ))
-    CHW=""
-    if command -v timeout >/dev/null 2>&1; then CHW="timeout -k 5 $CH_HARD"; fi
-    CHTXT="Code: 209. Timeout exceeded: the client was stopped after $CH_HARD seconds without an answer (SOCKET_TIMEOUT)"
+    # A function, because one insert of seal.sh gets a shorter limit than the other queries.
+    ch_limits() {
+      CHT="--connect_timeout=$CH_CONNECT_TIMEOUT --handshake_timeout_ms=$((CH_CONNECT_TIMEOUT * 1000)) --send_timeout=$((CH_QUERY_TIMEOUT + 10)) --receive_timeout=$((CH_QUERY_TIMEOUT + 10)) --max_execution_time=$CH_QUERY_TIMEOUT"
+      CH_HARD=$(( (CH_QUERY_TIMEOUT > CH_CONNECT_TIMEOUT ? CH_QUERY_TIMEOUT : CH_CONNECT_TIMEOUT) + 15 ))
+      CHW=""
+      if command -v timeout >/dev/null 2>&1; then CHW="timeout -k 5 $CH_HARD"; fi
+      CHTXT="Code: 209. Timeout exceeded: the client was stopped after $CH_HARD seconds without an answer (SOCKET_TIMEOUT)"
+    }
+    ch_limits
     CHQ() {
       if [ -z "${CHERR:-}" ]; then
         _cq=0
@@ -227,12 +369,32 @@ data:
     # server-side (toJSONString escapes every value). EXTRA_MAP_ENTRIES is a
     # comma-led list of literal map entries built only from internal values
     # (status names, counts, seal numbers) — never from audit-row content.
+    # The text and the status may hold any character (sql_text). EXTRA_MAP_ENTRIES are part of the statement itself: numbers, hashes and fixed words, a text only through sql_text.
+    # Every status line is valid (tests/status-lines-docker.py). A WARN or ERROR line that the database answers with an error is written by emit_local: status, severity and text,
+    # without the extra entries, and with krateo.audit.line.reduced = 1. An INFO line is not: the run ends with the error. After a time limit the run ends too (finalize).
     emit() {
-      CHQ -q "SELECT concat('{\"timestamp\":\"', formatDateTime(now(),'%Y-%m-%dT%H:%i:%SZ','UTC'), '\",\"trace_id\":\"', lower(hex(rand64())), lower(hex(rand64())), '\",\"span_id\":\"', lower(hex(rand64())), '\",\"severity_text\":\"$3\",\"severity_number\":$4,\"body\":\"$5\",\"attributes\":', toJSONString(map('event.name','${EVENT:-krateo.audit.integrity}','service.name','$1','krateo.audit.status','$2'${6:-})), '}') FORMAT TSVRaw" || return $?
+      _etext=$(sql_text "$5"); _estatus=$(sql_text "$2"); _erc=0
+      CHQ -q "SELECT concat('{\"timestamp\":\"', formatDateTime(now(),'%Y-%m-%dT%H:%i:%SZ','UTC'), '\",\"trace_id\":\"', lower(hex(rand64())), lower(hex(rand64())), '\",\"span_id\":\"', lower(hex(rand64())), '\",\"severity_text\":\"$3\",\"severity_number\":$4,\"body\":\"$_etext\",\"attributes\":', toJSONString(map('event.name','${EVENT:-krateo.audit.integrity}','service.name','$1','krateo.audit.status','$_estatus'${6:-})), '}') FORMAT TSVRaw" || _erc=$?
+      _ea=""
+      case "$3:$_erc" in INFO:*|*:0|*:124|*:137|*:143|*:159|*:209|*:210) ;; *)
+        # does the database answer? A short question with limits of its own
+        _ea=$( unset CHERR; CH_QUERY_TIMEOUT=10; CH_CONNECT_TIMEOUT=5; ch_limits; CHQ -q "SELECT 1" 2>/dev/null ) || _ea="" ;;
+      esac
+      if [ "$_ea" = "1" ]; then
+        if [ -n "${CHERR:-}" ]; then rm -f "$CHERR"; fi
+        _elw=${LINE_WRITTEN:-0}
+        emit_local "$1" "$2" "$3" "$4" "$5" "the other fields of this line could not be written" ',"krateo.audit.line.reduced":"1"'
+        LINE_WRITTEN=$_elw; _erc=0
+      fi
+      [ "$_erc" = "0" ] || return "$_erc"
       # a line that is a verdict ends the story of the run: finalize adds nothing after it (a WARN line is a note, the run goes on)
       [ "$3" = "WARN" ] || LINE_WRITTEN=1
     }
 
+    # json_text TEXT: TEXT for the inside of a JSON string: a double quote, a backslash, a tab and a line feed become a space.
+    # sql_text TEXT: the same for the inside of a quoted SQL string: an apostrophe is doubled too.
+    json_text() { printf '%s' "$1" | tr '"\\\n\t' '    '; }
+    sql_text() { json_text "$1" | sed "s/'/''/g"; }
 
     # emit_local SERVICE STATUS SEV_TEXT SEV_NUM BODY ERROR: one OTel-shaped JSON line built WITHOUT the database (emit asks ClickHouse to build it,
     # which is the one thing that cannot work while ClickHouse is down). Every value is a name or a number the script chose, ERROR is cut to safe characters.
@@ -242,7 +404,7 @@ data:
       _m=""; [ "$1" != "krateo-audit-verifier" ] || _m=$(printf ',"krateo.audit.verify.mode":"%s"' "${VERIFY_MODE:-full}")
       _m="$_m${7:-}"
       printf '{"timestamp":"%s","trace_id":"%s","span_id":"%s","severity_text":"%s","severity_number":%s,"body":"%s","attributes":{"event.name":"%s","service.name":"%s","krateo.audit.status":"%s","krateo.audit.store.error":"%s"%s}}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$5" "${EVENT:-krateo.audit.integrity}" "$1" "$2" "$_e" "$_m"
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(od -An -N 16 -tx1 /dev/urandom | tr -d ' \n')" "$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')" "$3" "$4" "$(json_text "$5")" "${EVENT:-krateo.audit.integrity}" "$1" "$(json_text "$2")" "$_e" "$_m"
       LINE_WRITTEN=1
     }
 
@@ -297,10 +459,61 @@ data:
 
     ensure_schema() { ensure_schema_file /scripts/schema.sql; }
 
+    # The two forms of a seal: the column seal_form says which one a seal has, and each form has its own definition of the seal's hash (the second one's is the template
+    # krateo-audit-worm.sealHash2). A table without the four more columns holds the first form.
+    # seal_columns: how many of the four columns the seal table has: 0 (first form only) or 4. Any other answer is not a table this chart made.
+    seal_columns() {
+      CHQ -q "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = '{{ .Values.sealTable }}' AND name IN ('seal_form', 'newest_ns', 'period_days', 'earlier')"
+    }
+    # chain_range PREV_SEQ HI PREV_HASH PREV_END: the range check, in the file that fits the table (SEAL_COLS, from seal_columns).
+    chain_range() {
+      if [ "$SEAL_COLS" = "4" ]; then _cf=/scripts/verify-chain-range-2.sql; else _cf=/scripts/verify-chain-range.sql; fi
+      CHQ --param_prev_seq="$1" --param_hi="$2" --param_prev_hash="$3" --param_prev_end="$4" --queries-file "$_cf"
+    }
+    # chain_whole: the whole chain in one statement.
+    chain_whole() {
+      if [ "$SEAL_COLS" != "4" ]; then CHQ --queries-file /scripts/verify-chain.sql; return; fi
+      _cg=$(CHQ -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))") || return 1
+      _ch=$(CHQ -q "SELECT ifNull(max(seal_seq), 0) FROM {{ .Values.sealTable }}") || return 1
+      chain_range 0 "$_ch" "$_cg" "1970-01-01 00:00:00.000000000"
+    }
+    # zero_seal: a number check of its own. Prints zero_seal:<count>, nothing when there is nothing to say.
+    zero_seal() {
+      _zn=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq = 0") || return 2
+      case "$_zn" in ''|*[!0-9]*) echo "zero_seal: the query answered '$_zn', not a number" >&2; return 2 ;; esac
+      [ "$_zn" = "0" ] || printf ' zero_seal:%s' "$_zn"
+    }
+    # pin_problems: compares the chain with VERIFY_PIN_SEQ and VERIFY_PIN_HASH (verify.pin, not for use yet). Prints the problems, nothing without a pin.
+    # pin_invalid: a pin that is no number and hash ends the run as `unreadable`, with name=VERIFY_PIN_INVALID in the line.
+    pin_invalid() {
+      echo "$1" >&2
+      if [ -n "${CHERR:-}" ]; then echo "(VERIFY_PIN_INVALID)" > "$CHERR"; fi
+    }
+    pin_problems() {
+      _pn=${VERIFY_PIN_SEQ:-0}; _ph=${VERIFY_PIN_HASH:-}
+      case "$_pn" in ''|*[!0-9]*) pin_invalid "VERIFY_PIN_SEQ '$_pn' is not a number"; return 2 ;; esac
+      [ "$_pn" != "0" ] || return 0
+      case "$_ph" in *[!0-9a-f]*) pin_invalid "VERIFY_PIN_HASH is not 64 hex characters"; return 2 ;; esac
+      [ "${#_ph}" = "64" ] || { pin_invalid "VERIFY_PIN_HASH is not 64 hex characters"; return 2; }
+      _pr=$(CHQ -q "SELECT toUInt8(count() = 1 AND countIf(seal_hash = '$_ph') = 1) FROM {{ .Values.sealTable }} WHERE seal_seq = $_pn") || return 2
+      case "$_pr" in 1) ;; 0) printf ' pinned_seal:%s' "$_pn" ;; *) echo "pinned seal: the query answered '$_pr', not 0 or 1" >&2; return 2 ;; esac
+      if [ "$SEAL_COLS" = "4" ]; then
+        _pf=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq >= $_pn AND seal_form != 2") || return 2
+        case "$_pf" in ''|*[!0-9]*) echo "seals after the pin: the query answered '$_pf', not a number" >&2; return 2 ;; esac
+        [ "$_pf" = "0" ] || printf ' form_after_pin:%s' "$_pf"
+      else
+        printf ' form_after_pin:columns'
+      fi
+    }
+
     # chain_clean: 0 when the whole chain recomputes (the verifier's own chain query), every worm row still hashes to its row_hash, and no row
     # lies outside time; 1 otherwise. A signer that endorses an anchor or a late checkpoint must know this first. A failed query is an error.
     chain_clean() {
-      _chain=$(CHQ --queries-file /scripts/verify-chain.sql) || return 2
+      SEAL_COLS=$(seal_columns) || return 2
+      case "$SEAL_COLS" in 0|4) ;; *) return 2 ;; esac
+      _zs=$(zero_seal) || return 2
+      [ -z "$_zs" ] || return 1
+      _chain=$(chain_whole) || return 2
       _n=$(printf '%s' "$_chain" | cut -d'|' -f5)
       _mm=$(CHQ -q "SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }}") || return 2
       _im=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at <= toDateTime64('1970-01-01 00:00:00', 9) OR ingested_at > now64(9)") || return 2
@@ -316,6 +529,25 @@ data:
       _p=$1
       _be=$(CHQ -q "SELECT toString(window_end) FROM {{ .Values.sealTable }} WHERE seal_seq = $_p") || return 2
       case "$_be" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9]*) ;; *) return 2 ;; esac
+      _zs=$(zero_seal) || return 2
+      [ -z "$_zs" ] || return 1
+      SEAL_COLS=$(seal_columns) || return 2
+      case "$SEAL_COLS" in 0) ;; 4)
+        # a table with the four more columns: the verifier's own range check from seal SEQ on, and the same three questions about the rows
+        _hh=$(CHQ -q "SELECT any(seal_hash) FROM {{ .Values.sealTable }} WHERE seal_seq = $_p") || return 2
+        _hm=$(CHQ -q "SELECT max(seal_seq) FROM {{ .Values.sealTable }}") || return 2
+        _rg=$(chain_range "$_p" "$_hm" "$_hh" "$_be") || return 2
+        _rn=$(printf '%s' "$_rg" | cut -d'|' -f5)
+        case "$_rn" in ''|*[!0-9]*) return 2 ;; esac
+        _bad=$(CHQ --param_p="$_p" -q "
+          SELECT
+            (SELECT countIf(row_hash != {{ include "krateo-audit-worm.rowHash" . }}) FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$_be', 9))
+            + (SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > toDateTime64('$_be', 9) AND ingested_at > now64(9))
+            + (SELECT toUInt64(count() != 1) FROM {{ .Values.sealTable }} WHERE seal_seq = {p:UInt64})") || return 2
+        case "$_bad" in ''|*[!0-9]*) return 2 ;; esac
+        [ "$_rn" = "0" ] && [ "$_bad" = "0" ]
+        return ;;
+      *) return 2 ;; esac
       _bad=$(CHQ --param_p="$_p" -q "
         WITH
           sl AS (
@@ -486,7 +718,17 @@ data:
         *) echo "unexpected head state '$HEAD_STATE'"; return 0 ;;
       esac
       CLEAN=0
-      if [ "$KIND" = "head" ]; then chain_clean_since "$PSEQ" || CLEAN=$?; else chain_clean || CLEAN=$?; fi
+      # the first signature over a seal of the second form reads the whole chain, like an anchor
+      SINCE=0
+      if [ "$KIND" = "head" ]; then
+        SINCE=1
+        if [ "$SEAL_COLS" = "4" ]; then
+          FIRST_SECOND=$(CHQ -q "SELECT minIf(seal_seq, seal_form = 2 AND seal_seq >= 1) FROM $SEALT")
+          case "$FIRST_SECOND" in ''|*[!0-9]*) echo "the first seal of the second form: the query answered '$FIRST_SECOND', not a number" >&2; return 2 ;; esac
+          [ "$FIRST_SECOND" -le "$PSEQ" ] || SINCE=0
+        fi
+      fi
+      if [ "$SINCE" = "1" ]; then chain_clean_since "$PSEQ" || CLEAN=$?; else chain_clean || CLEAN=$?; fi
       if [ "$CLEAN" = "2" ]; then echo "the chain check could not run" >&2; return 2; fi
       if [ "$CLEAN" != "0" ]; then head_event sign_refused "the chain does not verify, so the newest seal is not signed and the history is not endorsed"; return 0; fi
       NOW_NS=$(CHQ -q "SELECT toUnixTimestamp64Nano(now64(9))")
@@ -545,6 +787,95 @@ data:
       EVENT=krateo.audit.checkpoint emit krateo-audit-sealer "$1" ERROR 17 "audit signed head: $1; nothing signed" ",'krateo.audit.signer.reason','$1'"
     }
 
+    # second_form_figures: the check before the first seal of the second form, and the figures that seal carries (start-second-form.sql). In batches, within START_BUDGET seconds,
+    # which is looked at between two batches. 0: F_DIGEST and /work/figures.tsv are ready. 1: the chain is not clean, F_WHY says what. 2: no answer now, F_WHY says why.
+    # It runs where the shell does not stop at a failed command, so every command that matters has its own `|| return 2`. The caller removes the files, whatever the answer.
+    second_form_figures() {
+      F_WHY="a query failed"; F_DIGEST=""
+      _fs="the figures are not complete on the work volume"
+      _ff=/work/figures
+      ( : > "$_ff" ) 2>/dev/null || { F_WHY="no writable work volume"; return 2; }
+      _fz=$(zero_seal) || return 2
+      [ -z "$_fz" ] || { F_WHY=${_fz# }; return 1; }
+      _fi=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at <= toDateTime64('1970-01-01 00:00:00', 9) OR ingested_at > now64(9)") || return 2
+      case "$_fi" in 0) ;; ''|*[!0-9]*) return 2 ;; *) F_WHY="rows_outside_time:$_fi"; return 1 ;; esac
+      _fq=0; _fh=$GENESIS; _fe="1970-01-01 00:00:00.000000000"; _ft=$(date +%s)
+      while [ "$_fq" -lt "$PREV_SEQ" ]; do
+        if [ $(( $(date +%s) - _ft )) -ge "${START_BUDGET:-60}" ]; then F_WHY="time budget used up at seal $_fq of $PREV_SEQ"; return 2; fi
+        _fu=$((_fq + ${START_BATCH:-1000})); [ "$_fu" -le "$PREV_SEQ" ] || _fu=$PREV_SEQ
+        CHQ --param_prev_seq="$_fq" --param_hi="$_fu" --param_prev_hash="$_fh" --param_prev_end="$_fe" --queries-file /scripts/start-second-form.sql > "$_ff.part" || return 2
+        IFS='|' read -r _fn _fm _fx _fy _fp _fl < "$_ff.part" || return 2
+        case "$_fn:$_fm:$_fp" in *[!0-9:]*|:*|*::*|*:) return 2 ;; esac
+        [ "$_fp" = "0" ] || { F_WHY=$(printf '%s' "$_fl" | cut -c1-500); return 1; }
+        # do the seals reach the end of the range?
+        if [ "$_fm" != "$_fu" ] || [ "$_fn" != "$((_fu - _fq))" ] || [ -z "$_fx" ] || [ -z "$_fy" ]; then F_WHY="$_fu:sequence"; return 1; fi
+        sed 1d "$_ff.part" >> "$_ff" || { F_WHY=$_fs; return 2; }
+        _fq=$_fu; _fh=$_fx; _fe=$_fy
+      done
+      rm -f "$_ff.part"
+      # the last seal checked is the one this run builds on
+      if [ "$_fh" != "$PREV_HASH" ] || [ "$_fe" != "$PREV_END" ]; then F_WHY="$PREV_SEQ:changed"; return 1; fi
+      awk -F'|' 'NF != 5 || $1 != NR || $2 !~ /^-?[0-9]+$/ || $3 !~ /^-?[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^-?[0-9]+$/ { bad = 1 } END { exit ((bad || NR != want) ? 1 : 0) }' want="$PREV_SEQ" "$_ff" || { F_WHY=$_fs; return 2; }
+      # the lines joined by a line feed, none at the end: what verify-chain-range-2.sql hashes
+      F_DIGEST=$(printf '%s' "$(cat "$_ff")" | sha256sum | cut -c1-64) || return 2
+      [ "${#F_DIGEST}" = "64" ] || return 2
+      awk -F'|' 'BEGIN { printf "[" } { printf "%s(%s,%s)", (NR > 1 ? "," : ""), $4, $5 } END { printf "]" }' "$_ff" > "$_ff.tsv" || { F_WHY=$_fs; return 2; }
+      # not every awk says that it could not write
+      [ "$(tail -c 1 "$_ff.tsv")" = "]" ] || { F_WHY=$_fs; return 2; }
+      rm -f "$_ff"
+    }
+
+    # second_form_waits: says why the second form does not start in this run (F_WHY). It is not the run's verdict.
+    second_form_waits() {
+      echo "the second form is not started in this run: $F_WHY" >&2
+      EVENT=krateo.audit.seal_form emit krateo-audit-sealer second_form_waiting WARN 13 "audit seal: the second form is not started in this run" ",'krateo.audit.seal_form.reason','$(sql_text "$F_WHY")'"
+    }
+
+    # second_form_hash: count, segment hash and newest row of this window in ONE read, so that the three speak of the same rows, and the seal's hash over them. CNT, SEG, NEWEST and
+    # SEAL change only when all of it worked. 1: it did not.
+    second_form_hash() {
+      _hf=$(CHQ -q "SELECT concat(toString(count()), ' ', toString(toUnixTimestamp64Nano(max(Timestamp))), ' ', lower(hex(SHA256(arrayStringConcat(arraySort(groupArray(row_hash)), ''))))) FROM {{ .Values.wormTable }} WHERE ingested_at > '$PREV_END' AND ingested_at <= '$WM'") || return 1
+      _hc=${_hf%% *}; _hs=${_hf##* }; _hn=${_hf#* }; _hn=${_hn%% *}
+      case "$_hc" in ''|*[!0-9]*) echo "the window's figures: the query answered '$_hf'" >&2; return 1 ;; esac
+      case "${_hn#-}" in ''|*[!0-9]*) echo "the window's figures: the query answered '$_hf'" >&2; return 1 ;; esac
+      [ "${#_hs}" = "64" ] || { echo "the window's figures: the query answered '$_hf'" >&2; return 1; }
+      _hh=$(CHQ -q "SELECT {{ include "krateo-audit-worm.sealHash2" (dict "seq" "toUInt64($NEXT)" "start" "toUnixTimestamp64Nano(toDateTime64('$PREV_END', 9))" "end" "toUnixTimestamp64Nano(toDateTime64('$WM', 9))" "count" "toUInt64($_hc)" "newest" "toInt64($_hn)" "period" "toUInt32($PERIOD)" "segment" "'$_hs'" "prev" "'$PREV_HASH'" "earlier" "'$F_DIGEST'") }}") || return 1
+      [ "${#_hh}" = "64" ] || { echo "the seal's hash: the query answered '$_hh'" >&2; return 1; }
+      CNT=$_hc; SEG=$_hs; NEWEST=$_hn; SEAL=$_hh
+    }
+
+    # first_form_instead: this window is sealed in the first form, and the run says so.
+    first_form_instead() {
+      if [ -n "${CHERR:-}" ]; then rm -f "$CHERR"; fi
+      second_form_waits
+      FORM=1; FIRST2=0; PERIOD=0; NEWEST=0
+      SEAL=$(CHQ -q "SELECT lower(hex(SHA256(concat('$SEG','$PREV_HASH'))))")
+    }
+
+    # The first seal of the second form is inserted with a limit of its own: half of START_BUDGET, at least 10 s, never more than the other queries have.
+    first_insert_limit() {
+      [ "$FIRST2" = "1" ] || return 0
+      _fl=$(( ${START_BUDGET:-60} / 2 ))
+      [ "$_fl" -ge 10 ] || _fl=10
+      [ "$_fl" -ge "$CH_QUERY_TIMEOUT" ] || CH_QUERY_TIMEOUT=$_fl
+      ch_limits
+    }
+    # insert_second_form: with the figures of the seals before it when it is the first of its form and not the first of the chain. In a subshell: its limit ends with it.
+    insert_second_form() (
+      first_insert_limit
+      if [ "$FIRST2" = "1" ] && [ "$PREV_SEQ" != "0" ]; then
+        # one line of TSV on stdin: the figures can be too long for a command line
+        { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t2\t%s\t%s\t' "$NEXT" "$PREV_END" "$WM" "$CNT" "$SEG" "$PREV_HASH" "$SEAL" "$SAT" "$NEWEST" "$PERIOD"; cat /work/figures.tsv; printf '\n'; } |
+          CHQ --insert_deduplicate=1 --insert_deduplication_token="$TOKEN" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at,seal_form,newest_ns,period_days,earlier) FORMAT TSV"
+      else
+        CHQ --insert_deduplicate=1 --insert_deduplication_token="$TOKEN" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at,seal_form,newest_ns,period_days) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',toDateTime64('$SAT', 9),2,$NEWEST,$PERIOD)"
+      fi
+    )
+
+    insert_first_form() {
+      CHQ --insert_deduplicate=1 --insert_deduplication_token="$TOKEN" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',toDateTime64('$SAT', 9))"
+    }
+
     require_store krateo-audit-sealer
     HAS_SOURCE=$(has {{ .Values.sourceTable }})
     if [ "$HAS_SOURCE" != "1" ]; then
@@ -600,16 +931,73 @@ data:
       PREV_END=$(CHQ -q "SELECT toString(window_end) FROM {{ .Values.sealTable }} WHERE seal_seq=$PREV_SEQ")
       PREV_HASH=$(CHQ -q "SELECT seal_hash FROM {{ .Values.sealTable }} WHERE seal_seq=$PREV_SEQ")
     fi
+    # A chain with a seal of the second form goes on in that form. The number of days written into a seal is seal.periodDays, or, when that is 0, the newest second-form seal's.
+    SEAL_COLS=$(seal_columns)
+    case "$SEAL_COLS" in 0|4) ;; *)
+      echo "seal table {{ .Values.sealTable }} has $SEAL_COLS of the four columns of the second form: refusing to seal" >&2
+      emit krateo-audit-sealer seal_columns ERROR 17 "audit seal table has some of the four columns of the second form and not all; nothing sealed" ""
+      set_status seal fail seal_columns "the seal table has $SEAL_COLS of 4 columns"
+      exit 1 ;;
+    esac
+    FORM=1; PERIOD=0
+    if [ "$SEAL_COLS" = "4" ]; then
+      PERIOD=$(CHQ -q "SELECT argMaxIf(period_days, seal_seq, seal_form = 2 AND seal_seq >= 1) FROM {{ .Values.sealTable }}")
+      SECOND_SEALS=$(CHQ -q "SELECT countIf(seal_form = 2 AND seal_seq >= 1) FROM {{ .Values.sealTable }}")
+      case "$PERIOD:$SECOND_SEALS" in *[!0-9:]*|:*|*:) echo "the second form's columns: the queries answered '$PERIOD' and '$SECOND_SEALS', not numbers" >&2; exit 1 ;; esac
+      [ "$SECOND_SEALS" = "0" ] || FORM=2
+    fi
+    WANT_PERIOD=${SEAL_PERIOD_DAYS:-0}
+    case "$WANT_PERIOD" in ''|*[!0-9]*) echo "SEAL_PERIOD_DAYS '$WANT_PERIOD' is not a number" >&2; exit 1 ;; esac
+    if [ "$FORM" = "2" ] && [ "$WANT_PERIOD" != "0" ]; then PERIOD=$WANT_PERIOD; fi
     WM=$(CHQ -q "SELECT toString(now64(9) - toIntervalSecond(${LAG_SECONDS}))")
     # Raising seal.lagSeconds moves the watermark back past the last seal. Sealing that would
     # write a window that ends before it starts, which verify.sh treats as damage. Wait instead:
     # the watermark catches up, and verify.sh reports stale if it never does.
     NEXT=$((PREV_SEQ + 1))
     PAST_LAST=$(CHQ -q "SELECT toDateTime64('$WM', 9) > toDateTime64('$PREV_END', 9)")
+    # The first seal of the second form: only when seal.periodDays is set (not for use yet). When the check before it says no, or cannot be made now, this run seals in the first form
+    # and says so; the next run tries again.
+    FIRST2=0; F_DIGEST=""
+    if [ "$FORM" = "1" ] && [ "$WANT_PERIOD" != "0" ] && [ "$PAST_LAST" = "1" ]; then
+      F_RC=0; F_WHY=""
+      if [ "$SEAL_COLS" != "4" ]; then F_RC=2; F_WHY="the seal table lacks the four columns"
+      # the inserts below need the deduplication window
+      elif [ "$DEDUP" = "0" ]; then F_RC=2; F_WHY="the seal table has no deduplication window"
+      elif [ "${VERIFY_PIN_SEQ:-0}" != "0" ]; then F_RC=1; F_WHY="pinned_seal:$VERIFY_PIN_SEQ"
+      elif [ "$RESET" = "1" ]; then F_RC=1; F_WHY="chain_reset"
+      elif [ "$PREV_SEQ" != "0" ]; then
+        second_form_figures || F_RC=$?
+        # what is left of the figures would only take room from the rest of this run
+        if [ "$F_RC" = "0" ]; then rm -f /work/figures.part; else rm -f /work/figures /work/figures.part /work/figures.tsv 2>/dev/null || true; fi
+      else
+        F_ZERO=$(zero_seal) || F_RC=2
+        if [ "$F_RC" = "2" ]; then F_WHY="a query failed"; elif [ -n "$F_ZERO" ]; then F_RC=1; F_WHY=${F_ZERO# }; fi
+      fi
+      # the error text of a query this run put up with must not explain a later end of the run
+      if [ "$F_RC" = "2" ] && [ -n "${CHERR:-}" ]; then rm -f "$CHERR"; fi
+      case "$F_RC" in
+        0) FORM=2; FIRST2=1; PERIOD=$WANT_PERIOD ;;
+        1)
+          echo "the second form is not started, the chain does not verify: $F_WHY" >&2
+          EVENT=krateo.audit.seal_form emit krateo-audit-sealer second_form_refused ERROR 17 "audit seal: the second form is not started, the chain does not verify" ",'krateo.audit.problem_seals','$(sql_text "$F_WHY")'" ;;
+        *) second_form_waits ;;
+      esac
+      # neither line is this run's verdict: a run that loses the database later still has to say so (finalize)
+      LINE_WRITTEN=0
+    fi
     if [ "$PAST_LAST" = "1" ]; then
       CNT=$(CHQ -q "SELECT count() FROM {{ .Values.wormTable }} WHERE ingested_at > '$PREV_END' AND ingested_at <= '$WM'")
       SEG=$(CHQ -q "SELECT lower(hex(SHA256(arrayStringConcat(arraySort(groupArray(row_hash)), '')))) FROM {{ .Values.wormTable }} WHERE ingested_at > '$PREV_END' AND ingested_at <= '$WM'")
-      SEAL=$(CHQ -q "SELECT lower(hex(SHA256(concat('$SEG','$PREV_HASH'))))")
+      NEWEST=0
+      if [ "$FORM" = "2" ]; then
+        if ! second_form_hash; then
+          [ "$FIRST2" = "1" ] || exit 1
+          F_WHY="the figures of this window could not be read"
+          first_form_instead
+        fi
+      else
+        SEAL=$(CHQ -q "SELECT lower(hex(SHA256(concat('$SEG','$PREV_HASH'))))")
+      fi
       # The token names the number AND its predecessor: two sealers racing for one number have the same predecessor, so the same token, while a number
       # that comes up again after a restore (a different predecessor) is never taken for a repeat. A chain restarted by reset has no common predecessor
       # (each run draws its own genesis, from the clock and a random number); only that case uses a fixed token.
@@ -617,7 +1005,22 @@ data:
       # The sealing time of this run: the clock plus a random part below one millisecond (nothing recomputes it and the seal hash does not cover it). The read-back below asks for it,
       # so a run recognises its own seal by its own sealing time.
       SAT=$(CHQ -q "SELECT toString(now64(9) + toIntervalNanosecond(rand() % 1000000))")
-      CHQ --insert_deduplicate=1 --insert_deduplication_token="$TOKEN" -q "INSERT INTO {{ .Values.sealTable }} (seal_seq,window_start,window_end,row_count,segment_hash,prev_seal_hash,seal_hash,sealed_at) VALUES ($NEXT,'$PREV_END','$WM',$CNT,'$SEG','$PREV_HASH','$SEAL',toDateTime64('$SAT', 9))"
+      if [ "$FORM" = "2" ]; then
+        if ! insert_second_form; then
+          # the chain is in the second form already: there is no other way to seal, the next run tries again
+          [ "$FIRST2" = "1" ] || exit 1
+          # Is the seal there all the same? If not, the same window goes in as a seal of the first form, with the same token: of the two inserts only one can stand.
+          THERE=$(CHQ -q "SELECT count() FROM {{ .Values.sealTable }} WHERE seal_seq = $NEXT")
+          if [ "$THERE" = "0" ]; then
+            F_WHY="the first seal of the second form could not be written"
+            first_form_instead
+            insert_first_form
+          fi
+        fi
+        rm -f /work/figures.tsv 2>/dev/null || true
+      else
+        insert_first_form
+      fi
       # The server drops the insert when another sealer wrote this number first. Read the number back: the seal is mine only if the row is. The hash alone is not enough:
       # Two runs that cover the same rows (a quiet platform, an empty window) have the same hash; the end of the window and the run's own sealing time tell them apart.
       HAVE=$(CHQ -q "SELECT count(), countIf(seal_hash = '$SEAL' AND window_end = toDateTime64('$WM', 9) AND sealed_at = toDateTime64('$SAT', 9)) FROM {{ .Values.sealTable }} WHERE seal_seq = $NEXT") || HAVE=""
@@ -626,7 +1029,12 @@ data:
           echo "sealed seq=$NEXT rows=$CNT window_end=$WM"
           SEALED_SEQ=$NEXT
           # a time-stamped witness of the seal in the telemetry pipeline, before any checkpoint exists
-          EVENT=krateo.audit.seal emit krateo-audit-sealer ok INFO 9 "audit seal written" ",'krateo.audit.seal_seq','$NEXT','krateo.audit.seal_hash','$SEAL','krateo.audit.row_count','$CNT'" ;;
+          EVENT=krateo.audit.seal emit krateo-audit-sealer ok INFO 9 "audit seal written" ",'krateo.audit.seal_seq','$NEXT','krateo.audit.seal_hash','$SEAL','krateo.audit.row_count','$CNT','krateo.audit.seal_form','$FORM','krateo.audit.seal_period_days','$PERIOD'"
+          if [ "$FIRST2" = "1" ]; then
+            # number and hash of this seal (verify.pin)
+            echo "seal $NEXT is the first of the second form: hash $SEAL, period $PERIOD days"
+            EVENT=krateo.audit.seal_form emit krateo-audit-sealer ok INFO 9 "audit seal: the second form started" ",'krateo.audit.seal_seq','$NEXT','krateo.audit.seal_hash','$SEAL','krateo.audit.seal_period_days','$PERIOD'"
+          fi ;;
         "1	0")
           # another sealer was first: its seal stands, this run writes, signs and anchors nothing
           echo "seal $NEXT was written by another sealer at the same time; nothing written by this run"
@@ -675,7 +1083,7 @@ data:
     # A RESTORED copy (AUDIT_VERIFY_RESTORED=true, default off, so the CronJob is unchanged): the question is only "is this the chain that was sealed". The seal chain (sequence,
     # window, segment hash, seal hash, linkage) and the hash of every row are checked; the mirroring view, staleness, unsealed rows, checkpoints, the signed head and the signer are
     # not (a restore has none of them), and nothing under /work is read. A restore with no seal proves nothing and is tampered. The line says service.name
-    # krateo-audit-restore-check, which no Alert of this chart selects. Only this script, lib.sh and verify-chain.sql are needed.
+    # krateo-audit-restore-check, which no Alert of this chart selects. Only this script, lib.sh and the verify-chain*.sql files are needed.
     if [ "${AUDIT_VERIFY_RESTORED:-false}" = "true" ]; then
       R_SVC=krateo-audit-restore-check
       require_store "$R_SVC"
@@ -687,7 +1095,12 @@ data:
       R_CHECKED=0; R_HEAD_SEQ=0; R_HEAD_HASH=""; R_ROWS=0
       if [ "$R_WORM" = "1" ] && [ "$R_SEAL" = "1" ]; then
         # Assigned first: set -e can't see a failure inside the here-document.
-        R_CHAIN=$(CHQ --queries-file /scripts/verify-chain.sql)
+        SEAL_COLS=$(seal_columns)
+        case "$SEAL_COLS" in 0|4) ;; *) R_PROBLEMS="$R_PROBLEMS seal_columns:$SEAL_COLS" ;; esac
+        R_PIN=$(pin_problems)
+        R_ZERO=$(zero_seal)
+        R_PROBLEMS="$R_PROBLEMS$R_PIN$R_ZERO"
+        R_CHAIN=$(chain_whole)
         IFS='|' read -r R_CHECKED R_HEAD_SEQ R_HEAD_HASH R_END R_PC R_PL <<RCHAINEOF
     $R_CHAIN
     RCHAINEOF
@@ -830,6 +1243,12 @@ data:
       AGE=$(CHQ -q "SELECT ifNull(toUInt64(greatest(dateDiff('second', max(sealed_at), $RUN_T), 0)), 4294967295) FROM {{ .Values.sealTable }}")
       LAST_SEAL_AT=$(CHQ -q "SELECT ifNull(formatDateTime(max(sealed_at), '%Y-%m-%dT%H:%i:%SZ', 'UTC'), '') FROM {{ .Values.sealTable }}")
       need_num AGE "$AGE"
+      SEAL_COLS=$(seal_columns); need_num SEAL_COLS "$SEAL_COLS"
+      case "$SEAL_COLS" in 0|4) ;; *) PROBLEMS="$PROBLEMS seal_columns:$SEAL_COLS" ;; esac
+      # Assigned first: a query that fails must end the run, never read as "no problem"
+      PINNED=$(pin_problems)
+      ZERO=$(zero_seal)
+      PROBLEMS="$PROBLEMS$PINNED$ZERO"
       PREV_SEQ=0
       PREV_HASH=$(CHQ -q "SELECT lower(hex(SHA256('krateo-audit-genesis')))")
       PREV_END="1970-01-01 00:00:00.000000000"
@@ -884,7 +1303,7 @@ data:
           fi
         fi
         HI=$((PREV_SEQ + BATCH))
-        RANGE=$(CHQ --param_prev_seq="$PREV_SEQ" --param_hi="$HI" --param_prev_hash="$PREV_HASH" --param_prev_end="$PREV_END" --queries-file /scripts/verify-chain-range.sql)
+        RANGE=$(chain_range "$PREV_SEQ" "$HI" "$PREV_HASH" "$PREV_END")
         IFS='|' read -r R_COUNT R_MAX R_HASH R_END R_PCOUNT R_PROBLEMS <<RANGEEOF
     $RANGE
     RANGEEOF

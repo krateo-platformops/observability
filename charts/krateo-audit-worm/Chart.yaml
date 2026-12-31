@@ -105,7 +105,8 @@ type: application
 # The CronJobs name their ServiceAccount in both fields (serviceAccountName and its alias serviceAccount), so that a change to a version without one leaves no reference.
 # 0.2.9: the verifier checks that every signed head names the one before it. The compare's line has a new field, server_time_zone.
 # 0.2.10: the alerts and the query for a head's log line also name the namespace. checkpoint-invalid reads the seal Job's lines about the signed head only. Only the Alerts and texts change; no Job does.
-version: 0.2.10
+# 0.2.11: the seal table can take four more columns; they are not used yet (seal.periodDays and verify.pin stay at their defaults). Every status line is valid.
+version: 0.2.11
 keywords:
   - audit
   - worm

@@ -153,6 +153,8 @@ class Export:
             ref = (e.get("valueFrom") or {}).get("secretKeyRef")
             if ref:
                 args += ["-e", f"{e['name']}={secrets[ref['name']][ref['key']].decode()}"]
+            elif "value" in e:
+                args += ["-e", f"{e['name']}={e['value']}"]
             else:
                 args += ["-e", f"{e['name']}={ {'MY_POD_IP': '0.0.0.0', 'OTEL_K8S_NAMESPACE': NAMESPACE, 'OTEL_K8S_POD_NAME': 'export-test'}[e['name']] }"]
         mounts = {m["name"]: m["mountPath"] for m in c["volumeMounts"]}

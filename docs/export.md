@@ -258,14 +258,144 @@ bounded.
   log. The senders do **not** see it: the receiver answers as soon as the batch processor has the data, before the
   exporters. Measured in the test: 30 s of input into a collector whose destinations were dead, with a queue of 2, gave
   the sender no error, dropped more than a thousand records at the queue, and kept the queue at its bound.
-- **Memory.** `memory_limiter` sits at 80% of the memory limit and refuses data above it (the receiver then answers with a
+- **Memory.** `memory_limiter` refuses data from 45% of the memory limit on (80%, less 35% kept free for what is on its way; the receiver then answers with a
   retryable error; the senders are configured not to retry). It is the only way this collector pushes back on a sender.
+  It looks every second (every 5 seconds before chart 0.1.10). Three more limits keep what it can't see small: `GOMEMLIMIT` is 80% of the memory
+  limit, so the runtime collects before the container's limit is reached (only for a limit in Mi or Gi); with the queue in memory an exporter sends
+  requests of at most 4 MiB, because each consumer makes a second copy of what it sends; and one incoming request may have at most 4 MiB
+  (unpacked). The table below adds them up. A collector
+  that is ended for its memory all the same does not deliver and does not count what waited in memory; the queue on disk keeps it.
+
+  | With 512Mi, one destination, the queue in memory | MiB |
+  |---|---|
+  | accepted and waiting, when the limiter begins to refuse (45%) | 230 |
+  | comes in until it looks again: 1 second at 9 MB/s | 9 |
+  | second and compressed copy in the exporters: 3 kinds x 4 consumers x 2 x 4 MiB | 96 |
+  | ten requests of 4 MiB being read at that moment, packed and unpacked | 80 |
+  | **data at the same time, at most** (`GOMEMLIMIT` is 409) | **415** |
+  | the process itself, outside the data: estimated | 40 |
+  | **together** | **455** |
+
+  This is calculated, not measured. Each further destination adds up to 96 MiB and a copy of the last batch (5 seconds of data), and more `numConsumers`
+  add in proportion: raise `resources.limits.memory` with them. There is no limit on the number of connections or of requests at the same time, so
+  many more senders that all send their largest requests in the same second are not covered. With the queue on disk the exporters read a batch back
+  whole; there `queueBytes` is the bound for each kind.
+- **A request above 4 MiB** is refused before the receiver sees it: the sender gets the gRPC code ResourceExhausted, does not repeat it, and counts it
+  as a failed send (`otelcol_exporter_send_failed_<k>` of the sender). This collector does not count it. The limit is the collector's default, so it is
+  not new. A sender whose batches can grow above it needs a limit in bytes on its own exporter.
 - **This collector down.** The senders' copies fail at their own exporter; what they write to ClickHouse is not affected
   (that is the senders' side of the contract).
 - **A signal nobody lists** is refused (above); a destination that is added later takes effect with the next rollout.
-- Export is **at most once**: a dropped batch is not recovered. It is a copy of data that is also in ClickHouse.
+- **A restart** empties the queue in memory: what waits there for a destination that is away is not sent. The queue on disk (next section) keeps it.
+- **Within the retry time** (`delivery.retryMaxElapsedTime`, by default 2 minutes) **records arrive at least once:** after an interruption, a timeout,
+  or a stop of the pod with the queue on disk, a record can arrive more than once, and the receiver removes the duplicates. Spans are told apart by
+  trace and span id, metric points by program, pod, metric name, attributes and time; log records carry no id, so two equal lines with the same
+  time can't be told apart. If the receiver is away or hangs for longer, records are given up and counted; the counter can also include
+  records that did arrive. For longer outages raise the retry time and keep the queue on disk (`delivery.queueStorage`).
+- A batch that was given up, or found no room, is **not sent again later**. It is a copy of data that is also in ClickHouse.
+
+## The queue on disk
+
+`delivery.queueStorage.enabled: true` keeps each exporter's queue in a file on a volume of the pod, with the collector's `file_storage`
+extension. It is off by default, and off it changes nothing.
+
+```yaml
+delivery:
+  retryMaxElapsedTime: "0s"    # never give up on a batch; only a full queue drops (see "Which interruption it covers")
+  queueStorage:
+    enabled: true
+    size: 4Gi                  # of each replica's volume
+    storageClassName: ""       # empty = the cluster's default
+    queueBytes: 67108864       # the limit of one queue (64 MiB)
+```
+
+**What it keeps.** Everything the exporters had taken into their queues when the pod ended, however it ended. Not what was still in the batch
+step (up to 5 seconds of data) when the process was killed; a normal stop empties that step first. Not what goes with the volume itself: there is
+no second copy.
+
+**While the pod is replaced.** The senders do not repeat a copy, so what they send while no pod listens is missing, with or without a disk. A
+StatefulSet stops the old pod before it starts the new one, so with one replica there is such a gap at every update; with `replicaCount: 2` or
+more, each with its own volume and its own queues, the others go on; the senders connected to the replaced pod miss copies until they have connected
+again. When a node dies, Kubernetes replaces a StatefulSet's pod only once the node is confirmed gone, or is removed. A replica taken away (`replicaCount` lowered) leaves its volume, with what
+was waiting on it, until the replica comes back.
+
+**Which interruption it covers.** The shorter of two times:
+
+- `retryMaxElapsedTime`. A batch that could not be sent for so long is dropped and counted as a failed send. The default of 120 seconds is made
+  for the queue in memory: set it longer than the interruption to cover, or to `"0s"` (no limit). The time starts anew after a restart.
+- `queueBytes` divided by what arrives for that queue per second. There is one queue per destination and kind (logs and audit records share
+  one). 64 MiB last 1 hour 50 minutes at 10 kB/s and 11 minutes at 100 kB/s. Read your own rate from `otelcol_exporter_queue_size`, which is in
+  bytes with this option, while a destination is away. A batch larger than `queueBytes` is never taken.
+
+`delivery.queueSize` (batches) is not used with this option. A file can grow to three times `queueBytes`, and the volume must hold every file three
+times (the live one, the copy that compaction writes, one kept after damage), so the render refuses a `size` below 9 x `queueBytes` x the
+number of queues. The queue therefore reaches its limit before the volume does.
+
+**What is in the files.** The queue comes after the scope and the allow lists: the files hold the records as they would be sent, never more. They
+are not encrypted by the collector, the credentials are not in them, and only the collector's user can read them (`0700`).
+
+**A full queue, or a volume that fills up while the collector runs,** drops the new batch and counts it in `otelcol_exporter_enqueue_failed_<k>`, as the queue in memory does. The
+sender gets no error and the collector goes on. **A disk that hangs** is different: a write to the queue waits for it, the batch step fills up,
+and then a sender waits until its own time limit (the platform's collectors: 2 seconds, from a queue of their own for the copies).
+
+**Starting on a full volume.** A collector that starts with no room on the volume drops batches it was sending when it ended, and doesn't count them.
+So the init container `queue-file-check` starts nothing while less than `queueBytes` for each queue file is free: the pod waits, what is in the queue stays, and the
+pod's log says `queue volume is full, the collector starts when there is room` (again every 10 minutes). Meanwhile nothing is taken in, and the senders
+count what they could not hand over. The queue alone can't fill the volume (`size`, above); something else can, where a class doesn't enforce the size,
+such as a directory on the node's disk. **What to do:** make room, or a larger volume; the pod goes on by itself. **Not covered:** the container restarts
+inside the same pod while the volume is full, because an init container runs once per pod. Then up to `numConsumers` batches per queue, and more
+of what waits, can be dropped uncounted. So act when `otelcol_exporter_enqueue_failed_<k>` rises although the queue is below its limit.
+
+**A damaged file.** The same init container reads each file's headers and walks through all the pages its records hang on, as the collector would. A file
+the collector could not start with is moved aside, and the collector begins with a new one. A few faults the collector finds itself and does the same.
+One line in the pod's log says so (`queue file damaged, moved aside` or `Corrupted database file renamed`), and the newest damaged file is kept beside
+the queue (`*.damaged-*`, `*.backup`). What was in it is not delivered, **and no metric counts it**: the number of records cannot be read from a
+damaged file. The line gives its size, and the alert under "In the store" reads it. **Limits:** the format has no checksum over the records, so damage
+inside one can stay unnoticed (the batch is dropped as unreadable, or leaves changed). A file that cannot be read stays in place, with the line
+`queue file could not be read, left in place`: look at the volume. A file that another process still has open (a collector that outlives its
+pod) is neither judged nor moved: the pod waits until it is free (`queue file is in use by another process`). The init container runs once per pod: if a container goes on failing on a
+file damaged while the pod runs, delete the pod.
+
+**Switching it on.** The Deployment is replaced by a StatefulSet of the same name; the Service, its address and the ports stay. What waits in the old
+pod's memory gets one last try, as at every restart. A second Service, `krateo-otel-export-headless`, belongs to the StatefulSet. `size` and
+`storageClassName` cannot be changed later by an upgrade: empty the queues, switch the option off (both below), delete the volume claims by hand, and switch it on with
+the new values. A claim that is not deleted is taken again as it is, with its old size.
+
+**Switching it off, or back to chart 0.1.9.** The Deployment does not read the volume, so empty the queues first: with the destinations
+reachable, wait until `otelcol_exporter_queue_size` is 0 on every pod, then set `enabled: false`. The volume claims
+(`queue-krateo-otel-export-<n>`) stay: switched on again, the collector delivers what they still hold, however old it is. Delete them by hand
+when they are not needed.
 
 ## Metrics to alert on
+
+### In the store
+
+`selfTelemetry.endpoint` (host:port of an OTLP/gRPC receiver of a collector that writes metrics to ClickHouse; empty by default, and then nothing is
+sent) puts this collector's count of records not delivered into `otel_metrics_sum` as one metric, every 60 seconds:
+
+`krateo_export_records_lost` with `reason` (`send_failed`: given up after the retry time or refused for good; `enqueue_failed`: no room in the queue
+or on its volume; `refused` and `receiver_failed`: not taken at the entrance), `signal`, and `exporter` (`otlp_http/<name>`, the destination's name,
+not its address: the collector's own labels `server.address`, `server.port` and `url.path` are removed) or `receiver`. The node collector's own Service is the usual endpoint:
+
+```yaml
+selfTelemetry:
+  endpoint: <release of otel-collector-daemonset>-local.<namespace>.svc:4317
+```
+
+`error.type` (a fixed word or the name of a gRPC code) and `error.permanent` say how a send failed. A send that the pod's own stop interrupts
+(`error.type` Shutdown) is left out: with the queue on disk the batch is still in the file and is sent after the restart. For this the
+collector's telemetry runs at the level `detailed` while `selfTelemetry` is on; the metrics on port 8888 stay those of the normal level.
+
+The counters do not pass through a destination or the queue on disk, so they arrive when the export is what fails, and they are not sent to a
+destination. They start anew with every process.
+
+With the queue in memory, what is waiting, and a send that the stop interrupts, is not delivered after the pod is replaced and isn't counted;
+keep the queue on disk if a destination can be away.
+
+An alert compares the readings of one process: `tests/fixtures/export-loss-alert.yaml` is an entry for krateo-observability's
+`defaultAlerts.extraAlerts` that also reads the log lines about a damaged queue file and a full volume. `sre-collector-export-copies-dropped` is another alert: it reads what the platform's collectors could not hand to this one.
+
+### On the pod
 
 This collector's own telemetry is on port **8888** (`/metrics`, Prometheus format, container port `metrics`; the Service
 does not expose it, scrape the pod). The names are as that endpoint prints them (no `_total` suffix). `<k>` is
@@ -274,8 +404,8 @@ does not expose it, scrape the pod). The names are as that endpoint prints them 
 | Metric | Alert when |
 |---|---|
 | `otelcol_exporter_send_failed_<k>` | its rate is above 0 for a few minutes: batches reached the retry limit or were refused for good. The label `exporter` names the destination (`otlp_http/<name>`, `otlp_grpc/<name>`). |
-| `otelcol_exporter_enqueue_failed_<k>` | its rate is above 0: the queue was full and data was dropped here. (The series appears with the first failure.) |
-| `otelcol_exporter_queue_size` against `otelcol_exporter_queue_capacity` | the ratio stays above ~0.8: the destination is slower than the input. |
+| `otelcol_exporter_enqueue_failed_<k>` | its rate is above 0: the queue (or, with the queue on disk, its volume) was full and data was dropped here. (The series appears with the first failure.) |
+| `otelcol_exporter_queue_size` against `otelcol_exporter_queue_capacity` (batches; bytes with the queue on disk) | the ratio stays above ~0.8: the destination is slower than the input. |
 | `otelcol_exporter_sent_<k>` | its rate is 0 while `otelcol_receiver_accepted_<k>` is not: nothing is leaving. |
 | `otelcol_receiver_refused_<k>` | above 0: the memory limiter is refusing data. |
 | `otelcol_processor_filter_logs_filtered`, `..._datapoints_filtered`, `..._spans_filtered` | informational: what the scope filter dropped. A sudden fall to 0 is also worth a look. |
@@ -318,7 +448,7 @@ and, in each sender chart, `opentelemetry-collector.config.exportCollector.endpo
 The other collector charts wrap the upstream `opentelemetry-collector` chart. This one cannot: the pod's environment
 (a variable per header, from a Secret), its Secret volumes (a CA and a client certificate per destination) and the
 `checksum/config` annotation all derive from `destinations`, and a subchart can neither read its parent's values nor
-take a computed `extraEnvs`. So it renders its own Deployment, Service, ServiceAccount, ConfigMap and NetworkPolicy,
+take a computed `extraEnvs`. So it renders its own Deployment (a StatefulSet with the queue on disk), Service, ServiceAccount, ConfigMap and NetworkPolicy,
 with the same image, port conventions and labels as its siblings.
 
 ## Load it was tested at
@@ -338,3 +468,9 @@ Tested for 50 minutes at about 120 log lines, 350 data points and 6 traces a sec
   that need TLS (one a client certificate) and a header credential, made at run time. It proves delivery of all four
   signals, refusal of a missing or wrong credential, the scope both ways with a control in the same run (exact names, a prefix pattern, anchoring, a carve-out by namespace and one by a label attribute, for all four signals), audit by port
   only, the refusals, and a dead destination that costs the sender nothing.
+- `tests/export-queue-storage-docker.py` (workflow `check-export`): the collector with its queue on disk, as rendered, counted record by record:
+  replaced and killed while the destination is away (with the queue in memory as the control), what the files hold, a full queue, a full disk, a file
+  damaged in five ways, and the option switched off and on again. A disk that hangs is not tested.
+- `tests/export-loss-counters-docker.py` (workflow `check-export`): the counters of records not delivered on their way through the node collector (this version and 0.1.62)
+  into a real ClickHouse, and the alert's query: quiet while records are delivered and after a restart with the queue on disk, firing when
+  the retry time is over, the queue is full, the memory limit refuses, a damaged file is set aside, or the volume is full at a start.

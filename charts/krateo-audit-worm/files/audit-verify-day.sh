@@ -163,6 +163,8 @@ counts_ok() {
   return 0
 }
 
+# the forms of the seals, carried from one day to the next: SEEN2 = a seal of the second form came before; the number and the form of the last seal read
+SEEN2=0 CARRY_SEQ="" CARRY_FORM=""
 PREV_COVERS="" PREV_DAY="" PREV_START="" PREV_OUT="" PREV_MANIFEST_SHA="" FIRST_GIVEN="" FIRST_GIVEN_FIRSTDAY=""
 
 # verify_day DIR: with a recorded hash, builds a view of the directory made of the versions that count, and checks that; the rest is reported.
@@ -313,17 +315,28 @@ verify_day_dir() {
   fi
   declare -A s_rows=() s_seg=() s_prv=() s_sh=()
   SEAL1_HASH=""
-  local n=0 sum_rows=0 prev_seq="" prev_end="" prev_hash="" seq ws we rc seg prv sh_
-  while IFS=$'\t' read -r seq ws we rc seg prv sh_; do
+  local n=0 sum_rows=0 prev_seq="" prev_end="" prev_hash="" seq ws we rc seg prv sh_ fo nw pd ed want
+  while IFS=$'\t' read -r seq ws we rc seg prv sh_ fo nw pd ed; do
     n=$((n + 1))
-    if ! [[ "$seq" =~ ^[0-9]+$ && "$ws" =~ ^-?[0-9]+$ && "$we" =~ ^[0-9]+$ && "$rc" =~ ^[0-9]+$ && "$seg" =~ $HEX64 && "$prv" =~ $HEX64 && "$sh_" =~ $HEX64 ]]; then
+    if ! [[ "$seq" =~ ^[0-9]+$ && "$ws" =~ ^-?[0-9]+$ && "$we" =~ ^[0-9]+$ && "$rc" =~ ^[0-9]+$ && "$seg" =~ $HEX64 && "$prv" =~ $HEX64 && "$sh_" =~ $HEX64 && "$fo" =~ ^[12]$ && "$nw" =~ ^-?[0-9]+$ && "$pd" =~ ^[0-9]+$ && ( "$ed" = none || "$ed" =~ $HEX64 ) ]]; then
       bad seal "$label" "seals.jsonl line $n is not well formed"
       continue
     fi
     s_rows[$seq]=$rc; s_seg[$seq]=$seg; s_prv[$seq]=$prv; s_sh[$seq]=$sh_
     if [ "$seq" = 1 ]; then SEAL1_HASH=$sh_; fi
     sum_rows=$((sum_rows + rc))
-    if [ "$(sha_text "$seg$prv")" != "$sh_" ]; then bad seal "$label" "seal $seq: seal_hash is not sha256(segment_hash || prev_seal_hash)"; fi
+    # each form of a seal has its own definition of the hash; these files hold the second form's digest of earlier figures, not the figures, so it is hashed as given
+    if [ "$fo" = 2 ]; then
+      want=$ed; [ "$ed" != none ] || want=""
+      if [ "$(sha_text "krateo-audit-seal/2|$seq|$ws|$we|$rc|$nw|$pd|$seg|$prv|$want")" != "$sh_" ]; then bad seal "$label" "seal $seq: seal_hash is not the hash of its fields (second form)"; fi
+      if [ "$ed" != none ] && { [ "$SEEN2" = 1 ] || [ "$seq" = 1 ]; }; then bad seal "$label" "seal $seq: a digest of earlier seals in a seal that is not the first of the second form, or has none before it"; fi
+      # only when the seal just before it was read and is of the first form is this certainly the first one of the second form
+      if [ "$ed" = none ] && [ "$SEEN2" = 0 ] && [ "$CARRY_FORM" = 1 ] && [ "$CARRY_SEQ" = $((seq - 1)) ]; then bad seal "$label" "seal $seq: the first seal of the second form, without a digest of the seals before it"; fi
+      SEEN2=1
+    else
+      if [ "$SEEN2" = 1 ]; then bad seal "$label" "seal $seq: a seal of the first form after one of the second"; fi
+      if [ "$(sha_text "$seg$prv")" != "$sh_" ]; then bad seal "$label" "seal $seq: seal_hash is not sha256(segment_hash || prev_seal_hash)"; fi
+    fi
     if [ "$n" = 1 ]; then
       first_seq_seen=$seq
       [ "$prv" = "$chain_in" ] || bad chain_link "$label" "seal $seq: prev_seal_hash is not the manifest's chain_in"
@@ -336,7 +349,8 @@ verify_day_dir() {
     if [ "$we" -lt "$ws" ]; then bad seal "$label" "seal $seq: the window ends before it starts"; fi
     if [ "$seq" != 1 ] && { [ "$ws" -lt "$start_ns" ] || [ "$ws" -ge "$end_ns" ]; }; then bad seal "$label" "seal $seq: window_start is outside the day"; fi
     prev_seq=$seq; prev_end=$we; prev_hash=$sh_
-  done < <(jq -r '[.seal_seq, .window_start_ns, .window_end_ns, .row_count, .segment_hash, .prev_seal_hash, .seal_hash] | map(tostring) | @tsv' "$d/seals.jsonl" 2>/dev/null)
+    CARRY_SEQ=$seq; CARRY_FORM=$fo
+  done < <(jq -r '[.seal_seq, .window_start_ns, .window_end_ns, .row_count, .segment_hash, .prev_seal_hash, .seal_hash, (.form // 1), (.newest_ns // 0), (.period_days // 0), (if (.earlier_digest // "") == "" then "none" else .earlier_digest end)] | map(tostring) | @tsv' "$d/seals.jsonl" 2>/dev/null)
   [ "$n" = "$seal_count" ] || bad count "$label" "seals.jsonl has $n seals, the manifest says $seal_count"
   [ "$n" -gt 0 ] || bad seal "$label" "a windows day with no seal"
   [ "${first_seq_seen:-}" = "$first_seq" ] || bad manifest "$label" "first_seal_seq $first_seq is not the first seal's number"
@@ -510,6 +524,9 @@ for dir in "$@"; do
 done
 
 if [ "$PROBLEMS" = 0 ]; then
+  if [ "$SEEN2" = 1 ]; then
+    echo "info: seals of the second form also name the time of their newest row and a number of days; both are covered by the seal's hash and are not compared with the rows here"
+  fi
   if [ "${#HPUBKEYS[@]}" -gt 0 ] && [ "$LAST_SEQ_ALL" -gt 0 ]; then
     echo "info: the signed heads cover the seals up to number $HEAD_MAX_SEQ; the newest seal given is $LAST_SEQ_ALL (a head for the newest seals is in the file of a later day)"
   fi
