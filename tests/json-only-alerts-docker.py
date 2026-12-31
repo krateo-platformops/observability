@@ -2,14 +2,16 @@
 """A row stored without its text still opens the alerts its line would have opened (otel-collector-daemonset 0.1.73, krateo-observability).
 
 In a container of config.jsonOnlyContainers a line that is not JSON is stored without its text; the row names the phrases of a fixed list that the line contains.
-The five alerts that look for a phrase in any program's text must count such a row as they would count the line. Both charts are rendered; nothing is copied here:
+The five alerts that look for a phrase in any program's text must count such a row as they would count the line. For an assistant (a container named kagent) the phrases of a
+crash count in sre-assistant-crashed instead of sre-app-panic and sre-app-out-of-memory (krateo-observability 0.1.138). Both charts are rendered; nothing is copied here:
   1. every phrase and pattern the five conditions look for in Body has its entry in the collector's list, with the same rule on upper and lower case, and the list has
      no other. What has another form there stands in the tables below with its exact text, so a changed, new or removed one is a finding too;
      And EVERY alert that this repository's charts render, with all that adds one switched on, is looked through: one that searches the whole text of a line and is
      not of the five needs an entry in OTHERS, with what it searches for and why it needs no phrase in the list. So a new one is a finding until somebody decides;
   2. lines through the rendered pipeline in the pinned collector image, then the stored rows AND the lines themselves in ClickHouse: each of the five rendered
-     conditions counts a row exactly when it counts the line. Every phrase, in the other case too, every pair of two phrases, near misses, and lines without any;
-  3. crash reports of three languages with a planted text: the alert counts them, the planted text is nowhere in what the collector wrote;
+     conditions counts a row exactly when it counts the line, with the mark and the path on it, from a container of another name. From the container kagent the first two count
+     none, sre-assistant-crashed fires for exactly the rows they would have counted, and the other three count the same as before. Every phrase, in the other case too, every pair of two phrases, near misses, and lines without any;
+  3. crash reports of three languages with a planted text: sre-assistant-crashed fires for the container kagent and for no other, where the alert of its kind counts them; the planted text is nowhere in what the collector wrote;
   4. CONTROLS: a phrase changed in an alert, one taken out of the list and one without its last space are findings of 1, and so are a sixth alert, in five forms,
      and an alert of OTHERS that searches for something else; without the statements that name the
      phrases the crash reports are not counted.
@@ -46,6 +48,7 @@ da = module("defalerts", "definition-alerts-docker.py")  # the rendered alerts a
 gw = so.gw
 
 PANIC, OOM, TIMEOUTS, RBAC, CERT = RULES = ("sre-app-panic", "sre-app-out-of-memory", "sre-upstream-timeouts", "sre-rbac-denied-burst", "sre-certificate-expiry-warning")
+ASSISTANT = "sre-assistant-crashed"  # asks whether such a row of a container named kagent is there: it matches every row of the store or none
 GONE = "text not stored, not a JSON line"
 P = "PLANTED"
 # Patterns of the alerts, by their exact text -> the phrases of the list that stand for them.
@@ -67,6 +70,8 @@ NOT_NAMED = {
 JSON_ONLY = {"(^|; )403 Forbidden($|[,;])"}
 # Every other alert that searches the whole text of a line: what it searches for, and why the collector's list needs no phrase for it.
 OTHERS = {
+    ASSISTANT: ({"tokens: text not stored json", '^text not stored, not a JSON line; it contains ("[^"]+", )*"(panic: |Traceback [(]most recent call last[)]|Unhandled exception|out of memory|OutOfMemoryError|cannot allocate memory)"'},
+                "the text such a row begins with and the phrases of sre-app-panic and sre-app-out-of-memory, which are in the list; parts 2 and 3 run it over the rows as they are stored"),
     "sre-krateo-composition-reconcile-error": ({"Reconciler error", "context canceled", "the object has been modified", "(^|[:;] )canceled($|;)", "409 Conflict", "was refused([:] Conflict)? [(]409[)]"},
                                                "a line of the composition controllers, whose containers are not in jsonOnlyContainers"),
     "sre-jwt-in-telemetry": ({"eyJ[A-Za-z0-9._-]{20,}"}, "looks for a token in what is stored; of a row without its text nothing is stored"),
@@ -245,10 +250,14 @@ def through(image, relay, transform, files):
         c.close()
 
 
-def counted(db, wheres, bodies):
-    """-> {alert: {the numbers of the bodies it counts}}"""
+def counted(db, wheres, bodies, container=None):
+    """-> {alert: {the numbers of the bodies it counts}}. container: the rows as the collector stores a line that is not JSON, from a container of that name; without it, plain lines."""
     now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
-    db.load([da.log_row(now, b, f"made-up-{i}") for i, b in enumerate(bodies)])
+    loaded = [da.log_row(now, b, f"made-up-{i}") for i, b in enumerate(bodies)]
+    for i, r in enumerate(loaded if container else []):
+        r["ResourceAttributes"].update({"k8s.container.name": container, "k8s.pod.name": f"made-up-{i}"})
+        r["LogAttributes"] = {"log.iostream": "stderr", "log.file.path": f"/var/log/pods/agents_made-up-{i}_1/{container}/0.log", so.MARK: "not a JSON line"}
+    db.load(loaded)
     stored = int(da.ch(db.port, "SELECT count() FROM otel_logs"))
     if stored != len(bodies):
         raise SystemExit(f"FAIL {len(bodies)} rows were sent and {stored} are stored")
@@ -293,16 +302,28 @@ def main():
         step = next(v for k, v in chart_schema.collector_schema(root).items() if k.endswith("table-otel_logs.sql"))
         da.ch(db.port, "DROP TABLE otel_logs SYNC")
         da.ch(db.port, re.sub(r", non_replicated_deduplication_window = [0-9]+", "", step).rstrip().rstrip(";"))  # the same rows are loaded again and must be stored again
-        lines_, rows_ = counted(db, wheres, texts), counted(db, wheres, rows[0])
+        fires = lambda bodies, container: bool(counted(db, {ASSISTANT: alerts[ASSISTANT]["where"]}, bodies, container)[ASSISTANT])
+        lines_, rows_, theirs = counted(db, wheres, texts), counted(db, wheres, rows[0], "web"), counted(db, wheres, rows[0], "kagent")
         for r in RULES:
             differ = [(cases[i][0], rows[0][i]) for i in sorted(lines_[r] ^ rows_[r]) if i < len(rows[0])]
             check(not differ and lines_[r] and len(lines_[r]) < len(texts), f"2. {r} counts {len(rows_[r])} rows and {len(lines_[r])} lines, the same ones ({differ[:3]})")
         check(not any(i in rows_[r] for r in RULES for i, b in enumerate(rows[0]) if b == GONE), "2. a row that names no phrase is counted by none of the five")
 
+        check(not theirs[PANIC] and not theirs[OOM], f"2. from the container kagent {PANIC} and {OOM} count no row ({sorted(theirs[PANIC] | theirs[OOM])[:3]})")
+        check(all(theirs[r] == rows_[r] for r in (TIMEOUTS, RBAC, CERT)), "2. and the other three count the same rows")
+        crashed = rows_[PANIC] | rows_[OOM]
+        rest = [b for i, b in enumerate(rows[0]) if i not in crashed]
+        check(rest and not fires(rest, "kagent"), f"2. {ASSISTANT} is silent over the {len(rest)} rows without a phrase of a crash")
+        alone = [i for i in sorted(crashed) if cases[i][0].startswith("phrase ")]
+        silent = [cases[i][0] for i in alone if not fires([rows[0][i]], "kagent")]
+        check(len(alone) >= 6 and not silent, f"2. it fires for each of the {len(alone)} rows with one phrase of a crash ({silent})")
+        check(not fires(rows[0], "web"), "2. and for no row of a container of another name")
+
         print("--- 3. crash reports")
         crash = {name: rows[1 + i] for i, name in enumerate(CRASHES)}
         for name, (rule, _) in CRASHES.items():
-            got = counted(db, wheres, crash[name] or ["none"])
+            check(fires(crash[name] or ["none"], "kagent") and not any(counted(db, wheres, crash[name] or ["none"], "kagent")[r] for r in (PANIC, OOM)), f"3. {name}: from the container kagent only {ASSISTANT} fires")
+            got = counted(db, wheres, crash[name] or ["none"], "web")
             check(len(got[rule]) >= alerts[rule]["threshold"], f"3. {name}: {rule} counts it ({len(got[rule])} of {len(crash[name])} rows: {crash[name][:1]})")
 
         print("--- 4. controls")
@@ -311,9 +332,9 @@ def main():
             b["statements"] = [s for s in b["statements"] if not s.startswith('set(cache["found"], Concat(')]
         rows2, _, _ = through(image, relay, bare, [x for _, x in CRASHES.values()])
         for (name, (rule, _)), got in zip(CRASHES.items(), rows2):
-            check(got and not counted(db, wheres, got)[rule], f"4. CONTROL {name}: without the statements that name the phrases {rule} counts nothing ({got[:1]})")
+            check(got and not counted(db, wheres, got, "web")[rule] and not fires(got, "kagent"), f"4. CONTROL {name}: without the statements that name the phrases {rule} and {ASSISTANT} count nothing ({got[:1]})")
         space = [b.replace('"panic: "', '"panic:"') for b in crash["go"]]
-        check(space != crash["go"] and not counted(db, wheres, space)[PANIC], "4. CONTROL: `panic: ` without its last space is not counted")
+        check(space != crash["go"] and not counted(db, wheres, space, "web")[PANIC] and not fires(space, "kagent"), "4. CONTROL: `panic: ` without its last space is not counted")
     changed = {**wheres, PANIC: wheres[PANIC].replace("Unhandled exception", "Uncaught exception")}
     check(changed != wheres and len(findings(changed, phrases)) == 2, f"4. CONTROL: a phrase changed in an alert ({findings(changed, phrases)})")
     fewer = {k: v for k, v in phrases.items() if k != "AccessDenied"}
