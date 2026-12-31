@@ -724,6 +724,24 @@ def undo_clickhouse_ca_pod(doc):
     return doc
 
 
+# otel-collector-daemonset 0.1.73: the audit collector's memory limits. The declared change, undone as exactly these three values; any other value stays
+# and shows as a difference.
+def undo_audit_memory(doc):
+    if not doc["metadata"]["name"].endswith("-audit"):
+        return doc
+    if doc["kind"] == "ConfigMap":
+        limiter = ((doc["data"].get("relay") or {}).get("processors") or {}).get("memory_limiter") or {}
+        if limiter.get("check_interval") == "100ms":
+            limiter["check_interval"] = "1s"
+    if doc["kind"] == "Deployment":
+        for c in doc["spec"]["template"]["spec"]["containers"]:
+            c["env"] = [e for e in c.get("env") or [] if e != {"name": "GOMEMLIMIT", "value": "800MiB"}]
+            limits = (c.get("resources") or {}).get("limits") or {}
+            if limits.get("memory") == "1Gi":
+                limits["memory"] = "512Mi"
+    return doc
+
+
 # otel-collector-deployment 0.3.38: transform/definitions keeps status.scaleToZero and narrows it to waitingSince. The declared change, undone as
 # exactly those two statements; nothing else is touched.
 def undo_definition_waiting_since(relay):

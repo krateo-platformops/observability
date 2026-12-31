@@ -227,10 +227,12 @@ def without_pushed_identity(text, undo=True):
 # (the render is compared as sorted YAML, so a template's empty `annotations: {}` becomes `annotations:` plus the one line)
 FP_ADD = []  # 0.1.57's checksum/clickhouse-credentials annotation is in the base now
 FP_DEL = []
-# None now: the entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
+# The entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
 # undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, and what 0.1.73 changes by
 # undo_method_limit, undo_pushed_logs, undo_console_entries, undo_intake_counts and undo_event_name, in without_this_release below; child mode's identity transforms (0.1.73) are undone in the new render while the base has none there.
-INTENDED_ADDED, INTENDED_REMOVED = {}, {}
+INTENDED_ADDED = {"auditCollector on": [  # 0.1.73: the audit collector's memory limits
+    "        check_interval: 100ms", "        - name: GOMEMLIMIT", "          value: 800MiB", "            memory: 1Gi"]}
+INTENDED_REMOVED = {"auditCollector on": ["        check_interval: 1s", "            memory: 512Mi"]}
 
 
 def without_url_masking(text):

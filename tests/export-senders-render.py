@@ -237,7 +237,7 @@ def normalise(r, ver, undo, unmask=False, job=False, addr=False, stats=False):
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
             ann.pop("checksum/config", None)
-        out.append(L.undo_clickhouse_ca_pod(d))
+        out.append(L.undo_audit_memory(L.undo_clickhouse_ca_pod(d)))
     return out
 
 
