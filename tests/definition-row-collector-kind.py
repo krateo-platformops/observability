@@ -46,8 +46,10 @@ import time
 import uuid
 
 import yaml
-import chart_schema
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import docker_guard  # every docker call gets a time limit and every image a few tries
+import chart_schema
 from vendored import require as require_vendored
 
 DEPL_CHART, OBS_CHART, DEPL = "charts/otel-collector-deployment", "charts/krateo-observability", "depl"
