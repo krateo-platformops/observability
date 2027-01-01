@@ -406,6 +406,9 @@ for OpenBao or any Vault-compatible service; the names are the values):
    and the same for `<verifyRole>` with `<release>-verify`. `<audience>` is `checkpoint.signer.transit.auth.audience`, required: a dedicated one keeps the
    pods' token from being accepted anywhere else.
 6. If the service uses namespaces: create it and set `checkpoint.signer.transit.namespace`.
+7. If a network policy guards the service: admit, from this namespace, the pods labelled `app: krateo-audit-worm-seal` and `app: krateo-audit-worm-verify`
+   (with `fullnameOverride`: that name in front), and `app: krateo-audit-worm-export` with `export.signing.enabled`. The hourly and the full verifier carry
+   the same label. A pod that is not admitted waits for `checkpoint.signer.timeoutSeconds` and says `unreachable`, on every run.
 
 Then pin the key: `bao read -field=keys -format=json transit/keys/<keyName>` (or `transit/export/public-key/<keyName>`) gives each
 version's PEM, and each goes in `checkpoint.publicKeys` as `{keyId: "<keyName>.v<N>", pem: ...}`.

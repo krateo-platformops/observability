@@ -50,6 +50,7 @@ ALERTS = ("sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-au
 EVERY = 10  # auditPage.refreshSeconds in the server part: ten runs of the check are 100 s
 LOCK_STEPS = ("backfill-recent", "view-rv_page-create", "backfill-depth")
 LOCK_ID = "krateo-audit-page-fill"
+SCHEMA_ID = "krateo-schema-change"   # every other step that changes something (0.1.140): tests/schema-two-runs-docker.py
 NEWEST = "toDate(Timestamp) >= toDate(now() + INTERVAL 1 HOUR) - 8 AND "   # what keeps the refresh to the newest nine days
 REFRESH_LIMIT = 1800   # seconds after which the server stops a refresh of rv_page
 
@@ -134,8 +135,8 @@ def check_render(B, root, docs, docs_off, docs_src):
                   f"{s['name']}: the statement is per day (@DAY@) and idempotent (a row already in the table is not copied again)")
             check(s["guard"].count("SELECT count() FROM (") >= 1 and ") > 0" in s["guard"], f"{s['name']}: the guard is 'the `each` query returns a day'")
     by = {s["name"]: s for s in sts}
-    check({s["name"]: s["lock"] for s in sts if s["lock"]} == {x: LOCK_ID for x in LOCK_STEPS},
-          "both fills and the creation of rv_page carry the same fixed query id, and no other step has one (the server runs one of them at a time)")
+    check({s["name"] for s in sts if s["lock"] == LOCK_ID} == set(LOCK_STEPS) and {s["lock"] for s in sts} <= {LOCK_ID, SCHEMA_ID, None},
+          "both fills and the creation of rv_page carry the same fixed query id, and no other step has that one (the server runs one of them at a time)")
     check(by["backfill-recent"]["query"].rstrip().endswith("AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page') = 0"),
           "the recent fill looks for rv_page in the statement itself, not only in its guard")
     rp = by["report-page-doubled"]
@@ -169,8 +170,8 @@ def check_render(B, root, docs, docs_off, docs_src):
           "the server stops a refresh of rv_page well inside the hour between the two writers of a day")
     text = (root / "charts/krateo-observability/files/clickhouse-schema.yaml").read_text()
     check(not re.search(r"toDate\(now\([^{}]*?\) - \d", text), "the limits are written in the template only, not in the steps")
-    check({s["name"] for s in sts if s["pending"]} == {"view-rv_page-create", "view-rv_check-create", "view-krateo_audit_page-table"}
-          and all(s["guard"].startswith(s["pending"] + " AND ") for s in sts if s["pending"]),
+    check({s["name"] for s in page_steps(sts) if s["pending"]} == {"view-rv_page-create", "view-rv_check-create", "view-krateo_audit_page-table"}
+          and all(s["guard"].startswith(s["pending"] + " AND ") for s in page_steps(sts) if s["pending"]),
           "the three steps that wait for a condition carry the same guard without it, so a run can say that they are still to be done")
     # the cm of the other renders
     sts_src = steps(B.schema_cm(docs_src))
@@ -550,7 +551,7 @@ def judge(srv, label, control, rcs, logs):
 
 
 def waited(logs):
-    return any("another run is working on it" in log for log in logs)
+    return any("a statement with its query id is running" in log for log in logs)
 
 
 def overlap_two_runs(srv, cm, reps, case, control):

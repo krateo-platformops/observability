@@ -838,7 +838,13 @@ type: application
 # 0.1.139 (also): sre-rbac-denied-burst (extended tier) reads more shapes of a refused request: `403 Forbidden` behind other words in a line's err or error, for example `cannot read the settings: 403 Forbidden, secrets`. `HTTP error: 403 Forbidden` does not count, as before.
 # 0.1.139 (also): the portal's ClickHouse profile portal_reader_snowplow writes out two of the server's defaults: http_write_exception_in_output_format 0 and timeout_overflow_mode throw. No restart.
 # 0.1.139 (also): sre-pod-oomkilled and the three new alerts carry the annotation observability.krateo.io/records: context. The chart's icon is pinned to a commit.
-version: 0.1.139
+# 0.1.140: sre-export-records-not-delivered (Medium, core): the export collector did not deliver some records to an outside destination, or its start-up check reports an error about a queue file or its volume. It needs otel-collector-export 0.1.10 or later with selfTelemetry.endpoint. One default Alert more, with the annotation observability.krateo.io/records: context. An entry of your own for the same counter in defaultAlerts.extraAlerts can go.
+# 0.1.140 (also): the runbook of sre-collector-export-copies-dropped says how long a copy is repeated: at most 120 seconds from otel-collector-daemonset 0.1.74, otel-collector-deployment 0.3.42 and otel-collector-tailsampling 0.1.33 on.
+# 0.1.140 (also): the texts of sre-audit-page-table-doubled and sre-audit-page-table-behind ask for the comparison of the two tables before a day is rebuilt.
+# 0.1.140 (also): changed Alerts, texts only, no condition: sre-collector-export-copies-dropped, sre-collector-queue-filling, sre-audit-page-table-doubled, sre-audit-page-table-behind.
+# 0.1.140 (also): the seal table can take four more columns. The schema Job adds them where the table exists; ClickHouse's user chart_ddl gains the right to add these four and no other. No restart.
+# 0.1.140 (also): on one ClickHouse server, two runs of the schema Job and its CronJob no longer change the schema at the same time: every changing statement carries a fixed query id. This holds between runs of 0.1.140 or later. A change that is still running after 10 minutes of waiting fails the Job.
+version: 0.1.140
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

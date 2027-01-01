@@ -54,7 +54,8 @@ spec:
           annotations:
             resource.opentelemetry.io/service.name: {{ include "krateo-audit-worm.name" $ | quote }}
           labels:
-            app: {{ $name }}-verify{{ $suffix }}
+            # The same label on the hourly and on the full pass: both read the key service as the same client, and a network policy in front of it admits its clients by a pod label.
+            app: {{ $name }}-verify
             {{- include "krateo-audit-worm.labels" $ | nindent 12 }}
         spec:
           restartPolicy: Never

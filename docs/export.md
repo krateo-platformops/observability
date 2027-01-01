@@ -397,8 +397,9 @@ destination. They start anew with every process.
 With the queue in memory, what is waiting, and a send that the stop interrupts, is not delivered after the pod is replaced and isn't counted;
 keep the queue on disk if a destination can be away.
 
-An alert compares the readings of one process: `tests/fixtures/export-loss-alert.yaml` is an entry for krateo-observability's
-`defaultAlerts.extraAlerts` that also reads the log lines about a damaged queue file and a full volume. `sre-collector-export-copies-dropped` is another alert: it reads what the platform's collectors could not hand to this one.
+krateo-observability 0.1.140 has an alert on it, `sre-export-records-not-delivered` ([alerts](alerts.md)): it compares the readings of one process and also
+reads the log lines about a damaged queue file and a full volume. For an earlier version, `tests/fixtures/export-loss-alert.yaml` is an entry for
+`defaultAlerts.extraAlerts`; take it out when you update. `sre-collector-export-copies-dropped` is another alert: it reads what the platform's collectors could not hand to this one.
 
 ### On the pod
 

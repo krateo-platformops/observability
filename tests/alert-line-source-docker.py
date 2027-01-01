@@ -158,6 +158,7 @@ LINES = {
     "sre-audit-export-failing": (RAISE, lambda: [line(10, "snowplow", saved) for saved in SDK_LINES if "/v1/logs" in saved["err"]], None),
     "sre-audit-queue-not-sent": (RAISE, lambda: [line(10, "snowplow", {"level": "WARN", "msg": "audit queue: records could not be sent before shutdown"})], None),
     "sre-audit-retention-too-short": (RAISE, lambda: [line(10, "krateo-observability-clickhouse-schema", "schema: WARN table default.krateo_audit: expiry too short: found: made up", container="apply")], None),
+    "sre-export-records-not-delivered": (RAISE, lambda: [line(10, "krateo-otel-export", {"level": "error", "msg": "queue volume is full, the collector starts when there is room", "free": 0, "needed": 67108864}, container="queue-file-check")], None),
     "sre-authn-not-running": (QUIET, lambda: [authn(10)], None),
     "sre-authn-signing-key-changed": (RAISE, lambda: [authn(m, "b" * 16) for m in (5, 65)], lambda: [authn(m) for m in range(125, 6 * DAY, HOUR)]),
     "sre-authn-certificates-not-issued": (RAISE, lambda: [line(3, "authn", {"level": "warn", "service": "authn", "message": "certificate not issued in time"})], None),
