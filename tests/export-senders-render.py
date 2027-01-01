@@ -290,6 +290,14 @@ def off_by_default(base):
             check(len(fp.findall(new.stdout)) == workloads == new.stdout.count("checksum/clickhouse-credentials") and workloads >= 1,
                   f"{chart} [{name}]: every pod template ({workloads}) gained the one annotation checksum/clickhouse-credentials: unset")
             new = types.SimpleNamespace(stdout=fp.sub("", new.stdout), stderr=new.stderr, returncode=new.returncode)
+        # DECLARED change (tailsampling 0.1.34): the pod's preStop wait and the longer grace period. Each stands once in the new render; the wait is taken out and the 75 read back as 30 there only,
+        # and only against a branch point that has no such wait.
+        wait = re.compile(r"^ +lifecycle:\n +preStop:\n +sleep:\n +seconds: 40\n", re.M)
+        grace = re.compile(r"^( +terminationGracePeriodSeconds: )75$", re.M)
+        if chart == TS and not wait.search(old.stdout) and wait.search(new.stdout):
+            check(len(wait.findall(new.stdout)) == len(grace.findall(new.stdout)) == len(re.findall(r"^ +terminationGracePeriodSeconds: 30$", old.stdout, re.M)) == 1,
+                  f"{chart} [{name}]: the pod gained the one preStop wait of 40 s and the grace period went from 30 s to 75 s")
+            new = types.SimpleNamespace(stdout=grace.sub(r"\g<1>30", wait.sub("", new.stdout)), stderr=new.stderr, returncode=new.returncode)
         # The pushed-identity change is a declared difference only against a branch point that does not have it yet. Once
         # the base carries the transforms (every pull request after the one that introduced them), nothing is undone and
         # the comparison is byte for byte again, so this section keeps guarding "the key unset changes nothing".
