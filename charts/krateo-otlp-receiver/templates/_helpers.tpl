@@ -1,0 +1,65 @@
+{{/* Fixed, not derived from the release name: the sender's configuration names it. */}}
+{{- define "krateo-otlp-receiver.fullname" -}}
+krateo-otlp-receiver
+{{- end }}
+
+{{- define "krateo-otlp-receiver.selectorLabels" -}}
+app.kubernetes.io/name: krateo-otlp-receiver
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "krateo-otlp-receiver.labels" -}}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{ include "krateo-otlp-receiver.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/part-of: krateo
+{{- end }}
+
+{{/* 80% of the memory limit, as in the other collector charts. */}}
+{{- define "krateo-otlp-receiver.goMemLimit" -}}
+{{- $m := dig "limits" "memory" "" (.Values.resources | default dict) | toString }}
+{{- if regexMatch "^[1-9][0-9]*Mi$" $m }}{{ div (mul (trimSuffix "Mi" $m | int64) 80) 100 }}MiB
+{{- else if regexMatch "^[1-9][0-9]*Gi$" $m }}{{ div (mul (trimSuffix "Gi" $m | int64) 1024 80) 100 }}MiB
+{{- end }}
+{{- end }}
+
+{{/* Everything the chart refuses. Here and not in the schema: a custom resource holds only what somebody set. */}}
+{{- define "krateo-otlp-receiver.validate" -}}
+{{- $v := .Values }}
+{{- if or (eq .Release.Namespace "krateo-system") (eq .Release.Namespace $v.sender.namespace) }}
+{{- fail (printf "krateo-otlp-receiver: install it in a namespace of its own, not in %s: it stands for a system outside the platform." .Release.Namespace) }}
+{{- end }}
+{{- if not $v.sender.namespace }}
+{{- fail "krateo-otlp-receiver: sender.namespace is empty: name the namespace of the pods that send." }}
+{{- end }}
+{{- if not $v.sender.podLabels }}
+{{- fail "krateo-otlp-receiver: sender.podLabels is empty: that would be every pod of the sender's namespace." }}
+{{- end }}
+{{- if and $v.tls.insecurePlaintext $v.tls.existingSecret.name }}
+{{- fail "krateo-otlp-receiver: tls.insecurePlaintext and tls.existingSecret.name are both set: keep one." }}
+{{- end }}
+{{- if not (or $v.tls.insecurePlaintext $v.tls.existingSecret.name) }}
+{{- fail "krateo-otlp-receiver: tls.existingSecret.name is required (a kubernetes.io/tls Secret), or set tls.insecurePlaintext to true." }}
+{{- end }}
+{{- if and $v.auth.insecureNoToken $v.auth.existingSecret.name }}
+{{- fail "krateo-otlp-receiver: auth.insecureNoToken and auth.existingSecret.name are both set: keep one." }}
+{{- end }}
+{{- if not (or $v.auth.insecureNoToken (and $v.auth.existingSecret.name $v.auth.existingSecret.key)) }}
+{{- fail "krateo-otlp-receiver: auth.existingSecret.name and key are required (the bearer token), or set auth.insecureNoToken to true." }}
+{{- end }}
+{{- if and $v.tls.insecurePlaintext $v.auth.existingSecret.name }}
+{{- fail "krateo-otlp-receiver: a token is not accepted over plaintext: with tls.insecurePlaintext set auth.insecureNoToken too, or use TLS." }}
+{{- end }}
+{{- if $v.store.enabled }}
+{{- $size := toString $v.store.size }}
+{{- if not (regexMatch "^[1-9][0-9]*(Mi|Gi)$" $size) }}
+{{- fail (printf "krateo-otlp-receiver: store.size %q must be a whole number of Mi or Gi." $size) }}
+{{- end }}
+{{- $mib := ternary (mul (trimSuffix "Gi" $size | int64) 1024) (trimSuffix "Mi" $size | int64) (hasSuffix "Gi" $size) }}
+{{- $need := mul (int64 $v.store.fileMegabytes) (add (int64 $v.store.files) 2) }}
+{{- if lt $mib $need }}
+{{- fail (printf "krateo-otlp-receiver: store.size %s is too small: fileMegabytes x (files + 2) is %dMi." $size $need) }}
+{{- end }}
+{{- end }}
+{{- end }}

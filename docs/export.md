@@ -29,6 +29,8 @@ through this path.
 This collector is the single policy point: which namespaces' telemetry may leave (`scope`), which signals go to which
 destination, the credentials, the TLS settings and the outbound NetworkPolicy.
 
+To see it work before a real destination exists: [otlp-receiver.md](otlp-receiver.md), a receiver in the same cluster that counts what arrives.
+
 ## The contract with the senders
 
 - **Service** `krateo-otel-export` in the release namespace. The name is fixed, not derived from the release name.
@@ -244,7 +246,8 @@ Egress is limited a second time by the NetworkPolicy: DNS, and only the address 
 `networkPolicy.egress`. DNS goes to the resolvers in any namespace; a resolver outside pod selectors (a node-local DNS
 cache) needs `networkPolicy.dnsPeers`, or every lookup times out. With none configured, **nothing leaves** (fail closed): list the blocks the destinations'
 hostnames resolve to. With a CNI that does not enforce NetworkPolicy, only the first line of defence applies, the
-collector's own configuration.
+collector's own configuration. Some network plugins apply a policy to a new pod a moment after its start: a connection
+opened in that moment can stay open until it is closed.
 
 ## How it fails
 

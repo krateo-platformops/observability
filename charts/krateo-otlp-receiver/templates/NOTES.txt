@@ -1,0 +1,20 @@
+The receiver listens at krateo-otlp-receiver.{{ .Release.Namespace }}.svc, 4317 (OTLP/gRPC) and 4318 (OTLP/HTTP).
+{{- if .Values.tls.insecurePlaintext }}
+WARNING: without TLS and without a token.
+{{- else if .Values.auth.insecureNoToken }}
+WARNING: without a token: everything that reaches the port is accepted.
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+WARNING: without a NetworkPolicy: every pod of the cluster can open the ports.
+{{- end }}
+{{- if .Values.store.enabled }}
+It KEEPS what arrives, for {{ .Values.store.days }} days at most in closed files. The volume holds the same personal data as the source.
+{{- else }}
+It counts what arrives and stores nothing.
+{{- end }}
+{{- if not .Values.sender.egressPolicy }}
+The sender's own egress rules must allow this address; sender.egressPolicy adds such a rule.
+{{- end }}
+If the pod does not become Ready, its log says why (a token shorter than 32 characters, for example).
+Totals, once a minute:
+  kubectl -n {{ .Release.Namespace }} logs deploy/krateo-otlp-receiver | grep otelcol_receiver_accepted

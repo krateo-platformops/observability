@@ -1,0 +1,78 @@
+# krateo-otlp-receiver: an OTLP receiver that stands in for an external telemetry system. How to connect the export to it, how to see that
+# something arrives, and what it does not show: docs/otlp-receiver.md.
+#
+# The Service is always krateo-otlp-receiver, in the release namespace: 4317 OTLP/gRPC, 4318 OTLP/HTTP. One per namespace.
+# The render refuses the namespace krateo-system and the sender's namespace.
+global: {}
+
+# The server certificate. REQUIRED: a Secret of type kubernetes.io/tls (tls.crt, tls.key) in the release namespace, valid for
+# krateo-otlp-receiver.<release namespace>.svc. A renewed certificate is read within an hour, without a restart.
+tls:
+  existingSecret:
+    name: ""
+  # true = no TLS. Only together with auth.insecureNoToken: a token is not accepted over plaintext.
+  insecurePlaintext: false
+
+# Who may send. REQUIRED: a Secret in the release namespace that holds the token alone, WITHOUT the word "Bearer" and without a line break at
+# the end: letters and digits, at least 32. With a shorter or an empty one the collector does not start. The value is compared whole: one in
+# another form lets nobody in who does not know it, and the right sender is refused. It is read at the start only: after a change, and to
+# withdraw a token, restart the pod. There is no default token.
+auth:
+  existingSecret:
+    name: ""
+    key: token
+  # true = everything that reaches the port is accepted.
+  insecureNoToken: false
+
+# The pods that send, for the NetworkPolicy. The defaults are those of otel-collector-export. Maps are merged: for other labels set the default
+# one to null (app.kubernetes.io/name: null), or a pod needs both.
+sender:
+  namespace: krateo-system
+  podLabels:
+    app.kubernetes.io/name: otel-collector-export
+  # true renders a second NetworkPolicy, in the SENDER's namespace, that lets its pods connect to this receiver. otel-collector-export allows
+  # its destinations by address block, and some network plugins (Cilium) do not match pods by address. Only for a sender that has an
+  # egress policy already (otel-collector-export: networkPolicy.enabled, its default): a pod without one would lose every other way out.
+  egressPolicy: false
+
+# Incoming: the sender's pods on 4317 and 4318, and metrics.allowFrom on 8888. Outgoing: nothing, not even DNS.
+networkPolicy:
+  enabled: true
+
+metrics:
+  # Who may read the counters (http, port 8888, /metrics), as NetworkPolicyPeers. Empty = nobody over the network; kubectl port-forward works.
+  allowFrom: []
+
+# What arrives is counted and dropped. true also keeps it, as OTLP JSON in files on a volume: the volume then holds the same personal data as the
+# source. When this is switched off or the release is removed, the claim is
+# deleted, and the volume with it unless its StorageClass has reclaimPolicy Retain.
+store:
+  enabled: false
+  # A whole number of Mi or Gi. The render refuses less than fileMegabytes x (files + 2). Kubernetes refuses a smaller size, and another
+  # storageClassName, for a volume that exists.
+  size: 2Gi
+  # Empty = the cluster's default StorageClass.
+  storageClassName: ""
+  # A file of this size is closed and a new one begun. At least 100: one request must fit.
+  fileMegabytes: 100
+  # So many closed files are kept, and none for longer than `days`. Both are looked at when a file is closed and at a start; the file being
+  # written has no age limit.
+  files: 10
+  days: 7
+
+image:
+  repository: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib
+  # Empty = the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+resources:
+  limits:
+    cpu: 500m
+    memory: 384Mi
+  requests:
+    cpu: 20m
+    memory: 64Mi
+nodeSelector: {}
+tolerations: []
+affinity: {}
