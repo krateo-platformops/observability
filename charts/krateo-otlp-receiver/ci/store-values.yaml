@@ -1,0 +1,16 @@
+# With the files, the metrics port open to one namespace, and the policy in the sender's namespace.
+tls:
+  existingSecret:
+    name: otlp-receiver-tls
+auth:
+  existingSecret:
+    name: otlp-receiver-token
+sender:
+  egressPolicy: true
+metrics:
+  allowFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+store:
+  enabled: true

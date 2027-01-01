@@ -1,0 +1,94 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "krateo-otlp-receiver values",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {"type": "object", "additionalProperties": true, "description": "Global values shared across charts."},
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string", "description": "The kubernetes.io/tls Secret of the server certificate. Required unless insecurePlaintext is true."}
+          }
+        },
+        "insecurePlaintext": {"type": "boolean", "description": "No TLS. Only together with auth.insecureNoToken."}
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existingSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string", "description": "The Secret of the bearer token. Required unless insecureNoToken is true."},
+            "key": {"type": "string", "description": "Its key. The value is the token alone, without the word Bearer and without a line break, at least 32 letters and digits."}
+          }
+        },
+        "insecureNoToken": {"type": "boolean", "description": "Accept everything that reaches the port."}
+      }
+    },
+    "sender": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "namespace": {"type": "string", "description": "The namespace of the pods that send."},
+        "podLabels": {"type": "object", "additionalProperties": {"type": "string"}, "description": "The labels of the pods that send."},
+        "egressPolicy": {"type": "boolean", "description": "Render a NetworkPolicy in the sender's namespace that lets its pods connect to this receiver. Only for a sender that has an egress policy already."}
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowFrom": {
+          "type": "array",
+          "description": "NetworkPolicyPeers that may read port 8888. Empty = none.",
+          "items": {"type": "object", "additionalProperties": true}
+        }
+      }
+    },
+    "store": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean", "description": "Keep what arrives in files on a volume. They hold the same personal data as the source."},
+        "size": {"type": "string", "description": "The volume, a whole number of Mi or Gi."},
+        "storageClassName": {"type": "string"},
+        "fileMegabytes": {"type": "integer", "minimum": 100},
+        "files": {"type": "integer", "minimum": 1},
+        "days": {"type": "integer", "minimum": 1}
+      }
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"type": "string"},
+        "tag": {"type": "string"},
+        "pullPolicy": {"type": "string", "enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {"type": "object", "additionalProperties": false, "properties": {"name": {"type": "string"}}}
+    },
+    "resources": {"type": "object", "additionalProperties": true},
+    "nodeSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+    "tolerations": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+    "affinity": {"type": "object", "additionalProperties": true}
+  }
+}

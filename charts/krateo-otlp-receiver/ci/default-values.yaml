@@ -1,0 +1,7 @@
+# The smallest valid configuration, for the gates that render every chart. Names of Secrets only, no credential.
+tls:
+  existingSecret:
+    name: otlp-receiver-tls
+auth:
+  existingSecret:
+    name: otlp-receiver-token

@@ -40,6 +40,10 @@
 #   names       (kind) the resource names of the platform are set by the collector: pods whose labels and annotations use such names,
 #               and a sender that writes telemetry.source, are stored under their own identity and without those names; the labels
 #               and annotations that describe a workload are kept. The same pods against the chart without each rule show the difference.
+#   receiver    (kind) charts/krateo-otlp-receiver, connected to the export as docs/otlp-receiver.md says: known numbers of logs, audit records, metrics
+#               and traces are counted exactly, over HTTP and gRPC, also after the receiver was away for two minutes; other pods get no connection,
+#               a wrong token is refused, a token Secret in the wrong form lets nobody in, uninstalling leaves nothing behind, and no text of a record is in the receiver's log. Then the export is switched, by values only, to a receiver
+#               outside the cluster on the same machine, and back.
 #
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
@@ -49,6 +53,9 @@ on:
   pull_request:
     paths:
       - "charts/otel-collector-export/**"
+      - "charts/krateo-otlp-receiver/**"
+      - "tests/otlp-receiver-render.py"
+      - "tests/otlp-receiver-kind.py"
       - "tests/collector-export-render.py"
       - "tests/export-docker.py"
       - "tests/export-fields-docker.py"
@@ -81,6 +88,9 @@ on:
     branches: [main]
     paths:
       - "charts/otel-collector-export/**"
+      - "charts/krateo-otlp-receiver/**"
+      - "tests/otlp-receiver-render.py"
+      - "tests/otlp-receiver-kind.py"
       - "tests/collector-export-render.py"
       - "tests/export-docker.py"
       - "tests/export-fields-docker.py"
@@ -217,6 +227,8 @@ jobs:
         run: python3 tests/export-off-bytes-render.py .
       - name: The alerts name the export exporters the templates write
         run: python3 tests/export-copy-names-render.py .
+      - name: The stand-in receiver (krateo-otlp-receiver), what it refuses and what it renders
+        run: python3 tests/otlp-receiver-render.py .
 
   routing:
     runs-on: ubuntu-latest
@@ -317,3 +329,24 @@ jobs:
         uses: ./.github/actions/install-kind
       - name: The resource names of the platform are set by the collector, on kind
         run: python3 tests/resource-names-kind.py .
+
+  receiver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Install kind
+        uses: ./.github/actions/install-kind
+      - name: The stand-in receiver counts what the export sends, on kind
+        run: python3 tests/otlp-receiver-kind.py .

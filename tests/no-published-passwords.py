@@ -41,7 +41,10 @@ CRED_KEY = re.compile(r"(pass(word|wd)?|pwd|secret|token|api[-_]?key)", re.I)
 NOT_A_PASSWORD_KEYS = {"username", "user", "name", "db", "profile", "role", "roles"}
 EXCEPTIONS = {}   # none: see the module docstring
 # Charts that refuse to render without a value the caller must give, and the message that proves that is why.
-REFUSES = {"otel-collector-export": "destinations is empty", "krateo-page-monitor": "portalUrl is required"}
+# A chart that also refuses this namespace is rendered in another one, with its ci values.
+REFUSES = {"otel-collector-export": "destinations is empty", "krateo-page-monitor": "portalUrl is required",
+           "krateo-otlp-receiver": "tls.existingSecret.name is required"}
+ELSEWHERE = {"krateo-otlp-receiver": ("receiver", "ci/default-values.yaml")}
 
 failures = []
 
@@ -53,8 +56,9 @@ def check(ok, msg):
     return ok
 
 
-def render(root, chart):
-    r = subprocess.run(["helm", "template", "t", str(root / "charts" / chart), "-n", "krateo-system"], capture_output=True, text=True)
+def render(root, chart, values=None):
+    ns = ELSEWHERE[chart][0] if chart in ELSEWHERE else "krateo-system"
+    r = subprocess.run(["helm", "template", "t", str(root / "charts" / chart), "-n", ns, *(["-f", str(root / "charts" / chart / values)] if values else [])], capture_output=True, text=True)
     return r, [x for x in yaml.safe_load_all(r.stdout) if x] if r.returncode == 0 else []
 
 
@@ -161,7 +165,11 @@ def main():
         r, docs = render(root, chart)
         if r.returncode != 0:
             check(chart in REFUSES and REFUSES[chart] in r.stderr, f"{chart}: refuses to render without a value it needs ({REFUSES.get(chart, 'NOT EXPECTED')}), as it does by design")
-            continue
+            if chart not in ELSEWHERE:
+                continue
+            r, docs = render(root, chart, ELSEWHERE[chart][1])
+            if not check(r.returncode == 0 and len(docs) > 0, f"{chart}: renders with {ELSEWHERE[chart][1]}"):
+                continue
         rendered += 1
         hits = [h for d in docs for h in hits_in(d, pub)]
         allowed = [h for h in hits if h in EXCEPTIONS]

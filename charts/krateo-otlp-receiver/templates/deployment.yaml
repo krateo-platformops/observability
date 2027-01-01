@@ -1,0 +1,128 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "krateo-otlp-receiver.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" . | nindent 4 }}
+spec:
+  # One: the counters are the pod's own, and two pods at a time would share them out.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "krateo-otlp-receiver.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
+      labels:
+        {{- include "krateo-otlp-receiver.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: receiver
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config=/conf/relay.yaml
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          {{- $mem := include "krateo-otlp-receiver.goMemLimit" . }}
+          {{- if or $mem (not .Values.auth.insecureNoToken) }}
+          env:
+            {{- if $mem }}
+            - name: GOMEMLIMIT
+              value: {{ $mem | quote }}
+            {{- end }}
+            {{- if not .Values.auth.insecureNoToken }}
+            - name: OTLP_RECEIVER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret.name }}
+                  key: {{ .Values.auth.existingSecret.key }}
+            {{- end }}
+          {{- end }}
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: metrics
+              containerPort: 8888
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 5
+            timeoutSeconds: 2
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /conf
+              readOnly: true
+            {{- if not .Values.tls.insecurePlaintext }}
+            - name: tls
+              mountPath: /etc/otlp-receiver/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.store.enabled }}
+            - name: store
+              mountPath: /data
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "krateo-otlp-receiver.fullname" . }}
+            items:
+              - key: relay
+                path: relay.yaml
+        {{- if not .Values.tls.insecurePlaintext }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret.name }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.store.enabled }}
+        - name: store
+          persistentVolumeClaim:
+            claimName: {{ include "krateo-otlp-receiver.fullname" . }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

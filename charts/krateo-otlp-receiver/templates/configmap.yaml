@@ -1,0 +1,138 @@
+{{- include "krateo-otlp-receiver.validate" . }}
+{{- $out := ternary "file/store" "nop" .Values.store.enabled }}
+{{- define "krateo-otlp-receiver.server" }}
+{{- if not .Values.tls.insecurePlaintext }}
+tls:
+  cert_file: /etc/otlp-receiver/tls/tls.crt
+  key_file: /etc/otlp-receiver/tls/tls.key
+  min_version: "1.2"
+  reload_interval: 1h
+{{- end }}
+{{- if not .Values.auth.insecureNoToken }}
+auth:
+  authenticator: bearertokenauth
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "krateo-otlp-receiver.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" . | nindent 4 }}
+data:
+  relay: |
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+      {{- if not .Values.auth.insecureNoToken }}
+      # `tokens` and not `filename` or `token`: an entry of this list is compared whole. The other two take the first word of each line, so that a
+      # value with "Bearer" in front would make that word the token.
+      bearertokenauth:
+        tokens: ["${env:OTLP_RECEIVER_TOKEN}"]
+      {{- end }}
+
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+            {{- include "krateo-otlp-receiver.server" . | trim | nindent 12 }}
+          http:
+            endpoint: 0.0.0.0:4318
+            {{- include "krateo-otlp-receiver.server" . | trim | nindent 12 }}
+      # Its own counters, once a minute, for the totals in the log.
+      prometheus/self:
+        config:
+          scrape_configs:
+            - job_name: krateo-otlp-receiver
+              scrape_interval: 60s
+              static_configs:
+                - targets: ["127.0.0.1:8888"]
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 80
+        spike_limit_percentage: 25
+      # The last step of a branch that leads nowhere: what it drops is what it counts, in otelcol_processor_filter_logs_filtered.
+      filter/audit:
+        error_mode: silent
+        logs:
+          log_record:
+            - attributes["event.name"] == "audit"
+      {{- if not .Values.auth.insecureNoToken }}
+      # In no pipeline. It is here because its configuration is checked before anything is opened: with a token shorter than 32 bytes, or an empty
+      # one, the collector does not start, and the error names this processor and the length, never the value.
+      redaction/the_token_needs_32_characters:
+        hash_function: hmac-sha256
+        hmac_key: ${env:OTLP_RECEIVER_TOKEN}
+      {{- end }}
+      # The collector reads its own counter as otelcol_processor_filter_logs.filtered; a plain scrape shows it with an underscore.
+      filter/totals:
+        error_mode: silent
+        metrics:
+          datapoint:
+            - not IsMatch(metric.name, "^otelcol_(receiver_(accepted|refused|failed)_(log_records|metric_points|spans)|processor_filter_logs[._]filtered|process_uptime)")
+            - attributes["receiver"] != nil and attributes["receiver"] != "otlp"
+      transform/totals:
+        error_mode: silent
+        metric_statements:
+          - context: datapoint
+            statements:
+              - set(metric.name, "audit_records") where IsMatch(metric.name, "^otelcol_processor_filter_logs[._]filtered")
+              - keep_keys(attributes, ["transport"])
+              - delete_matching_keys(resource.attributes, ".*")
+
+    connectors:
+      forward/audit: {}
+
+    exporters:
+      nop: {}
+      # The ONLY pipeline that ends here is metrics/totals. Never put received data into it: it would stand in the log.
+      debug/totals:
+        verbosity: normal
+      {{- if .Values.store.enabled }}
+      file/store:
+        path: /data/telemetry.json
+        rotation:
+          max_megabytes: {{ .Values.store.fileMegabytes | int64 }}
+          max_backups: {{ .Values.store.files | int64 }}
+          max_days: {{ .Values.store.days | int64 }}
+      {{- end }}
+
+    service:
+      extensions: [health_check{{ if not .Values.auth.insecureNoToken }}, bearertokenauth{{ end }}]
+      pipelines:
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter]
+          exporters: [forward/audit{{ if .Values.store.enabled }}, file/store{{ end }}]
+        logs/audit:
+          receivers: [forward/audit]
+          processors: [filter/audit]
+          exporters: [nop]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter]
+          exporters: [{{ $out }}]
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter]
+          exporters: [{{ $out }}]
+        metrics/totals:
+          receivers: [prometheus/self]
+          processors: [filter/totals, transform/totals]
+          exporters: [debug/totals]
+      telemetry:
+        logs:
+          level: info
+          encoding: json
+        metrics:
+          level: normal
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 0.0.0.0
+                    port: 8888

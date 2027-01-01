@@ -42,5 +42,6 @@ charts/otel-collector-gateway/values.yaml: the host OTLP gateway for child clust
 charts/otel-collector-export/values.yaml: the egress collector: telemetry to external OTLP endpoints (destinations, namespace scope, NetworkPolicy)
 docs/audit-collector-memory.md: the audit collector's memory, queue in memory or on disk (limit, Go memory limit, limiter interval), the measured figures and the margin
 docs/export.md: the egress collector's contract with the senders, values, what leaves, failure behaviour, metrics to alert on
+docs/otlp-receiver.md: krateo-otlp-receiver, a receiver that stands in for an external telemetry system: install, connect the export, read the counters, limits
 charts/otel-collector-daemonset/values.yaml: node-level collector (logs, host/kubelet metrics, OTLP ingest)
 charts/krateo-sse-proxy/values.yaml: the portal-bell SSE proxy (single replica by design)

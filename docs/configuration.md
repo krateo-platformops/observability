@@ -1564,6 +1564,16 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **Tested** by `tests/collector-export-render.py`, `tests/export-docker.py`, `tests/export-queue-storage-docker.py` and `tests/export-loss-counters-docker.py` (workflow `check-export`).
 - Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
 
+## `charts/krateo-otlp-receiver` — a stand-in for an external telemetry system (`0.1.0`)
+
+Full description, and the values on both sides: [otlp-receiver.md](otlp-receiver.md). In a namespace of its own.
+
+- **Required:** `tls.existingSecret.name` and `auth.existingSecret.name` (key `auth.existingSecret.key`, default `token`), or the switches
+  `tls.insecurePlaintext` and `auth.insecureNoToken`. The token has at least 32 characters, or the collector does not start; it is read at the start only.
+- **Who may send:** `sender.namespace` (`krateo-system`) and `sender.podLabels` (the export's); `sender.egressPolicy` (`false`) adds the matching rule in
+  the sender's namespace. `metrics.allowFrom` (`[]`): who may read the counters. `networkPolicy.enabled` (`true`).
+- **Keeping the data:** `store.enabled` (`false`), `store.size`, `store.storageClassName`, `store.fileMegabytes`, `store.files`, `store.days`.
+
 ## `charts/krateo-store-backup` — ClickHouse backups to an S3-compatible store (`0.1.0`)
 
 Native `BACKUP ... TO S3` of named sets of databases and tables, to any object store that speaks the S3 API. Nothing in it

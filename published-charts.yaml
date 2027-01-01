@@ -10,6 +10,7 @@ charts:
   - krateo-certificate-probe
   - krateo-llm-usage-writer
   - krateo-observability
+  - krateo-otlp-receiver
   - krateo-page-monitor
   - krateo-portal-rollup
   - krateo-postgres-backup-check
