@@ -272,6 +272,11 @@ checks:
   was: added with config.securityLogs
   cmd: ["python3", "tests/security-log-collector-render.py", "."]
   inputs: ["charts/otel-collector-daemonset/templates/_security-logs.tpl"]
+- id: claimed-addresses-render
+  title: 'The addresses named by a request''s headers are shortened in the audit records like source_ips, and no other record keeps them'
+  was: added with krateo.request.claimed_addresses
+  cmd: ["python3", "tests/claimed-addresses-render.py", "."]
+  inputs: ["charts/otel-collector-daemonset/templates/_address-minimise.tpl"]
 - id: alert-own-text-selftest
   title: 'No log alert finds its own query: the check finds what it must'
   was: added with the own-text check of the alerts

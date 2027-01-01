@@ -481,11 +481,13 @@ opentelemetry-collector:
           - src.addr
           - source_xff
       # THE AUDIT RECORDS (every writer, in logs/audit and logs/gateway-audit, and so in the export copy): the exact client address
-      # (krateo.request.client_address, and the source_ips entries as they are) is kept for three conditions only, all on the projected
+      # (krateo.request.client_address, and the entries of source_ips and claimed_addresses as they are) is kept for three conditions only, all on the projected
       # record: (1) krateo.audit.outcome = denied (the old field `outcome` is not read; a refusal is often a second record beside an intent:
       # the intent has no outcome=denied and loses the address, the result keeps it); (2) krateo.action is in exactAddress.actions, by exact
       # name; (3) an entry of exactAddress.resources matches. Any other record loses krateo.request.client_address (removed, not shortened) and
       # has the public entries of source_ips written as a network (internal ones whole). Runs after the projection, right before batch.
+      # 0.1.77: krateo.request.claimed_addresses (the addresses named by a request's headers, a field of their own) is handled exactly like source_ips.
+      # Of a list with more than 8 entries the first 8 and the last stay, shortened, and one ::/0 stands for the others.
       audit:
         enabled: true
         exactAddress:
@@ -908,11 +910,13 @@ opentelemetry-collector:
           # 0.1.75: also the keys that name a person's account at the identity provider, each by its whole name, so no other program's key that ends in
           # `claim` is meant (tests/audit-only-keys-docker.py).
           # 0.1.76: also the identity provider's keys for the administrator in a session, for the groups of an account and for the id of a group. Their count stays.
+          # 0.1.77: also krateo.request.claimed_addresses, the addresses named by a request's headers: they are shortened in the audit pipelines only, so no other record keeps them.
           - context: log
             conditions:
               - 'attributes["event.name"] != "audit"'
             statements:
               - 'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|account\\.groups(_before)?|invitation\\.groups|(membership\\.)?origin_ref\\.(namespace|name)|affected_user\\.(name|uid|claim)|acted_by\\.name|membership\\.group|(identity|moved_to|reserved_for)\\.claim|lookup\\.identity_claim|identity_provider\\.(impersonator\\.(id|name|realm)|groups_at_reading|group_id))$")'
+              - 'delete_matching_keys(attributes, "^krateo\\.request\\.claimed_addresses$")'
           - context: log
             statements:
               - 'replace_pattern(body, "\\x1b\\[[0-9;]*[mGKHFABCDsu]", "")'

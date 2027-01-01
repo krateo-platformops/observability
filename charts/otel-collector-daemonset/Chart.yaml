@@ -475,7 +475,12 @@ type: application
 # on, and CH_SECURITY_PASSWORD in extraEnvs. templates/_security-logs.tpl, docs/security-log-table.md.
 # 0.1.76 (also): the exact client address is kept on idp.account.impersonated too (default of audit.exactAddress.actions; a list set in values replaces the default whole: add the name to yours). Five more audit keys of the identity provider are deleted from log records that are not audit records: impersonator.id, .name and .realm, groups_at_reading and group_id. Audit records keep them. tests/address-idp-actions-render.py, tests/address-shortening-docker.py, tests/audit-only-keys-docker.py, tests/audit-rights-keys-render.py.
 # 0.1.76 (all): the pods restart on the roll (new config). One new value (config.securityLogs), none renamed or removed. Rows stored before stay as they are. Way back: the previous chart version, after taking securityLogs out of yours.
-version: 0.1.76
+# 0.1.77: the addresses named by a request's headers have a field of their own in the audit records, krateo.request.claimed_addresses. It is shortened like krateo.request.source_ips and keeps the exact
+# addresses under the same conditions. Of a list with more than 8 entries the first 8 and the last stay, and one ::/0 stands for the others; anything else in place of the list becomes one ::/0. A log
+# record that is not an audit record loses the field. tests/claimed-addresses-render.py, tests/claimed-addresses-clickhouse-docker.py, tests/address-shortening-docker.py, tests/address-equality-docker.py, tests/audit-only-keys-docker.py.
+# 0.1.77 (all): the pods restart on the roll (new config, about 42 kB larger). No new value, none renamed or removed. Rows stored before stay as they are. Update the collectors before a program that
+# writes the field. Way back: the previous chart version, which stores the field as it came.
+version: 0.1.77
 appVersion: "0.167.0"
 dependencies:
   - name: opentelemetry-collector

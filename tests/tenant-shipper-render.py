@@ -230,7 +230,7 @@ FP_DEL = []
 # The entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
 # undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, and what 0.1.73 changes by
 # undo_method_limit, undo_pushed_logs, undo_console_entries, undo_intake_counts and undo_event_name, in without_this_release below; child mode's identity transforms (0.1.73) are undone in the new render while the base has none there.
-# What 0.1.76 changes in the config is undone in both renders by undo_impersonated_session, also in without_this_release; what 0.1.75 changed is in the base. The entry of 0.1.73 (the audit collector's memory limits) is in the base.
+# What 0.1.77 changes in the config is undone in both renders by undo_claimed_addresses, also in without_this_release; what 0.1.75 and 0.1.76 changed is in the base. The entry of 0.1.73 (the audit collector's memory limits) is in the base.
 INTENDED_ADDED = {}
 INTENDED_REMOVED = {}
 
@@ -254,8 +254,8 @@ def without_url_masking(text):
 
 def without_this_release(text, identity=False):
     """The render as objects, minus the config changes of 0.1.71 (sign-in parameters, the gateway proxy's warnings, the span of a dropped live list) and of
-    0.1.72 (the outcome of a gateway record, the platform's resource names, the texts that are not stored) and of 0.1.76 (one more action, the identity provider's five keys) and the config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
-    from export_senders_lib import undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_gateway_scope_name, undo_impersonated_session, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
+    0.1.72 (the outcome of a gateway record, the platform's resource names, the texts that are not stored) and of 0.1.77 (the field for the addresses named by a request's headers) and the config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
+    from export_senders_lib import undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_gateway_scope_name, undo_claimed_addresses, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
     out = []
     for d in yaml.safe_load_all(text):
         if not d:
@@ -263,7 +263,7 @@ def without_this_release(text, identity=False):
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             relay = undo_script_output(undo_resource_names(undo_gateway_error_fields(undo_sign_in_parameters_and_live_list(ottl_text.load(d["data"]["relay"])))))
             relay = undo_event_name(undo_gateway_scope_name(undo_intake_counts(undo_console_entries(undo_pushed_logs(undo_method_limit(relay))))))
-            relay = undo_impersonated_session(relay)
+            relay = undo_claimed_addresses(relay)
             d["data"]["relay"] = undo_pushed_identity(relay) if identity else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:
@@ -350,22 +350,24 @@ def test_identity(root, new, tmp):
 def test_declared_change(new):
     """The undo of this release's change takes out that change and nothing else: a fault planted beside it is still a difference."""
     import copy
-    from export_senders_lib import undo_impersonated_session as undo
+    from export_senders_lib import CLAIMED, undo_claimed_addresses as undo
     relay = relay_of(docs_of(new.render({"auditCollector": {"enabled": True}})), "ds-audit")[0]
     plain, left = undo(relay), str(undo(relay))
-    check(plain != relay and "impersonat" not in left and "groups_at_reading" not in left and undo(plain) == plain, "the declared change: the undo takes it out whole, and changes nothing where it is not there")
+    check(plain != relay and CLAIMED not in left and "nclaimed" not in left and "claimed_addresses" not in left and undo(plain) == plain, "the declared change: the undo takes it out whole, and changes nothing where it is not there")
 
-    def planted(old, text):
+    def planted(old, text, most=1):
         cfg, n = copy.deepcopy(relay), 0
         for name in ("transform", "transform/address-minimise-audit"):
             for g in cfg["processors"][name]["log_statements"]:
                 for i, x in enumerate(g["statements"]):
-                    n += x.count(old)
-                    g["statements"][i] = x.replace(old, text)
+                    if old in x and n < most:
+                        n += 1
+                        g["statements"][i] = x.replace(old, text)
         return n, undo(cfg)
     for what, old, text in (("an earlier key is gone", r"|lookup\\.identity_claim", ""), ("an earlier action is gone", r"|authn\\.username\\.move", ""),
-                            ("one of the five keys is missing", "|group_id)", ")"), ("one key more", "|group_id)", "|group_id|groups)"),
-                            ("a wider action", r"|idp\\.account\\.impersonated", r"|idp\\.account\\.imp.*")):
+                            ("the first list appends an entry as it came", 'append(cache["nips"], cache["s0o"])', 'append(cache["nips"], attributes["krateo.request.source_ips"][0])'),
+                            ("the second list appends an entry as it came", 'append(cache["nclaimed"], cache["c0o"])', f'append(cache["nclaimed"], attributes["{CLAIMED}"][0])'),
+                            ("a wider key is deleted", r"^krateo\\.request\\.claimed_addresses$", r"^krateo\\.request\\.")):
         n, got = planted(old, text)
         check(n == 1 and got != plain, f"CONTROL the declared change: {what} ({n} place): still a difference")
 

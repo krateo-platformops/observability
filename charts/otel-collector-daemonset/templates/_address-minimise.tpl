@@ -25,7 +25,7 @@ address are known only when the zero run covers every position up to n. With b g
 Spellings outside the enumerated shapes (an IPv4 tail after the groups, a mapped address written in hex) get the placeholder.
 Upper case is lower-cased first.
 
-Lists (source_ips, source_xff) are unrolled to 8 entries: no alpha function and no feature gate. Entries past the 8th are
+Lists (source_ips, claimed_addresses, source_xff) are unrolled to 8 entries: no alpha function and no feature gate. Entries past the 8th are
 replaced by ONE placeholder entry, and the last entry (the peer) is always kept and shortened on its own.
 */}}
 
@@ -346,24 +346,56 @@ Returns a JSON list.
 THE STATEMENTS OF THE AUDIT RECORDS (transform/address-minimise-audit), run AFTER the projection (so the action and the outcome
 are known) and before batch, in logs/audit and logs/gateway-audit, from this one definition, so the two cannot drift apart; the
 export copy is an exporter of those pipelines and so gets the shortened record.
-An EXACT address stays (krateo.request.client_address and the source_ips entries) only for three conditions, nothing else:
+An EXACT address stays (krateo.request.client_address and the entries of source_ips and claimed_addresses) only for three conditions, nothing else:
 krateo.audit.outcome = denied; krateo.action in audit.exactAddress.actions (exact names); an entry of
 audit.exactAddress.resources (api group, resource, subresource, namespace, verbs) that the record matches, never on a dry run. Every other record loses krateo.request.client_address (removed, not shortened) and has
-the public entries of krateo.request.source_ips written as a network (internal ones whole). A statement that fails leaves
+the public entries of both lists written as a network (internal ones whole). A statement that fails leaves
 `exact` unset, which is the closed side.
-source_ips: the first 8 entries, one by one; with more than 8, one placeholder for the middle ones and the last entry (the peer)
-on its own, found with ExtractPatterns on the list's JSON text.
+krateo.request.claimed_addresses (0.1.77): the addresses named by a request's headers, a field of their own beside source_ips. Shortened by the same
+statements under the same conditions (addr.listStatements). A record may hold 32 entries: 8, a placeholder and the last one are kept here too, so a long list
+stays visible as a long one, and no entry is kept as it came. Every entry more would cost 27 statements, in the config and on every audit record. Here the last entry is not the peer.
+source_ips: the last entry is the peer.
 */}}
 {{/* A name as the text of an OTTL string literal that is a regular expression matching exactly that name: the metacharacters quoted, then the backslash and the double quote escaped for the literal. */}}
 {{- define "otel-collector-daemonset.addr.lit" -}}
 {{- . | toString | regexQuoteMeta | replace "\\" "\\\\" | replace "\"" "\\\"" -}}
 {{- end }}
 
+{{/*
+ONE LIST OF ADDRESSES OF AN AUDIT RECORD. Arguments: cfg, field (the attribute), k (the prefix of its names in `cache`, different for every list of
+the group), acc (the name in `cache` under which the new list grows, different too). The first 8 entries one by one; with more than 8, one placeholder for
+the middle ones and the last entry on its own, found with ExtractPatterns on the list's JSON text. The attribute is deleted unconditionally (of a record that is
+not exact) before the new list is written, so a statement that fails leaves a placeholder or nothing, never an entry as it came.
+Names in `cache`: <k>0t, <k>0o ... <k>7t, <k>7o, <k>last, <k>lt, <k>lo.
+*/}}
+{{- define "otel-collector-daemonset.addr.listStatements" -}}
+{{- $cfg := .cfg }}
+{{- $k := .k }}
+{{- $F := printf "attributes[\"%s\"]" .field }}
+{{- $A := printf "cache[\"%s\"]" .acc }}
+{{- $L := printf "cache[\"%slast\"]" $k }}
+{{- $internal := $cfg.internalRanges | default list }}
+{{- $s := list }}
+{{- $base := printf "cache[\"exact\"] == nil and %s != nil" $F }}
+{{- range $i := until 8 }}
+  {{- $w := printf "%s and Len(%s) > %d" $base $F $i }}
+  {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "%s%d" $k $i) "in" (printf "%s[%d]" $F $i) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
+  {{- $s = append $s (printf "append(%s, cache[\"%s%do\"]) where %s" $A $k $i $w) }}
+{{- end }}
+{{- $big := printf "%s and Len(%s) > 8" $base $F }}
+{{- $s = append $s (printf "append(%s, \"::/0\") where %s" $A $big) }}
+{{- $s = append $s (printf "set(%s, ExtractPatterns(String(%s), \",\\\\x22(?P<v>[^\\\\x22]*)\\\\x22\\\\x5d$\")) where %s" $L $F $big) }}
+{{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "%sl" $k) "in" (printf "%s[\"v\"]" $L) "w" (printf "%s != nil" $L) "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
+{{- $s = append $s (printf "append(%s, cache[\"%slo\"]) where %s != nil" $A $k $L) }}
+{{- $s = append $s (printf "delete_key(attributes, \"%s\") where %s" .field $base) }}
+{{- $s = append $s (printf "set(%s, %s) where cache[\"exact\"] == nil and %s != nil" $F $A $A) }}
+{{- toJson $s }}
+{{- end }}
+
 {{- define "otel-collector-daemonset.addr.auditStatements" -}}
 {{- $cfg := .cfg }}
 {{- $audit := $cfg.audit | default dict }}
 {{- $exact := $audit.exactAddress | default dict }}
-{{- $internal := $cfg.internalRanges | default list }}
 {{- $s := list }}
 {{- /* 1. a refusal. krateo.audit.outcome ONLY: the old field `outcome` is not read. */}}
 {{- $s = append $s "set(cache[\"exact\"], true) where attributes[\"krateo.audit.outcome\"] == \"denied\"" }}
@@ -403,19 +435,10 @@ on its own, found with ExtractPatterns on the list's JSON text.
   {{- $s = append $s (printf "set(cache[\"exact\"], true) where IsMatch(String(attributes[\"krateo.audit.verb\"]), \"^(?:%s)$\") and attributes[\"krateo.audit.object_ref.resource\"] == %s and %s and %s%s and attributes[\"krateo.audit.dry_run\"] != true and attributes[\"krateo.audit.dry_run\"] != \"true\"" (join "|" $vs) (toJson $e.resource) $gc $sc $nc) }}
 {{- end }}
 {{- $s = append $s "delete_key(attributes, \"krateo.request.client_address\") where cache[\"exact\"] == nil" }}
-{{- $base := "cache[\"exact\"] == nil and attributes[\"krateo.request.source_ips\"] != nil" }}
-{{- range $i := until 8 }}
-  {{- $w := printf "%s and Len(attributes[\"krateo.request.source_ips\"]) > %d" $base $i }}
-  {{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" (printf "s%d" $i) "in" (printf "attributes[\"krateo.request.source_ips\"][%d]" $i) "w" $w "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
-  {{- $s = append $s (printf "append(cache[\"nips\"], cache[\"s%do\"]) where %s" $i $w) }}
-{{- end }}
-{{- $big := printf "%s and Len(attributes[\"krateo.request.source_ips\"]) > 8" $base }}
-{{- $s = append $s (printf "append(cache[\"nips\"], \"::/0\") where %s" $big) }}
-{{- $s = append $s (printf "set(cache[\"slast\"], ExtractPatterns(String(attributes[\"krateo.request.source_ips\"]), \",\\\\x22(?P<v>[^\\\\x22]*)\\\\x22\\\\x5d$\")) where %s" $big) }}
-{{- $s = concat $s (include "otel-collector-daemonset.addr.entry" (dict "k" "sl" "in" "cache[\"slast\"][\"v\"]" "w" "cache[\"slast\"] != nil" "internal" $internal "ipv4Prefix" $cfg.ipv4Prefix "ipv6Prefix" $cfg.ipv6Prefix) | fromYamlArray) }}
-{{- $s = append $s "append(cache[\"nips\"], cache[\"slo\"]) where cache[\"slast\"] != nil" }}
-{{- $s = append $s (printf "delete_key(attributes, \"krateo.request.source_ips\") where %s" $base) }}
-{{- $s = append $s "set(attributes[\"krateo.request.source_ips\"], cache[\"nips\"]) where cache[\"exact\"] == nil and cache[\"nips\"] != nil" }}
+{{- $s = concat $s (include "otel-collector-daemonset.addr.listStatements" (dict "cfg" $cfg "field" "krateo.request.source_ips" "k" "s" "acc" "nips") | fromYamlArray) }}
+{{- /* A text in the place of the list names no entry: it becomes a list of one placeholder before the list statements read it. */}}
+{{- $s = append $s "set(attributes[\"krateo.request.claimed_addresses\"], Split(\"::/0\", \",\")) where cache[\"exact\"] == nil and attributes[\"krateo.request.claimed_addresses\"] != nil and not IsList(attributes[\"krateo.request.claimed_addresses\"])" }}
+{{- $s = concat $s (include "otel-collector-daemonset.addr.listStatements" (dict "cfg" $cfg "field" "krateo.request.claimed_addresses" "k" "c" "acc" "nclaimed") | fromYamlArray) }}
 {{- toJson $s }}
 {{- end }}
 
@@ -464,7 +487,7 @@ skipped statement leaves the placeholder, never the original (see the header of 
 {{- end }}
 {{- if (($am.audit) | default dict).enabled }}
 {{- $astmts := include "otel-collector-daemonset.addr.auditStatements" (dict "cfg" $am) | fromYamlArray }}
-{{- $_ := set $processors "transform/address-minimise-audit" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "conditions" (list "attributes[\"krateo.request.client_address\"] != nil or attributes[\"krateo.request.source_ips\"] != nil") "statements" $astmts))) }}
+{{- $_ := set $processors "transform/address-minimise-audit" (dict "error_mode" "ignore" "log_statements" (list (dict "context" "log" "conditions" (list "attributes[\"krateo.request.client_address\"] != nil or attributes[\"krateo.request.source_ips\"] != nil or attributes[\"krateo.request.claimed_addresses\"] != nil") "statements" $astmts))) }}
 {{- end }}
 {{- $_ := set $cfg "processors" $processors }}
 {{- /* Wiring: right after `transform` (the masking every log pipeline here runs), in the pipelines that carry the gateway's ordinary

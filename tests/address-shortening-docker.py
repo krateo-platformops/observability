@@ -305,7 +305,7 @@ def alist(k, values):
     return {"key": k, "value": {"arrayValue": {"values": [{"stringValue": v} for v in values]}}}
 
 
-def audit_record(tid, action, outcome, client, ips, scope="github.com/example/audit", extra=None):
+def audit_record(tid, action, outcome, client, ips, scope="github.com/example/audit", extra=None, claimed=None):
     attrs = [attr("t", tid), attr("event.name", "audit"), attr("krateo.action", action)]
     if outcome is not None:
         attrs.append(attr("krateo.audit.outcome", outcome))
@@ -315,6 +315,8 @@ def audit_record(tid, action, outcome, client, ips, scope="github.com/example/au
         attrs.append(attr("krateo.request.client_address", client))
     if ips is not None:
         attrs.append(alist("krateo.request.source_ips", ips))
+    if claimed is not None:  # a list of texts, or an attribute value as it goes on the wire
+        attrs.append({"key": CLAIMED, "value": claimed} if isinstance(claimed, dict) else alist(CLAIMED, claimed))
     lr = {"timeUnixNano": str(time.time_ns()), "severityText": "INFO", "attributes": attrs}
     return {"resourceLogs": [{"resource": {"attributes": [attr("service.name", "audit-test")]},
                               "scopeLogs": [{"scope": {"name": scope}, "logRecords": [lr]}]}]}
@@ -331,6 +333,7 @@ def audit_config(relay, drop=None):
             "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": [APROC], "exporters": ["file"]}}}}
 
 
+CLAIMED = "krateo.request.claimed_addresses"  # 0.1.77: the addresses named by a request's headers
 PUB4, PUB6, INT4, INT6 = "203.0.113.9", "2001:db8:1::5", "10.1.2.3", "fd00::5"
 PUBLIC_NEEDLES = (PUB4, "2001:db8:1::5", "198.51.100.77", "2001:db8:ffff::9")
 LISTED = ["authn.login.basic", "authn.login.ldap", "authn.login.oidc", "authn.login.oauth", "authn.login.serviceaccount", "authn.stepup.oidc",
@@ -404,7 +407,7 @@ def audit_part(root, image, relay_default):
         out = {}
         for x in row[2]["attributes"]:
             v = x["value"]
-            out[x["key"]] = [e["stringValue"] for e in v["arrayValue"].get("values", [])] if "arrayValue" in v else next(iter(v.values()))
+            out[x["key"]] = [e.get("stringValue", "") for e in v["arrayValue"].get("values", [])] if "arrayValue" in v else next(iter(v.values()))
         return out
 
     for tid, *_ in EXACT_CASES:
@@ -425,6 +428,8 @@ def audit_part(root, image, relay_default):
     check("krateo.request.source_ips" not in a_of(rows["noips"]) and "krateo.request.client_address" not in a_of(rows["noips"]),
           "audit, a record without source_ips: nothing invented, the client address removed")
 
+    claimed_part(image, relay, a_of)
+
     # MUTATIONS, one per part
     small = [audit_record("m:plain", "gateway.mcp", "success", PUB4, [PUB4]), audit_record("m:login", "authn.login.basic", "success", PUB4, [PUB4])]
     muts = (
@@ -438,6 +443,75 @@ def audit_part(root, image, relay_default):
     for name, drop, found in muts:
         r = run_collector(image, audit_config(relay, drop), small)
         check(all(k in r for k in ("m:plain", "m:login")) and found(r), f"MUTATION {name}: the part removed, the planted address shows (so the checks above can fail)")
+
+
+def claimed_part(image, relay, a_of):
+    """krateo.request.claimed_addresses (0.1.77): no address of it is stored in full unless the record keeps the exact ones, whatever arrives: a list as long as
+    allowed and longer, entries that are no address, hold a port, a zone or a whole header, a text or another value in the place of the list.
+    COUNTER-TEST: with the statements of the field taken out, every planted address is in the row."""
+    many = [f"198.51.{100 + i}.{i + 1}" for i in range(40)]  # each in a network of its own
+    lists = {
+        "one": ([PUB4], ["203.0.113.0/24"]),
+        "mixed": (IPS, ["203.0.113.0/24", INT4, "2001:db8:1::/48", INT6, "198.51.100.0/24", "::/0", "2001:db8:ffff::/48"]),
+        "port": (["203.0.113.9:4711", "[2001:db8:1::5]:443", "[2001:db8:1::5]", INT4 + ":80"], ["203.0.113.0/24", "2001:db8:1::/48", "2001:db8:1::/48", INT4]),
+        "zone": (["2001:db8:1::5%eth0", "fe80::1%eth0", "[2001:db8:1::5%25eth0]:443"], ["2001:db8:1::/48", "fe80::1", None]),
+        "mapped": (["::ffff:203.0.113.9", "2001:db8:1::203.0.113.9"], ["203.0.113.0/24", "::/0"]),
+        "no-address": (["unknown", "", "for=203.0.113.9;proto=https", "203.0.113.9, 198.51.100.77", "203.0.113.9 ", "a\",\"203.0.113.9", "@@203.0.113.9", "203.0.113.9\\"], ["::/0"] * 8),
+        "nine": (many[:9], [n[:n.rindex(".")] + ".0/24" for n in many[:8]] + ["::/0", "198.51.108.0/24"]),
+        "32": (many[:32], [n[:n.rindex(".")] + ".0/24" for n in many[:8]] + ["::/0", "198.51.131.0/24"]),
+        "40": (many, [n[:n.rindex(".")] + ".0/24" for n in many[:8]] + ["::/0", "198.51.139.0/24"]),
+        "last-is-none": (many[:31] + ["203.0.113.9 x"], [n[:n.rindex(".")] + ".0/24" for n in many[:8]] + ["::/0", "::/0"]),
+        "last-quoted": (many[:31] + ['x","203.0.113.9'], None),
+    }
+    sv = lambda x: {"stringValue": x}  # noqa: E731
+    others = {
+        "text": sv(PUB4), "text-list": sv("203.0.113.9, 198.51.100.77"), "text-json": sv('["203.0.113.9","198.51.100.77"]'), "text-empty": sv(""),
+        "number": {"intValue": "3405803785"}, "bool": {"boolValue": True},
+        "map": {"kvlistValue": {"values": [{"key": "a", "value": sv(PUB4)}]}},
+    }
+    nested = {"arrayValue": {"values": [{"arrayValue": {"values": [sv(PUB4)]}}, {"kvlistValue": {"values": [{"key": "a", "value": sv(PUB4)}]}}, {"intValue": "3405803785"}, {}, sv(PUB4)]}}
+    planted = (PUB4, "2001:db8:1::5", "2001:db8:ffff::9", "198.51.100.77", "3405803785", *many)
+
+    def whole(blob):
+        return [n for n in planted if re.search(r"(?<![0-9a-f.:])" + re.escape(n) + r"(?![0-9a-f.:])", blob)]
+
+    def raw(row):
+        return next((x["value"] for x in row[2]["attributes"] if x["key"] == CLAIMED), None)
+    reqs = [audit_record("q:" + n, "gateway.mcp", "success", PUB4, [INT4], claimed=v) for n, (v, _) in lists.items()]
+    reqs += [audit_record("o:" + n, "gateway.mcp", "success", None, None, claimed=v) for n, v in others.items()]
+    reqs += [audit_record("nested", "gateway.mcp", "success", None, None, claimed=nested), audit_record("empty", "gateway.mcp", "success", None, None, claimed=[]),
+             audit_record("both", "gateway.mcp", "success", PUB4, many[:12], claimed=[INT4, "2001:db8:1::5"]),
+             audit_record("e:long", "gateway.mcp", "denied", PUB4, [PUB4], claimed=many), audit_record("e:text", "gateway.mcp", "denied", None, None, claimed=sv(PUB4))]
+    reqs += [audit_record("e:" + tid, action, outcome, None, None, extra=extra, claimed=IPS) for tid, action, outcome, extra in EXACT_CASES]
+    reqs += [audit_record("c:" + tid, action, outcome, None, None, extra=extra, claimed=IPS) for tid, action, outcome, extra in CONTROLS]
+    rows = run_collector(image, audit_config(relay), reqs)
+    check(len(rows) == len(reqs), f"claimed addresses: every record came out ({len(rows)} of {len(reqs)})")
+    for n, (_, want) in lists.items():
+        row = rows["q:" + n]
+        got, found = a_of(row).get(CLAIMED), whole(serialise(row))
+        right = got is not None and (want is None or len(got) == len(want) and all(w is None or g == w or (w in ("::/0", "0.0.0.0/0") and g in ("::/0", "0.0.0.0/0")) for g, w in zip(got, want)))
+        check(right and not found, f"claimed addresses, {n}: networks and placeholders, no address in full in the row ({got}; found {found})")
+    for n in others:
+        row = rows["o:" + n]
+        got, found = raw(row), whole(serialise(row))
+        check(got == {"arrayValue": {"values": [sv("::/0")]}} and not found, f"claimed addresses, {n} in the place of the list: one placeholder ({got}; found {found})")
+    vals = [next(iter(e.values()), None) for e in (raw(rows["nested"]) or {}).get("arrayValue", {}).get("values", [])]
+    check(len(vals) == 5 and all(v in ("::/0", "0.0.0.0/0") for v in vals[:4]) and vals[4] == "203.0.113.0/24" and not whole(serialise(rows["nested"])), f"claimed addresses, entries that are no text: placeholders ({vals})")
+    check(CLAIMED not in a_of(rows["empty"]) and "krateo.request.source_ips" not in a_of(rows["empty"]), "claimed addresses, an empty list: nothing is written, nothing invented")
+    a = a_of(rows["both"])
+    check(a.get(CLAIMED) == [INT4, "2001:db8:1::/48"] and len(a.get("krateo.request.source_ips", [])) == 10 and not whole(serialise(rows["both"])), f"both lists in one record, of 12 and of 2 entries, do not mix ({a.get(CLAIMED)}, {a.get('krateo.request.source_ips')})")
+    check(a_of(rows["e:long"]).get(CLAIMED) == many and raw(rows["e:text"]) == sv(PUB4), "claimed addresses of a refusal stay as they came, also a list that is too long and a text")
+    bad = [t for t, *_ in EXACT_CASES if a_of(rows["e:" + t]).get(CLAIMED) != IPS]
+    check(not bad, f"claimed addresses stay exact on the same {len(EXACT_CASES)} kinds of record as the client address (not: {bad})")
+    bad = [t for t, *_ in CONTROLS if a_of(rows["c:" + t]).get(CLAIMED) != lists["mixed"][1] or whole(serialise(rows["c:" + t]))]
+    check(not bad, f"claimed addresses are shortened on the {len(CONTROLS)} nearest records that are not of these kinds (not: {bad})")
+    # the counter-test
+    drop = lambda st: CLAIMED in st or re.search(r'cache\["(?:c[0-7l][to]|clast|nclaimed)"\]', st) is not None  # noqa: E731
+    r = run_collector(image, audit_config(relay, drop), reqs)
+    full = [n for n, (v, _) in lists.items() if a_of(r["q:" + n]).get(CLAIMED) == v]
+    check(len(full) == len(lists) and all(raw(r["o:" + n]) == v for n, v in others.items() if n != "text-empty") and PUB4 in whole(serialise(r["q:one"])) and set(many) <= set(whole(serialise(r["q:40"]))),
+          f"COUNTER-TEST claimed addresses: without the statements of the field every list and every value is stored in full ({len(full)} of {len(lists)} lists)")
+    check("krateo.request.client_address" not in a_of(r["q:one"]) and a_of(r["both"])["krateo.request.source_ips"] == a_of(rows["both"])["krateo.request.source_ips"], "COUNTER-TEST: the other fields are still shortened without them")
 
 
 def admin_fixture_part(root, image):

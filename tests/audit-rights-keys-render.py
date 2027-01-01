@@ -53,12 +53,13 @@ docs = [d for d in yaml.safe_load_all(r.stdout) if d]
 cfgs = {d["metadata"]["name"]: ottl_text.load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {})}
 check(len(cfgs) == 2, f"two collector configs (the agent and the audit copies): {sorted(cfgs)}")
 CONDITION = 'attributes["event.name"] != "audit"'
+CLAIMED = r'delete_matching_keys(attributes, "^krateo\\.request\\.claimed_addresses$")'
 pattern = None
 for name, cfg in sorted(cfgs.items()):
     blocks = [b for b in cfg["processors"]["transform"]["log_statements"] if CONDITION in (b.get("conditions") or []) and any("krateo\\\\.audit" in s for s in b["statements"])]
     check(len(blocks) == 1, f"{name}: one block with the condition and the key statement")
     m = re.match(r'delete_matching_keys\(attributes, "(.*)"\)$', blocks[0]["statements"][0])
-    check(bool(m) and len(blocks[0]["statements"]) == 1, f"{name}: one delete_matching_keys on the attributes")
+    check(bool(m) and blocks[0]["statements"][1:] == [CLAIMED], f"{name}: one delete_matching_keys for the audit keys, and one for the addresses named by a request's headers (0.1.77), nothing else")
     pat = m.group(1).replace("\\\\", "\\")
     check(pattern in (None, pat), f"{name}: the same pattern in both")
     pattern = pat
