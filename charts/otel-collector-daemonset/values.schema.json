@@ -682,7 +682,7 @@
                 "audit": {
                   "type": "object",
                   "additionalProperties": false,
-                  "description": "The audit records of every writer: the exact client address is kept only for outcome denied, an action of exactAddress.actions, or a resource entry; other records lose krateo.request.client_address and have public source_ips entries written as a network.",
+                  "description": "The audit records of every writer: the exact client address is kept only for outcome denied, an action of exactAddress.actions, or a resource entry; other records lose krateo.request.client_address and have public entries of source_ips and claimed_addresses written as a network.",
                   "properties": {
                     "enabled": {"type": "boolean"},
                     "exactAddress": {

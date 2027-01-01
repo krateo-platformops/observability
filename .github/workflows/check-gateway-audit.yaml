@@ -19,6 +19,7 @@ on:
       - "tests/address-shortening-cost-docker.py"
       - "tests/address-equality-docker.py"
       - "tests/audit-only-keys-docker.py"
+      - "tests/claimed-addresses-clickhouse-docker.py"
       - "tests/collector-release-size-kind.py"
       - ".github/actions/install-kind/**"
       - "tests/vendored.py"
@@ -41,6 +42,7 @@ on:
       - "tests/address-shortening-cost-docker.py"
       - "tests/address-equality-docker.py"
       - "tests/audit-only-keys-docker.py"
+      - "tests/claimed-addresses-clickhouse-docker.py"
       - "tests/collector-release-size-kind.py"
       - ".github/actions/install-kind/**"
       - "tests/vendored.py"
@@ -104,6 +106,8 @@ jobs:
         run: python3 tests/audit-only-keys-docker.py .
       - name: The audit row of a caller with 200 groups reaches krateo_audit whole (a real ClickHouse)
         run: python3 tests/gateway-audit-groups-clickhouse-docker.py .
+      - name: The addresses named by a request's headers, as krateo_audit holds them (a real ClickHouse)
+        run: python3 tests/claimed-addresses-clickhouse-docker.py .
 
   release-size:
     runs-on: ubuntu-latest

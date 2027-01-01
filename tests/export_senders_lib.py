@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import secrets
 import sys
 import socket
@@ -1083,4 +1084,27 @@ def undo_impersonated_session(relay):
         for g in (procs.get(proc) or {}).get("log_statements") or []:
             if g.get("statements"):
                 g["statements"] = [x.replace(text, "", 1) if x.startswith(start) else x for x in g["statements"]]
+    return cfg
+
+
+CLAIMED = "krateo.request.claimed_addresses"
+CLAIMED_DELETE = r'delete_matching_keys(attributes, "^krateo\\.request\\.claimed_addresses$")'  # the statement's own text
+
+
+def undo_claimed_addresses(relay):
+    """0.1.77 (otel-collector-daemonset): the field of its own for the addresses named by a request's headers. Taken out: the statement that deletes it from other log
+    records, its part of the condition of transform/address-minimise-audit, and its statements there, only when they are those of krateo.request.source_ips
+    under other names plus the one for a value that is no list. Applied to BOTH sides, so a base that has the change loses the same. Anything else stays a difference."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for g in (procs.get("transform") or {}).get("log_statements") or []:
+        if g.get("statements") and len(g["statements"]) > 1:
+            g["statements"] = [x for x in g["statements"] if x != CLAIMED_DELETE]
+    for g in (procs.get("transform/address-minimise-audit") or {}).get("log_statements") or []:
+        mine = [x for x in g["statements"] if CLAIMED in x or re.search(r'cache\["(?:c[0-7l][to]|clast|nclaimed)"\]', x)]
+        first = [x for x in g["statements"] if x not in mine and ("krateo.request.source_ips" in x or re.search(r'cache\["(?:s[0-7l][to]|slast|nips)"\]', x))]
+        want = [re.sub(r'cache\["s([0-7l][to]|last)"\]', r'cache["c\1"]', x.replace("krateo.request.source_ips", CLAIMED)).replace('cache["nips"]', 'cache["nclaimed"]') for x in first]
+        if mine and mine[1:] == want and "not IsList(" in mine[0]:
+            g["statements"] = [x for x in g["statements"] if x not in mine]
+            g["conditions"] = [x.replace(f' or attributes["{CLAIMED}"] != nil', "", 1) for x in g["conditions"]]
     return cfg

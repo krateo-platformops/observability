@@ -13,6 +13,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,8 @@ from free_ports import free_port  # noqa: E402  (tests take their ports from one
 
 CHART = "charts/otel-collector-daemonset"
 PROC = "transform/address-minimise-log"
+APROC = "transform/address-minimise-audit"
+CLAIMED = "krateo.request.claimed_addresses"  # 0.1.77: the addresses named by a request's headers
 RECORDS, PER_REQUEST = 200_000, 500
 
 
@@ -117,14 +120,15 @@ def run_once(image, cfg, bodies):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def audit_request(i, n=500):
+def audit_request(i, n=500, claimed=()):
     recs = []
     for j in range(n):
         attrs = {"event.name": "audit", "krateo.action": "kube.request", "krateo.audit.outcome": "success", "krateo.audit.verb": "get",
                  "krateo.audit.object_ref.resource": "pods", "krateo.request.client_address": "203.0.113.9", "k8s.namespace.name": "tenant-a"}
         recs.append({"timeUnixNano": str(time.time_ns()), "severityText": "INFO",
                      "attributes": [{"key": k, "value": {"stringValue": v}} for k, v in attrs.items()]
-                     + [{"key": "krateo.request.source_ips", "value": {"arrayValue": {"values": [{"stringValue": "203.0.113.9"}, {"stringValue": "10.0.0.7"}]}}}]})
+                     + [{"key": "krateo.request.source_ips", "value": {"arrayValue": {"values": [{"stringValue": "203.0.113.9"}, {"stringValue": "10.0.0.7"}]}}}]
+                     + ([{"key": CLAIMED, "value": {"arrayValue": {"values": [{"stringValue": x} for x in claimed]}}}] if claimed else [])})
     return json.dumps({"resourceLogs": [{"resource": {"attributes": []}, "scopeLogs": [{"scope": {"name": "audit"}, "logRecords": recs}]}]}).encode()
 
 
@@ -146,6 +150,31 @@ def audit_cost(root, image, relay):
         n = sum(len(g["statements"]) for g in cfg["processors"][name]["log_statements"])
         wall, cpu, size = run_once(image, cfg, bodies)
         print(f"audit processor, {label}, {n} statements, 100000 records: {wall:.1f} s wall, cpu {'n/a' if cpu is None else f'{cpu:.1f} s'} (information, not a gate)", flush=True)
+
+
+def claimed_cost(image, relay):
+    """Information: what the second list of addresses costs an audit record (0.1.77), on 100,000 records each: without the statements of the field (the
+    processor as it was), with them on records that do not have the field, and on records with 2 and with 32 entries. Every run must write its records."""
+    without = copy.deepcopy(relay)
+    for g in without["processors"][APROC]["log_statements"]:
+        g["statements"] = [x for x in g["statements"] if CLAIMED not in x and not re.search(r'cache\["(?:c[0-7l][to]|clast|nclaimed)"\]', x)]
+    many = [f"198.51.{100 + i}.{i + 1}" for i in range(32)]
+    seen, ok = {}, True
+    for rnd in range(2):
+        for label, rl, claimed in (("without the statements of the field", without, ()), ("records without the field", relay, ()),
+                                   ("records with 2 entries", relay, many[:2]), ("records with 32 entries", relay, many)):
+            cfg = {"receivers": {"otlp": {"protocols": {"http": {"endpoint": "0.0.0.0:4318"}}}}, "processors": {APROC: copy.deepcopy(rl["processors"][APROC])},
+                   "exporters": {"file": {"path": "/out/logs.jsonl", "flush_interval": "1s"}},
+                   "service": {"pipelines": {"logs": {"receivers": ["otlp"], "processors": [APROC], "exporters": ["file"]}}}}
+            wall, cpu, size = run_once(image, cfg, [audit_request(i, claimed=claimed) for i in range(200)])
+            ok = ok and size > 100_000 * 200
+            seen.setdefault(label, []).append(wall if cpu is None else cpu)
+            print(f"second list, run {rnd + 1}, {label}, {sum(len(g['statements']) for g in cfg['processors'][APROC]['log_statements'])} statements: {wall:.1f} s wall, cpu {'n/a' if cpu is None else f'{cpu:.1f} s'}, {size} bytes", flush=True)
+    base = min(seen["without the statements of the field"])
+    for label, v in seen.items():
+        print(f"measured: second list, {label}: {min(v) * 10:.1f} microseconds per record, {(min(v) - base) * 10:+.1f} against the processor without it", flush=True)
+    print(("PASS " if ok else "FAIL ") + "second list: every run wrote its 100000 records", flush=True)
+    return ok
 
 
 def main():
@@ -182,6 +211,7 @@ def main():
         wall, cpu, size = run_once(image, config(relay, with_proc), bodies2)
         print(f"every line WITH an address, {'with   ' if with_proc else 'without'} the shortening: {wall:.1f} s wall, cpu {'n/a' if cpu is None else f'{cpu:.1f} s'} (information, not a gate)", flush=True)
     audit_cost(root, image, relay)
+    ok = claimed_cost(image, relay) and ok
     sys.exit(0 if ok else 1)
 
 

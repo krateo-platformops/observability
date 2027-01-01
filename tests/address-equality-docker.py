@@ -50,12 +50,14 @@ A = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(A)
 
 CHART = "charts/otel-collector-daemonset"
-# The node agent's ConfigMap with 40 resource entries: 488,555 bytes measured at 0.1.73, whose statements are rendered in their long form (the context before every path),
+# The node agent's ConfigMap with 40 resource entries: 531,257 bytes at 0.1.77, which shortens a second list of the audit records (42 kB more than 0.1.76),
 # and a margin of 3%. It is a guard against growth and no limit of Kubernetes.
 # The two real limits are 1,048,576 bytes each: of a ConfigMap (the chart refuses to render above 950,000), and of the Secret in which Helm stores the whole
 # release. tests/collector-release-size-kind.py measures both on a cluster and holds the Secret under 700,000. A higher figure here needs that measurement first.
-# Measured for this figure: the Secret 230,028 bytes after an upgrade, 21% of its limit; the largest ConfigMap 488,558 bytes, 46% of its limit.
-SIZE_CAP = 503_000
+# Measured for the figure before (503,000, at 0.1.73): the Secret 230,028 bytes after an upgrade, 21% of its limit; the largest ConfigMap 488,558 bytes, 46% of its limit.
+SIZE_CAP = 547_000
+# What the second list may add to the config of the version before it.
+SECOND_LIST = 45_000
 FAILED = []
 
 
@@ -110,6 +112,7 @@ def within_cap(text):
     return size(text) <= SIZE_CAP
 
 
+CLAIMED, SOURCE = "krateo.request.claimed_addresses", "krateo.request.source_ips"
 PROCS = {"log": ("transform/address-minimise-log", "log_statements", "logs"),
          "audit": ("transform/address-minimise-audit", "log_statements", "logs"),
          "trace": ("transform/address-minimise-trace", "trace_statements", "traces")}
@@ -457,6 +460,48 @@ def mutation_test(new_text, old_text, image, old_image, addrs, p4, p6):
     check(changed > 0, f"mutation test: the mutations do change outputs ({changed} entries differ), so the test is not looking at nothing")
 
 
+def claimed_part(new_text, old_text, image, old_image, reqs):
+    """The second list, krateo.request.claimed_addresses, against the first one: every audit record gets a copy of its source_ips under the other name, and
+    both must come out the same, shortened or exact. The rest of the row is what it is without the second list. Then the same with two different lists in one
+    record: no entry of one may show up in the other (their names in `cache` are apart). CONTROL: an old chart without the statements writes the copy as it came."""
+    def rows_of(img, text, requests):
+        out = {}
+        for line in run(img, cfg_for(text, "audit"), requests, "logs")[0]:
+            for rl in json.loads(line).get("resourceLogs", []):
+                for sl in rl.get("scopeLogs", []):
+                    for lr in sl.get("logRecords", []):
+                        a = {x["key"]: x["value"] for x in lr.get("attributes", [])}
+                        out[a["t"]["stringValue"]] = a
+        return out
+
+    def with_second(requests, make):
+        out = copy.deepcopy(requests)
+        for r in out:
+            for lr in r["resourceLogs"][0]["scopeLogs"][0]["logRecords"]:
+                first = next((x["value"] for x in lr["attributes"] if x["key"] == SOURCE), None)
+                if first is not None:
+                    lr["attributes"].append(attr(CLAIMED, make(first)))
+        return out
+    plain, both = rows_of(image, new_text, reqs), rows_of(image, new_text, with_second(reqs, copy.deepcopy))
+    with_list = [t for t, a in plain.items() if SOURCE in a]
+    check(len(plain) > 1000 and sorted(plain) == sorted(both) and len(with_list) > 1000, f"second list: {len(plain)} rows without it, {len(both)} with it, {len(with_list)} hold a list")
+    bad = [t for t in both if both[t].get(CLAIMED) != both[t].get(SOURCE)]
+    check(not bad, f"second list: the same entries give the same answer under both names ({len(bad)} rows differ): {[(t, both[t].get(SOURCE), both[t].get(CLAIMED)) for t in bad[:2]]}")
+    bad = [t for t in both if {k: v for k, v in both[t].items() if k != CLAIMED} != plain.get(t)]
+    check(not bad, f"second list: the rest of the row is what it is without it ({len(bad)} rows differ): {bad[:3]}")
+    other = lst(["192.0.2.1", "2001:db8:77::1"] * 6)
+    mixed = rows_of(image, new_text, with_second(reqs, lambda _: copy.deepcopy(other)))
+    bad = [t for t in mixed if {k: v for k, v in mixed[t].items() if k != CLAIMED} != plain.get(t)]
+    want = lst(["192.0.2.0/24", "2001:db8:77::/48"] * 4 + ["::/0", "2001:db8:77::/48"])
+    got = [mixed[t][CLAIMED] for t in mixed if CLAIMED in mixed[t]]
+    check(not bad and len(got) == sum(1 for r in reqs for lr in r["resourceLogs"][0]["scopeLogs"][0]["logRecords"] if any(x["key"] == SOURCE for x in lr["attributes"])) and all(g in (want, other) for g in got) and want in got and other in got,
+          f"second list: two different lists in one record do not mix ({len(bad)} rows with another first list, {sum(1 for g in got if g not in (want, other))} wrong second lists)")
+    if old_text and CLAIMED not in old_text:
+        old = rows_of(old_image, old_text, with_second(reqs, lambda _: copy.deepcopy(other)))
+        check(bool(old) and all(a[CLAIMED] == other for a in old.values() if CLAIMED in a) and any(CLAIMED in a for a in old.values()),
+              "CONTROL second list: the old chart writes every entry of it in full, so the checks above can fail")
+
+
 def main():
     argv = [a for a in sys.argv[1:]]
     old_root = None
@@ -489,7 +534,8 @@ def main():
     grown, _ = render(new_root, *with_entries(80))
     check(not within_cap(grown), f"control: with 80 entries more the config has {size(grown)} bytes and the same check refuses it")
     if old_40:
-        check(size(new_40) < size(old_40), f"new chart is smaller than the old one with 40 entries ({size(new_40)} < {size(old_40)})")
+        more = 0 if CLAIMED in old_40 else SECOND_LIST
+        check(size(new_40) <= size(old_40) + more, f"new chart, 40 entries: at most {more} bytes larger than the old one ({size(new_40)}, {size(old_40)})")
     # a verb with a pattern character other than the dot is refused at render (the schema)
     for bad in ("x|y", "a(b", "a*", 'q"t', "a\\b", "a b"):
         p = subprocess.run(["helm", "template", "eq", str(new_root / CHART), "-n", "krateo-system", "--set-json",
@@ -529,6 +575,7 @@ def main():
         check(len(o) > 1000 and len(o) == len(n) and not diff, f"{key}: {len(o)} rows old, {len(n)} rows new, {len(diff)} differences")
         for i in diff[:5]:
             print(f"    DIFF {i}\n      old {o.get(i)}\n      new {n.get(i)}", flush=True)
+    claimed_part(new_40, old_40, image, old_image, audit_inputs(random.Random(seed + 1), pool))
     # the closed side: statements taken out one at a time
     rng2 = random.Random(seed + 3)
     addrs = list(A.FIXED) + FORGED + [x for x in rng2.sample(pool, 120)]
