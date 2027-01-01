@@ -269,6 +269,37 @@ tests:
       - matchRegex:
           path: data["ddl.sh"]
           pattern: 'log error "usage not accepted" "\$\(S part current\)" "\$\(S reason clickhouse\)"'
+  - it: the view holds the bounds of the read on both time columns, and every read names its range
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'TT_COND="TimestampTime >= toDateTime\(\{start:UInt32\}\) AND TimestampTime < toDateTime\(\{end:UInt32\}\)"'
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'TS_COND=" AND Timestamp >= toDateTime64\(\{start:UInt32\}, 9\) AND Timestamp < toDateTime64\(\{end:UInt32\}, 9\)"'
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: 'WHERE \$1 AND \(\$COST_WHERE\)'
+      - matchRegex:
+          path: data["run.sh"]
+          pattern: 'FROM \$CH_VIEW\(start = \{start:UInt32\}, end = \{end:UInt32\}\)\) WHERE w >= \{from:UInt32\}"'
+      - notMatchRegex:
+          path: data["run.sh"]
+          pattern: 'FROM \$CH_VIEW[^(]'
+  - it: bounds the view on TimestampTime alone when the DDL user may not read Timestamp
+    set:
+      enabled: true
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "create_view \"\\$TT_COND\\$TS_COND\"\\n"
+      - matchRegex:
+          path: data["ddl.sh"]
+          pattern: "grep -q 'ACCESS_DENIED' \"\\$ERR\"; then\\n +create_view \"\\$TT_COND\"\\n"
   - it: is hardened and has resources
     set:
       enabled: true
@@ -428,7 +459,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["ddl.sh"]
-          pattern: "WHERE \\$COST_WHERE\\s+SETTINGS"
+          pattern: "WHERE \\$1 AND \\(\\$COST_WHERE\\)\\s+SETTINGS"
   - it: the view exposes tenant and cost_status and the job groups by owner and tenant
     set:
       enabled: true
@@ -528,7 +559,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["ddl.sh"]
-          pattern: 'WHERE \$COST_WHERE'
+          pattern: 'WHERE \$1 AND \(\$COST_WHERE\)'
       - notMatchRegex:
           path: data["ddl.sh"]
           pattern: "ServiceName IN|krateo-llm-relay|krateo-gateway"

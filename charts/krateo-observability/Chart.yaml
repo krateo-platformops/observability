@@ -849,7 +849,18 @@ type: application
 # 0.1.142: a metric alert can open an incident: opensIncident in an entry of defaultAlerts.alerts or extraAlerts becomes the Alert's spec.opensIncident (alert-provider 0.2.110 or later). Set on seven existing default alerts, the metric alerts on which a person has to act: sre-clickhouse-disk-headroom, sre-volume-almost-full, sre-session-relay-metering-dropped, -creditstate-missing, -creditstate-corrupt, -creditstate-unhealthy and -permissions-corrupt. One incident for each group (claim, pod), one for an alert without groupBy; OK does not close it. The other metric alerts stay a notification (docs/alerts.md says why for each). An alert that already fires during the upgrade opens its incident at one of the next evaluations. krateo.io/requires-alert-provider rises to 0.2.110: an older CRD drops the field and nothing else changes.
 # 0.1.142 (also): the runbooks of the ClickHouse disk and of the two volume alerts select ClickHouse by the label its operator sets (clickhouse.com/role=clickhouse-server), name the ClickHouseCluster, and say what needs the owner's consent first. docs/clickhouse-disk-full.md: which user reads and which one may drop a partition, each with its chart version, and the password passed on standard input. Nothing restarts, the schema Job runs again as with every version.
 # 0.1.142 (also): sre-platform-part-down, Critical: one alert and one incident for each entry of the new value defaultAlerts.platformParts (default: the installer's Deployments authn, frontend, snowplow, krateo-agent-gateway, krateo-agent-gateway-platform and krateo-gateway) when none of its pods has been available for 10 minutes. It reads k8s.deployment.available (one new Metric); a Deployment that is not there has no readings and raises no alarm. One part alone is left out with sre-platform-part-down-<name> in defaultAlerts.disabled. 6 Alerts more in the default render.
-version: 0.1.142
+# 0.1.143: two ClickHouse grants. (1) llm_usage_ddl may also read the column Timestamp of otel_logs (its one grant statement is now CREATE VIEW,
+# DROP VIEW ON llm_usage.* and SELECT(Timestamp, TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId)), so that
+# krateo-llm-usage-writer 0.4.1 can bound its view on it: a table partitioned and ordered by Timestamp skips less for a bound on
+# TimestampTime. (2) the portal's login snowplow_reader gains SELECT ON default.otel_traces_trace_id_ts (ids, start
+# and end of each trace; it already reads all of otel_traces). Nothing else of the ClickHouseCluster spec changes: both are users.d text. Whether
+# the upgrade leaves the ClickHouse pod alone is what the kind entry from 0.1.136 checks (--expect-no-roll: pod UID and restartCount).
+# 0.1.143 (also): the view krateo_audit_page names columns only again, as before 0.1.138, so that a question with a time range reads that time and not the whole table (ClickHouse hands the range on to the table only then).
+# The four columns c_gap_count, c_gap_first, c_gap_last and c_gap_reason leave the view; a record with the action audit.gap has the four values as a JSON list in c_changed_fields, as the table stores them
+# (docs/audit-page-table.md). No login, right or table changes; the schema Job or its CronJob replaces the view. The view over krateo_audit (first fill, auditPage.read: source) has the same columns.
+# 0.1.143 (also): v_otel_rows (securityLogs, off by default) holds the last 80 minutes, so that the check every checkSeconds reads that time of otel_logs and not all of it.
+# 0.1.143 (also): changed Alerts, texts only, no condition: sre-audit-page-table-behind and sre-audit-page-check-stopped name the page reading krateo_audit itself as the way back, not auditPage.read: source.
+version: 0.1.143
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

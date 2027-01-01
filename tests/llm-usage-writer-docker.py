@@ -10,7 +10,7 @@ uid 65534 on a read-only root) and tests/fixtures/fake-showback.py, which refuse
      4, creates nothing, and the writer says the view is missing (exit 4). Once otel_logs exists, with rows in it, every
      user's row count on otel_logs and their SHOW GRANTS are taken; the next init creates the view (no ClickHouse
      restart); they are taken again and must be identical. The view is `DEFINER = llm_usage_ddl SQL SECURITY DEFINER`.
-     llm_usage_ddl's SHOW GRANTS is exactly CREATE VIEW on llm_usage.* and SELECT on three columns of otel_logs, and it
+     llm_usage_ddl's SHOW GRANTS is exactly CREATE VIEW on llm_usage.* and SELECT on seven columns of otel_logs, and it
      is refused everything else; llm_usage_writer's SHOW GRANTS is exactly one line, SELECT on the view; it reads the
      view, cannot read otel_logs (497), nor a column the view does not expose, nor write.
   2. The records. One batch, exact body, one record per (owner, instance, window) (the public route's records carry the
@@ -35,6 +35,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import secrets
 import shutil
 import subprocess
@@ -54,7 +55,9 @@ PID = os.getpid()
 NET, CH_NAME, FAKE_NAME = f"llm-writer-net-{PID}", f"llm-writer-ch-{PID}", f"llm-writer-fake-{PID}"
 FAKE_ALIAS = "showback-fake"
 
-DDL_GRANT = "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+DDL_GRANT = "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(Timestamp, TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+# krateo-observability before 0.1.143: no Timestamp.
+DDL_GRANT_BEFORE = DDL_GRANT.replace("SELECT(Timestamp, ", "SELECT(")
 failures = []
 
 
@@ -498,7 +501,7 @@ def main():
         ok, show_new = ch(port, "SHOW CREATE VIEW llm_usage.gateway_cost")
         check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"] and ok and "TraceId" in show_new and "SpanId" in show_new and "input_tokens" in show_new,
               f"upgrade from 0.1.0: the initContainer replaces the old view by itself, exit 0, now exposing TraceId, SpanId, input_tokens ({rc}, {[l.get('error') for l in logs]})")
-        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", "llm_usage_writer", pws["llm_usage_writer"])[0],
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost(start = 0, end = 4294967295)", "llm_usage_writer", pws["llm_usage_writer"])[0],
               "[ch] after the replace llm_usage_writer still reads the view (its grant is on the name)")
 
         s1 = snapshot()
@@ -511,9 +514,9 @@ def main():
         d, dk = "llm_usage_ddl", pws["llm_usage_ddl"]
         ok, out = ch(port, "SHOW GRANTS", d, dk)
         check(ok and sorted(out.splitlines()) == sorted(["GRANT CREATE VIEW, DROP VIEW ON llm_usage.* TO llm_usage_ddl",
-                                                         "GRANT SELECT(LogAttributes, ScopeName, ServiceName, SpanId, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl"]),
-              f"[ch] llm_usage_ddl: SHOW GRANTS is exactly CREATE VIEW and DROP VIEW on llm_usage.* and SELECT on six columns of otel_logs ({out.splitlines()})")
-        for g, want in (("CREATE VIEW ON llm_usage.*", "1"), ("DROP VIEW ON llm_usage.*", "1"), ("DROP VIEW ON default.*", "0"), ("DROP TABLE ON llm_usage.*", "0"), ("DROP TABLE ON default.*", "0"), ("SELECT(TimestampTime) ON default.otel_logs", "1"),
+                                                         "GRANT SELECT(LogAttributes, ScopeName, ServiceName, SpanId, Timestamp, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl"]),
+              f"[ch] llm_usage_ddl: SHOW GRANTS is exactly CREATE VIEW and DROP VIEW on llm_usage.* and SELECT on seven columns of otel_logs ({out.splitlines()})")
+        for g, want in (("CREATE VIEW ON llm_usage.*", "1"), ("DROP VIEW ON llm_usage.*", "1"), ("DROP VIEW ON default.*", "0"), ("DROP TABLE ON llm_usage.*", "0"), ("DROP TABLE ON default.*", "0"), ("SELECT(TimestampTime) ON default.otel_logs", "1"), ("SELECT(Timestamp) ON default.otel_logs", "1"),
                         ("SELECT(LogAttributes) ON default.otel_logs", "1"), ("SELECT(ServiceName) ON default.otel_logs", "1"), ("SELECT(ScopeName) ON default.otel_logs", "1"),
                         ("SELECT(Body) ON default.otel_logs", "0"), ("SELECT(TraceId) ON default.otel_logs", "1"), ("SELECT(SpanId) ON default.otel_logs", "1"),
                         ("SELECT(ResourceAttributes) ON default.otel_logs", "0"),
@@ -546,27 +549,27 @@ def main():
         priced = [r for r in ROWS if r["ServiceName"] in ("krateo-agent-gateway", "krateo-agent-gateway-platform", "krateo-gateway")
                   and r["ScopeName"] in ("request", "agentgateway.access")
                   and any(r["LogAttributes"].get(k) for k in ("cost_usd", "tokens_in", "gen_ai.usage.input_tokens"))]
-        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost", u, k) == (True, str(len(priced))),
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost(start = 0, end = 4294967295)", u, k) == (True, str(len(priced))),
               f"[ch] llm_usage_writer reads the view: {len(priced)} priced gateway lines of {len(ROWS)} rows")
-        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'alice'", u, k)[0], "[ch] and filters it")
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost(start = 0, end = 4294967295) WHERE owner = 'alice'", u, k)[0], "[ch] and filters it")
         # The scope guard, on the view itself. Positive control first (both scope names bill, so a zero below is not a dead view),
         # then the negatives: the stdout-style rows (empty scope, other scope) with forged owner and cost, on both gateway names.
-        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'alice'", u, k)[1] not in ("0", ""),
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost(start = 0, end = 4294967295) WHERE owner = 'alice'", u, k)[1] not in ("0", ""),
               "[ch] CONTROL: the view holds alice's lines (scope request and agentgateway.access), so the guard below is tested against a live view")
         check(ch(port, "SELECT count() FROM default.otel_logs WHERE LogAttributes['owner'] = 'mallory'") == (True, "4"),
               "[ch] the forged rows are in otel_logs (4, as the admin sees them, one of them under the public route's krateo-gateway)")
-        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost WHERE owner = 'mallory'", u, k) == (True, "0"),
+        check(ch(port, "SELECT count() FROM llm_usage.gateway_cost(start = 0, end = 4294967295) WHERE owner = 'mallory'", u, k) == (True, "0"),
               "the view holds none of the stdout-style rows (empty scope, another scope; both agent gateways and krateo-gateway) even with owner and cost_usd forged in: they cannot bill")
         # The new columns are map subscripts of LogAttributes, read with optimize_functions_to_subcolumns = 0 like owner: the reader sees
         # them through the view, and the DDL user's column grant covers them.
-        check(ch(port, "SELECT owner, tenant, cost_usd, cost_status FROM llm_usage.gateway_cost WHERE owner = 'acme-user' AND cost_usd = '0.002'", u, k) == (True, "acme-user\tacme\t0.002\tpriced"),
+        check(ch(port, "SELECT owner, tenant, cost_usd, cost_status FROM llm_usage.gateway_cost(start = 0, end = 4294967295) WHERE owner = 'acme-user' AND cost_usd = '0.002'", u, k) == (True, "acme-user\tacme\t0.002\tpriced"),
               "[ch] CONTROL: the reader reads tenant and cost_status through the view, for a krateo-gateway row (acme-user, acme, 0.002, priced)")
         ch(port, "SYSTEM FLUSH LOGS")  # system.query_log is created on the first flush; without it the refusal below would be UNKNOWN_TABLE (60), not ACCESS_DENIED
         for sql, want, what in (
                 ("SELECT count() FROM default.otel_logs", (False, "497"), "count() on default.otel_logs"),
                 ("SELECT * FROM default.otel_logs", (False, "497"), "SELECT * on default.otel_logs"),
-                ("SELECT Body FROM llm_usage.gateway_cost", (False, "47"), "a column the view does not expose (Body)"),
-                ("SELECT LogAttributes FROM llm_usage.gateway_cost", (False, "47"), "LogAttributes through the view"),
+                ("SELECT Body FROM llm_usage.gateway_cost(start = 0, end = 4294967295)", (False, "47"), "a column the view does not expose (Body)"),
+                ("SELECT LogAttributes FROM llm_usage.gateway_cost(start = 0, end = 4294967295)", (False, "47"), "LogAttributes through the view"),
                 ("SELECT count() FROM default.otel_traces", (False, "497"), "another telemetry table"),
                 ("SELECT count() FROM default.krateo_audit", (False, "497"), "krateo_audit"),
                 ("SELECT count() FROM system.query_log", (False, "497"), "system.query_log"),
@@ -976,7 +979,7 @@ def main():
               f"[src] costSources unset vs the equivalent explicit pairs: byte-identical /v1/usage bodies over the same rows ({len(usage_off or '')} bytes, exit {rc})")
         check(usage_off is not None and '"class"' not in usage_off and "llm_live_session_seconds" not in usage_off,
               "[src] with no interval source no record carries a class and none is a live-seconds record")
-        ok, out = ch(port, "SELECT count(), countIf(kind = 'request'), countIf(interval_seconds != '' OR final != '' OR session_id != '') FROM llm_usage.gateway_cost",
+        ok, out = ch(port, "SELECT count(), countIf(kind = 'request'), countIf(interval_seconds != '' OR final != '' OR session_id != '') FROM llm_usage.gateway_cost(start = 0, end = 4294967295)",
                      "llm_usage_writer", pws["llm_usage_writer"])
         check(ok and out.split("\t")[1:] == [out.split("\t")[0], "0"],
               f"[src] with no interval source every view row is kind request and the interval columns are empty ({out})")
@@ -995,7 +998,7 @@ def main():
                  + payload)[0], f"[iv] (setup) {len(IV_ROWS)} rows inserted: 2 sessions with duplicates, an owner-less record, an unlisted scope, 2 request lines")
         rc, logs, err = run_ddl(iv_ddl_env, iv_ddl)
         check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"[iv] INIT with an interval source, exit 0 ({rc}, {[l.get('error') for l in logs]})")
-        ok, out = ch(port, f"SELECT count(), countIf(cost_usd = ''), countIf(final = 'true'), uniqExact(session_id), sum(toFloat64(interval_seconds)) FROM llm_usage.gateway_cost "
+        ok, out = ch(port, f"SELECT count(), countIf(cost_usd = ''), countIf(final = 'true'), uniqExact(session_id), sum(toFloat64(interval_seconds)) FROM llm_usage.gateway_cost(start = 0, end = 4294967295) "
                            f"WHERE kind = 'interval' AND TimestampTime >= toDateTime({IT})", "llm_usage_writer", pws["llm_usage_writer"])
         check(ok and out.split("\t")[:4] == ["14", "7", "5", "4"] and float(out.split("\t")[4]) == 720.0,
               f"[iv] the view admits the interval rows with no cost and no tokens (14 rows incl. 4 duplicates: 4 sessions, 7 with no cost, 5 final, 720 s) and exposes interval_seconds, final, session_id, seq ({out})")
@@ -1041,6 +1044,119 @@ def main():
         if sorted(rows, key=key) != sorted(want, key=key):
             print(f"     got:  {sorted(rows, key=key)}\n     want: {sorted(want, key=key)}")
         check(not any(r["metric"] == "llm_live_session_seconds" for r in rows), "[iv] llm_live_session_seconds is a usage record only, not an observed row")
+
+        # ------------------------------------------------------- 6. both forms of otel_logs, and a DDL user without Timestamp --
+        # Rows at the edges of the read range [09:30:00, 10:05:00), to the nanosecond. A call exported twice counts once, by its earliest
+        # line in the range: edge-first's earliest is the range's first instant (so nothing of it is sent), edge-before's is just before it
+        # (not read, so its later line counts). edge-last is the last instant of the range.
+        day = OLD.strip()
+        edges = [line(f"{day} 10:04:59.999999999", "edge-last", "0.11"),
+                 line(f"{day} 09:30:00.000000000", "edge-first", "0.13", tid="e1", sid="s"), line(f"{day} 09:36:00.000000000", "edge-first", "0.13", tid="e1", sid="s"),
+                 line(f"{day} 09:29:59.999999999", "edge-before", "0.14", tid="e2", sid="s"), line(f"{day} 09:36:01.000000000", "edge-before", "0.14", tid="e2", sid="s")]
+        check(ch(port, "INSERT INTO default.otel_logs (Timestamp, ServiceName, ScopeName, SeverityText, Body, LogAttributes, TraceId, SpanId) FORMAT JSONEachRow\n"
+                 + "\n".join(json.dumps(r) for r in edges))[0], "[form] (setup) rows at the edges of the read range")
+        check(ch(port, "CREATE TABLE default.otel_logs_stage AS default.otel_logs")[0]
+              and ch(port, "INSERT INTO default.otel_logs_stage SELECT * FROM default.otel_logs")[0], "[form] (setup) the rows are kept aside")
+        # A million lines over four and a half days that no record comes from (the gateway's own stdout: no scope).
+        check(ch(port, f"INSERT INTO default.otel_logs_stage (Timestamp, ServiceName, Body) SELECT fromUnixTimestamp64Nano(toInt64({BASE_DAY - 4 * 86400}) * 1000000000 "
+                       "+ toInt64(number) * 388800000), 'krateo-agent-gateway', 'x' FROM numbers(1000000)")[0], "[form] (setup) a million other lines")
+
+        # For comparison the writer as it was in 0.4.0: the view without bounds, the reading query with a condition on TimestampTime.
+        real_run, real_ddl = cm["data"]["run.sh"], cm["data"]["ddl.sh"]
+        in_view, in_read = "WHERE $1 AND ($COST_WHERE)", "FROM $CH_VIEW(start = {start:UInt32}, end = {end:UInt32}))"
+        both = 'create_view "$TT_COND$TS_COND"'
+        check(real_ddl.count(in_view) == 1 and real_run.count(in_read) == 1 and real_ddl.count(both) == 1, "[form] the scripts hold the bounds, and the read of the view, once")
+        ddl_before = stage("ddl-before.sh", real_ddl.replace(in_view, "WHERE $COST_WHERE"))
+        run_before = stage("run-before.sh", real_run.replace(
+            in_read, "FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32}))"))
+        ddl_one = stage("ddl-one.sh", real_ddl.replace(both, 'create_view "$TT_COND"'))  # bounded on TimestampTime alone
+
+        # Both columns in a zone that is not UTC: the read's bounds are unix times.
+        fixture = ddl.replace("DateTime64(9)", "DateTime64(9, 'Asia/Kolkata')").replace(
+            "`TimestampTime` DateTime DEFAULT toDateTime(Timestamp)", "`TimestampTime` DateTime('Asia/Kolkata') DEFAULT toDateTime(Timestamp)")
+        head = fixture[:fixture.index("PARTITION BY")]
+        forms = {"by-TimestampTime": fixture,
+                 "by-Timestamp": head + "PARTITION BY toDate(Timestamp)\nORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)\n"
+                                        "TTL toDateTime(Timestamp) + toIntervalDay(7)\nSETTINGS index_granularity = 8192, ttl_only_drop_parts = 1"}
+
+        def load(form):
+            check(ch(port, "DROP TABLE default.otel_logs SYNC")[0] and ch(port, forms[form])[0]
+                  and ch(port, "INSERT INTO default.otel_logs SELECT * FROM default.otel_logs_stage")[0], f"[form {form}] (setup) otel_logs in this form")
+
+        def measured(script_, what):
+            """One pass: its /v1/usage body, its logs, its exit code, and the rows ClickHouse read for the writer's queries. The query condition
+            cache is empty at its start; within the pass it is on, as on a platform: the second query skips what the first found empty."""
+            set_token("tok-600")
+            set_scenario()
+            check(ch(port, "SYSTEM DROP QUERY CONDITION CACHE")[0], "[form] (setup) the query condition cache is empty")
+            mark = ch(port, "SELECT toString(now64(6, 'UTC'))")[1].strip()
+            rc_, logs_, _ = run_writer(_script=script_)
+            reqs_ = requests_seen()
+            check(ch(port, "SYSTEM FLUSH LOGS")[0], "[form] (setup) the query log is written")
+            ok_, out_ = ch(port, "SELECT read_rows, type, multiIf(query LIKE '%formatDateTime(toDateTime(w + %', 'records', query LIKE '%countIf(%', 'counts', 'other') "
+                                 "FROM system.query_log WHERE user = 'llm_usage_writer' AND type != 'QueryStart' "
+                                 f"AND event_time_microseconds >= toDateTime64('{mark}', 6, 'UTC') ORDER BY event_time_microseconds")
+            queries = [l.split("\t") for l in out_.splitlines()] if ok_ else []
+            for n_, type_, name_ in queries:
+                print(f"     READ {what}: query {name_}: {n_} rows ({type_})")
+            check([q[1:] for q in queries] == [["QueryFinish", "records"], ["QueryFinish", "counts"]], f"[form] {what}: the pass ran its two queries, no other ({[q[1:] for q in queries]})")
+            return (reqs_[0]["body"] if reqs_ else ""), logs_, rc_, sum(int(q[0]) for q in queries)
+
+        bodies = {}
+        for form in forms:
+            load(form)
+            read = {}
+            for what, ddl_, run_ in (("0.4.0", ddl_before, run_before), ("TimestampTime alone", ddl_one, script), ("both", ddl_script, script)):
+                rc, logs, err = run_ddl(_script=ddl_)
+                check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"], f"[form {form}] INIT ({what}): the view is made, exit 0 ({rc}, {[l.get('error') for l in logs]})")
+                read[what] = measured(run_, f"{form}, {what}")
+            new_body, _, new_rc, new_rows = read["both"]
+            old_body, _, old_rc, old_rows = read["0.4.0"]
+            one_rows = read["TimestampTime alone"][3]
+            bodies[form] = old_body
+            check(new_rc == 0 and old_rc == 0 and new_body and new_body == old_body and read["TimestampTime alone"][0] == old_body,
+                  f"[form {form}] the records are byte for byte those of 0.4.0 (exit {new_rc} and {old_rc})")
+            if new_body != old_body:
+                print(f"     got:  {new_body}\n     want: {old_body}")
+            check('"edge-last"' in new_body and '"edge-before"' in new_body and '"edge-first"' not in new_body,
+                  f"[form {form}] the first and the last instant of the read range are read, the instant before it is not")
+            print(f"     READ {form}: {new_rows} rows a pass, {one_rows} with the view bounded on TimestampTime alone, {old_rows} in 0.4.0")
+            check(old_rows > 1000000, f"[form {form}] CONTROL: a pass of 0.4.0 reads the whole table ({old_rows})")
+            check(0 < new_rows * 10 < old_rows, f"[form {form}] a pass reads far fewer rows than 0.4.0 ({new_rows} against {old_rows})")
+            if form == "by-Timestamp":
+                check(0 < new_rows * 2 < one_rows, f"[form {form}] the bound on Timestamp more than halves what the one on TimestampTime reads ({new_rows} against {one_rows})")
+            else:
+                check(0 < new_rows <= one_rows, f"[form {form}] the bound on Timestamp makes the read no larger ({new_rows} against {one_rows})")
+        check(bodies["by-TimestampTime"] == bodies["by-Timestamp"], "[form] both forms give the same records")
+
+        # krateo-observability before 0.1.143: the DDL user may not read Timestamp. The server loads the changed users file by itself.
+        def grant(statement, has_timestamp):
+            conf = json.loads(json.dumps(euc))
+            conf["users"]["llm_usage_ddl"]["grants"] = [{"query": statement}]
+            with open(usersd, "w") as f:  # in place: the file is mounted by itself
+                f.write(yaml.safe_dump(conf, sort_keys=True))
+            for _ in range(90):
+                ok_, out_ = ch(port, "SHOW GRANTS", "llm_usage_ddl", pws["llm_usage_ddl"])
+                if ok_ and ("SpanId, Timestamp, " in out_) == has_timestamp:
+                    return True
+                time.sleep(1)
+            return False
+
+        bounded_on = ("SELECT countIf(create_table_query LIKE '%(TimestampTime >= toDateTime({start:UInt32}))%'), countIf(create_table_query LIKE '%(Timestamp >= toDateTime64({start:UInt32}, 9))%') "
+                      "FROM system.tables WHERE database = 'llm_usage' AND name = 'gateway_cost'")
+        check(ch(port, bounded_on) == (True, "1\t1"), "[old grant] CONTROL: the view is bounded on both time columns")
+        check(grant(DDL_GRANT_BEFORE, False), "[old grant] (setup) llm_usage_ddl may not read Timestamp")
+        rc, logs, err = run_ddl()
+        msgs = [l.get("msg", "") for l in logs]
+        check(rc == 0 and len(msgs) == 2 and msgs[0].startswith("the view is not bounded on Timestamp") and logs[0].get("level") == "warn" and msgs[1] == "view ready",
+              f"[old grant] INIT: a warn line, the view bounded on TimestampTime alone, exit 0 ({rc}, {msgs} {[l.get('error') for l in logs]})")
+        check(ch(port, bounded_on) == (True, "1\t0"), "[old grant] the view is bounded on TimestampTime and not on Timestamp")
+        body_, logs_, rc_, _ = measured(script, "by-Timestamp, old grant")
+        check(rc_ == 0 and body_ == bodies["by-Timestamp"], f"[old grant] the pass sends the same records (exit {rc_}, {[l.get('msg') for l in logs_]})")
+        check(grant(DDL_GRANT, True), "[old grant] (setup) the grant of 0.1.143 again")
+        rc, logs, err = run_ddl()
+        check(rc == 0 and [l.get("msg") for l in logs] == ["view ready"] and ch(port, bounded_on) == (True, "1\t1"),
+              "[old grant] after the upgrade the next INIT bounds the view on both")
     finally:
         for kind, name in reversed(started):
             if kind == "ctr":

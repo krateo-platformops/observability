@@ -11,7 +11,7 @@ data:
   ddl.sh: |
     #!/bin/sh
     # The initContainer: create the view the writer reads, as the DDL user (CREATE VIEW on the llm_usage database and
-    # SELECT on six columns of otel_logs, nothing else). CREATE OR REPLACE: every pass writes the same
+    # SELECT on seven columns of otel_logs, nothing else). CREATE OR REPLACE: every pass writes the same
     # definition, so a view from chart 0.1.0 (three columns) is replaced by the next pass and a current one is unchanged. This
     # needs DROP VIEW on llm_usage.* (granted to this user, and only there). The view is DEFINER = CURRENT_USER SQL SECURITY DEFINER: the reader needs no grant on
     # otel_logs, and the definer is this dedicated user. optimize_functions_to_subcolumns = 0: without it ClickHouse reads
@@ -24,6 +24,12 @@ data:
     # scope: it cannot bill, whatever its attributes say. A request-kind source's row needs a cost or tokens; a row of an
     # interval-kind source (COST_INTERVAL_COND, `0` when there is none; one record per interval of a session, priced or not) is
     # admitted whatever it carries, and exposes interval_seconds, final, session_id and seq (empty for every other row) and kind.
+    # The view takes the read range as parameters (start, end, unix seconds) and holds the bounds itself: ClickHouse runs a view with
+    # SQL SECURITY DEFINER sealed, a condition of the query that reads it is applied to the view's rows and skips no data of otel_logs.
+    # The range is bounded on both time columns, so that a read skips data whichever of the two the table is partitioned and ordered by:
+    # TimestampTime is Timestamp cut to the second, so between whole seconds the two select the same rows. krateo-observability 0.1.143
+    # grants llm_usage_ddl the column Timestamp. An older one refuses it (ACCESS_DENIED): the view is then bounded on TimestampTime alone
+    # and a warn line says so.
     # Exit 0: the view exists. Exit 4: it could not be created, logged as one JSON line; when otel_logs does not exist
     # yet (the collectors create it) that is the message, and the next scheduled pass tries again.
     set -u
@@ -66,8 +72,11 @@ data:
       if [ "$_cq" = "209" ]; then echo "ClickHouse did not answer: the run makes no further ClickHouse call" >&2; ( : > "${CH_WORK:-/work}/ch-timeout" ) 2>/dev/null || true; fi
       return "$_cq"
     }
-    CHQ -q "
-      CREATE OR REPLACE VIEW $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+    # $1: the bounds on the time columns. ClickHouse does not look at the SELECT of a view with parameters when it creates it: a missing table or
+    # a column this user may not read would show at the first read only. So the SELECT runs here first, over the first second of 1970 (ClickHouse folds an empty range away, and
+    # with it the check of the column).
+    create_view() {
+    SELECT="
       SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] AS tenant, LogAttributes['cost_usd'] AS cost_usd,
              LogAttributes['cost_status'] AS cost_status,
              if(LogAttributes['tokens_in'] != '', LogAttributes['tokens_in'], LogAttributes['gen_ai.usage.input_tokens']) AS input_tokens,
@@ -78,9 +87,22 @@ data:
              if($COST_INTERVAL_COND, LogAttributes['session_id'], '') AS session_id,
              if($COST_INTERVAL_COND, 'interval', 'request') AS kind
       FROM default.otel_logs
-      WHERE $COST_WHERE
-      SETTINGS optimize_functions_to_subcolumns = 0" 2> "$ERR"
+      WHERE $1 AND ($COST_WHERE)
+      SETTINGS optimize_functions_to_subcolumns = 0"
+    CHQ --param_start=0 --param_end=1 -q "$SELECT" > /dev/null 2> "$ERR" || return
+    CHQ -q "CREATE OR REPLACE VIEW $CH_VIEW DEFINER = CURRENT_USER SQL SECURITY DEFINER AS $SELECT" 2> "$ERR"
+    }
+    TT_COND="TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})"
+    TS_COND=" AND Timestamp >= toDateTime64({start:UInt32}, 9) AND Timestamp < toDateTime64({end:UInt32}, 9)"
+    create_view "$TT_COND$TS_COND"
     RC=$?
+    if [ $RC -ne 0 ] && grep -q 'ACCESS_DENIED' "$ERR"; then
+      create_view "$TT_COND"
+      RC=$?
+      if [ $RC -eq 0 ]; then
+        log warn "the view is not bounded on Timestamp: llm_usage_ddl may not read the column; a read skips less in a table ordered by Timestamp" "$(S view "$CH_VIEW")" "$(S hint "krateo-observability >= 0.1.143 grants the column")"
+      fi
+    fi
     if [ $RC -eq 0 ]; then
       log info "view ready" "$(S view "$CH_VIEW")"
       exit 0
@@ -217,10 +239,11 @@ data:
     # One call is one row: a line with a non-empty TraceId and SpanId counts once per (TraceId, SpanId) in the read range
     # (the earliest; d marks the others), so an at-least-once OTLP export retry never bills a call twice. A line with an
     # empty TraceId or SpanId is never merged with another: each counts on its own. d lines are counted as duplicates.
+    # The view bounds the read to start..end (ddl.sh).
     SRC="SELECT * FROM (SELECT intDiv(toUnixTimestamp(TimestampTime), $W) * $W AS w, owner, tenant AS inst, cost_status AS st, toFloat64OrNull(cost_usd) AS c, cost_usd = '' AS e, coalesce(toFloat64OrNull(input_tokens), 0) > 0 AS tk,
                 kind = 'interval' AS iv, seq = '0' AS seq0, toFloat64OrNull(interval_seconds) AS isec,
                 TraceId != '' AND SpanId != '' AND row_number() OVER (PARTITION BY TraceId, SpanId ORDER BY TimestampTime) > 1 AS d
-         FROM $CH_VIEW WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})) WHERE w >= {from:UInt32}"
+         FROM $CH_VIEW(start = {start:UInt32}, end = {end:UInt32})) WHERE w >= {from:UInt32}"
     # Values reach the query as typed parameters, never as text.
     CHP() {
       CHQ --param_start="$START" --param_from="$FROM" --param_end="$END" --param_org="$SHOWBACK_ORG" --param_blueprint="$REC_BLUEPRINT" \
