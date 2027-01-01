@@ -27,6 +27,10 @@
 {{- if hasKey $full.service.pipelines "metrics/self-refused" }}
 {{- $names = append $names "metrics/self-refused" }}
 {{- end }}
+{{- /* The gateway's rows for the table of security logs travel with logs/gateway (templates/_security-logs.tpl). */}}
+{{- if hasKey $full.service.pipelines "logs/security-gateway" }}
+{{- $names = append $names "logs/security-gateway" }}
+{{- end }}
 {{- /* An export copy is made through a pipeline of its own (forward connector, batch, export exporter): it travels with the pipeline it belongs to. */}}
 {{- range $n := $names }}
   {{- $shield := printf "%s/export-%s" (index (splitList "/" $n) 0) (replace "/" "-" $n) }}
@@ -69,8 +73,16 @@
 {{- $disk := (($ac.queue | default dict).disk | default dict) }}
 {{- $extensions := pick $full.extensions "health_check" }}
 {{- $extList := list "health_check" }}
+{{- /* The queue of the security logs stays in memory in this pod, whatever securityLogs.queue.onDisk and auditCollector.queue.disk say: a damaged file keeps the collector from
+       starting, and this pod must not depend on a file that holds no audit record. */}}
+{{- with index $used.exporters "clickhouse/security" }}
+  {{- if .sending_queue.storage }}
+    {{- $_ := unset .sending_queue "storage" }}{{ $_ := set .sending_queue "queue_size" 3145728 }}
+    {{- $_ := set . "retry_on_failure" (index $full.exporters "clickhouse").retry_on_failure }}
+  {{- end }}
+{{- end }}
 {{- if $disk.enabled }}
-{{- /* THE QUEUE ON DISK. Every ClickHouse exporter of this pod keeps its sending queue in a file on the pod's own volume, so a record that
+{{- /* THE QUEUE ON DISK. Every ClickHouse exporter of this pod but that of the security logs keeps its sending queue in a file on the pod's own volume, so a record that
        the receiver accepted (the answer to the sender is sent after the queue took it) is still there after the pod is replaced or killed.
        NOT after the loss of the volume itself: there is no second copy. At-least-once: a batch that was being sent when the pod died is
        sent again, so a record can be stored twice (krateo_audit has no id to drop it by). A full queue REFUSES (the sender gets
@@ -89,7 +101,7 @@
 {{- $reboundNeeded := min 100 (max 1 (div $fileMaxMiB 10)) }}
 {{- $reboundTrigger := max 1 (div $reboundNeeded 10) }}
 {{- $chNames := list }}
-{{- range $k, $e := $used.exporters }}{{ if regexMatch "^clickhouse(/.*)?$" $k }}{{ $chNames = append $chNames $k }}{{ end }}{{ end }}
+{{- range $k, $e := $used.exporters }}{{ if and (regexMatch "^clickhouse(/.*)?$" $k) (ne $k "clickhouse/security") }}{{ $chNames = append $chNames $k }}{{ end }}{{ end }}
 {{- if not $chNames }}{{ fail "auditCollector.queue.disk: the audit pod has no ClickHouse exporter to give a queue on disk" }}{{ end }}
 {{- if gt (mul 3 (mul (len $chNames) $fileMax)) $volume }}
 {{- fail (printf "auditCollector.queue.disk: %d ClickHouse exporters x %d bytes of file (three times queueBytes %d) x 3 (the live file, the copy compaction writes, and one set of files a person moved aside after damage) is more than the volume (%d bytes): raise size or lower queueBytes" (len $chNames) $fileMax $qb $volume) }}

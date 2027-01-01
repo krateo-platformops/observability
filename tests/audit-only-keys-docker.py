@@ -25,8 +25,10 @@ check, FAILS = A.check, A.FAILS
 
 P = "krateo.audit."
 DELETED = [P + k for k in ("affected_user.name", "affected_user.uid", "affected_user.claim", "identity.claim", "moved_to.claim", "reserved_for.claim",
-                           "lookup.identity_claim", "acted_by.name", "membership.group", "membership.origin_ref.namespace", "membership.origin_ref.name")]
-KEPT = [P + "lookup.names_found", P + "affected_user.no_claim", P + "other.claim", P + "outcome", "k8s.persistentvolumeclaim.name", "k8s.persistentvolumeclaim.claim",
+                           "lookup.identity_claim", "acted_by.name", "membership.group", "membership.origin_ref.namespace", "membership.origin_ref.name",
+                           "identity_provider.impersonator.id", "identity_provider.impersonator.name", "identity_provider.impersonator.realm", "identity_provider.groups_at_reading",
+                           "identity_provider.group_id")]
+KEPT = [P + "lookup.names_found", P + "affected_user.no_claim", P + "other.claim", P + "outcome", P + "identity_provider.groups_at_reading_count", P + "identity_provider.resource_path", "group_id", "k8s.persistentvolumeclaim.name", "k8s.persistentvolumeclaim.claim",
         "volume.claim", "identity.claim", "oidc.claim", "lookup.identity_claim"]
 VALUES = {k: f"value-{i}" for i, k in enumerate(DELETED + KEPT)}
 # (id, the event.name attribute or None)

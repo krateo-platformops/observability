@@ -88,6 +88,10 @@ def main():
                 subprocess.run(["tar", "-x", "-C", tmp], input=tar, check=True)
             base = base.resolve()
             for chart, shape, args, _ in shapes:
+                lacks = [a for i, a in enumerate(args) if args[i - 1:i] == ["-f"] and not (base / a).is_file()]
+                if lacks:  # a shape that came later than the base has nothing to be compared with
+                    print(f"not compared: {chart} [{shape}]: the base has no {', '.join(lacks)}")
+                    continue
                 now, was = version(root, chart), version(base, chart)
                 a, n = masked(off[(chart, shape)], chart, now)
                 b, m = masked(text(base, chart, args), chart, was)

@@ -293,6 +293,35 @@ opentelemetry-collector:
     # connection.
     gatewayLogNamespaces: []
 
+    # SECURITY LOGS IN A TABLE OF THEIR OWN (0.1.76, templates/_security-logs.tpl, docs/security-log-table.md). Off: nothing of it is rendered.
+    # On: the listed sources are also written to krateo_security.krateo_security_logs, as the login security_writer. The table and the login come from
+    # krateo-observability (securityLogs.enabled there FIRST; the names of the sources must be the same in both charts). otel_logs and krateo_audit are
+    # written as before. A row holds only the permitted fields of its source, and no exact address.
+    #   sources:
+    #     - name: gateway                 # the value of the row attribute krateo.security.source
+    #       from: gatewayAccessLog        # the access log the gateway sends over OTLP; needs adminGroups
+    #     - name: sign-in
+    #       from: containerLog            # the log files of one container
+    #       namespace: my-namespace
+    #       container: my-container
+    #       format: keycloak              # authn or keycloak: which fields are permitted
+    #       excludeText: []               # keycloak only: a line that holds one of these texts is left out (the same list as excludeText in krateo-observability).
+    #                                     # A line of the logger org.keycloak.events always stays.
+    # The password of the login: opentelemetry-collector.extraEnvs needs the entry CH_SECURITY_PASSWORD; the render prints the whole list to use.
+    securityLogs:
+      enabled: false
+      # The groups that give administrators' rights, as they stand in the token (upper and lower case count the same). The gateway's row of a member is kept as long
+      # as a refusal (class A); another signed-in person's successful call is class B. Needed for the gateway's access log.
+      adminGroups: []
+      sources: []
+      queue:
+        # false: the gateway's rows wait for ClickHouse in memory (3 MiB, 6 hours), and with them the lines of containers that were just read (some hundred): what
+        # waits is gone when the pod ends. true: both wait in a file each (768 MiB at most), without an end, in the agent's folder on the node
+        # (/var/lib/otelcol/security-queue, only root reads it). The rows in it are already reduced to the permitted fields. The agent does not start on a damaged
+        # file until it is removed, and a slow disk slows the gateway's rows of otel_logs too: docs/security-log-table.md. The audit collector's pod keeps this
+        # queue in memory in every case.
+        onDisk: false
+
     # THE PLATFORM'S NAMES ON PUSHED METRICS (0.1.73, the same template). krateo.tenant, krateo.org and krateo.blueprint are set by the platform, in the host's
     # gateway collector. A metric sent to this collector with one of them is counted: krateo.collector.intake.platform_name, with the sending pod.
     #   count    the names stay as sent, the counter says action="would_remove".
@@ -488,6 +517,7 @@ opentelemetry-collector:
             - idp.account.created
             - idp.account.provider_linked
             - idp.account.provider_unlinked
+            - idp.account.impersonated   # 0.1.76: an administrator took over the session of an account
             - idp.admin.create
             - idp.admin.update
             - idp.admin.delete
@@ -877,11 +907,12 @@ opentelemetry-collector:
           # krateo.audit.* keys in the plain log and the alerts of krateo-audit-worm read them there (tests/audit-rights-keys-render.py holds both).
           # 0.1.75: also the keys that name a person's account at the identity provider, each by its whole name, so no other program's key that ends in
           # `claim` is meant (tests/audit-only-keys-docker.py).
+          # 0.1.76: also the identity provider's keys for the administrator in a session, for the groups of an account and for the id of a group. Their count stays.
           - context: log
             conditions:
               - 'attributes["event.name"] != "audit"'
             statements:
-              - 'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|account\\.groups(_before)?|invitation\\.groups|(membership\\.)?origin_ref\\.(namespace|name)|affected_user\\.(name|uid|claim)|acted_by\\.name|membership\\.group|(identity|moved_to|reserved_for)\\.claim|lookup\\.identity_claim)$")'
+              - 'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|account\\.groups(_before)?|invitation\\.groups|(membership\\.)?origin_ref\\.(namespace|name)|affected_user\\.(name|uid|claim)|acted_by\\.name|membership\\.group|(identity|moved_to|reserved_for)\\.claim|lookup\\.identity_claim|identity_provider\\.(impersonator\\.(id|name|realm)|groups_at_reading|group_id))$")'
           - context: log
             statements:
               - 'replace_pattern(body, "\\x1b\\[[0-9;]*[mGKHFABCDsu]", "")'

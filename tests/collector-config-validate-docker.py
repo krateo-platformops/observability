@@ -50,7 +50,7 @@ def images(docs):
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else HERE.parent).resolve()
     shapes = [s for s in SHAPES if s[0] == CHART]
-    check(len(shapes) == 5, f"five shapes ({[s[1] for s in shapes]})")
+    check(len(shapes) == 7, f"seven shapes ({[s[1] for s in shapes]})")
     looked, refused = 0, 0
     for _, shape, args, want in shapes:
         last = {}
@@ -78,7 +78,7 @@ def main():
             bad["receivers"][first] = {**(bad["receivers"][first] or {}), "made_up_key": 1}
             rc, text = cv.validate(image, bad, HOST)
             check(rc != 0 and "made_up_key" in text, f"CONTROL {shape}, {name}: an unknown key of the receiver {first} is refused ({text[-160:] or 'no output'})")
-    check(looked == 28, f"{looked} configs looked at, 28 expected")
+    check(looked == 40, f"{looked} configs looked at, 40 expected")
     check(refused >= 4, f"CONTROL: the count of metrics is in {refused} shapes, 4 or more expected")
     print(f"\n{len(FAILS)} failed")
     return 1 if FAILS else 0

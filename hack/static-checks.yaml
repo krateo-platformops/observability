@@ -267,6 +267,11 @@ checks:
   was: lint.yaml/lint
   cmd: ["python3", "hack/check-ottl-set.py", "."]
   inputs: ["hack/collector_shapes.py"]
+- id: security-log-collector-render
+  title: 'The security logs of the node agent: off changes nothing, on adds only its own pipelines, and what is refused'
+  was: added with config.securityLogs
+  cmd: ["python3", "tests/security-log-collector-render.py", "."]
+  inputs: ["charts/otel-collector-daemonset/templates/_security-logs.tpl"]
 - id: alert-own-text-selftest
   title: 'No log alert finds its own query: the check finds what it must'
   was: added with the own-text check of the alerts

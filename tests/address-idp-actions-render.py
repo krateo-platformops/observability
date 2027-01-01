@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Every identity provider action of the audit library keeps the exact client address (otel-collector-daemonset 0.1.65), or is named here as NOT meant to.
 
-The library's list is FIXED here with the version it was read from (audit v0.32.0, idp.go, schema_gen.go: the writer identity_provider declares exactly these 16 names).
+The library's list is FIXED here with the version it was read from (audit v0.32.0, idp.go, schema_gen.go: the writer identity_provider declares
+exactly 16 names; v0.39.0 adds idp.account.impersonated).
 A new name in a later library version does not appear in this list by itself: when the library is raised, read idp.go again, change the list and the version, and
 the test says which name the chart's default (addressMinimisation.audit.exactAddress.actions) still lacks. Until then it guards what is known.
-  IDP_ACTIONS        the 16 names of v0.32.0: each one is in the chart's default, and in the rendered config
+  IDP_ACTIONS        the 17 names of v0.39.0: each one is in the chart's default, and in the rendered config
   NOT_ON_PURPOSE     names of the library that are deliberately NOT in the default: none (every identity provider event keeps the address, by decision)
   NOT_AN_ACTION      a name that the library REFUSES (its own test uses idp.admin.read as an example of a bad value, the writer's `action` enum has no such name):
                      it must not be in the default either, or the default would list an action that cannot exist
@@ -22,14 +23,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
 import ottl_text  # noqa: E402  (a statement is looked for in its short form)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".").resolve()
-LIBRARY_VERSION = "v0.32.0"
+LIBRARY_VERSION = "v0.39.0"
 IDP_ACTIONS = ["idp.signin", "idp.signout", "idp.account.credential_set", "idp.account.credential_removed", "idp.account.reset_requested", "idp.account.email_changed",
                "idp.account.email_verified", "idp.account.profile_changed", "idp.account.setup_link_used", "idp.account.provider_linked", "idp.account.provider_unlinked",
-               "idp.account.created", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action"]
+               "idp.account.created", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action", "idp.account.impersonated"]
 NOT_ON_PURPOSE = {}  # name -> reason; empty on purpose
 NOT_AN_ACTION = ["idp.admin.read", "idp.account", "idp.signin "]
 ACCESS_ACTIONS = ["authn.username.retire", "authn.username.move", "user.deactivate", "user.reactivate", "user.deletion_request", "user.deletion_withdraw"]
-NEXT_TO_THEM = ["authn.username.check", "authn.username.lookup", "authn.username.retired", "authn.username", "user.read", "user.deletion", "user.deactivate.extra",
+NEXT_TO_THEM = ["idp.account.impersonate", "idp.account.impersonated.extra", "xidp.account.impersonated", "authn.username.check", "authn.username.lookup", "authn.username.retired", "authn.username", "user.read", "user.deletion", "user.deactivate.extra",
                 "xuser.deactivate", "userxdeactivate", "user.deletion_requests"]
 failures = []
 
