@@ -28,6 +28,7 @@ import sys
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
 import line_source  # noqa: E402
+import platform_parts  # noqa: E402  (an alert per part of the platform)
 
 CHART = "charts/krateo-observability"
 CONTAINER_LOG = {
@@ -42,8 +43,8 @@ CONTAINER_LOG = {
     "sre-maintenance-window-open-too-long",
     "sre-collector-audit-queue-copy-gone",
     "sre-collector-requests-refused",
-    "sre-snowplow-register-filling", "sre-snowplow-register-full",
-    "sre-snowplow-object-not-refreshed", "sre-snowplow-api-server-unreachable",
+    "sre-snowplow-register-filling", "sre-snowplow-register-full", "sre-snowplow-memory-full",
+    "sre-snowplow-object-not-refreshed", "sre-snowplow-api-server-unreachable", "sre-snowplow-watch-quiet",
     "sre-llm-usage-not-accepted", "sre-llm-usage-record-refused",
     "sre-certificate-authority-expires-soon", "sre-certificate-authority-expires-very-soon", "sre-certificate-authority-not-readable",
     "sre-audit-retention-too-short",
@@ -97,7 +98,7 @@ def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     values = yaml.safe_load((root / CHART / "values.yaml").read_text())
     da = values["defaultAlerts"]
-    alerts = da["alerts"]
+    alerts = platform_parts.expand(da)
 
     print("== 1. guard")
     check(da["containerLogs"] is True, "defaultAlerts.containerLogs defaults to true")

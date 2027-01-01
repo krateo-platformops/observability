@@ -11,7 +11,8 @@ over the same rows with the where the chart renders.
       1. every Job of the sync that existed in that time has its SuccessfulCreate event at the cluster AND in ClickHouse: the names are compared, not only the numbers;
       2. every whole window has at least one: the alert stays silent on an idle platform. The window is six runs long, as 30 minutes are on the default schedule;
       CONTROLS: the same where with another CronJob's name, with another kind and with another reason counts nothing, so 1 and 2 can be red.
-  --part cases     the sync every minute and windows of 3 minutes, so the time is shortened and nothing else:
+  --part stopped   case 3 below.   --part cronjob   cases 4 to 6, which build on one another.   --part cases   both.
+                   In all of them the sync every minute and windows of 3 minutes, so the time is shortened and nothing else:
       3. the event collector is stopped: a whole window without a row, the alert fires; the cluster goes on writing the events. Started again, it recovers;
       4. the CronJob is suspended: the alert fires although the collector works: an event made in that time is stored, which is what tells the two
          apart, and the runbook's first command says SUSPEND True;
@@ -26,9 +27,10 @@ over the same rows with the where the chart renders.
       8. the alert stays silent: the longest time without a row it counts, from before the update until after the way back, is less than half its window;
       9. a namespace of 30 characters: the CronJob is made, its Job succeeds, and its event is one the alert of that installation counts;
       CONTROLS: Kubernetes refuses the earlier name in that namespace; the where with the name at the beginning only has a gap at the change of names.
-  Without --part all three run, one after the other, in one cluster.
+  Without --part all of them run, one after the other, in one cluster. The workflow runs one job for each of PARTS, each with its own cluster;
+  hack/check-tests-run.py fails when a part is in no job or in two. A part in which nothing was checked is a failure.
 
-Run: python3 tests/events-missing-kind.py [repo-root] [--part measure|cases|change] [--keep]     Needs docker, kind, kubectl, helm. Its own kubeconfig. Exit 0 = passed.
+Run: python3 tests/events-missing-kind.py [repo-root] [--part measure|stopped|cronjob|change|cases] [--keep]     Needs docker, kind, kubectl, helm. Its own kubeconfig. Exit 0 = passed.
 """
 import datetime as dt
 import json
@@ -59,6 +61,9 @@ MINUTES = int(os.environ.get("MEASURE_MINUTES", "12"))
 FAST = "* * * * *"
 SHORT = 180          # seconds: the window of the cases, three runs of a sync that runs every minute
 FAILS = []
+CHECKED = [0]        # how many checks have judged something
+PARTS = ("measure", "stopped", "cronjob", "change")  # in the order one cluster runs them
+ALIASES = {"cases": ("stopped", "cronjob")}
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="evmiss-kind-"))
 KC = str(WORK / "kubeconfig")
 CRD = """apiVersion: apiextensions.k8s.io/v1
@@ -90,6 +95,7 @@ spec:
 
 
 def check(ok, msg):
+    CHECKED[0] += 1
     print(f"{dt.datetime.now(dt.timezone.utc):%H:%M:%S} " + ("PASS " if ok else "FAIL ") + msg, flush=True)
     if not ok:
         FAILS.append(msg)
@@ -261,7 +267,7 @@ def measure(spec, minutes, size):
 
 
 # ------------------------------------------------------------------------------------------------ part 2
-def cases(spec, any_event, collector):
+def stopped(spec, collector):
     where = spec["where"]
     w = window_from_now(SHORT)
     check(not fires(count_in(where, w, SHORT), spec), f"before any fault: {count_in(where, w, SHORT)} rows in the window, silent")
@@ -278,6 +284,13 @@ def cases(spec, any_event, collector):
     n = count_in(where, w, SHORT)
     check(not fires(n, spec), f"the collector runs again: {n} rows in the next window, the alert recovers")
 
+def cronjob_faults(spec, any_event):
+    where = spec["where"]
+    for _ in range(80):   # in a cluster of its own nothing ran before: the Job's events arrive first, or "no row" says nothing about the suspension
+        if stored_jobs(where, 0):
+            break
+        time.sleep(10)
+    check(bool(stored_jobs(where, 0)), "before the suspension the event of the sync's Job is stored")
     kc("patch", "cronjob", CRON, "--type=merge", "-p", '{"spec":{"suspend":true}}')
     time.sleep(30)        # the last Job's event
     start = (int(time.time()) // SHORT + 1) * SHORT
@@ -444,16 +457,33 @@ def change(root, objects, spec, schedule, step, sync_pw):
 
 
 # ------------------------------------------------------------------------------------------------ set-up
+def arguments(argv):
+    """(repo root, the parts to run, keep the cluster). Anything it does not know is an error."""
+    rest, roots, part, keep = list(argv), [], None, False
+    while rest:
+        a = rest.pop(0)
+        if a == "--keep":
+            keep = True
+        elif a == "--part" and part is None and rest and (rest[0] in PARTS or rest[0] in ALIASES):
+            part = rest.pop(0)
+        elif a.startswith("-"):
+            raise SystemExit(f"FAIL {' '.join([a] + rest[:1])}: --part takes one of {', '.join(PARTS + tuple(ALIASES))}, once; the other option is --keep")
+        else:
+            roots.append(a)
+    if len(roots) > 1:
+        raise SystemExit(f"FAIL one repository root, got {roots}")
+    selected = PARTS if part is None else ALIASES.get(part, (part,))
+    return pathlib.Path(roots[0] if roots else ".").resolve(), selected, keep
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    part = args.pop(next(i for i, a in enumerate(args) if a in ("measure", "cases", "change"))) if "--part" in sys.argv else "all"
-    root = pathlib.Path(args[0] if args else ".").resolve()
+    root, selected, keep = arguments(sys.argv[1:])
     for c in (DEPL_CHART, OBS_CHART):
         require_vendored(str(root / c))
     own = yaml.safe_load((root / OBS_CHART / "values.yaml").read_text())["maintenanceSync"]["schedule"]
     schedule = os.environ.get("SCHEDULE") or (own if MINUTES >= 60 else FAST)
     step = 60 if schedule == FAST else 60 * int(re.fullmatch(r"\*/(\d+)( \*){4}", schedule)[1])
-    first = schedule if part != "cases" else FAST
+    first = FAST if set(selected) <= {"stopped", "cronjob"} else schedule
     docs = rendered(root, "--set-string", f"maintenanceSync.schedule={first}")
     spec = alert(docs)
     any_event = alert(rendered(root, "--set", "maintenanceSync.enabled=false", "--set", "defaultAlerts.extended=true"))
@@ -470,7 +500,7 @@ def main():
             if not left:
                 raise SystemExit(f"FAIL {i} could not be fetched in four tries")
             time.sleep(20)
-    print(f"collector image {dimg}; ClickHouse and sync image {image}; schedule {first}; part {part}", flush=True)
+    print(f"collector image {dimg}; ClickHouse and sync image {image}; schedule {first}; parts {', '.join(selected)}", flush=True)
     pw, sync_pw = secrets.token_hex(12), secrets.token_hex(12)
     try:
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s", *(["--image", os.environ["KIND_NODE_IMAGE"]] if os.environ.get("KIND_NODE_IMAGE") else []))
@@ -495,20 +525,23 @@ def main():
         collector = kc("get", "deploy", "-l", f"app.kubernetes.io/instance={DEPL}", "-o", "name").strip()
         kc("rollout", "status", collector, "--timeout=240s")
         kc("apply", "-f", "-", input=yaml.safe_dump_all(objects))
-        if part in ("all", "measure"):
-            measure(spec, MINUTES, 6 * step)
-        if part in ("all", "cases"):
-            if first != FAST:
+        run = {"measure": lambda: measure(spec, MINUTES, 6 * step), "stopped": lambda: stopped(spec, collector),
+               "cronjob": lambda: cronjob_faults(spec, any_event), "change": lambda: change(root, objects, spec, first, step, sync_pw)}
+        ran = []
+        for name in selected:
+            if name in ("stopped", "cronjob") and json.loads(kc("get", "cronjob", CRON, "-o", "json"))["spec"]["schedule"] != FAST:
                 kc("patch", "cronjob", CRON, "--type=merge", "-p", json.dumps({"spec": {"schedule": FAST}}))
-            cases(spec, any_event, collector)
-        if part in ("all", "change"):
-            change(root, objects, spec, first, step, sync_pw)
+            before = CHECKED[0]
+            run[name]()
+            if CHECKED[0] > before:
+                ran.append(name)
+        check(bool(ran) and ran == list(selected), f"every selected part checked something: {ran} of {list(selected)}")
     finally:
         if FAILS:
             print(kc("get", "pods,jobs,cronjobs", "-o", "wide", check=False)[-3000:])
             print(kc("logs", "-l", f"app.kubernetes.io/instance={DEPL}", "--tail=40", check=False)[-4000:])
         print(f"{len(FAILS)} failure(s)", flush=True)
-        if "--keep" not in sys.argv:
+        if not keep:
             sh("kind", "delete", "cluster", "--name", CLUSTER, "--kubeconfig", KC, check=False)
     return 1 if FAILS else 0
 

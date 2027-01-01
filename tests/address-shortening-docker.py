@@ -337,7 +337,8 @@ LISTED = ["authn.login.basic", "authn.login.ldap", "authn.login.oidc", "authn.lo
           "pam.request", "pam.stream", "pam.replay", "pam.replay.list", "membership.join", "membership.leave", "grant.exchange",
           "idp.signin", "idp.signout", "idp.account.credential_set", "idp.account.credential_removed", "idp.account.reset_requested", "idp.account.email_changed", "idp.account.email_verified", "idp.account.profile_changed", "idp.account.setup_link_used", "idp.account.created", "idp.account.provider_linked", "idp.account.provider_unlinked", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action",
           "authn.delegate", "token.exchange", "authn.session.end", "authn.session.unblock", "authn.username.reserve", "authn.username.release",
-          "group.create", "group.describe", "group.delete"]
+          "group.create", "group.describe", "group.delete",
+          "authn.username.retire", "authn.username.move", "user.deactivate", "user.reactivate", "user.deletion_request", "user.deletion_withdraw"]
 RESOURCES = [{"group": "", "resource": "secrets", "verbs": ["get"]},
              {"group": "rbac.authorization.k8s.io", "resource": "roles", "subresource": "status", "verbs": ["update"]},
              {"group": "", "resource": "configmaps", "namespace": "krateo-system", "verbs": ["create", "update"]}]
@@ -355,7 +356,8 @@ EXACT_CASES = [(f"act:{a}", a, "success", {}) for a in LISTED] + [
 CONTROLS = [("loginx", "authn.login.saml", "success", {}), ("stepupx", "authn.stepup.other", "success", {}), ("pamx", "pam.other", "success", {}),
             ("joinx", "membership.joinx", "success", {}), ("grantx", "grant.exchangex", "success", {}), ("plain", "gateway.mcp", "success", {}),
             ("prefix", "authn.login.basic.extra", "success", {}),
-            ("idpx", "idp.something", "success", {}), ("username-check", "authn.username.check", "success", {}), ("group-list", "group.list", "success", {}), ("idp-prefix", "idp.signin.extra", "success", {}), ("idp-bare", "idp", "success", {}),
+            ("idpx", "idp.something", "success", {}), ("username-check", "authn.username.check", "success", {}), ("username-lookup", "authn.username.lookup", "success", {}),
+            ("user-read", "user.read", "success", {}), ("user-prefix", "user.deactivate.extra", "success", {}), ("user-short", "user.deletion", "success", {}), ("group-list", "group.list", "success", {}), ("idp-prefix", "idp.signin.extra", "success", {}), ("idp-bare", "idp", "success", {}),
             ("old-outcome-field", "gateway.a2a", "failure", {"outcome": "denied"}),
             ("intent-no-outcome", "gateway.a2a", None, {}),
             ("res-ns-other", "kube.request", "success", {"krateo.audit.verb": "create", OR + "resource": "configmaps", "k8s.namespace.name": "tenant-a"}),

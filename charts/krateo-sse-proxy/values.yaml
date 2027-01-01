@@ -19,7 +19,7 @@ image:
   # repository so a mirror/air-gap relocation only swaps the host and preserves the repo path.
   registry: ghcr.io
   repository: krateo-platformops/sse-proxy
-  tag: "1.12.1"
+  tag: "1.13.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -51,22 +51,24 @@ auth:
   # that names both services in its audience; it needs no entry. Rendered as TOKEN_AUDIENCE; an sse-proxy image
   # before 1.12.1 ignores it.
   tokenAudiences: []
-  # Optional check that a person's sign-in still stands (sse-proxy 1.11.1, off by default). With sessionCheckUrl set,
-  # the person's own token is shown to that ONE address when a stream opens and at an interval while it is open
-  # (a GET with the bearer token and nothing else): a 401 ends the stream and is passed on, a 400 naming a missing
-  # parameter means the token counts, anything else is unknown (503 at the start after one retry; an open stream ends
-  # after sessionCheckGiveUpAfter without a clear answer). Empty = nothing is asked, as before. The token goes only to
-  # this address (no redirect is followed). Where network rules are enforced, sse-proxy needs a way out to it and the
-  # one that answers needs a way in from sse-proxy; this chart adds no NetworkPolicy. The value is the whole address
-  # that is asked, path included (snowplow: its /refreshes route on its http port).
+  # Optional check that a person's sign-in still stands (sse-proxy 1.13.0, off by default). With sessionCheckUrl set, the person's
+  # own token is shown to that ONE address (a GET with the bearer token and nothing else) on every route that takes a token: /events,
+  # /audit, /openapi.json and the notification streams. Only the header `X-Snowplow-Sign-In: current` says that the token counts. A
+  # token issued before the person's sign-out gets 401, one of a blocked person 401 or 503, and 503 comes also when there is no clear answer.
+  # The address must send that header: snowplow 1.12.106 or later must run BEFORE this is set, with its cache on and AUTHN_NAMESPACE set (its chart sets both). With an
+  # older one EVERY route answers 503: empty this value BEFORE an older snowplow comes back. Empty = nothing is asked. The token goes only to this address (no redirect is followed). Where
+  # network rules are enforced, sse-proxy needs a way out to it and the one that answers needs a way in from sse-proxy; this chart adds no
+  # NetworkPolicy. The value is the whole address that is asked, path included and without a query (snowplow: its /refreshes route on its
+  # http port).
   sessionCheckUrl: ""
   # How often an open stream asks again (a Go duration). Empty = the program's default, 30s.
   sessionCheckInterval: ""
-  # An open stream ends after this long without a clear answer. Empty = the program's default, 5m.
+  # An open stream ends when the last answer that the token counts is older than this (a Go duration). Empty = the program's default, 1m.
   sessionCheckGiveUpAfter: ""
   # The causes of a 401 from that address that mean the token no longer counts: a comma list of names (letters and digits).
   # Empty = the program's default, SessionEnded,TokenExpired,TokenInvalid,KeyNotPublished. Any other cause is no answer, with a
-  # warning that names it. The address must be snowplow 1.12.98 or later.
+  # warning that names it. SessionCredentialMissing and TokenAudienceMismatch have a meaning of their own: the chart refuses a list with
+  # one of them, because sse-proxy does not start with it.
   sessionCheckEndingCauses: ""
 
 clickhouse:
@@ -204,10 +206,14 @@ auditScoping:
 # namespace name, a value that is not such a time, or a time still to come is refused by the proxy at start
 # (the chart refuses the first two when it renders). Rendered only with rbacScoping.enabled, like the rest of the scoping.
 auditNamespaceSince: {}
+
+# The memory limit is 256Mi and the CPU limit 500m, for about 1,000 open streams on one copy. Every open stream keeps a buffer for a full poll, so memory grows
+# with the number of streams. GOMEMLIMIT is rendered as 80% of limits.memory when that is a whole number of Mi or Gi: another limit needs
+# no second setting. The request is what a copy with few streams uses; raise it where many people are connected all the time.
 resources:
   limits:
-    cpu: 200m
-    memory: 128Mi
+    cpu: 500m
+    memory: 256Mi
   requests:
     cpu: 50m
     memory: 32Mi

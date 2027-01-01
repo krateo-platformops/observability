@@ -12,6 +12,7 @@ sre-pod-evicted: {policy: Suppress, why: "a drain evicts pods"}
 sre-pod-sandbox-failure: {policy: Suppress, why: "nodes and pods being restarted cause it"}
 sre-probe-failing: {policy: Suppress, why: "probes fail while a pod restarts"}
 sre-container-not-ready: {policy: Suppress, why: "not ready is what a restart is"}
+sre-platform-part-down: {policy: Suppress, why: "a planned update or restart can take a part away; one that is still down fires after the window"}
 sre-job-failed: {policy: Suppress, why: "a job fails if the store it uses is down"}
 sre-volume-filling: {policy: Ignore, why: "a volume that fills is not caused by planned downtime, and a full volume stops writes"}
 sre-volume-almost-full: {policy: Ignore, why: "a full volume stops writes; a restart does not fill a disk"}
@@ -71,8 +72,10 @@ sre-authn-signing-key-changed: {policy: Ignore, why: "downtime never changes a k
 sre-collector-queue-filling: {policy: Suppress, why: "a collector's queue fills while ClickHouse restarts or is upgraded; the data is held, not lost"}
 sre-snowplow-register-filling: {policy: Suppress, why: "a restart empties and refills the register, and a state that stays fires after the window"}
 sre-snowplow-register-full: {policy: Suppress, why: "the count stays until a restart, so it fires after the window unless the planned work ended it"}
+sre-snowplow-memory-full: {policy: Suppress, why: "a restart empties the store and fills it again, and a store that is too small fires after the window"}
 sre-snowplow-object-not-refreshed: {policy: Ignore, why: "the line can come a single time, so one that falls inside a window would be lost"}
 sre-snowplow-api-server-unreachable: {policy: Suppress, why: "planned work on the control plane or the network causes it, and a state that stays fires after the window"}
+sre-snowplow-watch-quiet: {policy: Suppress, why: "planned work on the control plane or on one API causes it, and a state that stays fires after the window"}
 sre-collector-audit-queue-copy-gone: {policy: Suppress, why: "a copy is away while its node is drained or replaced; the records wait on its volume and come back with the pod"}
 sre-collector-requests-refused: {policy: Ignore, why: "a refused request is a sender's fault (a body that is unreadable or over the limit), not a node being drained"}
 sre-collector-export-copies-dropped: {policy: Suppress, why: "copies can be dropped while the export collector is away for long; the data is not lost"}

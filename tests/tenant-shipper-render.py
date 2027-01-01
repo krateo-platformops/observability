@@ -230,9 +230,9 @@ FP_DEL = []
 # The entry of 0.1.70 (the collector image) is in the base. What 0.1.71 changes in the collector's config is undone in both renders by
 # undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, and what 0.1.73 changes by
 # undo_method_limit, undo_pushed_logs, undo_console_entries, undo_intake_counts and undo_event_name, in without_this_release below; child mode's identity transforms (0.1.73) are undone in the new render while the base has none there.
-INTENDED_ADDED = {"auditCollector on": [  # 0.1.73: the audit collector's memory limits
-    "        check_interval: 100ms", "        - name: GOMEMLIMIT", "          value: 800MiB", "            memory: 1Gi"]}
-INTENDED_REMOVED = {"auditCollector on": ["        check_interval: 1s", "            memory: 512Mi"]}
+# What 0.1.75 changes in the config is undone in both renders by undo_access_actions, also in without_this_release. The entry of 0.1.73 (the audit collector's memory limits) is in the base.
+INTENDED_ADDED = {}
+INTENDED_REMOVED = {}
 
 
 def without_url_masking(text):
@@ -254,8 +254,8 @@ def without_url_masking(text):
 
 def without_this_release(text, identity=False):
     """The render as objects, minus the config changes of 0.1.71 (sign-in parameters, the gateway proxy's warnings, the span of a dropped live list) and of
-    0.1.72 (the outcome of a gateway record, the platform's resource names, the texts that are not stored) and the config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
-    from export_senders_lib import undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_gateway_scope_name, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
+    0.1.72 (the outcome of a gateway record, the platform's resource names, the texts that are not stored) and of 0.1.75 (six more actions, the keys that name an account) and the config checksums that follow from them. The next release that changes the config replaces the function called here with its own."""
+    from export_senders_lib import undo_access_actions, undo_console_entries, undo_event_name, undo_gateway_error_fields, undo_gateway_scope_name, undo_intake_counts, undo_method_limit, undo_pushed_identity, undo_pushed_logs, undo_resource_names, undo_script_output, undo_sign_in_parameters_and_live_list
     out = []
     for d in yaml.safe_load_all(text):
         if not d:
@@ -263,6 +263,7 @@ def without_this_release(text, identity=False):
         if d.get("kind") == "ConfigMap" and "relay" in (d.get("data") or {}):
             relay = undo_script_output(undo_resource_names(undo_gateway_error_fields(undo_sign_in_parameters_and_live_list(ottl_text.load(d["data"]["relay"])))))
             relay = undo_event_name(undo_gateway_scope_name(undo_intake_counts(undo_console_entries(undo_pushed_logs(undo_method_limit(relay))))))
+            relay = undo_access_actions(relay)
             d["data"]["relay"] = undo_pushed_identity(relay) if identity else relay
         ann = (((d.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("annotations")
         if ann:

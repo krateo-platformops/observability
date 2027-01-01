@@ -465,7 +465,10 @@ type: application
 # 0.1.74: copies for the export are repeated briefly (exportCollector.endpoint set, off by default). While the export's pod is replaced a copy is sent again after 1 to 5 seconds, for at most 120 seconds, from a queue of 4 MiB for each signal (exportCollector.queueBytes, 4 to 8 MiB). A full queue refuses the copy and counts it. A request has at most 3 MiB; the export takes 4 MiB.
 # 0.1.74 (also): the copies have a batch step of their own (batch/export, 200 records or 5 seconds), so that a batch stays small. A batch above queueBytes is refused whole and counted. The export can receive a copy twice when its answer did not arrive in time. The ClickHouse exporters and their queues are unchanged. docs/configuration.md, "The export copy". tests/export-senders-isolation-docker.py.
 # 0.1.74 (all): one new value, none renamed or removed. With the export off the config is the same as in 0.1.73; with it on the pods restart on the roll (new config). Way back: the previous chart version, after taking queueBytes out of your values.
-version: 0.1.74
+# 0.1.75: the exact client address is kept on these actions too (default of audit.exactAddress.actions): authn.username.retire, authn.username.move, user.deactivate, user.reactivate, user.deletion_request, user.deletion_withdraw. A list set in values replaces the default whole: add the names to yours. tests/address-shortening-docker.py, tests/address-idp-actions-render.py.
+# 0.1.75 (also): the audit keys that name a person's account at the identity provider are deleted from log records that are not audit records, as the keys for names and groups are since 0.1.65. Audit records keep them. tests/audit-only-keys-docker.py, tests/audit-rights-keys-render.py.
+# 0.1.75 (all): the pods restart on the roll (new config). No new value, none renamed or removed. Rows stored before stay as they are. Way back: the previous chart version.
+version: 0.1.75
 appVersion: "0.167.0"
 dependencies:
   - name: opentelemetry-collector

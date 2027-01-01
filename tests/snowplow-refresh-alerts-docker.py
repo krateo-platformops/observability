@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""sre-snowplow-object-not-refreshed and sre-snowplow-api-server-unreachable: what snowplow reports about the copies it answers from.
+"""sre-snowplow-object-not-refreshed, sre-snowplow-api-server-unreachable and sre-snowplow-watch-quiet: what snowplow reports about the copies it answers from.
 
 The signals: snowplow's Warn line `cache.store.repair_unsupported` (gvr, keys); the counters snowplow_informer_watch (attribute `stat`: confirm_retained_unknown_total,
-watch_errors_total), cumulative from the start of the process; the gauge snowplow_informer_servable (attribute `state`: registered). The rows are made up.
-Both are log alerts. The second holds a gate over the metrics tables: the log rows of the window count while the gate holds.
+watch_errors_total), cumulative from the start of the process; the gauge snowplow_informer_servable (attribute `state`: registered, and from snowplow 1.12.104 on watch_quiet).
+The rows are made up. All are log alerts. The second and the third hold a gate over the metrics tables: the log rows of the window count while the gate holds.
 
 1. Render. Core, High and Medium, a person analyses them; the texts fit HyperDX and say what OK means.
 2. object-not-refreshed. Fires: one line now or 14 minutes ago, any kind, any service name. Silent: no line, an old one, another message, a quoted one, another source.
@@ -12,6 +12,9 @@ Both are log alerts. The second holds a gate over the metrics tables: the log ro
 4. The end of an outage, minute by minute.
 5. The runbooks' queries.
 6. Counter-tests: a condition with one term changed gives the other answer on the same rows.
+7. watch-quiet. Fires: one kind or all of them for 15 minutes, one pod of two, many kinds without an error. Silent: a short silence, 11 readings, snowplow 1.12.103
+   (no such state), a pod that is gone. An outage of the API server fires the second alert only, and a silence that goes on after it fires this one as soon as the second is off.
+   Its counter-tests and its runbook's queries; a kind whose first list fails shows there.
 
 Run: python3 tests/snowplow-refresh-alerts-docker.py [repo-root]       (needs Docker and Helm)
 Exit 0 = every expectation held, 1 = at least one did not.
@@ -40,10 +43,12 @@ def module(name, file):
 da = module("defalerts", "definition-alerts-docker.py")
 sr = module("relayalerts", "session-relay-alerts-docker.py")
 
-OBJECT, CUT = "sre-snowplow-object-not-refreshed", "sre-snowplow-api-server-unreachable"
+OBJECT, CUT, QUIET = "sre-snowplow-object-not-refreshed", "sre-snowplow-api-server-unreachable", "sre-snowplow-watch-quiet"
 MSG = "cache.store.repair_unsupported"
 ASKED, WATCH = "confirm_retained_unknown_total", "watch_errors_total"
 KINDS = 40
+# The states of the gauge as snowplow 1.12.104 sends them, all seven with every export, read in its source.
+STATES = {"registered", "synced", "servable", "watch_broken", "confirmed", "watch_quiet", "secrets_watch_broken"}
 OLD_START, NEW_START = "2026-01-01 00:00:00", "2026-01-02 00:00:00"
 
 
@@ -67,16 +72,24 @@ def pod(name="snowplow-a", asked=0, watch=0, bad=range(0), ages=range(30), base=
     return rows
 
 
+
+def silent(quiet=1, name="snowplow-a", ages=range(15), kinds=KINDS, unread=0):
+    """The kinds one pod of snowplow 1.12.104 hears nothing about, one reading a minute; `unread` kinds have no first list yet. quiet None leaves that state out, kinds None all others."""
+    others = {} if kinds is None else {"registered": kinds, "synced": kinds - unread, "servable": kinds - unread, "watch_broken": 2, "confirmed": kinds, "secrets_watch_broken": 0}
+    states = {**others, **({} if quiet is None else {"watch_quiet": quiet})}
+    return [("gauge", name, "snowplow_informer_servable", "state", state, n, age, OLD_START) for age in ages for state, n in states.items()]
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     alerts, _, text = sr.render(root)
     check = da.check
-    for n in (OBJECT, CUT):
+    for n in (OBJECT, CUT, QUIET):
         check(n in alerts, f"{n} renders with the default values")
-    if not (OBJECT in alerts and CUT in alerts):
+    if not (OBJECT in alerts and CUT in alerts and QUIET in alerts):
         sys.exit(1)
     labels = {d["metadata"]["name"]: d["metadata"]["labels"] for d in yaml.safe_load_all(text) if d and d.get("kind") == "Alert"}
-    for n, severity, interval, ignore in ((OBJECT, "High", "15m", True), (CUT, "Medium", "5m", False)):
+    for n, severity, interval, ignore in ((OBJECT, "High", "15m", True), (CUT, "Medium", "5m", False), (QUIET, "Medium", "15m", False)):
         a = alerts[n]
         for k, v in {"threshold": 1, "thresholdType": "above", "interval": interval, "severity": severity}.items():
             check(a.get(k) == v, f"{n}: spec.{k} = {a.get(k)!r}, want {v!r}")
@@ -126,14 +139,14 @@ def main():
         reported("counter-test: without the source the event fires", events, True, changed(OBJECT, "ResourceAttributes['telemetry.source'] = '' AND ", ""))
 
         def load(rows):
-            """All rows of a table with one statement, and one clock reading for both. A silence must not come from rows that were not stored."""
+            """All rows of a table with one statement, and one clock reading for both. A silence must not come from rows that were not stored. A pod's name can carry its namespace: ns/pod."""
             t = time.time_ns()
             for table in ("sum", "gauge"):
                 mine = [r for r in rows if r[0] == table]
                 da.ch(db.port, f"TRUNCATE TABLE otel_metrics_{table}")
                 if mine:
                     da.ch(db.port, f"INSERT INTO otel_metrics_{table} (ResourceAttributes, ServiceName, Attributes, StartTimeUnix, TimeUnix, MetricName, Value) VALUES " + ",".join(
-                        f"(map('k8s.namespace.name', 'krateo-system', 'k8s.pod.name', '{name}'), 'snowplow', map('{key}', '{stat}'), toDateTime64('{start}', 9), "
+                        f"(map('k8s.namespace.name', '{name.rpartition('/')[0] or 'krateo-system'}', 'k8s.pod.name', '{name.rpartition('/')[2]}'), 'snowplow', map('{key}', '{stat}'), toDateTime64('{start}', 9), "
                         f"fromUnixTimestamp64Nano({t - int((age * 60 + 20) * 10**9)}), '{metric}', {value})" for _, name, metric, key, stat, value, age, start in mine))
                 stored = int(da.ch(db.port, f"SELECT count() FROM otel_metrics_{table}"))
                 if stored != len(mine):
@@ -174,6 +187,80 @@ def main():
         cut("counter-test: without the subscriptions the packets without an answer are not seen", broken, False, changed(CUT, ", 'watch_errors_total')", ")"))
         cut("counter-test: without the questions the refused connection is not seen", pod(bad=range(25), **refused), False, changed(CUT, "('confirm_retained_unknown_total', ", "("))
 
+        # a kind snowplow hears nothing about
+        def hushed(label, rows, want, where=None):
+            load(rows)
+            on = db.count(where or alerts[QUIET]["where"]) >= alerts[QUIET]["threshold"]
+            check(on == want, f"{QUIET}: {label}: want {'fires' if want else 'silent'}")
+
+        eleven, many = silent(ages=range(11)), silent(KINDS)
+        broke = silent(ages=[a for a in range(15) if a != 7]) + silent(0, ages=[7])
+        gap = silent(ages=[a for a in range(15) if a != 7]) + silent(None, ages=[7])
+        beside, twins = silent() + silent(0, "snowplow-b"), silent() + silent(0, "team-a/snowplow-a")
+        away = pod(bad=range(25), **refused)
+        outage = away + silent(KINDS, kinds=None)
+        elsewhere = pod("team-a/snowplow-a", bad=range(25), **refused) + many
+        hushed("one kind for 15 minutes", silent(), True)
+        hushed("a quarter of the kinds", silent(KINDS // 4), True)
+        hushed("all kinds, and no counter of errors", many, True)
+        hushed("all kinds, and counters of errors that stand still", pod(base=5000) + silent(KINDS, kinds=None), True)
+        hushed("all kinds, and errors too slow for the other alert", pod(bad=range(25), watch=KINDS // 4 - 1) + silent(KINDS, kinds=None), True)
+        hushed("12 readings", silent(ages=range(12)), True)
+        hushed("one pod of two", beside, True)
+        hushed("two pods of one name in two namespaces", twins, True)
+        hushed("one minute without a reading of the state", gap, True)
+        hushed("11 readings", eleven, False)
+        hushed("heard again for one minute", broke, False)
+        hushed("no kind", silent(0), False)
+        hushed("no kind, and three whose first list fails", silent(0, unread=3), False)
+        hushed("all kinds until 5 minutes ago, one since", silent(ages=range(5)) + silent(KINDS, ages=range(5, 30)), True)
+        hushed("snowplow 1.12.103, which has no such state", pod(), False)
+        hushed("no number of kinds", silent(kinds=None), True)
+        hushed("a pod gone for 5 minutes", silent(ages=range(5, 30)), False)
+        hushed("no metric", [], False)
+        for minutes in (1, 2, 5, 14):
+            hushed(f"a silence of {minutes} minutes that has just ended", silent(0, ages=[0]) + silent(ages=range(1, 1 + minutes)) + silent(0, ages=range(1 + minutes, 30)), False)
+
+        # with the alert about the API server: one incident, and never none
+        def both(label, rows, cut_on, quiet_on):
+            load(rows)
+            got = tuple(db.count(alerts[n]["where"]) >= alerts[n]["threshold"] for n in (CUT, QUIET))
+            check(got == (cut_on, quiet_on), f"{label}: {CUT} {'fires' if cut_on else 'silent'}, {QUIET} {'fires' if quiet_on else 'silent'}: {got}")
+
+        gate = re.fullmatch(r"\(SELECT count\(\) FROM \(SELECT 1 FROM (.*)\)\) > 0", alerts[CUT]["where"])
+        check(gate is not None, f"{CUT}: the gate has the known shape")
+        apart = f" AND (ResourceAttributes['k8s.namespace.name'], ResourceAttributes['k8s.pod.name']) NOT IN (SELECT namespace, pod FROM {gate.group(1) if gate else 'missing'})"
+        check(apart in alerts[QUIET]["where"], f"{QUIET}: leaves out exactly the pods for which the gate of {CUT} holds")
+        both("the API server is away for 25 minutes", outage, True, False)
+        both("one kind fails", pod(bad=range(25), asked=2, watch=1) + silent(kinds=None), False, True)
+        both("one pod without the API server, another whose subscriptions are all silent without an error", away + silent(KINDS, "snowplow-b"), True, True)
+        both("a pod of the same name in another namespace is without the API server", elsewhere, True, True)
+        for minutes in (5, 9, 10, 13, 14, 20):
+            both(f"the API server is away since {minutes} minutes", pod(bad=range(minutes), **refused) + silent(KINDS, ages=range(minutes - 1), kinds=None), minutes >= 10, False)
+        for ago in range(0, 12):
+            both(f"the API server answers again since {ago} minutes and the kinds stay silent", pod(bad=range(ago, ago + 30), ages=range(ago + 31), **refused) + silent(KINDS, kinds=None), ago <= 5, ago > 5)
+        for ago in range(1, 8):
+            both(f"the API server answers again since {ago} minutes and the kinds are heard", pod(bad=range(ago, ago + 30), ages=range(ago + 31), **refused)
+                 + silent(0, ages=range(ago), kinds=None) + silent(KINDS, ages=range(ago, 15), kinds=None), ago <= 5, False)
+
+        hushed("counter-test: without the 12 readings the thin series fires", eleven, True, changed(QUIET, ">= 12", ">= 1"))
+        hushed("counter-test: with the highest reading the interrupted silence fires", broke, True, changed(QUIET, "min(Value) > 0", "max(Value) > 0"))
+        hushed("counter-test: with a limit on the share of the kinds, all kinds without an error are silent", many, False,
+               changed(QUIET, "min(Value) > 0", f"min(Value) > 0 AND max(Value) / {KINDS} < 0.25"))
+        hushed("counter-test: without the other alert's gate the outage opens a second incident", outage, True, changed(QUIET, apart, ""))
+        hushed("counter-test: with the pod's name alone the other namespace hides it", elsewhere, False,
+               changed(QUIET, apart, apart.replace("(ResourceAttributes['k8s.namespace.name'], ResourceAttributes['k8s.pod.name']) NOT IN (SELECT namespace, pod FROM", "ResourceAttributes['k8s.pod.name'] NOT IN (SELECT pod FROM")))
+        hushed("counter-test: without the state a pod that hears everything is reported", [r for r in silent(0) if r[4] not in ("watch_quiet", "secrets_watch_broken")], True,
+               changed(QUIET, " AND Attributes['state'] = 'watch_quiet'", ""))
+        hushed("counter-test: with another name for the state it is silent", silent(), False, changed(QUIET, "'watch_quiet'", "'renamed'"))
+        hushed("counter-test: without the pod the one kind is hidden", beside, False,
+               changed(QUIET, "GROUP BY namespace, pod HAVING uniqExact", "GROUP BY namespace HAVING uniqExact").replace(" AS namespace, ResourceAttributes['k8s.pod.name'] AS pod FROM", " AS namespace FROM", 1))
+        hushed("counter-test: without the namespace the one kind is hidden", twins, False,
+               changed(QUIET, "GROUP BY namespace, pod HAVING uniqExact", "GROUP BY pod HAVING uniqExact").replace("SELECT ResourceAttributes['k8s.namespace.name'] AS namespace, ", "SELECT ", 1))
+        named = {s for text in (alerts[QUIET]["where"], alerts[QUIET]["runbook"]) for part in re.findall(r"Attributes\['state'\] (?:= '\w+'|IN \([^)]*\))", text) for s in re.findall(r"'(\w+)'", part.split("]", 1)[1])}
+        check({"watch_quiet", "registered", "synced"} <= named <= STATES, f"{QUIET}: every state it reads is one that snowplow sends: {sorted(named - STATES)}")
+        check(all(x in alerts[QUIET]["runbook"] for x in ("quiet 0 and not_read 0", "first list fails", "restart")), f"{QUIET}: the runbook does not take a restart for a repair")
+
         # the runbooks' queries
         def answers(n, limit):
             found = [q for q in re.findall(r"SELECT (?:(?!SELECT ).)*? LIMIT \d+(?=\. )", alerts[n]["runbook"]) if q.endswith(f"LIMIT {limit}")]
@@ -193,6 +280,14 @@ def main():
         got = answers(CUT, 100)
         check((got[0]["pod"], got[0]["counter"], got[0]["failed"]) == ("snowplow-a", ASKED, 30) and len(got) == 4 and all(r["failed"] == 0 for r in got[1:]),
               f"{CUT}: the query shows how often each pod failed: {got}")
+        load(silent(3, ages=range(1, 15)) + silent(1, ages=[0]) + silent(0, "snowplow-b", unread=2) + silent(9, "snowplow-old", ages=range(20, 30)))
+        got = answers(QUIET, 100)
+        check([(r["pod"], r["quiet"], r["kinds"], r["not_read"]) for r in got] == [("snowplow-a", 1, KINDS, 0), ("snowplow-b", 0, KINDS, 2)],
+              f"{QUIET}: the first query shows each pod's newest number, and the kinds without a first list: {got}")
+        logs([line(5, msg="cache.watch.quiet", types=1, quiet_now=1), line(6, msg="cache.watch.broken", err={"status": 403, "reason": "Forbidden"}), line(7, msg="cache.watch.other"), line(1500, msg="cache.watch.quiet")])
+        got = answers(QUIET, 200)
+        check([(r["message"], r["kind"], int(r["kinds"])) for r in got] == [("cache.watch.quiet", "example.invalid/v1, Resource=widgets", 1), ("cache.watch.broken", "example.invalid/v1, Resource=widgets", 0)]
+              and "403" in got[1]["error"], f"{QUIET}: the second query names the kind and the reason: {got}")
     print(f"\n{da.FAILS} failure(s)")
     sys.exit(1 if da.FAILS else 0)
 

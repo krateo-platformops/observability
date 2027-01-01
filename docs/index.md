@@ -52,8 +52,8 @@ repos `krateo-platformops/otel-collector` and `krateo-platformops/sse-proxy`.
 - [clickhouse-tls](./clickhouse-tls.md) — TLS between ClickHouse (and Keeper) and their clients, as an option, off by default: the values, the
   certificate (a Secret or cert-manager), the order to switch it on, the way back.
 - [clickhouse-disk-full](./clickhouse-disk-full.md) — runbook for #80: a log flood fills the
-  ClickHouse volume and TTL cannot reclaim at zero free. Says which steps work with the shipped
-  credentials and which need an ops principal first.
+  ClickHouse volume and TTL cannot reclaim at zero free. Says which user runs which step, from which
+  chart version, and what needs the owner's consent first.
 - [portal-rollups](./portal-rollups.md) — the five per-minute rollups (krateo-portal-rollup) that replace
   the scans of the four heaviest observability-page stages: per stage, the statement, the table and
   the grant.

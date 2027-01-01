@@ -12,6 +12,7 @@ sre-pod-evicted: 'a one-off event: the row is written at the moment of the fault
 sre-pod-sandbox-failure: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
 sre-probe-failing: the row thins out while the fault stands (the kubelet and controllers back off and aggregate events), so OK can come while the fault persists
 sre-container-not-ready: 'the readings of one node can stop while the others go on; quiet would then look healthy (alert-provider''s evidence cannot yet tell one series from the rest). A person closes it until recovery is judged per series (alert-provider 0.2.111)'
+sre-platform-part-down: 'a deleted Deployment has no readings, and then the alert is OK while the part is gone; a person closes the incident once the part is available'
 sre-job-failed: 'a one-off event: the row is written at the moment of the fault, so OK says only that no new one came'
 sre-volume-filling: 'the readings of one node can stop while the others go on; quiet would then look healthy (alert-provider''s evidence cannot yet tell one series from the rest). A person closes it until recovery is judged per series (alert-provider 0.2.111)'
 sre-volume-almost-full: 'the readings of one node can stop while the others go on; quiet would then look healthy (alert-provider''s evidence cannot yet tell one series from the rest). A person closes it until recovery is judged per series (alert-provider 0.2.111)'
@@ -93,8 +94,10 @@ sre-audit-page-table-doubled: "rows copied twice are not repaired by anything, s
 sre-audit-page-check-stopped: "its evidence is the page's check table, not a stream of rows; a person closes it"
 sre-snowplow-register-filling: "OK also comes when the pod's readings stop, not only when its register has room; a person closes it"
 sre-snowplow-register-full: "OK also comes when the pod's readings stop, and a restart without a higher limit fills the register again; a person closes it"
+sre-snowplow-memory-full: "OK also comes when the pod is gone, and a new pod fills the same store again; a person closes it"
 sre-snowplow-object-not-refreshed: "a one-off line: OK says only that no new one came, not that the objects are current; a person closes it"
 sre-snowplow-api-server-unreachable: "OK also comes when the pod's readings stop; a person closes it"
+sre-snowplow-watch-quiet: "OK also comes when the pod's readings stop, after a restart whose first list of the kind fails, or while sre-snowplow-api-server-unreachable's condition holds; a person closes it"
 sre-authn-sign-in-errors: 'OK also comes when nobody tries to sign in, or when the counter stops arriving; a person closes it'
 sre-nightly-review-partial: 'OK also comes when the newest review grows too old, not only when a review had all its sources'
 sre-nightly-review-not-running: 'OK also comes when the older container logs leave the store, and after a review started by hand, not only when the nightly one runs again'

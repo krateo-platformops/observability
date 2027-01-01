@@ -33,9 +33,12 @@
        are here, once: an extra whose name is a default's or another extra's (the second CR would
        overwrite the first, or fail the install on a name Helm already owns), and a disabled name that
        is not a default's (a typo would otherwise read as an alert that is switched off but is not).
-       disabled applies to the defaults only, so naming an extra there is refused too. */}}
+       disabled applies to the defaults only, so naming an extra there is refused too. An entry with perPlatformPart renders under one name per part: each of these names is a
+       default's name too, so one part can be left out alone. */}}
 {{- $defaults := list }}
-{{- range .Values.defaultAlerts.alerts }}{{ $defaults = append $defaults .name }}{{ end }}
+{{- range $e := .Values.defaultAlerts.alerts }}{{ $defaults = append $defaults $e.name }}
+{{- if $e.perPlatformPart }}{{ range $p := $.Values.defaultAlerts.platformParts | default list }}{{ if kindIs "map" $p }}{{ $defaults = append $defaults (printf "%s-%s" $e.name (toString $p.name)) }}{{ end }}{{ end }}{{ end }}
+{{- end }}
 {{- range $n := .Values.defaultAlerts.disabled | default list }}
 {{- if not (has $n $defaults) }}{{ fail (printf "defaultAlerts.disabled: %q matches no alert in defaultAlerts.alerts (disabled applies to the default set only; an extraAlerts entry is removed from extraAlerts)" $n) }}{{ end }}
 {{- end }}
@@ -67,6 +70,37 @@
 {{- range .Values.defaultAlerts.alerts }}{{ if not (has .name ($.Values.defaultAlerts.disabled | default list)) }}{{ $all = append $all . }}{{ end }}{{ end }}
 {{- $extraNames := list }}
 {{- range .Values.defaultAlerts.extraAlerts | default list }}{{ $all = append $all . }}{{ $extraNames = append $extraNames .name }}{{ end }}
+{{- /* defaultAlerts.platformParts (0.1.142): an entry with `perPlatformPart: true` becomes one alert per part, <name>-<part>, with the tokens %PLATFORM_PART%, %PLATFORM_DEPLOYMENT%
+       and %PLATFORM_NAMESPACE% filled in. One alert each and not one with a groupBy: a metric alert's labels hold one value per key, so a list of Deployments is no filter. */}}
+{{- $partNames := dict }}
+{{- range $i, $p := .Values.defaultAlerts.platformParts | default list }}
+{{- if not (and (kindIs "map" $p) $p.name $p.deployment) }}{{ fail (printf "defaultAlerts.platformParts[%d]: an entry needs name and deployment (title and namespace are optional)" $i) }}{{ end }}
+{{- if hasKey $partNames $p.name }}{{ fail (printf "defaultAlerts.platformParts: %q is listed twice" $p.name) }}{{ end }}
+{{- $_ := set $partNames $p.name true }}
+{{- end }}
+{{- $written := $all }}
+{{- $all = list }}
+{{- range $e := $written }}
+{{- if $e.perPlatformPart }}
+{{- range $p := $.Values.defaultAlerts.platformParts | default list }}
+{{- $one := omit (deepCopy $e) "perPlatformPart" }}
+{{- $name := printf "%s-%s" $e.name $p.name }}
+{{- if or (has $e.name $extraNames) (not (has $name ($.Values.defaultAlerts.disabled | default list))) }}
+{{- range $o := $written }}{{ if eq $o.name $name }}{{ fail (printf "defaultAlerts.platformParts: the alert of the part %q would be named %q, which is already the name of another alert" $p.name $name) }}{{ end }}{{ end }}
+{{- $fill := dict "%PLATFORM_PART%" ($p.title | default $p.name) "%PLATFORM_DEPLOYMENT%" $p.deployment "%PLATFORM_NAMESPACE%" ($p.namespace | default $.Release.Namespace) }}
+{{- range $token, $v := $fill }}
+{{- range $f := list "displayName" "description" "runbook" }}{{ if index $one $f }}{{ $_ := set $one $f (index $one $f | replace $token $v) }}{{ end }}{{ end }}
+{{- range $k, $l := ($one.labels | default dict) }}{{ $_ := set $one.labels $k ($l | replace $token $v) }}{{ end }}
+{{- end }}
+{{- $_ := set $one "name" $name }}
+{{- if has $e.name $extraNames }}{{ $extraNames = append $extraNames $name }}{{ end }}
+{{- $all = append $all $one }}
+{{- end }}
+{{- end }}
+{{- else }}
+{{- $all = append $all $e }}
+{{- end }}
+{{- end }}
 {{- $shipped := list }}
 {{- $shippedNames := list }}
 {{- $connectLines := false }}
@@ -355,6 +389,12 @@ spec:
   interval: {{ .interval }}
   {{- with .severity }}
   severity: {{ . }}
+  {{- end }}
+  {{- /* opensIncident (0.1.142; alert-provider >= 0.2.110, an older CRD drops it): a metric alert opens an incident per group. Unset or false renders nothing. The Alert CRD
+         refuses the field on an alert without an aggregation, and the whole release would fail on it, so the chart refuses it first and says why. */}}
+  {{- if .opensIncident }}
+  {{- if not (and .metricRef .aggregation) }}{{ fail (printf "defaultAlerts %s: opensIncident is for a metric alert (metricRef and aggregation); an alert that counts log lines or spans always opens incidents, so leave it out" $a.name) }}{{ end }}
+  opensIncident: true
   {{- end }}
   {{- /* alert-provider-crds >= 0.2.97 knows maintenancePolicy (Suppress or Ignore). Unset renders nothing: the Alert is held back by a declared
          MaintenanceWindow, as before. Ignore: windows are not consulted (docs/maintenance-windows.md, "Alerts and windows"). */}}

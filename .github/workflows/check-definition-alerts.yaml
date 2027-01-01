@@ -17,8 +17,9 @@
 #  6. sre-job-failed counts a Job past its deadline and a Job ended by its podFailurePolicy, and not the same reason on another object (tests/job-failed-alert-docker.py).
 #  7. the usage writer's lines: usage that is not accepted for 30 minutes, per part and per older block, and a refused record (tests/llm-usage-alerts-docker.py).
 #  8. a composition deleted without its Helm release, and an object in two releases (tests/composition-release-alerts-docker.py).
-#  9. snowplow's register of dependencies, more than 80 percent full or full, per pod (tests/snowplow-register-alerts-docker.py).
-# 10. an object snowplow could not refresh by itself, and snowplow without the API server for 10 minutes (tests/snowplow-refresh-alerts-docker.py).
+#  9. snowplow's register of dependencies, more than 80 percent full or full, per pod, and its store of answers too small for what is in use, before and from 1.12.104 on
+#     (tests/snowplow-register-alerts-docker.py).
+# 10. an object snowplow could not refresh by itself, snowplow without the API server for 10 minutes, and a kind it hears nothing about (tests/snowplow-refresh-alerts-docker.py).
 # 11. a provider that cannot connect and an object that cannot be observed, from the lines real controllers wrote for an hour, and the node's own out-of-memory event
 #     (tests/error-line-alerts-docker.py).
 # 12. each alert on one program's log line counts that program's lines only: not the same text sent over OTLP, from another container or from another namespace
@@ -42,6 +43,7 @@ on:
       - "hack/core-provider-pin.yaml"
       - "tests/definition-alerts-docker.py"
       - "tests/json-only-alerts-docker.py"
+      - "tests/platform_parts.py"
       - "tests/hyperdx_lines.py"
       - "tests/alerts-own-text-docker.py"
       - "tests/vendored.py"
@@ -82,6 +84,7 @@ on:
       - "hack/core-provider-pin.yaml"
       - "tests/definition-alerts-docker.py"
       - "tests/json-only-alerts-docker.py"
+      - "tests/platform_parts.py"
       - "tests/hyperdx_lines.py"
       - "tests/alerts-own-text-docker.py"
       - "tests/vendored.py"

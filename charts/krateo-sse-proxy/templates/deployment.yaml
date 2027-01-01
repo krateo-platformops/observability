@@ -72,8 +72,13 @@ spec:
             # accepted only when it lists one of them. Always this proxy's own, plus auth.tokenAudiences.
             - name: TOKEN_AUDIENCE
               value: {{ include "krateo-sse-proxy.tokenAudiences" . | quote }}
+          {{- with include "krateo-sse-proxy.goMemLimit" . }}
+            # 80% of resources.limits.memory: Go frees memory earlier when it comes near this.
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+          {{- end }}
           {{- if .Values.auth.sessionCheckUrl }}
-            # Optional sign-in check (sse-proxy 1.11.1): off unless auth.sessionCheckUrl is set. Each knob is emitted only
+            # Optional sign-in check (sse-proxy 1.13.0): off unless auth.sessionCheckUrl is set. Each knob is emitted only
             # when set, so an unset value leaves the binary's own default.
             - name: SIGN_IN_CHECK_URL
               value: {{ .Values.auth.sessionCheckUrl | quote }}
@@ -86,6 +91,9 @@ spec:
               value: {{ .Values.auth.sessionCheckGiveUpAfter | quote }}
           {{- end }}
           {{- if .Values.auth.sessionCheckEndingCauses }}
+          {{- range $cause := splitList "," .Values.auth.sessionCheckEndingCauses }}
+          {{- if has $cause (list "SessionCredentialMissing" "TokenAudienceMismatch") }}{{ fail (printf "auth.sessionCheckEndingCauses must not name %s: sse-proxy gives it a meaning of its own and does not start with it in the list" $cause) }}{{ end }}
+          {{- end }}
             - name: SIGN_IN_CHECK_ENDING_CAUSES
               value: {{ .Values.auth.sessionCheckEndingCauses | quote }}
           {{- end }}

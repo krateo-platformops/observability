@@ -11,6 +11,8 @@ tests/volume-used-percent-docker.py.
   5. Both texts name no more than the namespace and the claim (no pod, node or host), and the runbooks say how to grow
      a claim, name the three operators, and say what to do when the storage class refuses an expansion.
   6. sre-clickhouse-disk-headroom is still there and unchanged in kind (it reads ClickHouse's own free bytes).
+  8. (0.1.142) The 90 percent alert opens an incident per claim, the 80 percent one none; no text names an operator or an object kind this platform does not have, and
+     the disk alert's runbook selects ClickHouse by the label its operator sets.
   7. The thresholds can be changed the documented way: disabled plus extraAlerts, no template edit.
 
 Run: python3 tests/volume-alerts-render.py [repo-root]
@@ -73,6 +75,14 @@ def main():
     disk = alerts.get("sre-clickhouse-disk-headroom")
     check(disk is not None and disk["spec"].get("metricRef", {}).get("name") == "clickhouse-disk-available",
           "sre-clickhouse-disk-headroom stays, on ClickHouse's own free bytes")
+    check(alerts["sre-volume-almost-full"]["spec"].get("opensIncident") is True and "opensIncident" not in alerts["sre-volume-filling"]["spec"] and disk["spec"].get("opensIncident") is True,
+          "sre-volume-almost-full and sre-clickhouse-disk-headroom open an incident, sre-volume-filling none")
+    old = sorted(n for n, a in alerts.items() if re.search(r"altinity|ClickHouseInstallation", str(a["spec"]), re.I))
+    check(not old, f"no alert names Altinity or a ClickHouseInstallation ({old})")
+    check("-l clickhouse.com/role=clickhouse-server" in disk["spec"]["runbook"], "the disk alert's runbook selects the pods by clickhouse.com/role=clickhouse-server")
+    for name in ("sre-volume-filling", "sre-volume-almost-full", "sre-clickhouse-disk-headroom"):
+        rb = alerts[name]["spec"]["runbook"]
+        check(re.search(r"\bask (its|the) owner\b", rb, re.I) is not None and not re.search(r"clears when the pod restarts|only when the pod restarts", rb), f"{name}: the runbook asks the owner first and invites no restart")
     # changing a threshold the documented way
     custom = ("sre-volume-filling-70", "A volume is 70 percent full")
     vals = root / "tests" / ".volume-alerts-values.tmp.yaml"

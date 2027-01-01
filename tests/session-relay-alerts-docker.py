@@ -291,7 +291,7 @@ def main():
             check("last reading" in spec.get("description", "") and not re.search(r"\b(lowest|highest|whole window)\b", text),
                   f"{name}: the text says what a gauge alert reads (the last reading) and never claims the lowest or highest")
         check(bool(spec.get("runbook")) and "{{" not in spec["runbook"], f"{name}: has a runbook HyperDX accepts")
-    check(len(metrics) == 13, f"the default render has 13 Metrics ({len(metrics)}); tests/slo-defaults.py counts the Alerts")
+    check(len(metrics) == 14, f"the default render has 14 Metrics ({len(metrics)}); tests/slo-defaults.py counts the Alerts")
 
     alerts2, _, text2 = render(root, f"defaultAlerts.sessionRelay.serviceName={OTHER_SERVICE}")
     check(all(alerts2[n].get("labels") == {"service.name": OTHER_SERVICE} for n in WANT),

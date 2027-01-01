@@ -151,6 +151,7 @@ LINES = {
     "sre-gateway-config-rejected": (RAISE, lambda: [line(5, "agentgateway", {"level": "error", "msg": "ADS: ACK ERROR"})], None),
     "sre-gateway-config-skipped": (RAISE, lambda: [line(5, "agentgateway", {"level": "warn", "msg": "ADS: CONFIG WARNING", "message": [{"key": "policy/made-up", "warn": "made up"}]})], None),
     "sre-snowplow-object-not-refreshed": (RAISE, lambda: [line(5, "snowplow", {"level": "WARN", "msg": "cache.store.repair_unsupported"})], None),
+    "sre-snowplow-memory-full": (RAISE, lambda: [line(m, "snowplow", {"level": "WARN", "msg": "cache.memory.full", "evicted_watched": 5}) for m in (1, 6, 11)], None),
     "sre-incident-checks-unknown": (RAISE, lambda: [line(5, "incident-provider", {"level": "info", "msg": "made up", "reason": "ChecksUnknown"})], None),
     "sre-assistant-crashed": (RAISE, lambda: [crash(5)], None),
     "sre-check-scripts-namespace-differs": (RAISE, lambda: [script(5)], None),

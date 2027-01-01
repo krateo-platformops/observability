@@ -4,14 +4,12 @@ title: observability — recovery when the ClickHouse disk is full
 description: >-
   Recovery for issue #80: a log flood fills the ClickHouse data volume and TTL cannot reclaim at
   zero free space, because ttl_only_drop_parts drops whole parts only once every row in them has
-  expired and the merge that would consolidate them needs free space to write its output. States
-  which steps work with the shipped otelcollector credentials and which require a separate ops
-  principal first — otelcollector is granted only the collectors' tables and gets ACCESS_DENIED on both
-  system.disks and system.parts, while system.tables succeeds, so a probe touching only
-  system.tables reports healthy credentials that cannot see the disk or choose a partition to drop.
+  expired and the merge that would consolidate them needs free space to write its output. Says
+  which user runs which step, from which chart version its rights apply, what needs the owner's
+  consent first, and what must never be deleted.
 resource: oci://ghcr.io/krateo-platformops/charts/krateo-observability
 tags: [runbook, clickhouse, disk, retention, ttl, rbac, grants, sre, observability]
-timestamp: 2026-10-31T00:00:00Z
+timestamp: 2027-01-01T00:00:00Z
 ---
 
 # Runbook: ClickHouse disk full
@@ -19,52 +17,37 @@ timestamp: 2026-10-31T00:00:00Z
 For the failure in [#80](https://github.com/krateo-platformops/observability/issues/80): a log flood
 fills the ClickHouse data volume, and **TTL cannot reclaim space once free space reaches zero**.
 
-Every command below was run against a production cluster (ClickHouse **26.8.3**) while writing this. Where a
-command does **not** work with the credentials the platform ships, that is stated rather than left
-for you to discover during the incident.
+The commands use the namespace `krateo-system`, the default. If the chart is installed in another one, use
+that. `tests/runbook-queries-docker.py` runs every SQL statement of this page on the chart's ClickHouse
+version, with the user it is meant for.
 
-## Read this first: the prerequisite you probably do not have
+## Three rules
 
-The shipped `otel-clickhouse-credentials` principal is **`otelcollector`**, and its grants are:
+1. **Ask the owner of the platform first, before anything that deletes, stops or restarts.** That is
+   dropping a partition, stopping a workload that writes too much, and restarting ClickHouse. While
+   ClickHouse is away nothing is stored, and what the senders cannot hold until it is back is lost,
+   audit records included.
+2. **Never delete audit data**: no partition and no row of a table whose name begins with `krateo_audit`.
+   If the audit tables filled the disk, that is a case to escalate, not to reclaim.
+3. **Look before you act**: sections A and B only read.
 
-```
-GRANT SELECT, INSERT, CREATE TABLE ON default.<each otel_* table>, default.krateo_audit
-GRANT CREATE VIEW ON default.otel_traces_trace_id_ts_mv
-```
+## Which user, from which version
 
-Per table since krateo-observability **0.1.138** (before: `SHOW, SELECT, INSERT, CREATE` on `default.*`). It therefore **cannot read the two system tables this incident needs**:
+| User | What it is for here | Rights apply from |
+|---|---|---|
+| `exec_reader` | every read on this page: `SELECT` on `system.*` and `default.*`; no password, accepted only from inside the pod | krateo-observability **0.1.58** |
+| `chops` | dropping partitions of five telemetry tables (section D), nothing else | krateo-observability **0.1.59** |
+| `otelcollector` | the collectors; not for a person. It cannot read `system.disks` or `system.parts` (code 497) | per table from **0.1.138**; before that on all of `default` |
 
-```
-SELECT name, free_space, total_space FROM system.disks
-  -> Code: 497 ACCESS_DENIED, needs SELECT ON system.disks
+`helm list -n krateo-system` shows the chart version that is installed.
 
-SELECT count() FROM system.parts WHERE active
-  -> Code: 497 ACCESS_DENIED, needs SELECT ON system.parts
+With `otelcollector`, `system.tables` succeeds while the two tables that matter are refused, because a right
+on a table lets a user see that table there. **A successful `system.tables` query says nothing about the
+others.**
 
-SELECT name, engine FROM system.tables WHERE database='default'   <- CONTROL: this WORKS
-  otel_logs   MergeTree
-```
-
-The control matters: `system.tables` succeeds because a right on a table lets the user see that table in it. So a probe that
-only touches `system.tables` will tell you your credentials are fine, and they are not fine for the
-two tables that matter. **Do not infer system-table access from a successful `system.tables` query.**
-
-**Consequence, stated plainly: with only the shipped credentials you can neither see how full the
-disk is nor choose a partition to drop.** Section A (expand the volume) works without any new
-principal. Sections B and C **require an ops principal** and are not actionable until one exists.
-
-Since krateo-observability **0.1.59** that principal exists wherever the chart is installed: the
-chart's own ClickHouse user `chops`, with the grants below. Its password is in Secret
-`clickhouse-chops-credentials` in the release namespace (keys `username` and `password`; the hash
-reaches ClickHouse through `@from_env`, never through values or the ClickHouseCluster CR):
-
-```sh
-kubectl -n krateo-system get secret clickhouse-chops-credentials -o jsonpath='{.data.password}' | base64 -d
-```
-
-Before 0.1.59 the installer added `chops` through componentValues with an inline
-`password_sha256_hex`, which kept the hash in the Installer CR. The chart now refuses that: an inline
-hash for any chart user fails the render. Its grants, in `values.yaml` beside the other users, are:
+The password of `chops` is in Secret `clickhouse-chops-credentials` in the release namespace (keys `username`
+and `password`). Do not print it: the command in section D passes it on without showing it. The rights of
+`chops`, in `values.yaml` beside the other users, are:
 
 ```yaml
 chops:
@@ -83,31 +66,177 @@ chops:
 
 **Every grant is in ONE `query`. ClickHouse applies only the first `grants` list item.** Each
 `- query:` item becomes its own `<grants>` element in the preprocessed `users.xml`, and ClickHouse
-reads only the first. So eight items give the user one privilege, with no error and no log line.
-This is what happened on a production cluster on 2026-11-08 (installer 0.3.532): `chops` could log in, but
-`SHOW GRANTS FOR chops` listed only `SELECT ON system.disks`. One `GRANT` with several
-`privilege ON target` pairs is standard syntax, and every pair lands. After any change, check with
-`SHOW GRANTS FOR chops` (as `exec_reader`, or as `default` while it is open), never by reading the values or the
+reads only the first. So eight items give the user one privilege, with no error and no log line. One
+`GRANT` with several `privilege ON target` pairs is standard syntax, and every pair lands. After any
+change, check as `exec_reader` with `SHOW GRANTS FOR chops`, never by reading the values or the
 ClickHouseCluster CR, which both look correct when only the first item was applied.
 
-**Grant per table, never `ON system.*` or `ON default.*` for a human principal.** `INSERT ON
-default.*` reaches `default.krateo_audit`, whose `krateo_audit_worm_mv` hashes and seals rows as
-genuine — a writer with that grant can forge audit history through the tamper-evidence the trail
-exists to provide. `ALTER DELETE ON default.*` is as bad: it reaches `krateo_audit`, whose rows must
-never be removed. `ALTER DELETE` also covers `DROP PARTITION`, so the grants above are all section B
-needs. They carry no `INSERT` and no `SELECT` on `default`, and refuse the audit tables. Tested on
-ClickHouse 24.8 with the single-statement form above: all eight privileges land in `SHOW GRANTS`,
-`DROP PARTITION` passes on `otel_logs`, and it is refused (code 497) on `krateo_audit`, as are
-`INSERT` into `krateo_audit` and `SELECT` on `otel_logs`. On a live cluster, check privileges
-without executing anything: `CHECK GRANT ALTER DELETE ON default.krateo_audit` as `chops` must
-return 0, and `CHECK GRANT ALTER DELETE ON default.otel_logs` must return 1.
+**Grant per table, never `ON system.*` or `ON default.*`, to a user for changes.** A right on `default.*`
+includes the audit tables, which nobody changes by hand. `ALTER DELETE` also covers `DROP PARTITION`, so the
+grants above are all section D needs. An inline hash for a chart user fails the render: the password comes
+from the Secret.
+
+## A. Confirm that the disk is the problem
+
+```bash
+kubectl get pods -n krateo-system -l clickhouse.com/role=clickhouse-server
+kubectl describe pod -n krateo-system -l clickhouse.com/role=clickhouse-server \
+  | grep -iE 'no space|evicted|disk|Warning'
+kubectl logs -n krateo-system -l clickhouse.com/role=clickhouse-server --tail=200 \
+  | grep -iE 'DISK_FULL|Not enough space|Cannot reserve|Code: 243'
+```
+
+The operator sets the label `clickhouse.com/role=clickhouse-server` on the pods and on their claims. The first
+command must list a pod; if it lists none, the empty answers of the other two say nothing.
+
+`Code: 243` / `Not enough space` in the ClickHouse log is the definitive symptom. `kubectl top` tells
+you nothing about disk, and a ClickHouse pod stays `Ready` with a full data volume: **a Ready pod is
+not evidence of a healthy disk.**
+
+For the queries, open a client in the pod as `exec_reader` (POD is the name from the first command):
+
+```bash
+kubectl exec -it -n krateo-system POD -c clickhouse-server -- clickhouse-client --user exec_reader
+```
+
+How full is it, and which tables are the big ones?
+
+```sql
+SELECT name, formatReadableSize(free_space) AS free,
+       formatReadableSize(total_space) AS total,
+       round(100 * (1 - free_space / total_space), 1) AS pct_used
+FROM system.disks;
+
+SELECT database, table, formatReadableSize(sum(bytes_on_disk)) AS size, sum(rows) AS rows
+FROM system.parts
+WHERE active
+GROUP BY database, table ORDER BY sum(bytes_on_disk) DESC LIMIT 15;
+```
+
+## B. Find what writes so much, or you will do this again in an hour
+
+Making room without ending the flood buys minutes.
+
+```sql
+SELECT ServiceName, count() AS rows
+FROM default.otel_logs
+WHERE Timestamp > now() - INTERVAL 1 HOUR
+GROUP BY ServiceName ORDER BY rows DESC LIMIT 10;
+```
+
+Then ask the owner of that workload to quieten it. **Do not stop or scale it down yourself without their yes.**
+
+One source to rule out explicitly: **your own diagnostics**. The filelog receiver reads pod logs,
+so query Jobs run in `krateo-system` write their own output back into `otel_logs`. If the top
+`ServiceName` is a diagnostic Job, the flood is partly self-inflicted; keep probe output small and
+delete your own Jobs when done.
+
+## C. Enlarge the volume: the first choice, nothing is deleted
+
+Check that the StorageClass allows it:
+
+```bash
+kubectl get pvc -n krateo-system -l clickhouse.com/role=clickhouse-server \
+  -o custom-columns='NAME:.metadata.name,SIZE:.spec.resources.requests.storage,SC:.spec.storageClassName'
+
+kubectl get storageclass SC -o jsonpath='{.allowVolumeExpansion}{"\n"}'
+```
+
+If that prints `true`, tell the owner (it costs money and cannot be taken back), then raise the request **in the
+Installer CR (`spec.componentValues`), not on the claim and not with `helm upgrade`**. The claim belongs to the
+ClickHouse operator, which sets it from there. Change only this value: another change in the same step can
+restart ClickHouse.
+
+```yaml
+spec:
+  componentValues:
+    krateo-observability:
+      clickstack:
+        clickhouse:
+          cluster:
+            spec:
+              dataVolumeClaimSpec:
+                resources:
+                  requests:
+                    storage: <new size>
+```
+
+Expansion is **one-way**: you cannot shrink the volume afterwards. The operator changes the claim in place and
+does not restart ClickHouse for it. Then watch the claim (PVC is the name from the first command):
+
+```bash
+kubectl get pvc -n krateo-system PVC -o jsonpath='{.status.capacity.storage}{"\n"}'
+kubectl get pvc -n krateo-system PVC -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}{"\n"}'
+```
+
+`FileSystemResizePending` means the volume has grown and the file system on it has not yet. Many storage
+drivers finish this while the pod runs: wait, and look at section A's first query again. If it stays, the
+driver needs the volume to be mounted again, which takes ClickHouse away for a while: **ask the owner first**
+and let them choose the moment.
+
+## D. Drop the oldest partitions: only with the owner's yes
+
+Faster than enlarging, and it cannot be undone: the data is gone, not archived. **Ask the owner of the
+platform first**, and name the table and the days.
+
+Choose the target as `exec_reader`: the oldest partitions of the biggest **telemetry** table (`otel_logs`,
+`otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum` or `otel_metrics_histogram`):
+
+```sql
+SELECT partition, sum(rows) AS rows, formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active AND database = 'default' AND table = 'otel_logs'
+GROUP BY partition ORDER BY partition ASC;
+```
+
+Look at the sizes: after a flood the oldest day can be small and free almost nothing, and the day of the flood
+is usually the big one.
+
+The statement, with the day the owner agreed to:
+
+```sql
+ALTER TABLE default.otel_logs DROP PARTITION '<day>';
+```
+
+It needs the user `chops`. This passes the password from the Secret to the client without showing it on the
+screen or putting it on a command line:
+
+```bash
+kubectl get secret -n krateo-system clickhouse-chops-credentials -o jsonpath='{.data.password}' | base64 -d \
+  | kubectl exec -i -n krateo-system POD -c clickhouse-server -- sh -c \
+    'CLICKHOUSE_PASSWORD="$(cat)" clickhouse-client --user chops --query "$1"' sh \
+    "ALTER TABLE default.otel_logs DROP PARTITION '<day>'"
+```
+
+`DROP PARTITION` needs very little free space (about 1 MiB for each small part it writes in place of the old
+ones), far less than a merge. If it is refused with `Code: 243`, the disk is completely full: enlarge the
+volume (section C). After a drop it can take some minutes until the files are gone.
+
+A partition above 50 GB is refused (`Code: 359`). Do not change the server for it. With the owner's yes for
+that size too, add the setting to this one statement, inside the same command:
+
+```sql
+ALTER TABLE default.otel_logs DROP PARTITION '<day>' SETTINGS max_partition_size_to_drop = 0;
+```
+
+**Never drop a partition of `krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` or any other table whose
+name begins with `krateo_audit`.** The audit trail is sealed, and a removed row cannot be told from tampering.
+`chops` has no right on them. Their long TTL is deliberate (`krateo_audit`: 730 days for a table created by
+otel-collector-daemonset 0.1.56 to 0.1.61, 732 for 0.1.62 or later; 365 for an older one until it is altered,
+see docs/configuration.md).
+
+## Afterwards: the incident
+
+From krateo-observability 0.1.142, with alert-provider 0.2.110 or later, `sre-clickhouse-disk-headroom` and
+`sre-volume-almost-full` open an incident. An alert that is `OK` again does not close it: close it by hand once
+the alert is `OK`. If you close it while the alert still fires, the next evaluation opens a new one.
 
 ## Why TTL does not save you
 
-TTL **is** configured and is not the gap. Measured on both a production cluster and a demo cluster:
+TTL **is** configured and is not the gap:
 
 ```
-otel_logs                           TTL TimestampTime        + toIntervalDay(7)
+otel_logs                           TTL toDateTime(Timestamp) + toIntervalDay(7)   (TimestampTime in an older table)
 otel_traces                         TTL toDateTime(Timestamp) + toIntervalDay(7)
 otel_metrics_*  (5 tables)          TTL toDateTime(TimeUnix)  + toIntervalDay(7)
 krateo_audit                        TTL toDateTime(Timestamp) + toIntervalDay(365)   (730 for a table created by otel-collector-daemonset 0.1.56 to 0.1.61, 732 for 0.1.62 or later)
@@ -124,112 +253,10 @@ merges fail, so the mechanism that reclaims space is the first thing the full di
 So: TTL bounds steady-state growth. It does not recover from a flood, and adding more TTL during an
 incident does nothing.
 
-## A. Expand the volume — works today, no new principal
-
-The only path fully actionable with what the platform ships. Check the StorageClass allows it:
-
-```bash
-kubectl get pvc -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse \
-  -o custom-columns='NAME:.metadata.name,SIZE:.spec.resources.requests.storage,SC:.spec.storageClassName'
-
-kubectl get storageclass <SC> -o jsonpath='{.allowVolumeExpansion}{"\n"}'
-```
-
-If that prints `true`, raise the request **in the chart values, not on the PVC**. A hand-edited PVC
-is reverted by the cdc reconciler, and on this platform a manual edit to a cdc-managed resource can
-wedge the composition's dependency gate:
-
-```yaml
-componentValues:
-  krateo-observability:
-    clickstack:
-      clickhouse:
-        cluster:
-          spec:
-            dataVolumeClaimSpec:
-              resources:
-                requests:
-                  storage: <new size>
-```
-
-Then watch the condition rather than assuming:
-
-```bash
-kubectl get pvc -n krateo-system <pvc> -o jsonpath='{.status.capacity.storage}{"\n"}'
-kubectl get pvc -n krateo-system <pvc> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}{"\n"}'
-```
-
-`FileSystemResizePending` means the volume grew but the filesystem has not; that clears when the pod
-restarts. Expansion is **one-way** — you cannot shrink it back afterwards.
-
-## B. Drop the oldest partitions — REQUIRES the ops principal
-
-Faster than expansion and the usual choice under pressure, but destructive and unrecoverable: the
-data is gone, not archived.
-
-```sql
--- pick the target: oldest partitions of the biggest table
-SELECT partition, sum(rows) AS rows, formatReadableSize(sum(bytes_on_disk)) AS size
-FROM system.parts
-WHERE active AND database = 'default' AND table = 'otel_logs'
-GROUP BY partition ORDER BY partition ASC;
-
-ALTER TABLE default.otel_logs DROP PARTITION '<oldest>';
-```
-
-**Never drop a partition of `krateo_audit`, `krateo_audit_seal` or `krateo_audit_worm`.** The audit
-trail is sealed and tamper-evident; removing rows is indistinguishable from tampering and destroys
-the property the trail exists to provide. Its TTL is long deliberately (730 days for a table created by otel-collector-daemonset 0.1.56 to 0.1.61, 732 for 0.1.62 or later; 365 for an older one until it is altered, see docs/configuration.md). If the audit tables are
-what filled the disk, that is an incident to escalate, not to reclaim.
-
-`DROP PARTITION` on a MergeTree table frees space immediately without needing scratch space, which
-is why it works at zero free where a merge does not.
-
-## C. Confirm the disk is actually the problem — REQUIRES the ops principal
-
-```sql
-SELECT name, formatReadableSize(free_space) AS free,
-       formatReadableSize(total_space) AS total,
-       round(100 * (1 - free_space / total_space), 1) AS pct_used
-FROM system.disks;
-```
-
-Without the ops principal, the substitute signal is the pod itself — not equivalent, but available:
-
-```bash
-kubectl describe pod -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse \
-  | grep -iE 'no space|evicted|disk|Warning'
-kubectl logs -n krateo-system -l clickhouse.altinity.com/chi=krateo-clickstack-clickhouse --tail=200 \
-  | grep -iE 'DISK_FULL|Not enough space|Cannot reserve|Code: 243'
-```
-
-`Code: 243` / `Not enough space` in the ClickHouse log is the definitive symptom. `kubectl top` tells
-you nothing about disk, and a ClickHouse pod stays `Ready` with a full data volume — **a Ready pod is
-not evidence of a healthy disk.**
-
-## D. Stop the flood, or you will do this again in an hour
-
-Reclaiming space without stopping the source buys minutes. Find the source first:
-
-```sql
-SELECT ServiceName, count() AS rows
-FROM default.otel_logs
-WHERE Timestamp > now() - INTERVAL 1 HOUR
-GROUP BY ServiceName ORDER BY rows DESC LIMIT 10;
-```
-
-That query runs with the **shipped** `otelcollector` credentials: they may read `otel_logs`.
-
-One source to rule out explicitly: **your own diagnostics**. The filelog receiver scrapes pod logs,
-so query Jobs run in `krateo-system` write their own output back into `otel_logs`. If the top
-`ServiceName` is a diagnostic Job, the flood is partly self-inflicted; keep probe output small and
-delete Jobs when done.
-
 ## What is NOT in this runbook
 
 - **An enforced size cap.** #80's remaining ask is a bounded-growth guarantee — a `max_size` on the
   volume or a size-based retention policy — so a flood cannot reach zero free in the first place.
   This runbook is recovery, not prevention, and recovery is the weaker half.
-- **Widening `otelcollector`.** Do not add `system.*` grants to the collector principal to make
-  sections B and C work. It is the ingest path, it holds `INSERT` on the collectors' tables, and broadening a
-  principal that can already write the audit log is the wrong trade. Mint a separate ops user.
+- **Widening `otelcollector`.** It is the path the data comes in by and has only the rights that needs. Do not
+  add `system.*` to it: `exec_reader` reads those tables.

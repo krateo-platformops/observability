@@ -33,6 +33,7 @@ BASE = {
     "LISTEN_ADDR",
     "URL_AUTHN",
     "TOKEN_AUDIENCE",
+    "GOMEMLIMIT",  # 80% of resources.limits.memory (case N)
 }
 # The endpoint default is now the pod's OWN node via a projected HOST_IP, not the collector
 # Service's DNS name. The Service is headless, so its name resolved to every collector pod and
@@ -262,6 +263,25 @@ def main() -> int:
     check("L audiences", got == "krateo-sse-proxy.krateo-system,snowplow.krateo-system",
           f"auth.tokenAudiences adds to the own name and never replaces it; a repeated name is written once ({got})")
 
+    # ---- M. the sign-in check: off by default, only what is set reaches the pod ----
+    url = "http://snowplow.krateo-system.svc:8081/refreshes"
+    env = env_of(render(root, {"auth": {"sessionCheckUrl": url}}))
+    check("M sign-in check", set(env) == BASE | SCOPING | {"SIGN_IN_CHECK_URL"} and env["SIGN_IN_CHECK_URL"] == url,
+          f"an address alone adds exactly SIGN_IN_CHECK_URL ({diff(set(env), BASE | SCOPING | {'SIGN_IN_CHECK_URL'})})")
+    env = env_of(render(root, {"auth": {"sessionCheckGiveUpAfter": "2m", "sessionCheckEndingCauses": "SessionEnded"}}))
+    check("M sign-in check", set(env) == BASE | SCOPING, "without an address no other setting of the check is rendered")
+
+    # ---- N. GOMEMLIMIT follows the memory limit ----
+    for limits, want in [
+        (None, "204MiB"),
+        ({"memory": "512Mi"}, "409MiB"),
+        ({"memory": "1Gi"}, "819MiB"),
+        ({"memory": "500M"}, None),
+        ({"memory": None}, None),
+    ]:
+        got = env_of(render(root, {"resources": {"limits": limits}} if limits else {})).get("GOMEMLIMIT")
+        check("N memory", got == want, f"limits {limits or 'by default'}: GOMEMLIMIT {got} (80%, or none when the limit isn't a whole number of Mi or Gi)")
+
     # ---- I. the schema actually rejects what it should ----
     for bad, why in [
         ({"otel": {"protocol": "grpc"}}, "otel.protocol (removed: the binary ignores it)"),
@@ -274,6 +294,8 @@ def main() -> int:
         ({"auth": {"tokenAudiences": ["a.b,c.d"]}}, "a comma inside a name of auth.tokenAudiences"),
         ({"auth": {"tokenAudiences": ["a b"]}}, "whitespace inside a name of auth.tokenAudiences"),
         ({"auth": {"tokenAudiences": [7]}}, "a number in auth.tokenAudiences"),
+        ({"auth": {"sessionCheckUrl": url, "sessionCheckEndingCauses": "SessionEnded,SessionCredentialMissing"}}, "SessionCredentialMissing as an ending cause"),
+        ({"auth": {"sessionCheckUrl": url, "sessionCheckEndingCauses": "TokenAudienceMismatch"}}, "TokenAudienceMismatch as an ending cause"),
     ]:
         try:
             render(root, bad)
