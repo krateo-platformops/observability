@@ -123,8 +123,7 @@ data:
     SETTINGS ttl_only_drop_parts = 1;
 
   # DEFINER: the views run with the rights of the user that creates them (portal_rollup: SELECT on the sources,
-  # INSERT on the rollups). Without it a view reads its source with the rights of whoever inserts, and the rows of a
-  # login that may only INSERT (gateway-writer, chlog-writer) are stored in the source and missing in the rollup.
+  # INSERT on the rollups), so the rows of every login are in the rollups, also of one that may only INSERT.
   # Each view takes the rows with an event time at or after @CUTOVER@ (a minute boundary, replaced by
   # apply.sh when it creates the view). The rows before it are the backfill's.
   krateo_portal_error_1m.mv.sql: |
@@ -241,8 +240,8 @@ data:
     for spec in krateo_portal_error_1m:minute krateo_portal_usage_1m:minute krateo_portal_hist_1m:minute krateo_portal_log_stream:TimestampTime krateo_portal_log_services:last_seen; do
       T=${spec%%:*}; COL=${spec##*:}
 
-      # A view or a table of 0.1.6 or older gives wrong figures (see DEFINER and the dedup window above), and the rows it
-      # missed come back only with a new backfill. This user may not drop anything, so an administrator does it once.
+      # A view or a table of 0.1.6 or older has another definition (see DEFINER and the dedup window above), and only a new backfill
+      # brings its figures to those of 0.1.7. This user may not drop anything, so an administrator does it once.
       OLD=$(CHQ -q "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '${T}_mv' AND create_table_query NOT LIKE '%SQL SECURITY DEFINER%'")
       case "$T" in
         krateo_portal_error_1m|krateo_portal_log_stream) NEED=$W_LOGS ;;
