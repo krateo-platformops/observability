@@ -13,7 +13,7 @@ For the versions 0.2.11, 0.2.3 and 0.2.8, each on a new server:
      0.2.11 made; the seals, the engine and the parts are as before, the old seals read the defaults. A second Job changes nothing. (0.2.11: no ALTER at all)
   5  three more records, the version's seal and verify: ok, 3 seals, the new one with the defaults
   6  0.2.11 on a table that 0.2.3 or 0.2.8 made: verify ok before its first seal, then a seal, ok, 4 seals; then that version again: ok, 5 seals
-  7  the way back: the schema and the users of krateo-observability 0.1.139: exit 0, nothing is changed, 12 columns; the version's seal and verify: ok
+  7  the way back: the schema and the users of krateo-observability 0.1.139: exit 0, only that version's page view is put back, 12 columns; the version's seal and verify: ok
 Then:
   8  at the same time: the schema Job on a table with 8 columns while a seal Job runs, SEAL_COLUMNS_ROUNDS times (20), each on a new server. The two starts are moved until they meet.
 Controls, each on a server of its own:
@@ -344,7 +344,14 @@ def way_back(srv, v, old, count):
     srv.load_schema(cm)
     since = P.mark(srv)
     rc, log = srv.apply()
-    P.no_ddl(srv, since, rc, f"{v} 7: the schema Job of the version before changes nothing")
+    # From 0.1.138 to 0.1.142 the page's view had four columns c_gap_*: a version of that time puts its own view back, once, and nothing else.
+    want = 1 if "c_gap_count" in json.dumps(cm) else 0
+    what = P.ddl_what(srv, since)
+    check(rc == 0 and P.ddl_since(srv, since) == str(want) and what.startswith("Create page_ddl: CREATE OR REPLACE VIEW default.krateo_audit_page DEFINER" if want else ""),
+          f"{v} 7: the schema Job of the version before changes {'the page view and nothing else' if want else 'nothing'} (rc {rc}, DDL {what or 'none'})")
+    again = P.mark(srv)
+    rc, _ = srv.apply()
+    P.no_ddl(srv, again, rc, f"{v} 7: its second run changes nothing")
     check(step_lines(log) == [] and names(srv) == FIRST + MORE, f"{v} 7: the 12 columns stay ({len(names(srv))})")
     records(srv, 3, f"{v} 7")
     seal(srv, v, f"{v} 7")
