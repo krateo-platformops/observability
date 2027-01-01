@@ -47,6 +47,11 @@ checks:
   title: The name of the maintenance-window sync's CronJob and the alert that waits for its Job's event
   was: added with the maintenance sync's own name
   cmd: ["python3", "tests/maintenance-sync-render.py", "."]
+- id: tailsampling-grace-render
+  title: The tail sampler keeps serving after its address is off the list
+  was: added with the tail sampler's preStop wait
+  cmd: ["python3", "tests/tailsampling-grace-render.py", "."]
+  inputs: ["charts/otel-collector-tailsampling/values.yaml"]
 - id: volume-alerts-render
   title: The volume alerts the default install renders
   was: check-container-logs-gate.yaml/gate

@@ -1493,6 +1493,20 @@ made at the gateway: agentgateway decides sampling when a request arrives, befor
   carries `provider_runtime.acted`) is decided after its root, so `provider-acted` can match; the usual
   trace is decided ~30s after its root. Children arriving after the decision follow it. Source and
   measurements in `values.yaml`; test `tests/tailsampling-wait-docker.py`.
+- **When the pod is replaced** (0.1.34). The node collectors look the addresses up every 5 seconds, so a pod that is told
+  to stop keeps serving until they no longer send to it: 40 seconds (`lifecycleHooks.preStop.sleep`, the kubelet's own
+  action; the chart needs Kubernetes 1.30 or later). Then it decides what it holds and writes it.
+  `terminationGracePeriodSeconds: 75` covers both, and the chart refuses a value under the wait plus 30 seconds.
+  - **A node that grants less time.** The shutdown or drain of a node can give a pod less than it asks for (the kubelet's
+    graceful node shutdown, `kubectl drain --grace-period`, the notice of a spot machine). Under the wait plus 30 seconds
+    (70 with the defaults) the wait uses the time up, and the traces held for the sampling decision aren't sent. Then set
+    `opentelemetry-collector.lifecycleHooks.preStop.sleep.seconds` to the granted time minus 30, or, when 30 seconds or
+    less are granted, `opentelemetry-collector.lifecycleHooks: null`. A wait under 36 seconds may end while a sender
+    with a cached DNS answer still sends to the pod.
+  - **A `preStop` of your own** (`exec`, `httpGet`) can't stand beside the wait: a hook has one action, and the chart
+    refuses two (`'oneOf' failed`). Take yours out of your values before the update. A `postStart` is not affected.
+  - **Not covered:** a pod that ends without notice (its node fails, no memory left), and StatefulSet mode with one replica,
+    where the new pod starts only after the old one has ended. Test: `tests/tailsampling-grace-render.py`.
 - **Late spans.** `decision_cache` makes a span that arrives after its trace was decided follow that
   decision. snowplow's `GET /refreshes` (SSE) span ends only when the stream closes.
 - **The SLIs are not sampled.** They come from the daemonset's `traces/slo` pipeline, which turns
