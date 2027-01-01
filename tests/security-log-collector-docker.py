@@ -77,8 +77,9 @@ def check(ok, msg):
     return ok
 
 
-def sh(*cmd, ok=True):
-    r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+def sh(*cmd, ok=True, env=None):
+    """env: variables for this call only. `docker run -e NAME` takes the value from there, so a made-up password is in no file and no argument."""
+    r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, **env} if env else None)
     if ok and r.returncode:
         raise SystemExit(f"{' '.join(cmd[:4])} failed: {r.stderr[-800:]}")
     return r
@@ -154,11 +155,9 @@ class Rig:
                "OTEL_K8S_NAMESPACE": "krateo-system", "OTEL_K8S_POD_NAME": "agent-1", "OTEL_K8S_NODE_IP": "192.0.2.1", "OTEL_K8S_POD_IP": "192.0.2.2"}
         if password is False:
             del env["CH_SECURITY_PASSWORD"]
-        envfile = self.work / "env"
-        envfile.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
-        os.chmod(envfile, 0o600)
-        sh("docker", "run", "-d", "--name", self.col, "--network", self.net, "--user", "0:0", "--read-only", "--memory", "512m", "-p", f"127.0.0.1:{self.port}:4318", "--env-file", str(envfile),
-           "-v", f"{self.work / 'otel.yaml'}:/cfg/otel.yaml:ro", "-v", f"{self.work / 'pods'}:/var/log/pods:ro", "-v", f"{self.work / 'state'}:/var/lib/otelcol", self.image, "--config=/cfg/otel.yaml")
+        names = [x for k in env for x in ("-e", k)]
+        sh("docker", "run", "-d", "--name", self.col, "--network", self.net, "--user", "0:0", "--read-only", "--memory", "512m", "-p", f"127.0.0.1:{self.port}:4318", *names,
+           "-v", f"{self.work / 'otel.yaml'}:/cfg/otel.yaml:ro", "-v", f"{self.work / 'pods'}:/var/log/pods:ro", "-v", f"{self.work / 'state'}:/var/lib/otelcol", self.image, "--config=/cfg/otel.yaml", env=env)
 
         def up():
             return "Everything is ready" in self.log() or sh("docker", "inspect", "-f", "{{.State.Running}}", self.col).stdout.strip() != "true"
@@ -424,10 +423,8 @@ NAMES = {"quote": 'x" error="y', "comma": 'x", error="y', "backslash": "x\\", "b
 
 def part_keycloak(rig, root):
     name, port, pw = rig.net + "-kc", free_port(), secrets.token_urlsafe(18)
-    envfile = rig.work / "kcenv"
-    envfile.write_text(f"KC_BOOTSTRAP_ADMIN_USERNAME=admin\nKC_BOOTSTRAP_ADMIN_PASSWORD={pw}\n")
-    os.chmod(envfile, 0o600)
-    sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8080", "--env-file", str(envfile), KEYCLOAK, "start-dev")
+    sh("docker", "run", "-d", "--name", name, "-p", f"127.0.0.1:{port}:8080", "-e", "KC_BOOTSTRAP_ADMIN_USERNAME", "-e", "KC_BOOTSTRAP_ADMIN_PASSWORD", KEYCLOAK, "start-dev",
+       env={"KC_BOOTSTRAP_ADMIN_USERNAME": "admin", "KC_BOOTSTRAP_ADMIN_PASSWORD": pw})
     try:
         url = f"http://127.0.0.1:{port}/realms/master"
 
