@@ -321,7 +321,10 @@ def main():
           and sorted(re.search(r"default\.(\w+)", s["query"]).group(1) for s in alters) == sorted(SEVEN), "render: exactly the seven tables, in both")
     check(all(re.search(r"non_replicated_deduplication_window = 30000$", s["query"].strip()) for s in window_q), "render: the default window is 30000 in every step")
     logs_create = next(s for s in creates if "`otel_logs`" in s["query"])
-    add_col = [s for s in scripts if "ADD COLUMN" in s["query"]]
+    every_add = [s for s in scripts if "ADD COLUMN" in s["query"]]
+    add_col = [s for s in every_add if "ALTER TABLE default.otel_logs" in " ".join(s["query"].split())]
+    check(sorted(re.search(r"ALTER TABLE\s+(\S+)", s["query"]).group(1) for s in every_add) == ["default.krateo_audit_seal", "default.otel_logs"],
+          "render: two steps add columns, one on otel_logs and one on krateo_audit_seal, and no other")
     check(all("= 0 FROM system.tables" in s["guard"] for s in creates), "render: every CREATE TABLE is guarded by a table-does-not-exist SELECT (no DDL when the table exists)")
     check(all(f"!= '30000'" in s["guard"] and "system.tables" in s["guard"] for s in alters),
           "render: every window ALTER is guarded by the live setting differing from the window (no DDL when it is already set)")
