@@ -28,6 +28,8 @@ Renders the three collector charts that own ClickHouse exporters and asserts, pe
      NOT counted: the batch steps of the export's pipelines themselves, up to 199 records for each of 8 such pipelines in the node agent (below 1 MiB
      with usual records, up to about 30 MiB with records of 20 kB). Not looked at: the three metric pipelines that end in `batch` and go to the
      export directly.
+ 10. the security logs (config.securityLogs): a full or failing exporter of theirs cannot refuse or hold up a row of another pipeline, and with every queue of
+     the pod full, the export's copies too, the estimate of 9 stays under 80 %.
 Needs helm. Run from the repository root."""
 import copy, pathlib, re, subprocess, sys
 import yaml
@@ -73,7 +75,12 @@ def batch_faults(cfg, krateo_build):
             continue
         q = e.get("sending_queue") or {}
         b = q.get("batch")
-        if krateo_build:
+        if q.get("enabled") is False:  # no queue: only behind a file reader that repeats for ever, whose position is the queue
+            pl = [(n, p) for n, p in cfg["service"]["pipelines"].items() if name in p["exporters"]]
+            bare = [n for n, p in pl if not all(r.startswith("filelog") and (cfg["receivers"][r].get("retry_on_failure") or {}) == {"enabled": True, "max_elapsed_time": 0} for r in p["receivers"])]
+            if bare or not pl:
+                out.append(f"{name}: no queue, and {', '.join(bare) or 'no pipeline'} is not fed by file readers alone that repeat until it is stored")
+        elif krateo_build:
             if "batch" in q:
                 out.append(f"{name}: sending_queue.batch is set, and this image does not know it")
         elif not isinstance(b, dict):
@@ -178,6 +185,52 @@ def with_export(root):
           f"{(soft - BASE_MIB) / (2 * (HEAP_FACTOR * 26 + 2 * 2)):.1f} MiB on average; with both away the queues hold the same objects")
 
 
+def security_logs(root):
+    """config.securityLogs: a full or failing exporter of it cannot refuse a row of otel_logs or of the audit trail, and its queue fits beside all others."""
+    values = ["-f", "tests/fixtures/security-logs-values.yaml"]
+    export = "opentelemetry-collector.config.exportCollector"
+    host = "krateo-otel-export.krateo-system.svc"
+
+    def faults(cfg):
+        out, pl = [], cfg["service"]["pipelines"]
+        for n, p in pl.items():
+            mine = [e for e in p["exporters"] if e.startswith("clickhouse/security")]
+            if not mine:
+                continue
+            if mine != p["exporters"]:
+                out.append(f"{n} also writes to {[e for e in p['exporters'] if e not in mine]}")
+            if not all(r.startswith("filelog/security") for r in p["receivers"]) and not (all(r.startswith("forward/security") for r in p["receivers"]) and p["processors"][-1].startswith("batch/")):
+                out.append(f"{n}: a refusal of {mine} travels back to {p['receivers']}")
+        for n, e in cfg["exporters"].items():
+            behind = [r for p in pl.values() if n in p["exporters"] for r in p["receivers"]]
+            if n.startswith("clickhouse/security") and e["sending_queue"].get("block_on_overflow") and not all(r.startswith("filelog/security") for r in behind):
+                out.append(f"{n} blocks when it is full, and {behind} is not a file reader of its own")
+        return out
+
+    node = next(c for n, c in relays(collector_docs(root, "otel-collector-daemonset", values + ["--set", "opentelemetry-collector.config.securityLogs.queue.onDisk=true"])).items() if n.endswith("-agent"))
+    check(not faults(node), f"security logs: queue on disk: nothing of it can refuse or hold up another pipeline ({'; '.join(faults(node)) or 'no fault'})")
+    bad = copy.deepcopy(node)
+    bad["exporters"]["clickhouse/security"]["sending_queue"]["block_on_overflow"] = True
+    check(bool(faults(bad)), "security logs: control: a queue that blocks the gateway's rows is found")
+    for more in ([], ["--set", f"{export}.endpoint={host}:4317", "--set", f"{export}.auditEndpoint={host}:4319", "--set", "auditCollector.enabled=true"]):
+        docs = collector_docs(root, "otel-collector-daemonset", values + more)
+        for name, cfg in sorted(relays(docs).items()):
+            wl = [d for d in docs if d["kind"] in ("Deployment", "DaemonSet") and (d["metadata"]["name"].endswith("-audit") == name.endswith("-audit"))]
+            lim = mib(wl[0]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"])
+            pl = cfg["service"]["pipelines"]
+            store = sum(int(e["sending_queue"].get("queue_size") or 0) for n, e in cfg["exporters"].items() if is_ch(n)) / 1048576
+            copies = sum(export_heap(e, len({x.split("/")[0] for x, p in pl.items() if n in p["exporters"]})) for n, e in cfg["exporters"].items() if "/export" in n)
+            heap = BASE_MIB + HEAP_FACTOR * store + copies
+            check(not faults(cfg), f"security logs: {name}: nothing of it can refuse or hold up another pipeline ({'; '.join(faults(cfg)) or 'no fault'})")
+            check(heap <= 0.8 * lim, f"security logs: {name}{', with the export copies' if more else ''}: all queues full {heap:.0f} MiB, under 80 % of {lim:.0f} MiB")
+            b, q = cfg["processors"]["batch/security"], cfg["exporters"]["clickhouse/security"]["sending_queue"]
+            check(b["send_batch_max_size"] <= 100 and q["batch"]["max_size"] < q["queue_size"], f"security logs: {name}: a small batch step, requests below the queue")
+            for what, p in (("the batch step taken out", {"processors": ["transform/security-gateway"]}), ("the receiver of the others", {"receivers": ["otlp"]}), ("one pipeline for both tables", {"exporters": ["clickhouse", "clickhouse/security"]})):
+                bad = copy.deepcopy(cfg)
+                bad["service"]["pipelines"]["logs/security-gateway"].update(p)
+                check(bool(faults(bad)), f"security logs: control: {what} is found")
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
     for chart, bytes_sizer in CHARTS.items():
@@ -253,6 +306,7 @@ def main():
             check(heap <= 0.9 * lim, f"{chart}: the full queues leave the pod under 90 % of its limit")
     audit_disk(root)
     with_export(root)
+    security_logs(root)
     batch_named(root)
     sys.exit(1 if fails else 0)
 

@@ -163,7 +163,7 @@ def main():
     dimg = re.search(r'image:\s*"?([^"\s]+)"?', sh("helm", "template", DEPL, str(root / DEPL_CHART), "-n", NS)).group(1)
     for i in (IMG, CH, dimg):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     try:
         node = os.environ.get("KIND_NODE_IMAGE")
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s", *(["--image", node] if node else []))

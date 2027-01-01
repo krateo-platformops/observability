@@ -153,7 +153,7 @@ def main():
     image = re.search(r'image:\s*"?([^"\s]+)"?', sh("helm", "template", D.DEPL, str(chart), "-n", NS)).group(1)
     for i in (server, image, D.BUSY):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     print(f"collector image {image}; ClickHouse {server}", flush=True)
     try:
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s", *(["--image", os.environ["KIND_NODE_IMAGE"]] if os.environ.get("KIND_NODE_IMAGE") else []))

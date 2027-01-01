@@ -28,6 +28,9 @@ on:
       - "tests/gateway-proxy-warning-docker.py"
       - "tests/script-output-docker.py"
       - "tests/console-entries-docker.py"
+      - "tests/security-log-collector-docker.py"
+      - "tests/fixtures/security-logs-values.yaml"
+      - "tests/billing-views-docker.py"
       - "tests/json-only-alerts-docker.py"
       - "tests/collector-startup-lines-docker.py"
       - "hack/ottl_text.py"
@@ -73,6 +76,9 @@ on:
       - "tests/gateway-proxy-warning-docker.py"
       - "tests/script-output-docker.py"
       - "tests/console-entries-docker.py"
+      - "tests/security-log-collector-docker.py"
+      - "tests/fixtures/security-logs-values.yaml"
+      - "tests/billing-views-docker.py"
       - "tests/json-only-alerts-docker.py"
       - "tests/collector-startup-lines-docker.py"
       - "hack/ottl_text.py"
@@ -204,6 +210,27 @@ jobs:
       - name: The definitions row keeps status.scaleToZero.waitingSince and nothing else under scaleToZero (rendered config)
         if: ${{ !cancelled() }}
         run: python3 tests/definition-row-trim-render.py .
+
+  # The security logs (config.securityLogs): the rendered config, the store's own schema and logins, a real Keycloak; an outage, a kill, a restart of ClickHouse, damaged queue
+  # files, a stop while the table refuses, a refusing and a missing table, one million rows; each with its control.
+  security-logs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Security logs in a table of their own (a real collector, ClickHouse and Keycloak)
+        run: python3 tests/security-log-collector-docker.py .
 
   # The same input through the image the charts ship and through the one before it: the stored rows are the same, less what the test declares.
   image-compare:

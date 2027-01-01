@@ -1201,7 +1201,7 @@ def main():
         raise SystemExit("PHASES names no phase: nothing would be tested")
     for i in (IMG, CH, PY):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     try:
         create_cluster()
         install_cni()

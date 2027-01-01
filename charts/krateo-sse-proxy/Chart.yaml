@@ -146,8 +146,10 @@ type: application
 # unavailable signing key has a fixed text. auth.sessionCheckEndingCauses is refused at render when it names SessionCredentialMissing or TokenAudienceMismatch.
 # The memory limit is 256Mi and the CPU limit 500m, for about 1,000 open streams on one copy, and GOMEMLIMIT is 80% of resources.limits.memory.
 # The pod restarts once and open streams reconnect.
-version: 0.1.46
-appVersion: "1.13.0"
+# 0.1.47: bump the sse-proxy image to 1.13.1. GET /events compares its time window on both time columns of otel_logs, so a table partitioned and ordered by
+# Timestamp skips what lies outside the window too. The answers are the same. No template, value or schema change; the pod restarts once and open streams reconnect.
+version: 0.1.47
+appVersion: "1.13.1"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
 keywords:
@@ -161,4 +163,4 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/krateo-platformops/sse-proxy:1.13.0
+    ghcr.io/krateo-platformops/sse-proxy:1.13.1

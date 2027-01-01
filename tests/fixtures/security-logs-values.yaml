@@ -1,0 +1,14 @@
+# The security logs of otel-collector-daemonset, all three kinds of source (tests/security-log-collector-*.py, hack/collector_shapes.py). Made-up names.
+opentelemetry-collector:
+  config:
+    securityLogs:
+      enabled: true
+      adminGroups: [platform-admins, "/Operators"]
+      sources:
+        - {name: gateway, from: gatewayAccessLog}
+        - {name: sign-in, from: containerLog, namespace: ns-login, container: login, format: authn}
+        - {name: identity, from: containerLog, namespace: ns-identity, container: identity, format: keycloak, excludeText: ["full-scope-allowed", 'a "quoted" $text \ <here>']}
+  extraEnvs:
+    - {name: CH_USERNAME, valueFrom: {secretKeyRef: {name: otel-clickhouse-credentials, key: username}}}
+    - {name: CH_PASSWORD, valueFrom: {secretKeyRef: {name: otel-clickhouse-credentials, key: password}}}
+    - {name: CH_SECURITY_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-security-writer-credentials, key: password, optional: true}}}

@@ -581,6 +581,85 @@
               "description": "The namespaces the gateway's access log comes from. Only counted (krateo.collector.intake.checked); no record is refused by it. Empty: the count says that no list is set.",
               "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"}
             },
+            "securityLogs": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Security logs in a table of their own (krateo_security.krateo_security_logs, made by krateo-observability), with only the permitted fields of each source and no exact address. Off by default. docs/security-log-table.md.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "adminGroups": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "description": "The groups that give administrators' rights, as they stand in the token. Needed with a source from gatewayAccessLog: the calls of their members are kept as long as a refusal.",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "sources": {
+                  "type": "array",
+                  "description": "What is written to the table. from: gatewayAccessLog takes only a name; from: containerLog needs namespace, container and format.",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "name",
+                      "from"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+                        "description": "The value of the row attribute krateo.security.source: the same name as in krateo-observability's securityLogs.sources."
+                      },
+                      "from": {
+                        "type": "string",
+                        "enum": [
+                          "gatewayAccessLog",
+                          "containerLog"
+                        ]
+                      },
+                      "namespace": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+                      },
+                      "container": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+                      },
+                      "format": {
+                        "type": "string",
+                        "enum": [
+                          "authn",
+                          "keycloak"
+                        ],
+                        "description": "Which fields of a line are permitted."
+                      },
+                      "excludeText": {
+                        "type": "array",
+                        "description": "With format keycloak: a line that holds one of these texts is left out. A line of the logger org.keycloak.events always stays.",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    }
+                  }
+                },
+                "queue": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "onDisk": {
+                      "type": "boolean",
+                      "description": "What waits for ClickHouse waits in files on the node instead of in memory. Not in the audit collector's pod."
+                    }
+                  }
+                }
+              }
+            },
             "addressMinimisation": {
               "type": "object",
               "additionalProperties": false,

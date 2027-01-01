@@ -33,14 +33,17 @@ def check(ok, what):
 # the keys, as the audit library names them (design of 24 December, final); each is krateo.audit.<name>
 DELETED = ["access.recipients", "access.recipients_before", "access.role_name", "account.groups", "account.groups_before", "invitation.groups",
            "origin_ref.namespace", "origin_ref.name", "membership.origin_ref.namespace", "membership.origin_ref.name", "affected_user.name", "affected_user.uid", "acted_by.name", "membership.group",
-           "affected_user.claim", "identity.claim", "moved_to.claim", "reserved_for.claim", "lookup.identity_claim"]
+           "affected_user.claim", "identity.claim", "moved_to.claim", "reserved_for.claim", "lookup.identity_claim",
+           "identity_provider.impersonator.id", "identity_provider.impersonator.name", "identity_provider.impersonator.realm", "identity_provider.groups_at_reading", "identity_provider.group_id"]
 SURVIVE = ["access.role_kind", "access.recipients_count", "access.recipients_before_count", "access.basis", "access.rules_added", "access.rules_removed",
            "access.rules_added_count", "access.rules_removed_count", "access.rule_names_changed", "authentication.methods", "authentication.time",
            "authentication.step_up", "approval.state", "membership.origin", "origin_ref.api_group", "origin_ref.resource", "origin_ref.uid", "membership.origin_ref.api_group",
            "membership.origin_ref.resource", "membership.origin_ref.uid", "baseline.groups",
            "group.member_count", "recorded", "status", "mode", "verify.result", "head_seal_seq", "head_seal_hash", "checked_seals", "seal_seq", "signer.reason",
            "checkpoint", "export.state", "timeout", "problem_seals", "mismatched_rows", "access.recipients.extra", "xaccess.recipients", "affected_user.name.x",
-           "affected_user.no_claim", "affected_user.claim.x", "identity.claims", "xidentity.claim", "lookup.names_found", "lookup.claim", "other.claim"]
+           "affected_user.no_claim", "affected_user.claim.x", "identity.claims", "xidentity.claim", "lookup.names_found", "lookup.claim", "other.claim",
+           "identity_provider.groups_at_reading_count", "identity_provider.resource_path", "identity_provider.impersonator", "identity_provider.impersonator.ids", "identity_provider.group_id.x", "xidentity_provider.group_id",
+           "group_id", "impersonator.id"]
 # keys of other programs that end in, or hold, the word claim: none may match
 FOREIGN = ["k8s.persistentvolumeclaim.name", "k8s.persistentvolumeclaim.claim", "volume.claim", "pvc.claim", "identity.claim", "lookup.identity_claim", "oidc.claim", "claim"]
 

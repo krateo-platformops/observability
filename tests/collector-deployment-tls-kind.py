@@ -181,7 +181,7 @@ def main():
     dimg = re.search(r'image:\s*"?([^"\s]+)"?', sh("helm", "template", DEPL, str(root / DEPL_CHART), "-n", NS)).group(1)
     for i in (CH_IMAGE, dimg):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     print(f"collector image {dimg}; ClickHouse {CH_IMAGE}", flush=True)
     d = pki()
     try:

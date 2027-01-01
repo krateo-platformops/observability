@@ -70,7 +70,7 @@ import docker_guard  # noqa: E402,F401  (every docker call has a time limit and 
 
 CLUSTER = "tship-" + uuid.uuid4().hex[:6]
 OCI = "oci://ghcr.io/krateo-platformops/charts"
-SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.74", "0.1.63", "0.36.0"
+SHIPPER_VERSION, OBS_VERSION, VCLUSTER_VERSION = "0.1.75", "0.1.63", "0.36.0"
 # SHIPPER_VERSION is the newest published otel-collector-daemonset; tests/tenant-shipper-pin.py fails a pull request that leaves it behind.
 # The shipper chart: the published OCI artifact, or (SHIPPER_CHART=<dir>) this checkout's, which is what a pull request
 # that changes the chart runs against.
@@ -701,7 +701,7 @@ def main():
     try:
         for i in (CH, COLLECTOR, BUSY):
             if run("docker", "image", "inspect", i, check_=False).returncode:
-                run("docker", "pull", "-q", i)
+                docker_guard.pull_image(i)
         run("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "180s")
         for n, i in enumerate((CH, COLLECTOR, BUSY)):
             tar = str(WORK / f"image-{n}.tar")

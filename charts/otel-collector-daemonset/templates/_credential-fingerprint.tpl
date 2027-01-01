@@ -17,24 +17,29 @@ How it is computed, and why it does not change on every reconcile:
   then stays.
 - The Secret AND the key are those of the CH_PASSWORD entry of `extraEnvs` (secretKeyRef), so a values file that points the collector at
   another Secret, or at another key of it, fingerprints that one (a key that is not in the Secret leaves it "unset"); with no such entry (extraEnvs emptied, e.g. a forward-only collector) it is "unset".
+- With a CH_SECURITY_PASSWORD entry (config.securityLogs) the same is done for its Secret and key, and the result is appended.
 - It is read when THIS chart is rendered. A rotation by the observability chart reaches the pods at the next reconcile of this
   chart (a version or values change, or the installer's resync); until then the old pods keep the old login.
 */}}
 {{- define "otel-collector-daemonset.credentialFingerprint" -}}
+{{- $out := list -}}
+{{- range $var := list "CH_PASSWORD" "CH_SECURITY_PASSWORD" -}}
 {{- $name := "" -}}
 {{- $key := "password" -}}
-{{- range $e := (.Values.extraEnvs | default list) -}}
-{{- if and (eq $e.name "CH_PASSWORD") $e.valueFrom $e.valueFrom.secretKeyRef -}}
+{{- range $e := ($.Values.extraEnvs | default list) -}}
+{{- if and (eq $e.name $var) $e.valueFrom $e.valueFrom.secretKeyRef -}}
 {{- $name = $e.valueFrom.secretKeyRef.name -}}
 {{- $key = ($e.valueFrom.secretKeyRef.key | default "password") -}}
 {{- end -}}
 {{- end -}}
 {{- $fp := "unset" -}}
 {{- if $name -}}
-{{- $s := lookup "v1" "Secret" (include "opentelemetry-collector.namespace" .) $name -}}
+{{- $s := lookup "v1" "Secret" (include "opentelemetry-collector.namespace" $) $name -}}
 {{- if and $s $s.data (hasKey $s.data $key) $s.metadata $s.metadata.uid -}}
 {{- $fp = (printf "otel-credentials:%s:%s" $s.metadata.uid (index $s.data $key) | sha256sum | trunc 16) -}}
 {{- end -}}
 {{- end -}}
-{{- $fp -}}
+{{- if or $name (eq $var "CH_PASSWORD") }}{{ $out = append $out $fp }}{{ end -}}
+{{- end -}}
+{{- join "-" $out -}}
 {{- end }}

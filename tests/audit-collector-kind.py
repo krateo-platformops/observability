@@ -211,7 +211,7 @@ def main():
     check(f'image: "{img}"' in out, f"the audit collector runs the agents' image ({img})")
     for i in (img, CH, PY):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     try:
         node = os.environ.get("KIND_NODE_IMAGE")
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s", *(["--image", node] if node else []))

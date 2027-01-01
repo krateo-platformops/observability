@@ -90,6 +90,9 @@ upstream rendered the ConfigMap.
 {{- /* config.platformNamesOnPushedMetrics is this chart's own key too: read it, take it out of the copy. */}}
 {{- $pnm := $ctx.Values.config.platformNamesOnPushedMetrics }}
 {{- $_ := unset $ctx.Values.config "platformNamesOnPushedMetrics" }}
+{{- /* config.securityLogs is this chart's own key too: read it, take it out of the copy. */}}
+{{- $sl := $ctx.Values.config.securityLogs | default dict }}
+{{- $_ := unset $ctx.Values.config "securityLogs" }}
 {{- $tr := (($ctx.Values.config.processors).transform) | default dict }}
 {{- if and $so $tr.log_statements }}{{ $_ := set $tr "log_statements" (concat $so $tr.log_statements) }}{{ end }}
 {{- /* config.selfTelemetry is this chart's own key too: read it, take it out of the copy. */}}
@@ -206,6 +209,13 @@ upstream rendered the ConfigMap.
 {{- end }}
 {{- if $exp.endpoint }}
 {{- $base = include "otel-collector-daemonset.withExportCollector" (dict "config" $base "ec" $exp) }}
+{{- end }}
+{{- /* Security logs in a table of their own (templates/_security-logs.tpl), off by default. */}}
+{{- if $sl.enabled }}
+{{- if $gw.forwardOnly }}
+{{- fail "opentelemetry-collector.config.securityLogs.enabled is true and krateoGateway.forwardOnly is true: a forward-only collector writes to no ClickHouse. Clear one of them." }}
+{{- end }}
+{{- $base = include "otel-collector-daemonset.withSecurityLogs" (dict "config" $base "sl" $sl "mode" $ctx.Values.mode "envs" $ctx.Values.extraEnvs) }}
 {{- end }}
 {{- if and (not $gw.endpoint) $gw.runId }}
 {{- fail "opentelemetry-collector.config.krateoGateway.runId is set but krateoGateway.endpoint is empty: the run id is stamped only on what is forwarded to the gateway. Set the endpoint, or clear the run id." }}

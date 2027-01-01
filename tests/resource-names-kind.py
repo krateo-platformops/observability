@@ -144,7 +144,7 @@ def main():
     images = (K.IMG, K.CH, K.PY)
     for i in images:
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     try:
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s")
         for n, i in enumerate(images):
