@@ -1,4 +1,10 @@
 {{- /* The collector's ConfigMap; see _collector-config.tpl. */ -}}
 {{- $sub := index .Subcharts "opentelemetry-collector" }}
 {{- include "krateo-collector.clickhouseTlsPodGuard" (dict "ct" ($sub.Values.config.clickhouseTls | default dict) "oc" $sub.Values "where" "otel-collector-tailsampling") }}
+{{- /* The grace period covers the preStop wait AND the collector's own end (values.yaml, lifecycleHooks). An unset value is Kubernetes' 30. */}}
+{{- $wait := int ((($sub.Values.lifecycleHooks).preStop).sleep).seconds }}
+{{- $grace := int ($sub.Values.terminationGracePeriodSeconds | default 30) }}
+{{- if and (gt $wait 0) (lt $grace (int (add $wait 30))) }}
+{{- fail (printf "otel-collector-tailsampling: opentelemetry-collector.terminationGracePeriodSeconds is %d, and the preStop wait (opentelemetry-collector.lifecycleHooks.preStop.sleep.seconds) is %d: the collector needs at least 30 seconds after the wait to send the traces it holds. Set terminationGracePeriodSeconds to %d or more, or shorten the wait." $grace $wait (int (add $wait 30))) }}
+{{- end }}
 {{- include "otel-collector-tailsampling.configMap" (index .Subcharts "opentelemetry-collector") }}

@@ -465,6 +465,67 @@ into an empty target (`RESTORE DATABASE appdb`).
   live one, so any later insert into the restored source table in the scratch database lands in a live table (measured). Restore into a
   scratch database only the tables a check needs, or `DROP VIEW` such views before anything writes to it.
 - A dictionary restores with its database and answers (measured); one with a `SOURCE` that names a live table reads the live table.
+- **A table with an expiry (a row TTL): renew the expiry dates before expiry runs.** See the next section.
+
+## Restoring a backup made with a shorter retention period: renew the expiry dates first
+
+ClickHouse stores each part's expiry date in the part. A restore brings the parts back **with the dates they had in the backup**; it does not compute them again from the table they
+are restored into. So when the table keeps its rows longer than it did when the backup was made (365 days then, 732 now), the restored rows still expire after 365 days, and the first
+run of the expiry removes the older ones at once, although the table's definition says 732.
+
+**The order that keeps every row the table's own period still covers** (measured on `krateo_audit`, ClickHouse 26.10.3.7; `tests/backup-restore-expiry-docker.py` cuts these statements out of this file and runs them in the order they have here).
+The table exists already, with the retention period it is to have.
+
+1. **Hold merges and expiry on the table:**
+```sql
+-- BEGIN expiry-hold
+SYSTEM STOP MERGES default.krateo_audit;
+SYSTEM STOP TTL MERGES default.krateo_audit
+-- END expiry-hold
+```
+2. **Restore into it:**
+```sql
+-- BEGIN expiry-restore
+RESTORE TABLE default.krateo_audit FROM S3('<url>', '<read key>', '<read secret>') SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1
+-- END expiry-restore
+```
+3. **Start the merges, not the expiry, and renew the dates** (the renewal is a change of the parts, which waits while merges are stopped):
+```sql
+-- BEGIN expiry-renew
+SYSTEM START MERGES default.krateo_audit;
+ALTER TABLE default.krateo_audit MATERIALIZE TTL
+-- END expiry-renew
+```
+4. **Wait until it has ended.** Repeat until this prints **0**; if it does not get there, read `latest_fail_reason` in `system.mutations`:
+```sql
+-- BEGIN expiry-wait
+SELECT count() FROM system.mutations WHERE database = 'default' AND table = 'krateo_audit' AND NOT is_done
+-- END expiry-wait
+```
+5. **Ask for old dates.** `<days>` is the number in the table's own definition (`SHOW CREATE TABLE`). `old_dates` must be **0**. Anything else: do not go on, repeat from step 3:
+```sql
+-- BEGIN expiry-check
+SELECT countIf(delete_ttl_info_max < toDateTime(toDate(partition)) + INTERVAL <days> DAY) AS old_dates, count() AS parts FROM system.parts WHERE database = 'default' AND table = 'krateo_audit' AND active AND rows > 0
+-- END expiry-check
+```
+6. **Only now start the expiry:**
+```sql
+-- BEGIN expiry-start
+SYSTEM START TTL MERGES default.krateo_audit
+-- END expiry-start
+```
+
+- **A server restart ends the hold.** `SYSTEM STOP MERGES` and `SYSTEM STOP TTL MERGES` are not stored: after a restart, merges and expiry run. Do not restart ClickHouse between steps 1 and 6, and do nothing that
+  makes its operator restart it. If it happens before step 5 has printed 0, run step 1 again at once and compare the row count with `metadata.json`. If no row is missing, go on from step 3. If rows are missing, **stop**: leave the table as it is
+  and restore the backup into a second table (created first, with the right period, the same steps) to compare. Restoring on top would double the rows that are still there. Empty the table and begin again **only** if it held nothing of its own before the restore;
+  in the recipe for a whole cluster `krateo_audit` does hold the fresh platform's own records, so it must not be emptied there. This is read in ClickHouse's source, not measured. The hold is also per server: with more than one replica, set it on each (not measured).
+- **The renewal itself removes rows that are past the table's own, new period,** also while expiry is held (measured, `tests/backup-restore-fresh-docker.py`); all others stay. So compare the row count with `metadata.json` **before** step 3.
+- **If the table does not exist,** `RESTORE` makes it with the retention period **of the backup**, and expiry runs before anybody can hold it (measured). So create the table first, with the period it is to have.
+- **A backup made after the renewal** carries the new dates (measured).
+- **Room and time.** The renewal works through every part of the table, and the next incremental backup may hold the changed parts again. How long it takes and how much room it needs on a large table was not measured.
+- **Other tables with an expiry** (`otel_logs`, `otel_traces`, the metrics tables, a security log table, a table of your own): the date is stored in the part for them too, so use the same order. **Not measured** for them. The question of step 5
+  fits a table that is partitioned by `toDate` of the time its expiry counts from and has **one** period; a table with another partition key or with several periods needs a question of its own. A table without an expiry needs none of this.
+- **A throwaway server for a check** needs steps 1 and 2 only, as long as expiry is never started there: hold it on each table before the restore, count, read, throw it away.
 
 ## The whole cluster is gone
 
@@ -523,7 +584,7 @@ The audit tables are `default.krateo_audit`, `_seal`, `_worm` and, with `krateo-
 3. **Check that this is a fresh platform, and stop the merges.** The guard, computed from a time that comes from OUTSIDE the tables, the backup's own `END` (a fresh platform started after the backup ended):
    `ch "SELECT (SELECT count() FROM default.krateo_audit_worm WHERE ingested_at <= parseDateTime64BestEffort('<END>', 9, 'UTC')) + (SELECT count() FROM default.krateo_audit_seal WHERE window_end <= parseDateTime64BestEffort('<END>', 9, 'UTC'))"`
    must print **0**. Anything else means rows of the old cluster are already back (a second run), or the platform's clock is behind the backup's, and the recipe **stops here**: a second run doubles the rows. Then, for each audit table the backup holds, `SYSTEM STOP MERGES default.<table>`, and `SYSTEM STOP TTL MERGES default.krateo_audit`: with the TTL running, the first merge after the rows arrive
-   removes every row older than the table's TTL, and the restored count is short by those rows.
+   removes every row older than the table's TTL, and the restored count is short by those rows. From here to the end of step 8 ClickHouse must not restart: a restart ends the hold ("Restoring a backup made with a shorter retention period" says what to do then).
 4. **Remove the fresh platform's seals, and only those.** Run the step 3 guard **again, immediately before** this step: it must still print 0, which is what says that `krateo_audit_seal` is the fresh platform's and not the restored one. Then `ch "TRUNCATE TABLE default.krateo_audit_seal"`.
    This deletes seal rows, so what is lost and what is not: the fresh platform's seals only describe its own WORM rows, which **stay** and are sealed again in seal N+1 (step 7); nothing else is touched. If you want a record of them first, `SELECT * FROM default.krateo_audit_seal FORMAT CSV` into a file kept with the incident.
    The seal and the WORM table are one hash chain: the restored seals 1..N and the fresh platform's own seals 1..k cannot both stay (verify reports `tampered`, `sequence`/`linkage`, shown in the suite).
@@ -531,7 +592,7 @@ The audit tables are `default.krateo_audit`, `_seal`, `_worm` and, with `krateo-
    `ch "RESTORE TABLE default.krateo_audit, TABLE default.krateo_audit_seal, TABLE default.krateo_audit_worm, TABLE default.krateo_audit_checkpoint FROM S3('$AUDIT', $SRC) SETTINGS create_table = 'must-exist', allow_different_table_def = 1, allow_non_empty_tables = 1"`.
    `must-exist` uses the table that is there. `allow_different_table_def = 1` is needed whenever the platform's definition is not identical to the old one (a different TTL, or a Replicated
    engine for a plain backup: without it ClickHouse refuses with "The table has a different definition", measured for both `must-exist` and `if-not-exists`); the **platform's definition is kept**
-   (its TTL, its engine). `allow_non_empty_tables = 1` is needed because `krateo_audit` and the WORM table already hold the fresh platform's rows: they are **added**, each once.
+   (its TTL, its engine), **but the restored parts keep the expiry dates of the backup** until step 8 renews them. `allow_non_empty_tables = 1` is needed because `krateo_audit` and the WORM table already hold the fresh platform's rows: they are **added**, each once.
    The restore does not run the WORM table's materialized view, so no row is mirrored twice.
 6. **Restore showback, whole.** Every ClickHouse step is run by the suite on the real showback program; the `kubectl` lines (Charge objects, PriceList objects, pause and resume) are not rehearsed on a cluster.
    a. **First check that the fresh database holds nothing**, with showback's Deployment and its writers at 0 (step 2; `cmp-usage-collector` too):
@@ -569,8 +630,12 @@ INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_i
    must end `ok` with the old cluster's N seals checked and its head N (the fresh platform's rows wait, unsealed, past the last window). Then `... --from=cronjob/<release>-krateo-audit-worm-seal restore-seal`
    prints `sealed seq=N+1 rows=<the fresh platform's rows>`: sealing continues on the restored chain's last seal, and the verify job is `ok` again with N+1 seals. (`restore-verify` before the seal is `ok`,
    not `unsealed`, only while the fresh rows are younger than `verify.staleAfterSeconds`: do not wait.)
-8. **Start the merges again:** `SYSTEM START MERGES default.<table>` for the four tables and `SYSTEM START TTL MERGES default.krateo_audit`. From here `krateo_audit`'s own TTL removes the rows older than its TTL (measured: exactly the
-   five rows older than it); the WORM table has no TTL and keeps them, and the chain still verifies.
+8. **Start the merges again, renew the expiry dates, and only then start the expiry.** In this order, with the statements of "Restoring a backup made with a shorter retention period: renew the expiry dates first":
+   a. `SYSTEM START MERGES default.<table>` for each audit table the backup holds. **Not** `START TTL MERGES` yet: `krateo_audit` may hold parts whose expiry dates come from a shorter period.
+   b. `ALTER TABLE default.krateo_audit MATERIALIZE TTL`, then wait until its question about unfinished changes prints 0. The renewal removes the rows of `krateo_audit` that are older than its own TTL, also while expiry is held (measured: exactly the
+   five rows older than it), and no others; the WORM table has no TTL and keeps them, and the chain still verifies.
+   c. The question about old dates must print `old_dates` **0**. If it does not, the recipe **stops here**.
+   d. `SYSTEM START TTL MERGES default.krateo_audit`. From here its TTL works as always.
 9. **Resume the jobs** (`"suspend":false` for everything step 2 suspended) and run each set once: `kubectl -n krateo-system create job --from=cronjob/<set cronjob> restore-first-backup`. The chart finds the old chain
    in the bucket. If the old full is younger than `fullEvery` the run is an **incremental** on it (measured: it succeeds, and a restore of it holds exactly the platform's rows); otherwise it is a full in a new chain. Either way
    **the old objects are never touched** (every ETag in the bucket was the same afterwards). To force a full (measured: a new chain, the old one untouched), give the set `fullEvery: 1m` for that one run and set it back.

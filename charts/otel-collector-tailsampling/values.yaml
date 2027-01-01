@@ -90,6 +90,21 @@ opentelemetry-collector:
   readinessProbe:
     timeoutSeconds: 5
     failureThreshold: 3
+  # A POD THAT IS TOLD TO STOP KEEPS SERVING FOR 40 s (0.1.34). The node collectors look the addresses up every 5 s (a DNS cache may hold an
+  # answer for 30 s more), so the pod keeps serving until they no longer send to it. `sleep` is the kubelet's own action, so the image needs no
+  # program for it (Kubernetes 1.30 or later, stable from 1.34). Only after the wait does the collector get its signal, decide the traces it
+  # holds and write them: 35 s are left for that.
+  # terminationGracePeriodSeconds covers the wait AND the collector's own end: the chart refuses less than the wait plus 30.
+  # A NODE THAT GRANTS LESS (kubelet's graceful node shutdown, `kubectl drain --grace-period`, a spot machine's notice): under the wait plus 30 s
+  # the wait uses the time up and the traces held for the sampling decision aren't sent. Then set sleep.seconds to the granted time minus 30, or,
+  # when 30 s or less are granted, lifecycleHooks: null. A wait under 36 s may not cover a sender with a cached DNS answer.
+  # A preStop of your own (exec, httpGet) can't stand beside the wait: a hook has one action and the chart refuses two. Take yours out before the update.
+  # StatefulSet mode with one replica is not covered: the new pod starts only after the old one has ended.
+  lifecycleHooks:
+    preStop:
+      sleep:
+        seconds: 40
+  terminationGracePeriodSeconds: 75
   # THIS CHART RENDERS THE COLLECTOR'S CONFIGMAP (templates/configmap.yaml), and upstream mounts it.
   # The config below is still the place to set or override anything (opentelemetry-collector.config.*):
   # the template takes it as Helm merged it, upstream's defaults included, and builds it with

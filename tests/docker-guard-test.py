@@ -29,6 +29,7 @@ case "$1" in
   ps) printf 'srv1\\tclickhouse/clickhouse-server:1\\tUp 2 minutes\\n' ;;
   inspect) case "$*" in *Config.Image*) echo clickhouse/clickhouse-server:1 ;; *) echo '{"Status":"running","Running":true}' ;; esac ;;
   top) [ -z "$FAKE_SLOW" ] || exec sleep 30; echo 'PID COMMAND'; echo '1 clickhouse-client --user u --password hunter2' ;;
+  image) exit 0 ;;
   quick) exit 0 ;;
   three) sleep 3 ;;
   exec) case "$*" in *system.processes*) printf 'qid1\\tu\\t5.1\\tSELECT sleep(100)\\n'
@@ -173,8 +174,125 @@ with tempfile.TemporaryDirectory() as d:
             except subprocess.TimeoutExpired:
                 print("started")
     """)
-    check(r.returncode == 0 and r.stdout.count("started") == 5 and "REFUSED" not in r.stdout and len(calls) == 5,
+    check(r.returncode == 0 and r.stdout.count("started") == 5 and "REFUSED" not in r.stdout and len([c for c in calls if c != "image inspect x"]) == 5,
           "with input, with a stdin, with -i in the container's own command or as a value, and docker run -i, the call is made", (r.returncode, r.stdout[-300:], r.stderr[-300:], calls))
+
+# A second fake: images live in $FAKE_DIR/images, `pull` fails $FAKE_FAILS times with $FAKE_WORDS, and `run` answers as docker does (125 and a message when $FAKE_RUN is set).
+FAKE2 = """#!/bin/sh
+echo "$*" >> "$FAKE_DIR/calls"
+last() { for a in "$@"; do :; done; echo "$a"; }
+has() { grep -qxF -- "$1" "$FAKE_DIR/images"; }
+case "$1" in
+  image) has "$(last "$@")" && last "$@" ;;
+  pull) n=$(cat "$FAKE_DIR/n"); echo $((n+1)) > "$FAKE_DIR/n"
+    img=$(last "$@")
+    case "$img" in mirror.gcr.io/*) echo "$img" >> "$FAKE_DIR/images"; exit 0 ;; esac
+    if [ "$n" -lt "$FAKE_FAILS" ]; then echo "$FAKE_WORDS" >&2; exit 1; fi
+    echo "$img" >> "$FAKE_DIR/images" ;;
+  tag) echo "$3" >> "$FAKE_DIR/images" ;;
+  port) [ "$2" = srv ] || { echo "Error: No public port '$3' published for $2" >&2; exit 1; }; echo 127.0.0.1:49153 ;;
+  run|create|exec) [ -z "$FAKE_RUN" ] || { echo "$FAKE_RUN" >&2; exit 125; }; echo started ;;
+esac
+"""
+PORT_TAKEN = "docker: Error response from daemon: Bind for 127.0.0.1:20001 failed: port is already allocated."
+
+with tempfile.TemporaryDirectory() as d:
+    d = pathlib.Path(d)
+    (d / "bin").mkdir()
+    (d / "bin" / "docker").write_text(FAKE2)
+    (d / "bin" / "docker").chmod(0o755)
+
+    def child2(code, images="", fails=0, words="net/http: TLS handshake timeout", run="", wait="0"):
+        for name, text in (("images", images + "\n"), ("calls", ""), ("n", "0\n")):
+            (d / name).write_text(text)
+        env = {**os.environ, "PATH": f"{d / 'bin'}:{os.environ['PATH']}", "FAKE_DIR": str(d), "PYTHONPATH": str(HERE), "FAKE_FAILS": str(fails), "FAKE_WORDS": words, "FAKE_RUN": run}
+        for k in ("DOCKER_GUARD_LIMIT", "IMAGES_TEST_REFUSE"):
+            env.pop(k, None)
+        r = subprocess.run([sys.executable, "-c", f"import subprocess, sys\nimport docker_guard\ndocker_guard.PULL_WAIT = {wait}\n" + textwrap.dedent(code)], capture_output=True, text=True, env=env, timeout=60)
+        return r, r.stdout + r.stderr, [c.split()[0] if c.split()[0] != "image" else "inspect" for c in (d / "calls").read_text().splitlines()]
+
+    # 7. a docker call that fails says why, and shows no secret
+    RUN = """subprocess.run(["docker", "run", "-d", "--name", "srv", "-e", "PLAIN=visible-value", "-eDB_PASSWORD=hunter2hunter2", "-p", "1:2", "here:1", "prog", "inner-argument"], check=True, capture_output=True)"""
+    r, out, calls = child2(RUN, images="here:1", run=PORT_TAKEN + " visible-value TOKEN=abcdef")
+    check(r.returncode == 1 and "docker said: docker: Error response from daemon: Bind for 127.0.0.1:20001 failed: port is already allocated." in out and "status 125" in out,
+          "docker run with check=True and capture_output=True: docker's message is in the error that ends the test", out[-500:])
+    check("docker run -d --name srv" in out and "here:1 ..." in out, "and the command up to the image", out[-500:])
+    last = out[out.rfind("CalledProcessError"):]
+    check(not any(x in last for x in ("visible-value", "hunter2", "abcdef", "inner-argument")), "no environment value, no password, no token, nothing of the command inside", last)
+    check(calls.count("run") == 1, "the run is started once: a port that is taken is not tried again", calls)
+    r, out, calls = child2(f"""
+        try:
+            {RUN}
+        except Exception as e:
+            print("caught:", e, "|", e.returncode, e.stderr)
+    """, images="here:1", run=PORT_TAKEN)
+    check("caught:" in r.stdout and r.stdout.count("port is already allocated") == 2, "a test that catches and prints the error shows it too, and the error's own fields are as before", out[-400:])
+    r, out, calls = child2("""subprocess.run(["docker", "exec", "-e", "A=visible-value", "srv", "clickhouse-client", "--password", "hunter2hunter2", "-q", "SELECT 1"], check=True, capture_output=True, text=True)""",
+                           run="Code: 516. the login with hunter2hunter2 was refused")
+    last = out[out.rfind("CalledProcessError"):]
+    check("Code: 516" in last and "hunter2" not in last and "visible-value" not in last and "docker exec -e 'A'" not in last and "srv ..." in last, "docker exec: the message with the password masked in it", last)
+    r, out, calls = child2("""
+        r = subprocess.run(["docker", "run", "here:1"], capture_output=True, text=True)
+        print("rc", r.returncode, r.stderr)
+        try:
+            subprocess.run(["sh", "-c", "exit 3"], check=True)
+        except subprocess.CalledProcessError as e:
+            print("other:", e)
+    """, images="here:1", run=PORT_TAKEN)
+    check(r.returncode == 0 and "rc 125" in out and "docker said" not in out and "exit 3" in out.split("other:")[-1] and "returned non-zero exit status 3." in out,
+          "control: a call without check=True, and a program that is not docker, are as before", out[-400:])
+
+    # 8. the image is fetched first, with a few tries; the run is never repeated
+    PLAINRUN = 'r = subprocess.run(["docker", "run", "--rm", "x/y:1", "prog"], capture_output=True, text=True); print("rc", r.returncode, r.stdout, r.stderr)'
+    r, out, calls = child2(PLAINRUN, fails=2)
+    check("rc 0 started" in out and calls == ["inspect", "pull", "pull", "pull", "run"], "an image that is not here: two failed fetches, a third one, then one run", (calls, out[-300:]))
+    r, out, calls = child2(PLAINRUN, images="x/y:1", fails=9)
+    check(calls == ["inspect", "run"], "an image that is here is not fetched", calls)
+    r, out, calls = child2(PLAINRUN + "\n" + PLAINRUN)
+    check(calls == ["inspect", "pull", "run", "run"], "and is looked for once", calls)
+    r, out, calls = child2(PLAINRUN, fails=9, run="docker: no such image")
+    check(calls == ["inspect"] + ["pull"] * 4 + ["run"] and "IMAGE: could not pull x/y:1 in 4 tries: net/http: TLS handshake timeout" in out and "rc 125" in out,
+          "fetches that all fail: the image and the last message are named, and the one run gives docker's own answer", (calls, out[-400:]))
+    r, out, calls = child2(PLAINRUN, fails=9, words="Error: pull access denied for x/y, repository does not exist", run="docker: no such image")
+    check(calls == ["inspect", "pull", "run"] and "rc 125" in out, "an image that does not exist is asked for once: a test that wants that answer gets it at once", (calls, out[-300:]))
+    r, out, calls = child2(PLAINRUN, run="docker: a real fault")
+    check(calls == ["inspect", "pull", "run"] and "rc 125" in out and "a real fault" in out, "control: a run that fails after a good fetch is not repeated", (calls, out[-300:]))
+    pinned = "clickhouse/clickhouse-server:26.10.3.7"
+    r, out, calls = child2(f'subprocess.run(["docker", "run", "-d", "{pinned}"], check=True)', fails=9, words="toomanyrequests: rate limit")
+    check(r.returncode == 0 and calls == ["inspect", "pull", "pull", "inspect", "tag", "run"] and "taking it from mirror.gcr.io by the pinned digest" in out,
+          "an image that Docker Hub refuses is asked for once there, and taken from the mirror by its pinned digest", (calls, out[-400:]))
+    r, out, calls = child2("""
+        import time
+        waits = []
+        time.sleep = waits.append
+        try:
+            docker_guard.pull_image("x/y:1", attempts=4)
+        except RuntimeError:
+            print("waits", waits)
+    """, fails=9, wait="10")
+    check("waits [10, 20, 30]" in out, "the pauses grow, and there is none after the last try", out[-300:])
+    for what, args in (("--pull=never", '"--pull=never", "x/y:1"'), ("--pull always", '"--pull", "always", "x/y:1"'), ("an option that is not known", '"--brand-new", "v", "x/y:1"')):
+        r, out, calls = child2(f'subprocess.run(["docker", "run", {args}])')
+        check(calls == ["run"], f"nothing is looked for or fetched with {what}", calls)
+    r, out, calls = child2("""
+        g = docker_guard
+        for args, want in ((["-d", "--name", "n", "-p", "1:2", "a:1", "sh", "-c", "b:2"], "a:1"), (["--rm", "-it", "-eA=b", "-v/x:/y", "a@sha256:00"], "a@sha256:00"), (["--rm=true", "--cpus=2", "--", "a"], "a"),
+                           (["-dp", "1:2", "--entrypoint", "sh", "localhost:5000/a:1", "-c", "x"], "localhost:5000/a:1"), (["--pull=missing", "a"], "a"), (["--pull", "missing", "a"], "a"), (["--rm"], None), (["-e"], None),
+                           (["--platform", "linux/arm64", "a"], None)):
+            for sub in ("run", "create"):
+                got = g.image_to_fetch(["docker", sub, *args])
+                print("image", "ok" if got == want else f"WRONG {args} {got}")
+        for argv in (["docker", "exec", "n", "sh"], ["docker", "ps"], ["docker"], ["helm", "run", "x"], ["docker", "-H", "tcp://x", "run", "a"]):
+            print("image", "ok" if g.image_to_fetch(argv) is None else f"WRONG {argv}")
+    """)
+    check(out.count("image ok") == 23 and "WRONG" not in out, "the image is told from the options; where it cannot be told, nothing is fetched", out[-500:])
+
+    # 9. the port that docker chose
+    r, out, calls = child2("""
+        print("port", docker_guard.published_port("srv", 8123))
+        docker_guard.published_port("gone", 8123)
+    """)
+    check("port 49153" in out and r.returncode == 1 and "docker said: Error: No public port '8123/tcp' published for gone" in out, "published_port reads docker's own choice, and a container without one says so", out[-400:])
 
 print(f"\n{fails} failed")
 sys.exit(1 if fails else 0)
