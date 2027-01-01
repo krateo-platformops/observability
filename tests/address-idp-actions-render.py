@@ -8,12 +8,18 @@ the test says which name the chart's default (addressMinimisation.audit.exactAdd
   NOT_ON_PURPOSE     names of the library that are deliberately NOT in the default: none (every identity provider event keeps the address, by decision)
   NOT_AN_ACTION      a name that the library REFUSES (its own test uses idp.admin.read as an example of a bad value, the writer's `action` enum has no such name):
                      it must not be in the default either, or the default would list an action that cannot exist
+  ACCESS_ACTIONS     0.1.75: the exact client address is kept on these actions. Each one is in the default, and the rendered expression matches it and no name
+                     next to it; with the default list without them (the counter-test) the rendered expression matches none of them
 Run: python3 tests/address-idp-actions-render.py [repo-root]    Needs helm, PyYAML."""
+import json
 import pathlib
+import re
 import subprocess
 import sys
 
 import yaml
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "hack"))
+import ottl_text  # noqa: E402  (a statement is looked for in its short form)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else ".").resolve()
 LIBRARY_VERSION = "v0.32.0"
@@ -22,6 +28,9 @@ IDP_ACTIONS = ["idp.signin", "idp.signout", "idp.account.credential_set", "idp.a
                "idp.account.created", "idp.admin.create", "idp.admin.update", "idp.admin.delete", "idp.admin.action"]
 NOT_ON_PURPOSE = {}  # name -> reason; empty on purpose
 NOT_AN_ACTION = ["idp.admin.read", "idp.account", "idp.signin "]
+ACCESS_ACTIONS = ["authn.username.retire", "authn.username.move", "user.deactivate", "user.reactivate", "user.deletion_request", "user.deletion_withdraw"]
+NEXT_TO_THEM = ["authn.username.check", "authn.username.lookup", "authn.username.retired", "authn.username", "user.read", "user.deletion", "user.deactivate.extra",
+                "xuser.deactivate", "userxdeactivate", "user.deletion_requests"]
 failures = []
 
 
@@ -56,5 +65,26 @@ check(r.returncode == 0, f"the chart renders ({r.stderr[-150:]})")
 for a in IDP_ACTIONS:
     esc = a.replace(".", "\\\\.")
     check(("|" + esc + "|") in r.stdout or ("(?:" + esc + "|") in r.stdout or ("|" + esc + ")") in r.stdout, f"{a} is in the rendered match expression")
+
+
+def expression(*extra):
+    """The expression of the exact actions in the rendered config of the node agent, as the collector reads it."""
+    out = subprocess.run(["helm", "template", "t", str(ROOT / "charts/otel-collector-daemonset"), "-n", "krateo-system", *extra], capture_output=True, text=True, check=True).stdout
+    cm = next(d for d in yaml.safe_load_all(out) if d and d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
+    groups = ottl_text.load(cm["data"]["relay"])["processors"]["transform/address-minimise-audit"]["log_statements"]
+    found = [m.group(1) for g in groups for s in g["statements"]
+             for m in [re.match(r'set\(cache\["exact"\], true\) where IsMatch\(String\(attributes\["krateo\.action"\]\), "(.*)"\)$', s)] if m]
+    assert len(found) == 1, f"one statement for the actions expected, found {len(found)}"
+    return re.compile(found[0].replace("\\\\", "\\"))
+
+
+rx = expression()
+for a in ACCESS_ACTIONS:
+    check(a in actions and bool(rx.search(a)), f"{a} keeps the exact address by default")
+check(not [a for a in NEXT_TO_THEM if rx.search(a)], f"no name next to them does ({[a for a in NEXT_TO_THEM if rx.search(a)]})")
+rest = [a for a in actions if a not in ACCESS_ACTIONS]
+without = expression("--set-json", "opentelemetry-collector.config.addressMinimisation.audit.exactAddress.actions=" + json.dumps(rest))
+check(not [a for a in ACCESS_ACTIONS if without.search(a)] and all(without.search(a) for a in rest),
+      f"counter-test: with the list without them none of the {len(ACCESS_ACTIONS)} matches, and the other {len(rest)} still do")
 print(f"{'FAIL' if failures else 'PASS'}: {len(failures)} failures")
 sys.exit(1 if failures else 0)

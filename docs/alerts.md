@@ -184,6 +184,7 @@ about whether your cluster has that problem.
 | `sre-pod-sandbox-failure` | core | events | above 0 | 5m | 0 |
 | `sre-probe-failing` | core | events, liveness or startup probe event repeated 3+ times | above 5 | 15m | 1 (0 firing windows) |
 | `sre-container-not-ready` | core | metric `k8s.container.ready`, max per container | below 1 for 5 consecutive 1m windows | 1m | 1 firing run (the CMP team's test) |
+| `sre-platform-part-down` | core | metric `k8s.deployment.available`, one alert per entry of `defaultAlerts.platformParts` | below 1 for 10 consecutive 1m windows | 1m | n/a (0.1.142) |
 | `sre-job-failed` | core | events; `DeadlineExceeded` (0.1.130) and `PodFailurePolicy` (0.1.136) only on a Job | above 0 | 15m | 0 |
 | `sre-volume-attach-failure` | core | events | above 3 | 15m | 218 |
 | `sre-pvc-provisioning-failure` | core | events | above 0 | 15m | 0 |
@@ -217,10 +218,12 @@ about whether your cluster has that problem.
 | `sre-collector-queue-filling` | core | logs, a gate on `otel_metrics_gauge`: an exporter's `otelcol_exporter_queue_size` / `queue_capacity` stayed above 0.5 for 15 minutes (12 of 15 readings) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.64; cannot be evaluated while ClickHouse is away) |
 | `sre-collector-audit-queue-copy-gone` | core | logs, a gate on `otel_metrics_gauge`: a `...-audit-<n>` pod whose last `otelcol_exporter_queue_size` reading was above 0 and that has been silent for 15 minutes (last 24 h) | above 1 | 15m | n/a (needs otel-collector-daemonset 0.1.65 with the disk queue) |
 | `sre-collector-requests-refused` | core | logs, a gate on `otel_metrics_sum`: `krateo_collector_requests_refused` rose in the last 5 minutes | above 1 | 5m | n/a (needs otel-collector-daemonset 0.1.65) |
-| `sre-snowplow-register-filling` | core | logs, a gate on `otel_metrics_gauge`: `snowplow_deps` `records` / `max_records` of one pod stayed above 0.8 for 15 minutes (12 of 15 readings) | above 1 | 15m | n/a (0.1.136, silent without that metric) |
-| `sre-snowplow-register-full` | core | logs, a gate on `otel_metrics_gauge`: the newest `snowplow_deps` `dropped_cap` of a pod that reported in the last 15 minutes is above 0 | above 1 | 15m | n/a (0.1.136, silent without that metric) |
+| `sre-snowplow-register-filling` | core | logs, a gate on `otel_metrics_gauge`: `snowplow_deps` `records` / `max_records` of one pod stayed above 0.8 for 15 minutes (12 of 15 readings); pods that report `register_records` (snowplow 1.12.104 or later) are left out (0.1.141) | above 1 | 15m | n/a (0.1.136, silent without that metric) |
+| `sre-snowplow-register-full` | core | logs, a gate on `otel_metrics_gauge`: the newest `snowplow_deps` `dropped_cap` of a pod that reported in the last 15 minutes is above 0 | above 1 | 15m | n/a (0.1.136, silent without that metric; cannot fire with snowplow 1.12.104 or later) |
+| `sre-snowplow-memory-full` | core | logs, a gate on snowplow's line `cache.memory.full` and on `otel_metrics_sum`: 3 or more lines of one pod in 45 minutes, and at least 10 answers evicted while a page showed them, not stored or built again (`evicted_watched` + `not_stored` + the rise of `snowplow_customer_serves_cold_total`, `cause` `evicted_memory`) | above 1 | 15m | n/a (0.1.141, needs snowplow 1.12.104) |
 | `sre-snowplow-object-not-refreshed` | core | logs, snowplow's line `cache.store.repair_unsupported` | above 1 | 15m | n/a (0.1.136, silent without that line) |
 | `sre-snowplow-api-server-unreachable` | core | logs, a gate on `otel_metrics_sum`: `snowplow_informer_watch` (`confirm_retained_unknown_total` + `watch_errors_total`) of one pod rose by at least a quarter of its registered kinds in 10 of the last 16 minutes | above 1 | 5m | n/a (0.1.136, silent without those metrics) |
+| `sre-snowplow-watch-quiet` | core | logs, a gate on `otel_metrics_gauge`: `snowplow_informer_servable` `watch_quiet` of one pod stayed above 0 for 15 minutes (12 of 15 readings); a pod is left out while the gate of `sre-snowplow-api-server-unreachable` holds for it | above 1 | 15m | n/a (0.1.141, needs snowplow 1.12.104) |
 | `sre-collector-export-copies-dropped` | core | logs, a gate on `otel_metrics_sum`: a series of `krateo_collector_records_lost` of an export exporter rose in the last hour | above 1 | 15m | n/a (0.1.117) |
 | `sre-export-records-not-delivered` | core | logs, a gate on `otel_metrics_sum` and on two log lines: a series of `krateo_export_records_lost` rose in the last hour, or the export collector's start-up check reported an error about a queue file or its volume | above 1 | 15m | n/a (0.1.140; needs otel-collector-export 0.1.10 with `selfTelemetry.endpoint`) |
 | `sre-jwt-in-telemetry` | core | logs | above 1 | 15m | 0 (see below) |
@@ -319,6 +322,7 @@ in `values.yaml` and in this table:
 | `sre-pod-sandbox-failure` | core | Medium | often transient and retried by the kubelet; needs a look within a day if it persists. |
 | `sre-probe-failing` | core | Medium | restarts from a failing probe, bounded by the 3+ repeats the rule requires; escalates through crash-loop. |
 | `sre-container-not-ready` | core | High | a container out of the service endpoints for 5 minutes is traffic it is not serving. |
+| `sre-platform-part-down` (one per part) | core | Critical | nobody can use this part of the platform until it is back. |
 | `sre-job-failed` | core | Medium | the work of one Job did not run; retried or fixed within a day. |
 | `sre-volume-attach-failure` | core | Medium | a pod waits on a volume; below High because the same pod shows up as unschedulable or not ready when it matters. |
 | `sre-pvc-provisioning-failure` | core | Medium | new storage cannot be provisioned; existing workloads keep running. |
@@ -355,8 +359,10 @@ in `values.yaml` and in this table:
 | `sre-export-records-not-delivered` | core | Medium | the copy outside is incomplete for a time; ClickHouse has the data, and somebody decides whether that time has to be exported again. |
 | `sre-snowplow-register-filling` | core | Medium | snowplow's register of dependencies stays above 80 percent of its limit; nothing is lost yet, and raising the limit is a planned change. |
 | `sre-snowplow-register-full` | core | High | some page parts may show old data without any sign of it, and it does not end without a restart. |
+| `sre-snowplow-memory-full` | core | Medium | answers stay correct; pages are slower, and an open page may stop updating by itself, until somebody gives the store more room, which is a planned change. |
 | `sre-snowplow-object-not-refreshed` | core | High | pages can show an older state of these objects, and a restart is needed when it does not settle. |
 | `sre-snowplow-api-server-unreachable` | core | Medium | snowplow answers from copies that can be out of date; it ends by itself when the API server answers again. |
+| `sre-snowplow-watch-quiet` | core | Medium | pages can show an older state of one kind of object, marked as stale; it does not end while the subscription to that kind fails. |
 | `sre-jwt-in-telemetry` | core | Critical | an access token is stored unredacted in the logs, a credential leak in progress that must be rotated now. |
 | `sre-jwt-in-traces` | core | Critical | an access token is stored unredacted in the traces, a credential leak in progress that must be rotated now. |
 | `sre-credential-header-in-traces` | core | Critical | a credential header got past redaction into the traces, a leak in progress that must be rotated now. |
@@ -437,7 +443,9 @@ own fields while the switch is `true`; with `false` the entry renders as it stan
 | `sre-collector-audit-records-lost`, `sre-collector-losing-data`, `sre-collector-queue-filling` | core | both | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h) or, for the queue, on `otel_metrics_gauge`: the collectors' own readings, stored with and without container logs, so the alerts render in both cases with the same condition (0.1.139, `fromContainerLogs`); the rows counted are any log rows. Only `evidenceWhere` differs: a container line, or without container logs a log row in the same five minutes as a reading of a collector's queue |
 | `sre-export-records-not-delivered` | core | gate | a gate on `otel_metrics_sum` (the export collector's own count) and on that pod's own lines, `telemetry.source = ''`, containers `queue-file-check` and `otel-collector-export`; the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
 | `sre-snowplow-register-filling`, `sre-snowplow-register-full` | core | gate | a gate on `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
+| `sre-snowplow-memory-full` | core | gate | snowplow's line `cache.memory.full`, `telemetry.source = ''`, the exact `msg`, any service name, and a gate on `otel_metrics_sum`; the rows counted are any log rows |
 | `sre-snowplow-object-not-refreshed` | core | container-log | snowplow's line `cache.store.repair_unsupported`, `telemetry.source = ''`, the exact `msg`, any service name |
+| `sre-snowplow-watch-quiet` | core | gate | a gate on `otel_metrics_gauge` and `otel_metrics_sum` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
 | `sre-snowplow-api-server-unreachable` | core | gate | a gate on `otel_metrics_sum` and `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
 | `sre-rbac-denied-burst` | extended | container-log | permission-denied text in any container's stdout (`403 Forbidden` too, a refused pass of a controller counted once, 0.1.130, and with other words in front, 0.1.139), and snowplow's `err` object with status 403 from a user's request (`work_origin` `customer`, 0.1.75), `telemetry.source = ''` |
 | `sre-upstream-timeouts` | extended | container-log | timeout, refused and `DNS lookup failed` text in any container's stdout, and snowplow's `err` object with status 504 or 429 (0.1.73), `telemetry.source = ''` |
@@ -450,7 +458,7 @@ own fields while the switch is `true`; with `false` the entry renders as it stan
 | `sre-krateo-composition-objects-shared` | core | not | a metric the composition controllers send over OTLP |
 | `sre-krateo-definition-not-ready`, `-stuck-converging`, `-converging-too-long`, `-waiting-for-controller` | core | not | `telemetry.source = 'k8s-objects'` |
 | `sre-jwt-in-traces`, `sre-credential-header-in-traces` | core | not | traces |
-| `sre-container-not-ready`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
+| `sre-container-not-ready`, `sre-platform-part-down`, `sre-clickhouse-disk-headroom`, `cmp-slo-api-p95`, `cmp-slo-api-error-ratio`, `cmp-slo-metrics-overflow` | core | not | metrics |
 
 With `false` the default render drops 8 core rules (40 -> 32), and 11 with `extended` (47 -> 36).
 
@@ -526,6 +534,85 @@ alert about the platform from one about the composition. An `extraAlerts` entry 
 interval, so the rows shown with the alert and the workloads in them say nothing about the fault; the query in the runbook does. These alerts carry the annotation
 `observability.krateo.io/records: context` (0.1.138), for programs that read the rows. Set it on an entry of `extraAlerts` with such a condition too, and never on one that picks its own
 rows. `hack/check-alert-records-mark.py` checks the shipped ones.
+
+## Metric alerts that open an incident (0.1.142)
+
+An alert that counts log lines or spans always opens an incident. A metric alert does so only with `opensIncident: true`, which the template renders as `spec.opensIncident`. It needs alert-provider
+0.2.110; an older Alert CRD drops the field, and the alert is then the `ALERT` state and the notification, as without it.
+
+- **One incident for each group.** With `groupBy` every group in `ALERT` has its own (a claim, a pod); without it the alert has one. While a group's incident is open it takes every further firing of that
+  group, so there are never two open ones for the same alert and group. alert-provider opens at most 20 new ones per pass, and none for more than 50 groups of an alert.
+- **`OK` does not close it.** A person closes it, once the alert is `OK`. If it is closed while the alert still fires, the next evaluation opens a new one.
+- **The evidence is the rule, the group and its value**, because a metric has no rows to show. Where an assistant analyses incidents, each new one is one analysis.
+- **When this is switched on while an alert is already in `ALERT`**, its incident opens at one of the next evaluations.
+- **Maintenance windows** do not hold back the ones about disks and the session relay (`maintenancePolicy: Ignore`): a planned step that fills a disk opens an incident. They hold back `sre-platform-part-down`, whose ordinary cause is a planned update; a part that is still down opens its incident after the window.
+
+The field is refused at render time on an alert that is not a metric alert. An entry of `extraAlerts` takes it too. To let one of the alerts that do not set it open incidents, put its name in `disabled` and
+a copy with `opensIncident: true` under a new name in `extraAlerts`; to stop one that does, the same with a copy that leaves the field out.
+
+The question for each metric alert: does a person have to act on this alert, does no other alert open an incident for the same cause, and can that person end it?
+
+| alert | opens incidents | why |
+|---|---|---|
+| `sre-clickhouse-disk-headroom` | yes, one | the store stops taking data when the disk is full; a person makes room |
+| `sre-volume-almost-full` | yes, one per claim | writes fail soon; a person makes room or enlarges the claim. For ClickHouse's own claim both this one and the one above can open an incident |
+| `sre-platform-part-down` | yes, one per part | sign-in, the portal or a gateway has no available pod, so nobody can use it. One alert per part, whatever the number of its pods; an alert about the cause (a crash, an image) can open one beside it |
+| `sre-session-relay-metering-dropped` | yes, one | session time that is not billed; the alert is `OK` again after 15 minutes, and the gap stays until a person bills it |
+| `sre-session-relay-creditstate-missing` | yes, one | no owner can be suspended until a person restores the credit state |
+| `sre-session-relay-creditstate-corrupt` | yes, one | an owner cannot be suspended until a person corrects the entry at its source |
+| `sre-session-relay-creditstate-unhealthy` | yes, one per pod | users cannot start sessions. A credit state that is only out of date raises neither of the two above, so this one is needed; with one of them it opens beside theirs |
+| `sre-session-relay-permissions-corrupt` | yes, one | a permission that was withdrawn still stands until a person corrects the entry |
+| `sre-volume-filling` | no | the early step before `sre-volume-almost-full`, which opens the incident for the same claim. A claim can stay above 80 percent on purpose, and its incident could then not be ended |
+| `sre-container-not-ready` | no | one group per container of each pod: a node that is lost would open dozens, and a replaced pod is a new group. A crash, a failed image pull, a pod without a node and a lost node have log alerts that open one incident each. A container that runs and stays unready is a notification only, unless it leaves a part of `defaultAlerts.platformParts` without an available pod (`sre-platform-part-down`) |
+| `sre-krateo-composition-objects-shared` | no | nothing is broken yet; the group is a controller and not the composition, and the state can last until a chart is released |
+| `sre-gateway-config-rejected-metric`, `sre-gateway-config-skipped-metric` | no | `sre-gateway-config-rejected` and `sre-gateway-config-skipped` open the incident for the same event, with the row that names the policy |
+| `cmp-slo-api-p95` | no | slower, not blocked; the value goes up and down by the hour with the load, and no single act ends it |
+| `cmp-slo-api-error-ratio` | no | at little traffic one failed request in an hour is above 0.001, so an incident would often have nothing left to do |
+| `cmp-slo-metrics-overflow` | no | Low: the measurement, not the service |
+
+`tests/default-alerts-customise.py` holds this list: a new metric alert without a decision fails it.
+
+## A part of the platform is down (0.1.142)
+
+`sre-platform-part-down` is one entry that renders one alert for each entry of `defaultAlerts.platformParts`, named `sre-platform-part-down-<name>`. The defaults are the Deployments of the Krateo installer that
+everybody needs: sign-in (`authn`), the portal (`frontend`) and its API (`snowplow`), and the gateways: the agents' (`krateo-agent-gateway`),
+the one of the platform's own pages (`krateo-agent-gateway-platform`) and the one in front of the portal (`krateo-gateway`, with the installer's `ingress` feature). The gateway controller names a Deployment
+after its Gateway, so a Gateway with a name of its own needs that name in the list.
+
+- **What it reads.** `k8s.deployment.available`, the Deployment's own count of available pods, which otel-collector-deployment reports every 30 seconds. It fires when the last reading of ten 1-minute windows
+  in a row is below 1. A pod that runs and is not ready is not available, and neither is one that was never made.
+- **One available pod keeps it quiet**: a lost node, a crash or an update that leaves another replica serving is no alarm. An update of a Deployment with one replica is none either, unless it takes longer than
+  10 minutes without an available pod.
+- **What it cannot see.** A Deployment that is deleted, renamed or not installed has no readings, and no reading never fires. If it was deleted while the alert fired, the alert becomes `OK` and the part is
+  still gone. A wrong `deployment` in the list is just as quiet: the query below finds it. Only Deployments are read: a StatefulSet has another metric.
+- **A part that is available and fails every request is not down for this alert.** It counts pods that pass their readiness check, not answers.
+- **A pod that crashes again and again can stay quiet.** One minute whose last reading finds it ready restarts the ten minutes. `sre-pod-crashloop` reports the crashes.
+- **A start of the whole platform** (a cluster that was switched off, all nodes new) can take a part longer than 10 minutes, and then its incident opens although nothing is broken. Before a planned stop or
+  start, declare a [maintenance window](maintenance-windows.md) that ends after the last part is up.
+- **One store, one cluster.** The rule selects by namespace and Deployment. If two clusters write to the same store, a healthy `authn` of one hides the other's. The collector charts set no cluster name. Where
+  yours add `k8s.cluster.name` to the readings, put the entry into `extraAlerts` under a name of its own with `k8s.cluster.name` among its `labels`, and the default in `disabled`.
+- **A Deployment scaled to 0 fires**, also when that was on purpose: take it out of the list, or put `sre-platform-part-down-<name>` in `disabled`.
+
+```yaml
+defaultAlerts:
+  platformParts:            # replaces the default list: write every part you want
+    - {name: sign-in, title: Sign-in, deployment: authn}
+    - {name: shop, title: The shop, deployment: web, namespace: shop}     # namespace: default the release's own
+```
+
+`[]` renders none, and so does `sre-platform-part-down` in `disabled`. To leave out one part alone, name its alert: `disabled: [sre-platform-part-down-gateway-platform]`. A name that is not in the list is refused.
+
+Which parts report: one row for each Deployment of the default list, `1` with readings in the last 10 minutes, `0` without (not installed, another name, or no metrics arrive). Put your own names and namespace in.
+
+```sql
+SELECT arrayJoin(['authn', 'frontend', 'snowplow', 'krateo-agent-gateway', 'krateo-agent-gateway-platform', 'krateo-gateway']) AS deployment,
+       deployment IN (SELECT ResourceAttributes['k8s.deployment.name'] FROM default.otel_metrics_gauge
+                      WHERE MetricName = 'k8s.deployment.available' AND ResourceAttributes['k8s.namespace.name'] = 'krateo-system'
+                        AND TimeUnix > now() - INTERVAL 10 MINUTE) AS has_readings
+```
+
+An installation with its own `defaultAlerts.alerts` list has the alert only if that list has the entry, with `perPlatformPart: true`.
+`tests/platform-part-down-docker.py` runs the rendered rules over made-up readings, and `tests/runbook-queries-docker.py` runs the query above.
 
 ## What a threshold means
 
@@ -679,7 +766,7 @@ minutes after creation, until the first scrape arrived (cleared by about 15 minu
 evidence about the disk. alert-provider **0.2.90** pushes a metric `below` rule as its shortfall
 (`threshold - value`, fires above 0), which an empty window does not exceed, while a full disk, which
 reports about 0, still fires (the spec here is unchanged). With an older alert-provider the alert
-still fires on the empty window, so the chart declares `krateo.io/requires-alert-provider: ">= 0.2.90"`
+still fires on the empty window, so the chart declares `krateo.io/requires-alert-provider` (`>= 0.2.90`; from 0.1.142 `>= 0.2.110`, for `spec.opensIncident`)
 (the same annotation form as `krateo.io/requires-core-provider`; the installer's floors check reads it at
 pin time), and this chart cannot be pinned with an older alert-provider. Cost: ClickHouse not answering its metrics port no longer fires this
 alert by itself; a ClickHouse pod that is not Ready raises `sre-container-not-ready`.
@@ -747,7 +834,7 @@ the generator. displayName and description are the generator's text.
 
 They are core. They stay silent while the API meets its objectives, and on a cluster with no snowplow
 traffic: HyperDX evaluates an empty window as 0, and all three are `above`. They don't open incidents:
-alert-provider marks an alert on an aggregated value `OpensIncidents=False` (`AggregatedValue`).
+alert-provider marks a metric alert without `opensIncident` as `OpensIncidents=False` (`AggregatedValue`); why these do not set it: [Metric alerts that open an incident](#metric-alerts-that-open-an-incident-01142).
 
 **Labels.** The chart's standard three, like every other default: `app.kubernetes.io/managed-by`, which is
 the release's own (`{{ .Release.Service }}`, so `Helm`), `app.kubernetes.io/part-of: krateo-observability`
@@ -903,7 +990,7 @@ Occasion: a database's volume was 59 percent full and nothing would ever have sa
   peak (a restore, a compaction) that is over before the window ends does not fire it, a reading that is high when the window ends does. The 80 alert needs the last reading of two windows in a row to be over (`consecutiveWindows: 2`, 30 minutes); the 90 alert needs one.
   A window with no point does not fire (an `above` rule). The thresholds are the two entries' `threshold`: change them with `defaultAlerts.disabled` plus an `extraAlerts` entry (tested in `tests/volume-alerts-render.py`).
 - **The runbook** says how to grow a claim, and that a claim an operator owns is changed in the operator's object, not in the claim: CloudNativePG (`spec.storage.size` of the Cluster), ClickHouse (the storage request of the
-  ClickHouseInstallation's volume claim template; here through the Installer CR), MongoDB (the storage request of the MongoDB resource). If the storage class does not allow expansion (`allowVolumeExpansion` false) it says to create a
+  `dataVolumeClaimSpec` of the ClickHouseCluster; here through the Installer CR), MongoDB (the storage request of the MongoDB resource). If the storage class does not allow expansion (`allowVolumeExpansion` false) it says to create a
   larger claim and copy, or restore a new instance from backup.
 - **A tenant's volumes show up on the main platform, under the host's names.** A customer's claim is a claim of the host cluster (it is synced there under a name the host gave it), so these alerts, and everything else that reads volumes
   per namespace, see it: a platform administrator sees every tenant's claims. The alert and incident text name only the namespace and the claim.
@@ -1024,7 +1111,7 @@ over 15 minutes (the controller is scraped from otel-collector-daemonset 0.1.58)
 
 **The line is written once, and an Alert cannot be held in ALERT by silence.** The log alerts hold their state with a look-back gate (a subquery that counts the exact line of the last 86400 seconds), so one line keeps the Alert
 firing for a day and it returns to OK a day after the line, whether or not the policy was repaired; a metric alert is a rise over 15 minutes and clears faster. What stays is the Incident a log Alert opens (open until a person or a fix closes it, and covering the Alert's later firings for
-`config.incidentCoverWindow`, 24 h); it carries the matched row, which names the policy. A metric Alert opens no incident, so the two `-metric` alerts are the notification only. A state that
+`config.incidentCoverWindow`, 24 h); it carries the matched row, which names the policy. The two `-metric` alerts do not set `opensIncident`, so they are the notification only. A state that
 holds until repaired would need an alert-provider feature, or the Warning Events `AgentGatewayConfigWarning` / `AgentGatewayNackError` on the Gateway as a durable source.
 
 The `where` is the exact `msg`, not a text match, so HyperDX's own query text echoed into another service's log never counts. Tested by `tests/gateway-config-alerts-docker.py`. The real
@@ -1636,11 +1723,24 @@ counter `composition_teardown_without_release_objects_total` is not used, becaus
 **`sre-krateo-composition-objects-shared`** (Medium). An object of a composition's chart also belongs to another Helm release that exists: each overwrites the other, and deleting either deletes the object for both. The event
 `ObjectsShared` comes only when the list changes, so the alert reads the gauge `composition_shared_objects`, which stays above 0 as long as the state does. Only `owner` `exists` counts: `gone` puts nobody in danger, and
 `unknown` and `unread` are look-ups that failed. One series per controller (`service.instance.id`, its Deployment); two 15-minute windows in a row, because an object that moves between two releases is in both for a moment. The
-controllers send the metric only with `otel.enabled` in core-provider's chart. As a metric alert it is a notification and opens no incident. It goes back to `OK` when the reading is 0 and also when the series ends (a controller that stopped), so OK is not proof.
+controllers send the metric only with `otel.enabled` in core-provider's chart. It is a notification and opens no incident (it does not set `opensIncident`). It goes back to `OK` when the reading is 0 and also when the series ends (a controller that stopped), so OK is not proof.
 
 **Without the event or the metric both stay `OK`.** `tests/composition-release-alerts-docker.py` runs both conditions and both runbook queries over rows that must fire and rows that must not, with a counter-test for each term.
 
 ## `sre-snowplow-register-filling` and `sre-snowplow-register-full` (0.1.136)
+
+**These two are for snowplow up to 1.12.103.** What each one reads there and from 1.12.104 on (0.1.141):
+
+| | snowplow up to 1.12.103 | snowplow 1.12.104 and later |
+|---|---|---|
+| the register | a fixed limit, 1,000,000 dependencies unless `env.DEPS_MAX_RECORDS` is set | no limit of its own: it counts in the memory of the stored answers (`RESOLVED_CACHE_MAX_BYTES`) |
+| when it is full | a dependency is not recorded, and a page part may show old data | whole answers are evicted, with their dependencies, and built again when somebody asks |
+| `max_records` | the limit | 0, or `env.DEPS_MAX_RECORDS` where it is set: a second limit at which answers are evicted |
+| `-filling` | as below | never fires: pods that report `register_records` in `snowplow_resolved_cache` are left out, because a register near a limit is ordinary there |
+| `-full` | as below | cannot fire: `dropped_cap` is always 0 |
+| a full store | no line | `sre-snowplow-memory-full` (below) |
+
+`env.DEPS_MAX_RECORDS` can be removed when snowplow is updated to 1.12.104. The rest of this section is about snowplow up to 1.12.103.
 
 snowplow keeps a register of which stored page part depends on which object, up to a limit (`env.DEPS_MAX_RECORDS` in snowplow's values). A dependency that finds no room is not recorded: the page part is then renewed only
 when its time runs out, and may show old data until then. snowplow reports the register as the gauge `snowplow_deps`, by the attribute `stat`: `records` (held now), `max_records` (the limit) and `dropped_cap` (dependencies
@@ -1649,7 +1749,7 @@ that found no room, counted since the process started).
 - **`-filling`** (Medium): `records / max_records` of one pod was above 0.8 in every reading of the last 15 minutes, with at least 12 minutes read. A short peak does not fire it. A limit of 0 or no limit: no alert.
 - **`-full`** (High): the newest `dropped_cap` of a pod that reported in the last 15 minutes is above 0. The count does not go down, so the alert stays on until snowplow restarts.
 
-Both are log alerts with a gate, the shape of `sre-collector-queue-filling`. A metric alert's `ratio` adds all pods together and cannot be grouped, so an empty pod would hide a full one, and a metric alert opens no incident.
+Both are log alerts with a gate, the shape of `sre-collector-queue-filling`. A metric alert's `ratio` adds all pods together and cannot be grouped, so an empty pod would hide a full one.
 They read per namespace and pod, and take the limit from the metric. Both are on while the register is full: an `OK` of the early one would read as a recovery.
 
 **After a restart with a higher limit** the old pods' readings stop and the new pods start with an empty register. HyperDX looks once per 15 minutes, on the clock. `-filling` needs 12 minutes with a reading, so it is
@@ -1685,6 +1785,40 @@ pod that never became Ready (`sre-container-not-ready`) or that sends no metrics
 
 **Without the line or the metrics both stay `OK`.** `tests/snowplow-refresh-alerts-docker.py` runs both conditions and the runbooks' queries over rows that must fire and rows that must not, a restart of the pod among them, and a
 counter-test for each term.
+
+## `sre-snowplow-memory-full` and `sre-snowplow-watch-quiet` (0.1.141)
+
+Both need snowplow 1.12.104 or later and are silent up to 1.12.103.
+
+**`sre-snowplow-memory-full`** (Medium). Stored answers and the register of their dependencies share one budget. When it is used up, snowplow evicts the answers that were not used for the longest time. At each check of the
+store (every 5 minutes by default, `RESOLVED_CACHE_SUMMARY_EVERY_SECONDS`) it writes one line `cache.memory.full` while that lasts, with the settings whose limit was reached (`limits`) and what went since the last check.
+Answers stay correct. A full store by itself is ordinary for a cache, so the alert asks for two things in one pod, over 45 minutes: at least 3 such lines, and at least 10 answers that somebody missed. These are the sum of
+`evicted_watched` (an open page was showing it), `not_stored` (it found no room) and the rise of `snowplow_customer_serves_cold_total` with the `cause` `evicted_memory` (a request waited while it was built again; people and machines
+count). One answer can count more than once. The runbook names the settings to raise, and the pod's memory limit with them. The incident is closed when these numbers together stay below 10 for an hour, not when the line stops.
+
+10 is an absolute number. On a platform with very many requests, callers who come back after a long absence can reach it while almost every answer is served from the store. The counter holds only the answers that had to be built,
+so it gives no share of all answers; the runbook's second query shows both numbers side by side.
+
+**`sre-snowplow-watch-quiet`** (Medium). `watch_quiet` of the gauge `snowplow_informer_servable` is the number of kinds whose subscription has given nothing for more than 75 seconds, not even the sign that the API server sends
+about once a minute. snowplow cannot tell then whether its copies are current, and marks the answers made from them as stale. **It is harmless while it is short**: the API server restarts, a connection is
+opened again, and snowplow catches up by itself. A kind on which nothing changes is not counted while its subscription is open, because the periodic sign still comes; a kind that never sends one counts only when it has no open subscription. The alert fires when it lasts: above 0 in every reading of 15 minutes, with at least 12
+minutes read. The state is a number, so two kinds that take turns fire it too. The runbook finds the kind and the reason in snowplow's lines `cache.watch.quiet` and `cache.watch.broken`.
+
+It does not matter how many kinds are silent. Many of them can be silent without an error, for example when the subscriptions open and stay empty, and `sre-snowplow-api-server-unreachable` counts errors only. So a pod is left out
+only while the gate of that alert holds for it: an outage of the API server opens one incident, and a silence that goes on after it, or that never had an error, opens this one. When the counters of that alert rise slowly (packets
+dropped without an answer), both can fire. Whoever switches that alert off or changes its condition loses the outages it would report: this one still leaves them out.
+
+After a restart of snowplow a kind counts as quiet only when its first list is complete. A kind whose first list fails is therefore not in `watch_quiet`, and the alert goes to `OK` without a repair. It is not in the condition, because
+snowplow asks the API server for such a kind and answers nothing old, and because a kind it may not read, or that no longer exists, stays in the same state for good. The runbook's first query shows these kinds as `not_read`
+(`registered` minus `synced`), and the incident is closed only when they are explained.
+
+The limits (3 lines, 10 answers, 45 and 15 minutes) are chosen, not measured in operation.
+
+Limits: with `RESOLVED_CACHE_SUMMARY_EVERY_SECONDS` above about 20 minutes, `-memory-full` sees too few lines and stays silent. With `LOG_LEVEL` `error`
+snowplow does not write that line at all (the default `warn` does). `-watch-quiet` needs a reading about once a minute, which is the default. `OK` is not proof for either alert: it also comes when the pod is gone.
+Neither can fire while no log row arrives. A snowplow of another platform whose lines or readings reach this store raises them too; the namespace in the first query says whose it is.
+
+`tests/snowplow-register-alerts-docker.py` and `tests/snowplow-refresh-alerts-docker.py` run the conditions and the runbooks' queries over rows of both versions of snowplow, with a counter-test for each term.
 
 ## The session relay alerts (0.1.105)
 
@@ -1755,6 +1889,8 @@ fixture rows: a firing case, a quiet case, no data, a counter reset with no fals
 the blind spot, and a decoy from another service name, which none of them counts; for the silence alert, heartbeats
 from one and two replicas, a pod replacement, a stop of 15 minutes, no rows at all, a decoy service and rows without
 `event.name`, and that it is not rendered with the switch off.
+
+From 0.1.142 the five metric alerts open incidents ([Metric alerts that open an incident](#metric-alerts-that-open-an-incident-01142)).
 
 The alerts are Alert and Metric CRs only; no ClickHouse CR change.
 

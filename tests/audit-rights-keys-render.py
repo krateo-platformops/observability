@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """otel-collector-daemonset 0.1.65: the keys the audit library writes for changes to role bindings and roles are deleted from every record that is not an
-audit record (the shared log `transform`, condition event.name != "audit"), and from nothing else. Renders the chart with helm template (no cluster, no docker).
+audit record (the shared log `transform`, condition event.name != "audit"), and from nothing else. 0.1.75: also the keys that name a person's account at the
+identity provider. Renders the chart with helm template (no cluster, no docker).
 
 Checks:
   1. the statement exists, in the agent's `transform`, with the condition, and every logs pipeline that carries `transform` runs it before anything is written;
@@ -31,12 +32,17 @@ def check(ok, what):
 
 # the keys, as the audit library names them (design of 24 December, final); each is krateo.audit.<name>
 DELETED = ["access.recipients", "access.recipients_before", "access.role_name", "account.groups", "account.groups_before", "invitation.groups",
-           "origin_ref.namespace", "origin_ref.name", "affected_user.name", "affected_user.uid", "acted_by.name", "membership.group"]
+           "origin_ref.namespace", "origin_ref.name", "membership.origin_ref.namespace", "membership.origin_ref.name", "affected_user.name", "affected_user.uid", "acted_by.name", "membership.group",
+           "affected_user.claim", "identity.claim", "moved_to.claim", "reserved_for.claim", "lookup.identity_claim"]
 SURVIVE = ["access.role_kind", "access.recipients_count", "access.recipients_before_count", "access.basis", "access.rules_added", "access.rules_removed",
            "access.rules_added_count", "access.rules_removed_count", "access.rule_names_changed", "authentication.methods", "authentication.time",
-           "authentication.step_up", "approval.state", "membership.origin", "origin_ref.api_group", "origin_ref.resource", "origin_ref.uid", "baseline.groups",
+           "authentication.step_up", "approval.state", "membership.origin", "origin_ref.api_group", "origin_ref.resource", "origin_ref.uid", "membership.origin_ref.api_group",
+           "membership.origin_ref.resource", "membership.origin_ref.uid", "baseline.groups",
            "group.member_count", "recorded", "status", "mode", "verify.result", "head_seal_seq", "head_seal_hash", "checked_seals", "seal_seq", "signer.reason",
-           "checkpoint", "export.state", "timeout", "problem_seals", "mismatched_rows", "access.recipients.extra", "xaccess.recipients", "affected_user.name.x"]
+           "checkpoint", "export.state", "timeout", "problem_seals", "mismatched_rows", "access.recipients.extra", "xaccess.recipients", "affected_user.name.x",
+           "affected_user.no_claim", "affected_user.claim.x", "identity.claims", "xidentity.claim", "lookup.names_found", "lookup.claim", "other.claim"]
+# keys of other programs that end in, or hold, the word claim: none may match
+FOREIGN = ["k8s.persistentvolumeclaim.name", "k8s.persistentvolumeclaim.claim", "volume.claim", "pvc.claim", "identity.claim", "lookup.identity_claim", "oidc.claim", "claim"]
 
 r = subprocess.run(["helm", "template", "x", str(root / "charts/otel-collector-daemonset"), "-n", "krateo-system", "--set", "auditCollector.enabled=true"], capture_output=True, text=True)
 check(r.returncode == 0, "renders")
@@ -61,6 +67,8 @@ for k in DELETED:
     check(bool(rx.search("krateo.audit." + k)), f"deleted: krateo.audit.{k}")
 for k in SURVIVE:
     check(not rx.search("krateo.audit." + k), f"kept: krateo.audit.{k}")
+for k in FOREIGN:
+    check(not rx.search(k), f"kept: {k}")
 check(not rx.search("access.recipients") and not rx.search("k8s.namespace.name"), "kept: keys without the krateo.audit. prefix")
 
 # 3. counter-test: nobody else reads a listed key
@@ -76,5 +84,6 @@ check(not bad, f"every krateo.audit.* key the alerts of audit-worm and observabi
 
 # 4. controls
 check(re.compile(r"^krateo\.audit\.").search("krateo.audit.status") is not None, "control: a whole-family pattern would delete the audit check's keys (so the list matters)")
+check(re.compile(r"claim$").search("k8s.persistentvolumeclaim.claim") is not None, "control: a pattern for every key that ends in claim would delete another program's key (so the whole names matter)")
 check(rx.search("krateo.audit.access.recipients") is not None, "control: the pattern does delete a listed key (the check above is not blind)")
 sys.exit(1 if failures else 0)

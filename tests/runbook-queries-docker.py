@@ -13,6 +13,13 @@ schema Job's own script. The certificate and Postgres backup alerts are krateo-o
      readings they give exactly the expected rows, with both times: a rise, a series without an earlier reading (from 0, and with no 0 at all), a restarted pod; a series
      without a rise, and one that rose more than 24 hours ago and stays level, give no row. Without a reading at the old value the column shows 1970, and the runbook says so.
      The query of sre-audit-page-check-stopped names exactly the days that differ, over days given in the query itself.
+  5. docs/clickhouse-disk-full.md, the page of a full ClickHouse disk: every statement of it runs as the user the page names. The reads run as exec_reader, without a password;
+     DROP PARTITION runs as chops with the page's own command, the password on its standard input, and takes the one day out and no other. A partition above the limit is refused, and dropped with the page's setting.
+     Controls: exec_reader may not
+     drop it, chops may not touch an audit table, otelcollector may not read system.disks. The page's commands use the operator's label, the namespace and the container
+     that the chart's texts name, and none of them prints a password, deletes a pod or restarts anything.
+  6. docs/alerts.md, the query that says which parts of the platform report: it names the Deployments of the default list, runs as exec_reader and gives one row per part, 1 with
+     readings in the last 10 minutes and 0 without: another namespace, another metric and a reading that is 20 minutes old do not count.
   4. Control: the text these runbooks had before is refused with code 184 (an aggregate inside an aggregate), and the extraction finds a query in a made-up text.
 
 Every query is run and every refusal is listed; the test does not stop at the first.
@@ -33,6 +40,7 @@ import yaml
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # the tests folder is not on the path under `python3 -I`
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import platform_parts  # noqa: E402  (an alert per part of the platform)
 
 NS = "krateo-system"
 MAIN = "charts/krateo-observability"
@@ -53,6 +61,13 @@ BEFORE_0137 = ("SELECT ServiceName AS service, ResourceAttributes['k8s.namespace
                "now_value - before AS not_sent, maxIf(TimeUnix, Value <= before) AS last_reading_at_old_value, minIf(TimeUnix, Value > before) AS first_reading_at_new_value FROM otel_metrics_sum "
                "WHERE MetricName = 'krateo.audit.queue.not_sent' AND TimeUnix > now() - INTERVAL 172800 SECOND GROUP BY service, namespace, pod, reason, series, counter_started "
                "HAVING now_value > before ORDER BY not_sent DESC")
+DISK_PAGE = "docs/clickhouse-disk-full.md"
+ALERTS_PAGE = "docs/alerts.md"
+ROLE = "clickhouse.com/role=clickhouse-server"
+# the only two commands of the page that run something in the pod, compared as whole texts
+EXEC_READ = f"kubectl exec -it -n {NS} POD -c clickhouse-server -- clickhouse-client --user exec_reader"
+EXEC_DROP = (f"kubectl get secret -n {NS} clickhouse-chops-credentials -o jsonpath='{{.data.password}}' | base64 -d | kubectl exec -i -n {NS} POD -c clickhouse-server -- sh -c "
+             "'CLICKHOUSE_PASSWORD=\"$(cat)\" clickhouse-client --user chops --query \"$1\"' sh \"ALTER TABLE default.otel_logs DROP PARTITION '<day>'\"")
 START = re.compile(r"\b(?:SELECT|WITH)\b")
 STATEMENT = re.compile(r"\bSYSTEM (?:STOP|START|REFRESH) VIEW (?!was\b)[a-z][\w.]*|\bALTER TABLE [a-z][\w.]* [^,;]*?(?=[,;]|\.\s|$)")
 REMARK = re.compile(r"\s+\([a-z]+(?: [a-z]+){2,}[^()]*\)$")
@@ -203,6 +218,118 @@ def judge_days(srv, sql):
     check(got == want, f"{PAGE}: the query names the two days that differ, with both counts, and no other: {got}{'' if got == want else ', want ' + str(want)}")
 
 
+def page_parts(text):
+    """(the statements of the ```sql blocks, the commands of the ```bash blocks) of a page."""
+    blocks = re.findall(r"^```(\w*)\n(.*?)^```", text, re.M | re.S)
+    sql = [s.strip() for kind, body in blocks if kind == "sql" for s in re.sub(r"--[^\n]*", "", body).split(";") if s.strip()]
+    commands = [c.strip() for kind, body in blocks if kind in ("bash", "sh") for c in re.sub(r"\\\n\s*", "", body).splitlines() if c.strip()]
+    return sql, commands
+
+
+def wrong_commands(commands):
+    """What is wrong with the commands of the page: [text]"""
+    out = []
+    for c in commands:
+        if not re.match(r"kubectl (get|describe|logs|exec) ", c):
+            out.append(f"not a command that reads or opens a client: {c}")
+        if "storageclass" not in c and f" -n {NS} " not in c:
+            out.append(f"without the namespace: {c}")
+        if re.search(r"\s-l ", c) and f"-l {ROLE}" not in c:
+            out.append(f"another label than {ROLE}: {c}")
+        if ("exec" in c or "secret" in c) and " ".join(c.split()) not in (EXEC_READ, EXEC_DROP):
+            out.append(f"runs something else in a pod, or reads a Secret in another way: {c}")
+        if re.search(r"--password|kubectl delete|rollout restart|kubectl scale|krateo_audit", c):
+            out.append(f"a password on the command line, a restart, or an audit table: {c}")
+    return out
+
+
+def as_user(srv, user, sql, password=None):
+    """(accepted, output) of a client in the container, as `user`; with a password it goes the way of the page: on standard input, into the variable."""
+    if password is None:
+        cmd, given = ["clickhouse-client", "--user", user, "--query", sql], None
+    else:
+        cmd, given = ["sh", "-c", f'CLICKHOUSE_PASSWORD="$(cat)" clickhouse-client --user {user} --query "$1"', "sh", sql], password
+    p = subprocess.run(["docker", "exec", *(["-i"] if given is not None else []), srv.name, *cmd], input=given if given is not None else "", capture_output=True, text=True)
+    m = re.search(r"Code: \d+.*", p.stderr, re.S)
+    return p.returncode == 0, p.stdout.strip() if p.returncode == 0 else re.sub(r"\s+", " ", m[0] if m else p.stderr)[:300]
+
+
+def check_disk_page(root):
+    """The page itself, no server needed. Gives (reads, drops)."""
+    text = (root / DISK_PAGE).read_text()
+    sql, commands = page_parts(text)
+    reads, drops = [s for s in sql if s.startswith("SELECT")], [s for s in sql if s.startswith("ALTER TABLE")]
+    check(len(reads) >= 4 and len(drops) == 2 and len(reads) + len(drops) == len(sql), f"{DISK_PAGE}: {len(reads)} queries and {len(drops)} statement in its sql blocks, nothing else ({len(sql)})")
+    check(all("krateo_audit" not in s for s in sql), f"{DISK_PAGE}: no statement names an audit table")
+    bad = wrong_commands(commands)
+    check(len(commands) >= 9 and not bad, f"{DISK_PAGE}: its {len(commands)} commands read, open a client or drop the agreed day, with the right namespace, label and container ({bad})")
+    drop = [c for c in commands if "DROP PARTITION" in c]
+    check(len(drops) == 2 and drops[1] == drops[0] + " SETTINGS max_partition_size_to_drop = 0", f"{DISK_PAGE}: the second statement is the first with the setting for a big partition")
+    check(len(drop) == 1 and bool(drops) and drops[0] in drop[0] and "CLICKHOUSE_PASSWORD=\"$(cat)\" clickhouse-client --user chops --query \"$1\"" in drop[0],
+          f"{DISK_PAGE}: the command that drops a day holds the page's statement and gives the password on standard input")
+    found = wrong_commands([f"kubectl get secret -n {NS} clickhouse-chops-credentials -o jsonpath='{{.data.password}}' | base64 -d", f"kubectl logs -n {NS} -l clickhouse.altinity.com/chi=x --tail=200",
+                            f"kubectl rollout restart -n {NS} statefulset/x", f"kubectl exec -i -n {NS} POD -c clickhouse-server -- clickhouse-client --password x"])
+    check(len(found) == 6, f"control: a command that shows the password, another label, a restart and a password on the command line are found ({len(found)} findings)")
+    for what, wrong in (("kill 1", f"kubectl exec -n {NS} POD -c clickhouse-server -- kill 1"), ("SYSTEM SHUTDOWN", EXEC_READ + " --query 'SYSTEM SHUTDOWN'"),
+                        ("a tee of the password", EXEC_DROP.replace("| base64 -d |", "| base64 -d | tee /dev/stderr |"))):
+        check(wrong not in (EXEC_READ, EXEC_DROP) and len(wrong_commands([wrong])) == 1, f"control: {what} in a command of the page is found")
+    before = text.split("ALTER TABLE", 1)[0]
+    check("Ask the owner of the platform first, before anything that deletes, stops or restarts" in before, f"{DISK_PAGE}: the owner is asked before the first statement that deletes")
+    return reads, drops
+
+
+def judge_disk_page(srv, reads, drops, now):
+    for k, sql in enumerate(reads, 1):
+        ok, out = as_user(srv, "exec_reader", sql)
+        check(ok and out != "", f"{DISK_PAGE} query {k} runs as exec_reader and gives rows{'' if ok and out else ': ' + out[:300]}")
+    old, kept = time.strftime("%Y-%m-%d", time.gmtime(now - 2 * 86400)), time.strftime("%Y-%m-%d", time.gmtime(now - 86400))
+    put(srv, "otel_logs", [{"Timestamp": d + " 12:00:00.000000000", "ServiceName": "disk-page", "Body": "a line", "ResourceAttributes": {}, "LogAttributes": {}} for d in (old, kept)])
+    days = lambda: as_user(srv, "exec_reader", "SELECT toDate(Timestamp) FROM default.otel_logs WHERE ServiceName = 'disk-page' ORDER BY 1")[1].split()
+    check(days() == [old, kept], f"two days are planted ({days()})")
+    drop = drops[0].replace("<day>", old)
+    ok, out = as_user(srv, "exec_reader", drop)
+    check(not ok and out.startswith("Code: 497."), f"control: exec_reader may not drop a partition ({out[:80]})")
+    ok, out = as_user(srv, "chops", drop, srv.pws["chops"] + "x")
+    check(not ok and out.startswith("Code: 516."), f"control: a wrong password on standard input is refused ({out[:80]})")
+    ok, out = as_user(srv, "chops", drop, srv.pws["chops"])
+    check(ok, f"{DISK_PAGE}: chops drops the day with the page's command{'' if ok else ': ' + out}")
+    check(days() == [kept], f"{DISK_PAGE}: that day is gone and the other is there ({days()})")
+    put(srv, "otel_logs", [{"Timestamp": old + " 12:00:00.000000000", "ServiceName": "disk-page", "Body": "a line", "ResourceAttributes": {}, "LogAttributes": {}}])
+    big = drops[1].replace("<day>", old)
+    ok, out = as_user(srv, "chops", big.replace("to_drop = 0", "to_drop = 1"), srv.pws["chops"])
+    check(not ok and out.startswith("Code: 359.") and days() == [old, kept], f"{DISK_PAGE}: a partition above the limit is refused with the code the page names, and stays ({out[:80]})")
+    ok, out = as_user(srv, "chops", big, srv.pws["chops"])
+    check(ok and days() == [kept], f"{DISK_PAGE}: with the page's setting chops drops it{'' if ok else ': ' + out}")
+    ok, out = as_user(srv, "chops", f"ALTER TABLE default.krateo_audit DROP PARTITION '{old}'", srv.pws["chops"])
+    check(not ok and out.startswith("Code: 497."), f"chops may not drop a partition of krateo_audit ({out[:80]})")
+    ok, out = as_user(srv, "otelcollector", "SELECT count() FROM system.disks", srv.pws["otelcollector"])
+    check(not ok and out.startswith("Code: 497."), f"{DISK_PAGE}: otelcollector may not read system.disks, as it says ({out[:80]})")
+    ok, out = as_user(srv, "exec_reader", "SHOW GRANTS FOR chops")
+    check(ok and "system.parts" in out and "ALTER DELETE" in out, f"{DISK_PAGE}: exec_reader reads the grants of chops ({len(out.splitlines())} lines)")
+
+
+def check_parts_page(root, values):
+    """docs/alerts.md, the section about the parts of the platform. Gives (its query, the Deployments of the default list)."""
+    section = (root / ALERTS_PAGE).read_text().split("\n## A part of the platform is down")
+    sql, _ = page_parts(section[1].split("\n## ")[0]) if len(section) == 2 else ([], [])
+    want = [p["deployment"] for p in values["platformParts"]]
+    named = re.findall(r"'([^']+)'", sql[0].split("arrayJoin([")[-1].split("])")[0]) if sql else []
+    check(len(sql) == 1 and named == want, f"{ALERTS_PAGE}: one query about the parts, and it names the Deployments of the default list ({named})")
+    return (sql or [""])[0], want
+
+
+def judge_parts_page(srv, sql, parts, now):
+    def reading(deployment, age, namespace=NS, metric="k8s.deployment.available", value=1):
+        return {"ResourceAttributes": {"k8s.namespace.name": namespace, "k8s.deployment.name": deployment}, "ServiceName": "", "Attributes": {}, "StartTimeUnix": stamp(now - 3600),
+                "TimeUnix": stamp(now - age), "MetricName": metric, "Value": value}
+    ok, out = as_user(srv, "exec_reader", sql)
+    check(ok and out.split("\n") == [f"{p}\t0" for p in parts], f"{ALERTS_PAGE}: without readings every part has 0 ({out[:200]})")
+    put(srv, "otel_metrics_gauge", [reading(parts[0], 60), reading(parts[1], 60, value=0), reading(parts[2], 1200), reading(parts[3], 60, namespace="elsewhere"), reading(parts[4], 60, metric="k8s.deployment.desired")])
+    ok, out = as_user(srv, "exec_reader", sql)
+    want = [f"{p}\t{int(k < 2)}" for k, p in enumerate(parts)]
+    check(ok and out.split("\n") == want, f"{ALERTS_PAGE}: one row per part, 1 for the two with readings of their own, one of them with no pod available ({out[:200]}){'' if out.split(chr(10)) == want else ', want ' + str(want)}")
+
+
 def judge_counter(srv, label, sql, now):
     ok, out = run(srv, sql, "JSONEachRow")
     if not check(ok, f"{label}: the query about the rise is accepted{'' if ok else ': ' + out}"):
@@ -240,7 +367,7 @@ def main():
     # the rules that stand in where container logs are not collected render only there, so their texts come from that render
     stand_in = {a["name"] for a in values["alerts"] if a.get("gate") == "withoutContainerLogs"}
     main_alerts.update({n: a for n, a in alerts_of(B.render(root, *every, "--set", "defaultAlerts.containerLogs=false")).items() if n in stand_in})
-    missing = sorted({a["name"] for a in values["alerts"]} - set(main_alerts))
+    missing = sorted({a["name"] for a in platform_parts.expand(values)} - set(main_alerts))
     check(not missing, f"krateo-observability: all {len(values['alerts'])} alerts render with every gate on (missing: {missing})")
 
     # a chart with an Alert of its own that this test does not know would publish its queries unrun
@@ -270,6 +397,9 @@ def main():
     check(([fill(q) for q in qs], [fill(s) for s in sts], missed) == (["SELECT a, 'x. y' FROM t WHERE f(b) = 'krateo-system'"], ["SYSTEM STOP VIEW v", "ALTER TABLE t DROP PARTITION '2026-01-01'"], 0),
           f"control: a made-up text gives its query and its two statements ({qs}, {sts}, {missed})")
 
+    page_reads, page_drops = check_disk_page(root)
+    parts_query, parts = check_parts_page(root, values)
+
     srv, _ = B.start(next(x for x in docs if x["kind"] == "ClickHouseCluster"))
     try:
         if not check(srv.ready(), "ClickHouse answers"):
@@ -292,6 +422,8 @@ def main():
                 check(ok, f"{name}.{field} {kind} {k} runs")
         print(f"     {len(found)} queries and {len(statements)} statements were run, {len(refused)} refused: {sorted(set(refused))}", flush=True)
 
+        judge_disk_page(srv, page_reads, page_drops, now)
+        judge_parts_page(srv, parts_query, parts, now)
         ok, out = run(srv, BEFORE_0137)
         check(not ok and out.startswith("Code: 184."), f"control: the text before 0.1.137 is refused with code 184 ({out[:200]})")
         for alert, metric in COUNTERS.items():

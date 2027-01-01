@@ -503,6 +503,13 @@ opentelemetry-collector:
             - group.create
             - group.describe
             - group.delete
+            # 0.1.75: the exact client address is kept on these actions.
+            - authn.username.retire
+            - authn.username.move
+            - user.deactivate
+            - user.reactivate
+            - user.deletion_request
+            - user.deletion_withdraw
           # Entries {group, resource, subresource (optional), namespace (optional), verbs: [...]}, compared with krateo.audit.object_ref.api_group,
           # .resource, .subresource, k8s.namespace.name (an exact name; missing = any namespace; a record without one never matches an entry
           # that names one) and krateo.audit.verb. The core group is "" and matches a record whose api_group is missing or empty; an entry
@@ -868,11 +875,13 @@ opentelemetry-collector:
           # table only: every record that is not an audit record loses them here, so they reach no other stream (logs, traces, metrics). An
           # EXPLICIT LIST, not the whole krateo.audit.* family: the audit check's own lines (event.name krateo.audit.integrity) carry other
           # krateo.audit.* keys in the plain log and the alerts of krateo-audit-worm read them there (tests/audit-rights-keys-render.py holds both).
+          # 0.1.75: also the keys that name a person's account at the identity provider, each by its whole name, so no other program's key that ends in
+          # `claim` is meant (tests/audit-only-keys-docker.py).
           - context: log
             conditions:
               - 'attributes["event.name"] != "audit"'
             statements:
-              - 'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|account\\.groups(_before)?|invitation\\.groups|origin_ref\\.(namespace|name)|affected_user\\.(name|uid)|acted_by\\.name|membership\\.group)$")'
+              - 'delete_matching_keys(attributes, "^krateo\\.audit\\.(access\\.(recipients|recipients_before|role_name)|account\\.groups(_before)?|invitation\\.groups|(membership\\.)?origin_ref\\.(namespace|name)|affected_user\\.(name|uid|claim)|acted_by\\.name|membership\\.group|(identity|moved_to|reserved_for)\\.claim|lookup\\.identity_claim)$")'
           - context: log
             statements:
               - 'replace_pattern(body, "\\x1b\\[[0-9;]*[mGKHFABCDsu]", "")'

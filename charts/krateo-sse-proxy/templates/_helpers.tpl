@@ -56,6 +56,19 @@ the Service this chart renders (service.yaml), then auth.tokenAudiences.
 {{- concat $own (.Values.auth.tokenAudiences | default list) | uniq | join "," -}}
 {{- end -}}
 
+{{/*
+GOMEMLIMIT: 80% of the container's memory limit. Only a whole number of Mi or Gi is understood; with any other
+limit, or none, nothing is rendered and Go's own default (no limit) stays.
+*/}}
+{{- define "krateo-sse-proxy.goMemLimit" -}}
+{{- $m := ((.Values.resources).limits).memory | default "" | toString -}}
+{{- if regexMatch "^[1-9][0-9]*(Mi|Gi)$" $m -}}
+{{- $n := regexFind "^[0-9]+" $m | int64 -}}
+{{- if hasSuffix "Gi" $m -}}{{- $n = mul $n 1024 -}}{{- end -}}
+{{- printf "%dMiB" (div (mul $n 80) 100) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "krateo-sse-proxy.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- default (include "krateo-sse-proxy.fullname" .) .Values.serviceAccount.name -}}

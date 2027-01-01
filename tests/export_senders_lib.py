@@ -1066,3 +1066,28 @@ def undo_stored_names(relay):
                 if isinstance(b, dict) and b.get("statements"):
                     b["statements"] = [guarded.get(x, x) for x in b["statements"] if x != LABEL_COPY]
     return cfg
+
+
+SIX_ACTIONS = ("authn.username.retire", "authn.username.move", "user.deactivate", "user.reactivate", "user.deletion_request", "user.deletion_withdraw")
+ACCOUNT_KEYS = (("|(membership\\\\.)?origin_ref", "|origin_ref"), ("affected_user\\\\.(name|uid|claim)", "affected_user\\\\.(name|uid)"), ("|(identity|moved_to|reserved_for)\\\\.claim|lookup\\\\.identity_claim)$", ")$"))
+
+
+def undo_access_actions(relay):
+    """0.1.75 (otel-collector-daemonset): six more names in the expression of audit.exactAddress.actions, and the keys that name a person's account in the
+    statement that deletes audit keys from other log records. Applied to BOTH sides, so a base that has the change loses the same texts. Only these texts are taken
+    out of the two statements; any other difference in them still shows."""
+    cfg = copy.deepcopy(relay)
+    procs = cfg.get("processors") or {}
+    for g in (procs.get("transform/address-minimise-audit") or {}).get("log_statements") or []:
+        for i, s in enumerate(g["statements"]):
+            if s.startswith('set(cache["exact"], true) where IsMatch(String(attributes["krateo.action"])'):
+                for name in SIX_ACTIONS:
+                    s = s.replace("|" + name.replace(".", "\\\\."), "", 1)
+                g["statements"][i] = s
+    for g in (procs.get("transform") or {}).get("log_statements") or []:
+        for i, s in enumerate(g.get("statements") or []):
+            if s.startswith(RIGHTS_DELETE):
+                for new, old in ACCOUNT_KEYS:
+                    s = s.replace(new, old, 1)
+                g["statements"][i] = s
+    return cfg

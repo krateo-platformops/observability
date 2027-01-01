@@ -18,6 +18,7 @@ on:
       - "tests/address-shortening-docker.py"
       - "tests/address-shortening-cost-docker.py"
       - "tests/address-equality-docker.py"
+      - "tests/audit-only-keys-docker.py"
       - "tests/collector-release-size-kind.py"
       - ".github/actions/install-kind/**"
       - "tests/vendored.py"
@@ -39,6 +40,7 @@ on:
       - "tests/address-shortening-docker.py"
       - "tests/address-shortening-cost-docker.py"
       - "tests/address-equality-docker.py"
+      - "tests/audit-only-keys-docker.py"
       - "tests/collector-release-size-kind.py"
       - ".github/actions/install-kind/**"
       - "tests/vendored.py"
@@ -98,6 +100,8 @@ jobs:
       # the rows each address processor writes, and the tenant shipper's statements being the log processor's.
       - name: The address processors of the chart stay within their size limit and the shipper shares the log processor's statements
         run: python3 tests/address-equality-docker.py .
+      - name: The keys that name a person are deleted from log records that are not audit records, with the real collector
+        run: python3 tests/audit-only-keys-docker.py .
       - name: The audit row of a caller with 200 groups reaches krateo_audit whole (a real ClickHouse)
         run: python3 tests/gateway-audit-groups-clickhouse-docker.py .
 

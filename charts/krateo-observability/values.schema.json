@@ -629,7 +629,7 @@
         },
         "disabled": {
           "type": "array",
-          "description": "Names of default alerts (entries of alerts) to leave out of the render. A name that matches no default alert fails the render, so a typo cannot read as a suppressed alert. It applies to the defaults only, not to extraAlerts.",
+          "description": "Names of default alerts (entries of alerts) to leave out of the render. An entry with perPlatformPart can be left out as a whole by its name, or for one part by <name>-<part>. A name that matches no default alert fails the render, so a typo cannot read as a suppressed alert. It applies to the defaults only, not to extraAlerts.",
           "items": {
             "type": "string",
             "minLength": 1
@@ -758,6 +758,40 @@
               "minimum": 1,
               "maximum": 144,
               "description": "How old the probe's latest line may be before the certificate alerts stop trusting it and sre-certificate-probe-not-running fires. A bit more than two probe intervals (13 for the default 6 hours). At most 144: the alerts read the last 6 days."
+            }
+          }
+        },
+        "platformParts": {
+          "type": "array",
+          "description": "The parts of the platform that everybody needs: sre-platform-part-down renders one alert for each, named sre-platform-part-down-<name>, which opens one Critical incident when no pod of its Deployment has been available for 10 minutes. The defaults are the names the Krateo installer gives; a Deployment that does not exist has no readings and raises no alarm. A list replaces the list before it; [] renders none. To leave out one part alone, put sre-platform-part-down-<name> in disabled.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "deployment"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]{0,28}[a-z0-9])?$",
+                "description": "Short name; it ends the alert's name."
+              },
+              "title": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9 ',.()/-]{0,59}$",
+                "description": "What the alert and its incident call the part. Default: the name."
+              },
+              "deployment": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$",
+                "description": "The name of its Deployment."
+              },
+              "namespace": {
+                "type": "string",
+                "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)?$",
+                "description": "The Deployment's namespace. Empty or left out = the release's namespace."
+              }
             }
           }
         },
@@ -1258,6 +1292,14 @@
             "Low"
           ],
           "description": "Rendered as the Alert's spec.severity (alert-provider's Alert CRD) when set, and copied to the incidents the alert opens. Critical: a user-facing outage, or data or billing loss, in progress. High: a degradation, or a risk that becomes an outage without action. Medium: needs attention within a day. Low: informational or hygiene. No default: absent renders no spec.severity."
+        },
+        "perPlatformPart": {
+          "type": "boolean",
+          "description": "true renders the entry once for each entry of defaultAlerts.platformParts, as <name>-<part>, with the tokens %PLATFORM_PART%, %PLATFORM_DEPLOYMENT% and %PLATFORM_NAMESPACE% filled in displayName, description, runbook and the values of labels."
+        },
+        "opensIncident": {
+          "type": "boolean",
+          "description": "Metric alerts only (metricRef): true renders the Alert's spec.opensIncident, so that a firing opens an incident for each group of groupBy, or one without groupBy. Needs alert-provider 0.2.110; an older CRD drops the field and the alert opens no incident. Absent or false renders nothing. The render refuses it on an alert that counts log lines or spans, which always opens incidents. OK does not close such an incident."
         },
         "maintenancePolicy": {
           "type": "string",

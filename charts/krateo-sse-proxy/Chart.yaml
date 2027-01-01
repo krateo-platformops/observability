@@ -141,8 +141,13 @@ type: application
 # an audience, which every sign-in token is, is accepted as before; one with an audience only when it lists this proxy's own name (<Service>.<namespace>,
 # always in the list) or one of the new value auth.tokenAudiences (default []), rendered as TOKEN_AUDIENCE. Image 1.12.1 and this chart go together: without
 # the variable it refuses every token with an audience, and an older image ignores the variable. The pod restarts once and open streams reconnect.
-version: 0.1.45
-appVersion: "1.12.1"
+# 0.1.46: bump the sse-proxy image to 1.13.0. auth.sessionCheckUrl (empty by default) applies to every route that takes a token, and needs snowplow 1.12.106 or later;
+# the default of auth.sessionCheckGiveUpAfter is 1m. With no address nothing is asked. In every case Retry-After is readable by a browser, and the 503 for an
+# unavailable signing key has a fixed text. auth.sessionCheckEndingCauses is refused at render when it names SessionCredentialMissing or TokenAudienceMismatch.
+# The memory limit is 256Mi and the CPU limit 500m, for about 1,000 open streams on one copy, and GOMEMLIMIT is 80% of resources.limits.memory.
+# The pod restarts once and open streams reconnect.
+version: 0.1.46
+appVersion: "1.13.0"
 home: https://krateo.io
 icon: https://github.com/krateoplatformops/krateo/blob/main/docs/media/logo.svg
 keywords:
@@ -156,4 +161,4 @@ sources:
 annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
-    ghcr.io/krateo-platformops/sse-proxy:1.12.1
+    ghcr.io/krateo-platformops/sse-proxy:1.13.0

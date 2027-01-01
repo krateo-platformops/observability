@@ -1,0 +1,54 @@
+suite: opensIncident of the default alerts (0.1.142)
+# A metric alert opens an incident only with spec.opensIncident. tests/default-alerts-customise.py holds which default alert sets it; this suite holds the
+# template: the field is passed on, unset or false renders nothing, and an alert that counts log lines cannot carry it.
+templates:
+  - default-alerts.yaml
+release:
+  name: krateo-observability
+  namespace: krateo-system
+tests:
+  - it: the alert on ClickHouse's disk opens an incident, one because it has no group
+    documentSelector: {path: metadata.name, value: sre-clickhouse-disk-headroom}
+    asserts:
+      - equal: {path: spec.opensIncident, value: true}
+      - notExists: {path: spec.groupBy}
+  - it: the alert on a volume that is almost full opens one per claim
+    documentSelector: {path: metadata.name, value: sre-volume-almost-full}
+    asserts:
+      - equal: {path: spec.opensIncident, value: true}
+      - equal: {path: spec.groupBy, value: [k8s.namespace.name, k8s.persistentvolumeclaim.name]}
+  - it: a metric alert that does not set it renders no field
+    documentSelector: {path: metadata.name, value: sre-volume-filling}
+    asserts:
+      - notExists: {path: spec.opensIncident}
+  - it: a log alert renders no field
+    documentSelector: {path: metadata.name, value: sre-pod-crashloop}
+    asserts:
+      - notExists: {path: spec.opensIncident}
+  - it: a metric alert of extraAlerts may set it
+    set:
+      defaultAlerts.extraAlerts:
+        - {name: custom-opens, metricRef: volume-used-percent, aggregation: max, interval: 5m, threshold: 1, thresholdType: above, opensIncident: true}
+    documentSelector: {path: metadata.name, value: custom-opens}
+    asserts:
+      - equal: {path: spec.opensIncident, value: true}
+  - it: false renders no field
+    set:
+      defaultAlerts.extraAlerts:
+        - {name: custom-false, metricRef: volume-used-percent, aggregation: max, interval: 5m, threshold: 1, thresholdType: above, opensIncident: false}
+    documentSelector: {path: metadata.name, value: custom-false}
+    asserts:
+      - notExists: {path: spec.opensIncident}
+  - it: an alert that counts log lines is refused with the field
+    set:
+      defaultAlerts.extraAlerts:
+        - {name: custom-log, where: "SeverityText = 'error'", interval: 5m, threshold: 1, thresholdType: above, opensIncident: true}
+    asserts:
+      - failedTemplate:
+          errorPattern: opensIncident is for a metric alert
+  - it: a value that is not a boolean is refused by the schema
+    set:
+      defaultAlerts.extraAlerts:
+        - {name: custom-text, metricRef: volume-used-percent, aggregation: max, interval: 5m, threshold: 1, thresholdType: above, opensIncident: "yes"}
+    asserts:
+      - failedTemplate: {}

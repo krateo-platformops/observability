@@ -10,6 +10,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/session-relay-alerts-docker.py"
+      - "tests/platform-part-down-docker.py"
       - "tests/vendored.py"
       - ".github/workflows/check-session-relay-alerts.yaml"
       - "tests/free_ports.py"
@@ -19,6 +20,7 @@ on:
     paths:
       - "charts/krateo-observability/**"
       - "tests/session-relay-alerts-docker.py"
+      - "tests/platform-part-down-docker.py"
       - "tests/vendored.py"
       - "tests/free_ports.py"
       - "tests/docker_guard.py"
@@ -58,3 +60,6 @@ jobs:
         run: pip install --quiet pyyaml
       - name: The four alerts fire on a rise or a flag, and not on no data, a reset or a decoy
         run: python3 tests/session-relay-alerts-docker.py .
+      - name: A part of the platform without an available pod, over made-up readings
+        if: ${{ !cancelled() }}
+        run: python3 tests/platform-part-down-docker.py .

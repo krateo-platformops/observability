@@ -33,6 +33,7 @@ sys.path.insert(0, str(HERE.parent / "hack"))
 sys.path.insert(0, str(HERE))
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 import chart_schema  # noqa: E402
+import platform_parts  # noqa: E402  (an alert per part of the platform)
 
 
 def module(name, file):
@@ -164,7 +165,7 @@ def every_alert(root):
     stand_in = {a["name"] for a in values["alerts"] if a.get("gate") == "withoutContainerLogs"}
     both = sorted(stand_in & set(out))
     out.update({n: a for n, a in da.render(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", *on, "--set", "defaultAlerts.containerLogs=false").items() if n in stand_in})
-    missing = sorted({a["name"] for a in values["alerts"]} - set(out)) + [f"{n} stands in for container logs and renders with them" for n in both]
+    missing = sorted({a["name"] for a in platform_parts.expand(values)} - set(out)) + [f"{n} stands in for container logs and renders with them" for n in both]
     for chart, (args, _) in own.OTHERS.items():
         got = own.render_other(root, chart, args)
         if not got or set(got) & set(out):
