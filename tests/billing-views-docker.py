@@ -547,6 +547,7 @@ def run_checks(srv, sv, scripts, cm):
             f"GRANT SELECT, INSERT, CREATE TABLE ON cmp.health_records {U}", f"GRANT SELECT, INSERT, CREATE TABLE ON showback.usage_records {U}",
             f"GRANT CREATE TABLE ON default.krateo_maintenance_windows {U}", f"GRANT CREATE TABLE ON default.krateo_audit {U}",
             f"GRANT SHOW TABLES ON default.krateo_audit_worm_mv {U}",   # (0.1.138) the step report-collector-user-views
+            f"GRANT ALTER ADD COLUMN(earlier, newest_ns, period_days, seal_form) ON default.krateo_audit_seal {U}",   # (0.1.140) these four columns and no other
             f"GRANT SELECT, INSERT, CREATE TABLE ON default.otel_traces_trace_id_ts {U}",
             f"GRANT CREATE VIEW ON default.otel_traces_trace_id_ts_mv {U}",
             f"GRANT SELECT, ALTER SETTINGS, CREATE TABLE ON default.otel_traces {U}",
