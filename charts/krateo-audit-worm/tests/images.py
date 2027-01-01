@@ -2,8 +2,8 @@
 """One place that pulls the images this chart's tests run, with a second source for the ones that have it.
 
 Docker Hub refuses some CI runners for minutes (403 on the token, 429, "toomanyrequests"), and retrying on such a runner does not help. An image that is on Docker Hub AND on
-mirror.gcr.io under the same manifest digest is then taken from the mirror by that digest and tagged with the name the test uses. The digest is pinned below, next to the tag, and
-the pull is BY that digest, so the daemon refuses anything else; a wrong pin is refused (the control below proves it). An image with no pin has no second source: a refusal stops
+mirror.gcr.io under the same manifest digest is then taken from the mirror by that digest and tagged with the name the test uses. The digest is pinned in
+tests/docker_guard.py (PINS; the fetching itself is there too, for every docker test), next to the tag, and the pull is BY that digest, so the daemon refuses anything else; a wrong pin is refused (the control below proves it). An image with no pin has no second source: a refusal stops
 the run, naming the image and the registry's own words, never in the middle of a test.
 
   python3 tests/images.py pull IMAGE...        pull each (an image that is already here is left alone)
@@ -20,88 +20,14 @@ import pathlib
 import re
 import subprocess
 import sys
-import time
 import sys as _sys, pathlib as _pathlib  # noqa: E401,E402
 _sys.path.insert(0, str(_pathlib.Path(__file__).resolve().parents[3] / "tests"))  # noqa: E402
-import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
-
-MIRROR = "mirror.gcr.io"
-PINS = {
-    "clickhouse/clickhouse-server:24.8.14.39-alpine": "sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5",
-    "clickhouse/clickhouse-server:26.10.3.7-alpine": "sha256:1b09f476eb1109522cfc0e8e4ddf6a4305263e7cdd310f7bd1d3fd29dfcb8b33",
-    "clickhouse/clickhouse-server:24.8.14.39": "sha256:1ffa82edee000a42c09313bd9f1293d94c570aee74babc1b3ca9983a35fa597b",
-    "clickhouse/clickhouse-server:26.10.3.7": "sha256:739e099abd1157390960a59e4532d21781d8fde57e6e4151cb920ea02c30b1ce",
-    "alpine/openssl:3.5.10": "sha256:72ac6c059a033219aa3360ed623af5f77e875f03e8ed652c6a122b40c940e272",
-}
-# What a registry says when it refuses this client (not when the image or the network is missing): the words from a run on 2026-12-24 were
-# "failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://auth.docker.io/token: 403 Forbidden".
-REFUSED = re.compile(r"toomanyrequests|too many requests|\b429\b|\b403\b|forbidden|failed to fetch oauth token|failed to authorize|rate limit|data limit exceeded", re.I)
+import docker_guard  # noqa: E402  (every docker call has a time limit and says where it stopped)
+from docker_guard import MIRROR, PINS, REFUSED, bare as _bare, present as _present, pull_from_mirror, pull_image  # noqa: E402  (the fetching itself: every docker test has it)
 
 
 def _run(*args):
-    return subprocess.run(list(args), capture_output=True, text=True)
-
-
-def _present(img):
-    return _run("docker", "image", "inspect", img).returncode == 0
-
-
-def _bare(img):
-    """repository:tag without a leading docker.io/ ; None for an image that is not on Docker Hub (a registry host in the first part)."""
-    ref = img[len("docker.io/"):] if img.startswith("docker.io/") else img
-    first = ref.split("/")[0]
-    if "." in first or ":" in first:
-        return None
-    return ref
-
-
-def pull_from_mirror(img, digest):
-    """The image from the mirror, BY digest, tagged as `img`. Raises when the mirror does not hold exactly that manifest."""
-    ref = _bare(img)
-    repo = ref.rsplit(":", 1)[0]
-    by_digest = f"{MIRROR}/{repo}@{digest}"
-    last = ""
-    for attempt in range(3):
-        r = _run("docker", "pull", "-q", by_digest)
-        if r.returncode == 0:
-            break
-        last = (r.stderr or "") + (r.stdout or "")
-        if re.search(r"not found|manifest unknown|no such manifest|does not exist", last, re.I):
-            break   # that is an answer, not a hiccup
-        time.sleep(5 * (attempt + 1))
-    else:
-        raise RuntimeError(f"could not pull {by_digest}: {last[-300:]}")
-    if r.returncode != 0:
-        raise RuntimeError(f"the mirror does not hold {by_digest} (refused): {last[-300:]}")
-    got = _run("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", by_digest).stdout
-    if digest not in got:
-        raise RuntimeError(f"the mirror gave another digest than {digest}: {got[:200]}")
-    r = _run("docker", "tag", by_digest, img)
-    if r.returncode != 0:
-        raise RuntimeError(f"could not tag {by_digest} as {img}: {r.stderr[-200:]}")
-
-
-def pull_image(img, attempts=3, wait=10):
-    if _present(img):
-        return
-    err = ""
-    for attempt in range(attempts):
-        if os.environ.get("IMAGES_TEST_REFUSE"):   # a test hook: Docker Hub answers this client as it did in CI (see REFUSED), so the whole fallback runs for real
-            err = "failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://auth.docker.io/token: 403 Forbidden"
-        else:
-            r = _run("docker", "pull", "-q", img)
-            if r.returncode == 0:
-                return
-            err = (r.stderr or "") + (r.stdout or "")
-        if REFUSED.search(err) and PINS.get(_bare(img) or ""):
-            break   # this runner is refused: waiting does not help, the mirror might
-        time.sleep(wait * (attempt + 1))
-    ref = _bare(img)
-    pin = PINS.get(ref or "")
-    if not pin or not REFUSED.search(err):
-        raise RuntimeError(f"could not pull {img} in {attempts} tries: {err[-400:]}")
-    print(f"INFO  {img} refused by its registry ({err.strip().splitlines()[-1][-160:] if err.strip() else ''}); taking it from {MIRROR} by the pinned digest {pin[:19]}...", flush=True)
-    pull_from_mirror(img, pin)
+    return docker_guard._run(*args)
 
 
 def pull_images(images):
@@ -175,7 +101,7 @@ def _control_with(pull, serves):
     def fake(*args):
         code, words = pull if args[1] == "pull" else (serves, "") if args[1] == "manifest" else (0, "sha256:" + "0" * 64)
         return subprocess.CompletedProcess(args, code, words, "")
-    with mock.patch(f"{__name__}._run", fake), mock.patch("time.sleep"), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), contextlib.redirect_stdout(io.StringIO()):
+    with mock.patch("docker_guard._run", fake), mock.patch("time.sleep"), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), contextlib.redirect_stdout(io.StringIO()):
         return control()
 
 
@@ -206,7 +132,7 @@ def selftest():
         used = [f"{chart['image']['repository']}:{chart['image']['tag']}", "clickhouse/clickhouse-server:" + obs, "{repository}:{tag}".format(**chart["images"]["openssl"]),
                 "clickhouse/clickhouse-server:24.8.14.39-alpine", "clickhouse/clickhouse-server:26.10.3.7-alpine"]
         for u in used:
-            check(u in PINS, f"{u} has a pinned second source (add its digest to images.py PINS when a tag changes)")
+            check(u in PINS, f"{u} has a pinned second source (add its digest to PINS in tests/docker_guard.py when a tag changes)")
     except Exception as e:   # no PyYAML or no checkout around the tests: the rest above still holds
         print(f"SKIP  the values were not read: {e}")
     return 1 if fails else 0

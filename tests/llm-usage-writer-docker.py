@@ -45,7 +45,7 @@ import urllib.request
 
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
-import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
+import docker_guard  # noqa: E402  (every docker call has a time limit and says where it stopped)
 
 ROOT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 WRITER = "charts/krateo-llm-usage-writer"
@@ -69,7 +69,7 @@ spec = importlib.util.spec_from_file_location("chusers", ROOT / "tests/clickhous
 sys.path.insert(0, str(ROOT / "tests"))
 chusers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chusers)
-ch, wait_ready, free_port = chusers.ch, chusers.wait_ready, chusers.free_port
+ch, wait_ready = chusers.ch, chusers.wait_ready
 
 
 def helm(chart, *extra):
@@ -332,23 +332,22 @@ def main():
         f.write("CH_USER=llm_usage_ddl\n")
         f.write(f"CH_PASSWORD={pws['llm_usage_ddl']}\n")
 
-    port = free_port()
-    fake_port = free_port()
     started = []
     try:
         sh("docker", "network", "create", NET)
         started.append(("net", NET))
         subprocess.run(["docker", "run", "-d", "--name", CH_NAME, "--network", NET, "--network-alias", "llm-ch",
-                        "-p", f"127.0.0.1:{port}:8123", "--env-file", str(envfile),
+                        "-p", "127.0.0.1::8123", "--env-file", str(envfile),
                         "-v", f"{usersd}:/etc/clickhouse-server/users.d/99-extra-users-config.yaml:ro", chusers.IMAGE],
                        check=True, capture_output=True)
         started.append(("ctr", CH_NAME))
         subprocess.run(["docker", "run", "-d", "--name", FAKE_NAME, "--network", NET, "--network-alias", FAKE_ALIAS,
-                        "-p", f"127.0.0.1:{fake_port}:8080",
+                        "-p", "127.0.0.1::8080",
                         "-v", f"{ROOT}/tests/fixtures/fake-showback.py:/app/fake.py:ro",
                         "-v", f"{tok}:/tok", "-v", f"{ktok}:/ktok:ro", "-v", f"{tlsd}:/tls:ro", "-v", f"{state}:/state", PY_IMAGE, "python", "/app/fake.py", "8080", "/tls"],
                        check=True, capture_output=True)
         started.append(("ctr", FAKE_NAME))
+        port, fake_port = docker_guard.published_port(CH_NAME, 8123), docker_guard.published_port(FAKE_NAME, 8080)  # docker chose them: nobody else can have taken one
         if not check(wait_ready(port), "ClickHouse answers"):
             return
         schema_rc = chusers.apply_schema(CH_NAME, schema, "chart_ddl", pws["chart_ddl"], page_ddl_password=pws.get("page_ddl"))[0]  # the schema Job
