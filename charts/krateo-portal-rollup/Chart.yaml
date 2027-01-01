@@ -23,7 +23,10 @@ type: application
 # 0.1.3: declares the container images the chart runs in the krateo.io/images annotation, which the release's chart-images check verifies (present in the render, published). Annotation and comments only; no template, value or rendered object changes.
 # 0.1.4: adds the org.opencontainers.image.source annotation, which a consumer's release gate reads to learn who publishes this chart. Annotation only; no template, value or rendered object changes.
 # 0.1.6: clickhouse.tls (false by default; the render is then byte for byte what it was): the jobs connect to the encrypted native port with the CA from a ConfigMap, the client config is secure and strict and trusts only that CA. One definition for every chart that runs clickhouse-client (hack/templates/_clickhouse-client-tls.tpl).
-version: 0.1.6
+# 0.1.7: (1) The views run with the rights of the user that creates them (DEFINER = CURRENT_USER), so the rows of every login count and no writer needs a grant.
+# (2) The tables that count rows have the source's dedup window: a block a collector sends twice is counted once. (3) The `usage` statement of
+# docs/portal-rollups.md needs a fraction of the memory. An install of 0.1.6 or older: the apply Job fails and names the view and the table to drop.
+version: 0.1.7
 keywords:
   - portal
   - rollup

@@ -377,7 +377,7 @@ def scale_data(ch, db):
 def grants_from_values(root):
     v = yaml.safe_load((root / "charts/krateo-observability/values.yaml").read_text())
     users = v["clickstack"]["clickhouse"]["cluster"]["spec"]["settings"]["extraUsersConfig"]["users"]
-    return {u: users[u]["grants"] for u in ("portal_rollup", "snowplow_reader", "otel_writer")}
+    return {u: users[u]["grants"] for u in ("portal_rollup", "snowplow_reader", "otel_writer", "gateway-writer", "chlog-writer")}
 
 
 # The backfill waits this long past the cutover (the chart refuses less than 60): the late rows the test inserts after the
@@ -552,13 +552,14 @@ def main():
 
         dbs = {"dtime": False, "dt64": True}
         SCALE = "scale"
-        for u in ("w", "portal_rollup", "snowplow_reader"):
+        for u in ("w", "portal_rollup", "snowplow_reader", "`gateway-writer`", "`chlog-writer`"):
             ch.q(f"CREATE USER {u} IDENTIFIED WITH plaintext_password BY '{PW}'")
         for db, dt64 in {**dbs, SCALE: False}.items():
             ch.q(f"CREATE DATABASE {db}")
             for ddl in source_ddl(root, dt64):
                 ch.run(ddl, db=db)
-            for user, key in (("w", "otel_writer"), ("portal_rollup", "portal_rollup"), ("snowplow_reader", "snowplow_reader")):
+            for user, key in (("w", "otel_writer"), ("portal_rollup", "portal_rollup"), ("snowplow_reader", "snowplow_reader"),
+                              ("`gateway-writer`", "gateway-writer"), ("`chlog-writer`", "chlog-writer")):
                 assert len(grants[key]) == 1, f"{key}: users.d reads only the first grants item"
                 ch.q(grants[key][0]["query"].replace("default.", f"{db}.").replace("GRANT ", "GRANT ", 1).rstrip() + f" TO {user}")
 
@@ -648,6 +649,10 @@ def main():
         # a live row that lands after the cutover has passed, then the backfill
         for db in dbs:
             ch.rows("otel_logs", [log_row(C + 2, 8, "seam", jbody("error", "seam C+2 after"))], user="w", pw=PW, db=db)
+            # logins that may only INSERT: their rows are in the rollups too
+            ch.rows("otel_logs", [log_row(C + 3, 11, "insonly", jbody("error", "insert-only login"))], user="chlog-writer", pw=PW, db=db)
+            ch.rows("otel_metrics_gauge", [{"ResourceAttributes": {"k8s.namespace.name": "insonly", "k8s.pod.name": "p"}, "ServiceName": "kubelet", "MetricName": "k8s.pod.cpu.usage",
+                                            "TimeUnix": fmt(C + 3), "StartTimeUnix": fmt(C - 99), "Value": 0.5}], user="gateway-writer", pw=PW, db=db)
         outs = {db: apply(db) for db in [*dbs, SCALE]}
         for db, (rc, out) in outs.items():
             check(rc == 0 and out.count("backfilled") == 5, f"second apply.sh backfills the five rollups in {db} ({out.strip()[-160:]!r})")
@@ -669,6 +674,28 @@ def main():
                   f"{db}: each error row at the cutover seam (C-30, C-1, C, C+1, C+30 and one after the backfill's wait) is in the rollup exactly once ({got})")
             n_stream = int(ch.q("SELECT count() FROM krateo_portal_log_stream WHERE ServiceName = 'seam'", db=db))
             check(n_stream == 8, f"{db}: and the seam's error and warn rows (8 with the late one) are in the stream table once ({n_stream})")
+
+            got = ch.q("SELECT (SELECT sum(occurrences) FROM krateo_portal_error_1m WHERE service = 'insonly'), (SELECT count() FROM krateo_portal_log_stream WHERE ServiceName = 'insonly'), "
+                       "(SELECT count() > 0 FROM krateo_portal_log_services WHERE ServiceName = 'insonly'), (SELECT sum(n) FROM krateo_portal_usage_1m WHERE ns = 'insonly')", db=db)
+            check(got == "1\t1\t1\t1", f"{db}: the rows of the insert-only logins (chlog-writer, gateway-writer) are in the rollups once ({got!r})")
+
+        # --- a block sent twice: the rollup has the source's dedup window, so both count it alike -------------------
+        ch.q("CREATE DATABASE twice")
+        for ddl in source_ddl(root, False):
+            ch.run(ddl, db="twice")
+        for t in ("otel_logs", "otel_metrics_gauge"):
+            ch.q(f"ALTER TABLE {t} MODIFY SETTING non_replicated_deduplication_window = 30000", db="twice")
+        for user, key in (("w", "otel_writer"), ("portal_rollup", "portal_rollup")):
+            ch.q(grants[key][0]["query"].replace("default.", "twice.").rstrip() + f" TO {user}")
+        rc, out = apply("twice")
+        check(rc == 0 and out.count("view created") == 5, f"twice: five views ({out.strip()[-160:]!r})")
+        cut2 = int(ch.q("SELECT toUnixTimestamp(max(cutover)) FROM krateo_portal_rollup_state FINAL", db="twice"))
+        blk = [log_row(cut2 + 5, i, "twice", jbody("error", "twice")) for i in range(50)]
+        other = [log_row(cut2 + 5, i, "twice", jbody("error", "twice", {"caller": "x.go:1"})) for i in range(50)]
+        for b in (blk, blk, other):
+            ch.rows("otel_logs", b, user="w", pw=PW, db="twice")
+        got = ch.q("SELECT (SELECT count() FROM otel_logs), (SELECT sum(occurrences) FROM krateo_portal_error_1m), (SELECT count() FROM krateo_portal_log_stream)", db="twice")
+        check(got == "100\t100\t100", f"a block sent twice counts once, another block with the same rollup rows counts too: source, error_1m, stream = {got!r}")
 
         # --- production-shaped volumes: the same equality, and what each stage reads ------------------------------
         scale_now = int(ch.q("SELECT toUnixTimestamp(now())", db=SCALE)) + 30

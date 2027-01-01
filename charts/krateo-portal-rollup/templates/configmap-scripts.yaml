@@ -12,6 +12,12 @@ data:
     -- with sum()/max()/min() and needs no FINAL and no -Merge combinator. The key always starts with
     -- the minute: the portal reads a rolling window ending at now().
 
+    -- non_replicated_deduplication_window (the three tables that count or list rows) is the source table's own,
+    -- put in by apply.sh. A collector that gets no answer sends its block again: the source drops the copy,
+    -- and a view's target table drops it only with a window of its own. The block is recognised by its source
+    -- block, so two different blocks that give the same rollup rows both count. The other two tables hold
+    -- only min and max, which a second copy does not change.
+
     -- State of each rollup's cutover and backfill. One row per rollup and state change; the newest
     -- version wins (read it FINAL). Not read by any portal stage.
     CREATE TABLE IF NOT EXISTS krateo_portal_rollup_state
@@ -38,7 +44,7 @@ data:
     PARTITION BY toDate(minute)
     ORDER BY (minute, service, msg)
     TTL minute + toIntervalDay({{ .Values.rollup.ttlDays }})
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, non_replicated_deduplication_window = @WINDOW_LOGS@;
 
     -- obs-resource-usage-series, stage usage: per minute and pod, the sum and the count of the
     -- samples of one of the two pod metrics. A pod's value in a minute is sum/count (the portal
@@ -58,7 +64,7 @@ data:
     PARTITION BY toDate(minute)
     ORDER BY (minute, m, ns, pod)
     TTL minute + toIntervalDay({{ .Values.rollup.ttlDays }})
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, non_replicated_deduplication_window = @WINDOW_GAUGE@;
 
     -- obs-log-stream, stage stream: the error and non-snowplow warn lines, only the columns the stage
     -- selects (the message already cut to 120 characters, the level upper-cased). Raw rows, not an
@@ -81,7 +87,7 @@ data:
     PARTITION BY toDate(TimestampTime)
     ORDER BY (TimestampTime, Timestamp)
     TTL TimestampTime + toIntervalDay({{ .Values.rollup.ttlDays }})
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, non_replicated_deduplication_window = @WINDOW_LOGS@;
 
     -- obs-log-stream's service resolver: the services that have logged, of any level (the stage
     -- resolves ?serviceName= against every service in otel_logs, not only those with an error line).
@@ -116,37 +122,50 @@ data:
     TTL minute + toIntervalDay({{ .Values.rollup.ttlDays }})
     SETTINGS ttl_only_drop_parts = 1;
 
+  # DEFINER: the views run with the rights of the user that creates them (portal_rollup: SELECT on the sources,
+  # INSERT on the rollups). Without it a view reads its source with the rights of whoever inserts, and the rows of a
+  # login that may only INSERT (gateway-writer, chlog-writer) are stored in the source and missing in the rollup.
   # Each view takes the rows with an event time at or after @CUTOVER@ (a minute boundary, replaced by
   # apply.sh when it creates the view). The rows before it are the backfill's.
   krateo_portal_error_1m.mv.sql: |
-    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_error_1m_mv TO krateo_portal_error_1m AS
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_error_1m_mv TO krateo_portal_error_1m
+    DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
     {{ include "krateo-portal-rollup.select.error" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
   krateo_portal_error_1m.backfill.sql: |
     INSERT INTO krateo_portal_error_1m
+    SETTINGS deduplicate_insert_select = 'disable'
     {{ include "krateo-portal-rollup.select.error" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
   krateo_portal_usage_1m.mv.sql: |
-    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_usage_1m_mv TO krateo_portal_usage_1m AS
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_usage_1m_mv TO krateo_portal_usage_1m
+    DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
     {{ include "krateo-portal-rollup.select.usage" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
   krateo_portal_usage_1m.backfill.sql: |
     INSERT INTO krateo_portal_usage_1m
+    SETTINGS deduplicate_insert_select = 'disable'
     {{ include "krateo-portal-rollup.select.usage" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
   krateo_portal_log_stream.mv.sql: |
-    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_log_stream_mv TO krateo_portal_log_stream AS
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_log_stream_mv TO krateo_portal_log_stream
+    DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
     {{ include "krateo-portal-rollup.select.stream" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
   krateo_portal_log_stream.backfill.sql: |
     INSERT INTO krateo_portal_log_stream
+    SETTINGS deduplicate_insert_select = 'disable'
     {{ include "krateo-portal-rollup.select.stream" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
   krateo_portal_log_services.mv.sql: |
-    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_log_services_mv TO krateo_portal_log_services AS
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_log_services_mv TO krateo_portal_log_services
+    DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
     {{ include "krateo-portal-rollup.select.services" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
   krateo_portal_log_services.backfill.sql: |
     INSERT INTO krateo_portal_log_services
+    SETTINGS deduplicate_insert_select = 'disable'
     {{ include "krateo-portal-rollup.select.services" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
   krateo_portal_hist_1m.mv.sql: |
-    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_hist_1m_mv TO krateo_portal_hist_1m AS
+    CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_hist_1m_mv TO krateo_portal_hist_1m
+    DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
     {{ include "krateo-portal-rollup.select.hist" (dict "cond" (include "krateo-portal-rollup.cond.live" .)) | nindent 4 }};
   krateo_portal_hist_1m.backfill.sql: |
     INSERT INTO krateo_portal_hist_1m
+    SETTINGS deduplicate_insert_select = 'disable'
     {{ include "krateo-portal-rollup.select.hist" (dict "cond" (include "krateo-portal-rollup.cond.back" .)) | nindent 4 }};
 
   apply.sh: |
@@ -211,11 +230,33 @@ data:
       fi
     done
 
-    CHQ --multiquery < /scripts/tables.sql
+    # The dedup window of a source table (0: it has none). A rollup that counts rows has the same one.
+    window() { _w=$(CHQ -q "SELECT extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)') FROM system.tables WHERE database = currentDatabase() AND name = '$1'"); echo "${_w:-0}"; }
+    W_LOGS=$(window otel_logs)
+    W_GAUGE=$(window otel_metrics_gauge)
+
+    sed "s/@WINDOW_LOGS@/$W_LOGS/g; s/@WINDOW_GAUGE@/$W_GAUGE/g" /scripts/tables.sql | CHQ --multiquery
 
     # T:TIMECOL, the column the table's TTL and its backfill cut on.
     for spec in krateo_portal_error_1m:minute krateo_portal_usage_1m:minute krateo_portal_hist_1m:minute krateo_portal_log_stream:TimestampTime krateo_portal_log_services:last_seen; do
       T=${spec%%:*}; COL=${spec##*:}
+
+      # A view or a table of 0.1.6 or older gives wrong figures (see DEFINER and the dedup window above), and the rows it
+      # missed come back only with a new backfill. This user may not drop anything, so an administrator does it once.
+      OLD=$(CHQ -q "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = '${T}_mv' AND create_table_query NOT LIKE '%SQL SECURITY DEFINER%'")
+      case "$T" in
+        krateo_portal_error_1m|krateo_portal_log_stream) NEED=$W_LOGS ;;
+        krateo_portal_usage_1m) NEED=$W_GAUGE ;;
+        *) NEED="" ;;
+      esac
+      if [ -n "$NEED" ]; then
+        HAVE=$(window "$T")
+        if [ "$HAVE" != "$NEED" ]; then OLD=1; fi
+      fi
+      if [ "$OLD" != "0" ]; then
+        echo "$T: its figures can be wrong: the view has no definer, or the table's dedup window is not the source's. As an administrator, the view first: DROP VIEW IF EXISTS $CH_DB.${T}_mv SYNC; DROP TABLE IF EXISTS $CH_DB.$T SYNC; the next runs create both again and backfill" >&2
+        FAIL=1; continue
+      fi
 
       # CREATE IF NOT EXISTS leaves an existing table's TTL alone, so a changed ttlDays lands here.
       HAVE=$(CHQ -q "SELECT extract(engine_full, 'TTL $COL [+] (?:toIntervalDay[(]|INTERVAL )([0-9]+)') FROM system.tables WHERE database = currentDatabase() AND name = '$T'")

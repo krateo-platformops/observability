@@ -36,8 +36,23 @@ an hour of lag and the view must not be able to fail the exporter's insert. Here
 a rolling window ending now, so a refresh would always be late, and recomputing a day to refresh a
 minute is what the stages already do. The views are the same kind as `krateo-audit-worm`'s mirror:
 they run in the insert, they cost the collector's insert a JSON parse per log row for the two
-log views, and a view that fails fails that insert. The collectors' writer needs no new grant (see
-the docs page).
+log views, and a view that fails fails that insert (a login with `materialized_views_ignore_errors`
+is told OK and the rollup misses the rows). The views are `DEFINER = CURRENT_USER SQL SECURITY DEFINER`:
+they run with `portal_rollup`'s rights, so the rows of every login count, also of one that may only
+INSERT, and no writer needs a new grant.
+
+**Do not remove the user `portal_rollup` while the views exist** (krateo-observability below 0.1.78):
+inserts into the sources then fail. Drop the five views first, then the tables.
+
+A block that a collector sends a second time is counted once: the tables that count rows have the same
+`non_replicated_deduplication_window` as their source.
+
+## Upgrade from 0.1.6 or older
+
+Views and tables of those versions have another definition, their figures are not those of 0.1.7, and the
+apply Job may not drop anything. It fails and prints, per rollup, the two statements for an administrator (the view first, then the table).
+The next runs create both again and backfill them. Until `backfilled` is logged, the page has to read
+the sources.
 
 ## Backfill
 
