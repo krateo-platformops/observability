@@ -172,7 +172,8 @@ of the ClickHouse spec: 0.1.134 restarts ClickHouse once, and switching the tabl
 
 ClickHouse demands SELECT on a whole table of whoever creates a materialized view over it; column rights are enough for a plain view. So the check reads the two
 narrow views, and no login needs the whole table. `v_otel_rows` carries the setting `optimize_functions_to_subcolumns = 0`, which keeps its query to the granted
-columns.
+columns. It holds the rows of the last 80 minutes only (since 0.1.143): ClickHouse does not hand the check's own time range on to the table behind a view that computes a column or has a setting, so each check
+read all of `otel_logs` before. The check asks for the time from 70 to 10 minutes ago. In an `otel_logs` that is partitioned and ordered by `TimestampTime` (made by an old collector), that condition skips little, and the check still reads most of it.
 
 No other login of the chart reads the table. `default`, when it is open, reads everything (`global.clickhouseDefaultUser`).
 

@@ -14,6 +14,8 @@ What it holds:
        - the check: one row per expected source, also for one that never wrote; the compared hour, the texts left out, the newest row.
          CONTROLS: with an inner join the silent source has no row; without the excluded text the count is higher. The definer works with the rights it has
          in the chart, column by column: another ClickHouse version that asks for more turns this red;
+       - what a question with a time range reads through the two narrow views: a small part of the table. CONTROL: a view of the same answers without the
+         condition (v_otel_rows as it was before 0.1.143), or with one computed column, reads all of it;
        - what the setting of v_otel_rows costs over one hour of otel_logs with SECURITY_LOG_ROWS rows (1000000), printed;
        - a second run issues no DDL; another source changes the view in place; another expiry changes nothing and says so in one WARN line;
        - switched off again: the table and its rows stay, and the run issues no DDL.
@@ -123,6 +125,8 @@ def check_render(B, root):
     check(all((q.startswith("SELECT ") if warn else allowed.match(q)) for _, q, _, warn in st) and [n_ for n_, _, _, w in st if w] == ["expiry-krateo_security_logs"],
           "they create, replace the two narrow views, change the check view in place, and one step only warns: none alters or drops the table")
     check(all(g.startswith("SELECT ") for _, _, g, _ in st), "every step has a guard that is a SELECT")
+    every = B.plain_views(B.schema_cm(render(B, root, auditPage={"enabled": True})))
+    check(every == set(B.PLAIN_VIEWS), f"every plain view of the schema is one whose reads a test looks at (PLAIN_VIEWS in tests/billing-views-docker.py): {sorted(every ^ set(B.PLAIN_VIEWS)) or 'all'}")
     other = lambda docs: [(re.sub(r"^\d+-", "", s["name"]), s["guard"], s["query"]) for s in B.steps_of(B.schema_cm(docs)) if "security" not in s["query"]]
     check(other(on) == other(off), "every other statement of the schema is the same with it and without it")
     for words, kw in (
@@ -298,6 +302,32 @@ def the_check(srv, cm):
     check(cols == "checked_at,source,max_silence_seconds,last_row,rows_security,rows_otel_logs", f"the check table holds names, times and counts, no text of a log ({cols})")
 
 
+RECENT = " WHERE Timestamp >= now() - INTERVAL 80 MINUTE"   # the condition inside v_otel_rows
+
+
+def what_is_read(B, srv, cm):
+    """A question about the last 24 hours reads a small part of the table behind each of the two views. The six days before hold 30000 rows each, in both tables."""
+    base = "(Timestamp, Body{}) SELECT now64(9) - toIntervalDay(1 + number % 6) - toIntervalMinute(1), 'an older row'{} FROM numbers(180000)"
+    for t, more in (("default.otel_logs", ("", "")), (TABLE, (", LogAttributes", ", map('krateo.security.source', 'older')"))):
+        ok, out = srv.cli(f"INSERT INTO {t} {base.format(*more)}")
+        check(ok, f"180000 older rows are planted in {t} {out}")
+    text = otel_select(cm)
+    check(text.count(RECENT) == 1, "v_otel_rows holds the condition of 80 minutes, once")
+    views = (("v_otel_rows", "name", text.replace(RECENT, "")), ("v_security_rows", "Source", f"SELECT Timestamp, toString(Source) AS Source FROM {TABLE}"))
+    for name, col, planted in views:
+        view, ctl = f"krateo_security.{name}", f"krateo_security.{name}_planted"
+        ask = lambda v: f"SELECT Timestamp, {col} FROM {v} WHERE Timestamp >= now() - INTERVAL 24 HOUR"
+        got = srv.plan(ask(view), "security_check")
+        check(B.reads_little(got), f"{view}: 24 hours read a small part of the table (sealed {got[0]}, {got[1]} of {got[2]} granules)")
+        ok, out = srv.cli(f"CREATE VIEW {ctl} DEFINER = `security_check` SQL SECURITY DEFINER AS {planted}")
+        red = srv.plan(ask(ctl))
+        check(ok and red[0] is True and red[1] == red[2] and red[1] is not None and not B.reads_little(red), f"(control) {ctl}: sealed, and the same question reads all of it ({out}; sealed {red[0]}, {red[1]} of {red[2]} granules)")
+        hour = lambda v: srv.s(f"SELECT {col} AS n, count() FROM {v} WHERE Timestamp >= toStartOfMinute(now()) - INTERVAL 70 MINUTE AND Timestamp < toStartOfMinute(now()) - INTERVAL 10 MINUTE GROUP BY n ORDER BY n FORMAT TSV")
+        a, b = hour(view), hour(ctl)
+        check(a == b and "sign-in" in a, f"{view}: the check's hour has the same rows as without the repair ({a.splitlines()})")
+        srv.s(f"DROP VIEW {ctl} SYNC")
+
+
 def otel_select(cm):
     """The SELECT of v_otel_rows, with its setting."""
     q = next(s["query"] for s in B_steps(cm) if s["name"].endswith("-view-v_otel_rows"))
@@ -360,6 +390,7 @@ def run_server(B, root, on):
         rights(srv, chc["spec"]["settings"]["extraUsersConfig"]["users"])
         expiry(srv, cm)
         the_check(srv, cm)
+        what_is_read(B, srv, cm)
         # another expiry: nothing is altered, one line says so, and the statement in it puts it right
         engine = lambda: srv.s("SELECT engine_full FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_logs'")
         e0 = engine()

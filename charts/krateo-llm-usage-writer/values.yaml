@@ -40,8 +40,8 @@ clickhouse:
     name: clickhouse-llm-usage-ddl-credentials
     usernameKey: username
     passwordKey: password
-  # The view the job reads: the gateway's priced lines, columns TimestampTime, owner, tenant, cost_usd, cost_status,
-  # input_tokens, TraceId, SpanId.
+  # The view the job reads: the gateway's priced lines between its parameters start and end (unix seconds), columns TimestampTime, owner,
+  # tenant, cost_usd, cost_status, input_tokens, TraceId, SpanId.
   view: llm_usage.gateway_cost
 
 # The access-log lines the view exposes: the ServiceName values in otel_logs of the gateways whose spend is counted

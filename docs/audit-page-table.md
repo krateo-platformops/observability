@@ -22,17 +22,35 @@ All of it in the database `default`, by the schema Job and CronJob (`templates/c
 | Object | What it is |
 |---|---|
 | `krateo_audit_page_data` | the copy: `Timestamp`, `ScopeName`, `TraceId`, the 41 columns the page's statements read (named `c_<name>`), and `c_hash` / `c_rn`, a row's identity (so that identical records without a request id keep distinct rows). Partitioned by day. TTL `auditPage.depthDays` + 2 days. |
-| `krateo_audit_page` | the view the page reads. `DEFINER = page_view`, so the portal's login needs no right on the table behind it. It reads `krateo_audit` until the table is complete and checked, then the table. |
+| `krateo_audit_page` | the view the page reads. `DEFINER = page_view`, so the portal's login needs no right on the table behind it. It reads `krateo_audit` until the table is complete and checked, then the table. Over the table it names columns only, see [What a question reads](#what-a-question-reads). |
 | `page_check` | one row per day and per check: the rows of the source, the rows of the table, the difference. TTL 3 days. |
 | `rv_page` | refreshable materialized view (`REFRESH EVERY auditPage.refreshSeconds SECOND APPEND`, definer `page_feed`): copies what is new, and heals a day that has differed in three checks in a row (a late record). |
 | `rv_check` | refreshable materialized view (same interval, definer `page_feed`): counts the rows per day of the last eight days in the source and in the table, leaving out records younger than two minutes, into `page_check`. |
 
-**Records that could not be sent.** A record with the action `audit.gap` says how many audit records a program could not send, since when and why. The view shows it (since 0.1.138) in
-`c_gap_count`, `c_gap_first`, `c_gap_last` (Unix time in nanoseconds, as text) and `c_gap_reason`; all four are empty for every other action. The table keeps the four values together, as a JSON list in
-`c_changed_fields`, which such a record never uses: read them from the view, not from the table. So the table keeps its columns, an existing table needs no change and `page_ddl` no
-further right, and an older version of the chart can still fill it. A gap record copied before 0.1.138 shows empty values until its day leaves the table; `krateo_audit` has them.
-Where the view still reads `krateo_audit` when the chart is updated (the first fill is not finished), it gets the four columns with the switch to the table, so a page must look whether they are there before it asks for
-them. After a way back to an older version, its view shows the JSON list as the changed fields of a gap record.
+**Records that could not be sent.** A record with the action `audit.gap` says how many audit records a program could not send, since when and why. The table keeps these four values together
+(since 0.1.138), as a JSON list of texts in `c_changed_fields`, which such a record never uses: the number, the first and the last time (Unix time in nanoseconds) and the reason. So the table keeps its columns, an
+existing table needs no change and `page_ddl` no further right, and an older version of the chart can still fill it. The view gives the column as it is, and whoever reads it takes the list apart:
+
+```sql
+SELECT Timestamp, JSONExtractString(c_changed_fields, 1) AS gap_count, JSONExtractString(c_changed_fields, 2) AS gap_first,
+       JSONExtractString(c_changed_fields, 3) AS gap_last, JSONExtractString(c_changed_fields, 4) AS gap_reason
+FROM krateo_audit_page WHERE c_action = 'audit.gap' AND Timestamp >= now() - INTERVAL 1 DAY
+```
+
+A page must not show that list as the changed fields of a gap record. A gap record copied before 0.1.138 has an empty text there until its day leaves the table; `krateo_audit` has its values.
+From 0.1.138 to 0.1.142 the view had four columns of its own for them (`c_gap_count`, `c_gap_first`, `c_gap_last`, `c_gap_reason`) and an empty `c_changed_fields`. 0.1.143 takes the four columns out, because
+with them every question read the whole table. Where the view still reads `krateo_audit` when the chart is updated (the first fill is not finished), this happens with the switch to the table.
+
+## What a question reads
+
+A question about the last day should read the last day. With `SQL SECURITY DEFINER`, ClickHouse 26.10 hands the reader's time range on to the table behind a view only if the view does nothing but name columns. One
+computed column, a constant, a `WHERE`, `SETTINGS`, `ORDER BY` or `LIMIT` in the view, and every question reads the whole table (`EXPLAIN` shows `ReadFromSealedView`). On 3 million records of 35 days an
+administrator's opening of the page with a range of 24 hours cost 18.3 CPU seconds with the view of 0.1.142, 6.4 on `krateo_audit` itself and 2.1 with a view of columns only. So:
+
+- what has to be computed is computed by the reader, never in this view;
+- while the view reads `krateo_audit` (the first fill, or `auditPage.read: source`) it has to take its columns out of a map, and every question reads all of `krateo_audit`: 69 CPU seconds in the same measurement, and more with
+  every month kept;
+- the view has no `ServiceName`, because the table has none. `ScopeName` names the program that wrote the record.
 
 The copy is a refresh, never part of an insert into `krateo_audit`: a broken table, a dropped target or a poison record can only make the page stale. An
 audit insert is not slowed, refused or written twice because of it.
@@ -108,7 +126,7 @@ While the view reads `krateo_audit`, records that are identical in all their val
 | Value | Default | Meaning |
 |---|---|---|
 | `auditPage.enabled` | `true` | `false`: the applier makes none of it and removes the three views (since 0.1.134); the two tables stay. Needs `schemaApplier.enabled`. See "The way back". |
-| `auditPage.read` | `auto` | `auto`: switch when the table is complete and checked. `source`: the view reads `krateo_audit` (the way back). `table`: switch as soon as the table is complete, without the checks (tests). |
+| `auditPage.read` | `auto` | `auto`: switch when the table is complete and checked. `source`: the view reads `krateo_audit`, at the cost described under [What a question reads](#what-a-question-reads); not a way back for a page. `table`: switch as soon as the table is complete, without the checks (tests). |
 | `auditPage.depthDays` | `35` | how many days back the table is filled: the page's longest range (30) plus five. |
 | `auditPage.refreshSeconds` | `30` | how often the two views run. The alerts' times scale with it (ten runs). |
 | `auditPage.firstFillMinutes` | `60` | how long an empty `page_check` stays quiet in `sre-audit-page-check-stopped`, counted from the creation of the table: the first fill takes this long at most. |
@@ -147,8 +165,11 @@ next run of the schema CronJob.
 
 Each alone; `krateo_audit` is not changed by any of them.
 
-- the page reads `krateo_audit` again: `auditPage.read: source`. The schema CronJob replaces the view within its schedule; the page keeps working;
-- stop the feed: `SYSTEM STOP VIEW rv_page` and `rv_check`, as an operator (`page_ddl` has no right to). The first two alerts fire: read from the source first;
+- the page reads `krateo_audit` itself instead of the view. This is the way back for a page that reads the view, and a change of the page, not of this chart: the columns are keys of the map `LogAttributes` there, and its login has
+  the right (`snowplow_reader` keeps SELECT on `krateo_audit`);
+- `auditPage.read: source` is **not** that way back. The schema Job puts the view back over `krateo_audit` and the answers are right, but every question then reads all of `krateo_audit` whatever its time range, see
+  [What a question reads](#what-a-question-reads). Use it only to compare answers, or for a short time on a small audit log;
+- stop the feed: `SYSTEM STOP VIEW rv_page` and `rv_check`, as an operator (`page_ddl` has no right to). The first two alerts fire, and the view goes stale: let the page read `krateo_audit` first;
 - remove the three views: `auditPage.enabled: false` (since 0.1.134). The schema Job drops `rv_page`, `rv_check` and `krateo_audit_page`, the refreshable ones first. **Whatever
   reads `krateo_audit_page` must read `krateo_audit` before**, or its statements fail. `krateo_audit_page_data`, `page_check` and `krateo_audit` stay as they are, and
   `auditPage.enabled: true` makes the views again and fills what is missing;
@@ -158,6 +179,7 @@ Each alone; `krateo_audit` is not changed by any of them.
 ## Tests
 
 `tests/audit-page-table-docker.py` (a step of the `check-billing-views` workflow) renders the chart, runs its schema on ClickHouse 26.10.3.7 and proves: the
-fill and the switch, equality with the source row for row, a late and a new record, no DDL on a complete schema, the way back and forth, the rights, and
+fill and the switch, equality with the source row for row, a late and a new record, no DDL on a complete schema, the way back and forth, that a question about 24 hours reads few of the table's
+blocks (and does not with the view of 0.1.142), the rights, and
 the three alerts as rendered, healthy and broken. With `AUDIT_PAGE_CONCURRENT=K` it proves instead that overlapping runs leave no row twice, each case with a control
 without the query id that does; `AUDIT_PAGE_REPLICATED=1` makes `default` a Replicated database for either. `tests/clickstack-upgrade-kind.py` names the one roll as the change `audit-page-table`.

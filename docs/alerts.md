@@ -1922,7 +1922,7 @@ Three alerts (High, `Ignore`) for the table behind the portal's Audit page ([aud
 second refreshable view fills (`hyperdx` may read it), and on container-log rows being present. `-behind`: a day differed between `krateo_audit` and the table in each of the
 newest ten checks (the refresh is stopped or failing, and the page is stale while it reads the table; or the table holds more rows). `-doubled`: a day holds more rows in the table than in the source in the
 last five minutes (rows may have been copied twice; nothing heals this by itself, and the runbook asks for the comparison before anything is rebuilt). `-check-stopped`: the newest check is older than five minutes, or there is none and the table is older than `auditPage.firstFillMinutes` (60 by default; an empty `page_check` is quiet until then, because the schema applier starts the check after the first fill). The audit log itself is
-never touched; the runbooks give the queries and the way back (`auditPage.read: source`).
+never touched; the runbooks give the queries and the way back: the page reads `krateo_audit` itself ([why not `auditPage.read: source`](audit-page-table.md#the-way-back-piece-by-piece)).
 
 ## `sre-llm-usage-not-accepted` and `sre-llm-usage-record-refused` (0.1.131)
 

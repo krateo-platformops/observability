@@ -87,7 +87,7 @@
     ],
     "llm_usage_ddl": [
       {
-        "query": "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
+        "query": "GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(Timestamp, TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs"
       }
     ],
     "llm_usage_writer": [
@@ -172,7 +172,7 @@
     ],
     "snowplow_reader": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m, SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream, SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows, SELECT ON default.krateo_audit_page, SELECT ON default.page_check"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m, SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream, SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows, SELECT ON default.krateo_audit_page, SELECT ON default.page_check, SELECT ON default.otel_traces_trace_id_ts"
       }
     ],
     "sse_proxy": [
@@ -325,7 +325,7 @@
       "GRANT SELECT ON system.data_skipping_indices TO hyperdx"
     ],
     "llm_usage_ddl": [
-      "GRANT SELECT(LogAttributes, ScopeName, ServiceName, SpanId, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl",
+      "GRANT SELECT(LogAttributes, ScopeName, ServiceName, SpanId, Timestamp, TimestampTime, TraceId) ON default.otel_logs TO llm_usage_ddl",
       "GRANT CREATE VIEW, DROP VIEW ON llm_usage.* TO llm_usage_ddl"
     ],
     "llm_usage_writer": [
@@ -447,6 +447,7 @@
       "GRANT SELECT ON default.otel_metrics_histogram TO snowplow_reader",
       "GRANT SELECT ON default.otel_metrics_sum TO snowplow_reader",
       "GRANT SELECT ON default.otel_traces TO snowplow_reader",
+      "GRANT SELECT ON default.otel_traces_trace_id_ts TO snowplow_reader",
       "GRANT SELECT ON default.page_check TO snowplow_reader"
     ],
     "sse_proxy": [

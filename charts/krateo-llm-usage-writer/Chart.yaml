@@ -81,7 +81,12 @@ type: application
 # starts no request that no longer fits. The exit code tells about the current windows and the observed side. A read starts one window earlier than what is sent, so a call exported
 # twice across the edge counts once. concurrencyPolicy accepts only Forbid. The /work emptyDir may hold 64Mi. New values: catchUp.enabled, catchUp.blockHours, catchUp.maxSumCalls,
 # batch.maxRecords, batch.maxBytes, batch.splitRequests.
-version: 0.4.0
+# 0.4.1: a read goes through its time range only. The view llm_usage.gateway_cost takes the range as parameters, gateway_cost(start = ..., end = ...),
+# and holds the bounds: ClickHouse does not pass a condition of the reading query into a view with SQL SECURITY DEFINER, so 0.4.0 read the gateway's
+# lines of the whole retention time. It is bounded on Timestamp as well as TimestampTime, so that both forms of otel_logs (partitioned and ordered by
+# the one or the other) skip data; the records are the same. llm_usage_ddl may read Timestamp from krateo-observability 0.1.143 on. With an older one
+# the view is bounded on TimestampTime alone and a warn line says so; the first pass after the upgrade of krateo-observability replaces it. No value changes.
+version: 0.4.1
 keywords:
   - llm
   - usage

@@ -130,19 +130,17 @@ already had).
 per minute: the stage averages a pod's samples inside a minute, then adds the pods, then averages the
 minutes of each bucket, and the total of a minute is a sum of per-pod averages, which a per-minute
 total of raw sums cannot give once two scrape rounds land in one minute. The window starts on a
-bucket boundary, so no source read is needed.
+bucket boundary, so no source read is needed. `FINAL` gives one row per minute, metric and pod, merged in
+the order of the key. Grouping by pod instead holds every pod of every minute in memory: 1.1 GB for
+7 days of 600 pods, and ten such calls at once did not fit in a server of 8 GiB.
 
 <!-- stage: usage -->
 ```sql
 SELECT toUnixTimestamp(t) AS ts, round(avgIf(vt, m='cpu'), 2) AS cpu_cores, round(avgIf(vt, m='mem')/1073741824, 2) AS mem_gib
 FROM (
-    SELECT t, s, m, sum(v) AS vt
-    FROM (
-        SELECT toStartOfInterval(minute, INTERVAL {bk}) AS t, minute AS s, ns, pod, m, sum(sum_v) / sum(n) AS v
-        FROM krateo_portal_usage_1m
-        WHERE minute >= toStartOfInterval(now() - INTERVAL {iv}, INTERVAL {bk})
-        GROUP BY t, s, ns, pod, m
-    )
+    SELECT toStartOfInterval(minute, INTERVAL {bk}) AS t, minute AS s, m, sum(sum_v / n) AS vt
+    FROM krateo_portal_usage_1m FINAL
+    WHERE minute >= toStartOfInterval(now() - INTERVAL {iv}, INTERVAL {bk})
     GROUP BY t, s, m
 )
 GROUP BY ts
@@ -247,9 +245,10 @@ a production cluster with the method stated there).
 The views run on every insert into `otel_logs`, `otel_metrics_gauge` and `otel_metrics_histogram`,
 inside the collector's insert. They parse `Body` as JSON once per row for each of the two log views
 that filter on it (`krateo_portal_error_1m_mv`, `krateo_portal_log_stream_mv`), and read only
-`ServiceName` and `TimestampTime` for the third. The collectors' writer needs no new grant:
-a materialized view without a definer reads its source with the inserter's rights, and the writer
-already has `SELECT` on the three sources; the target tables need none for the inserter.
+`ServiceName` and `TimestampTime` for the third. No writer needs a new grant: the views run with the
+rights of `portal_rollup`, which creates them (`DEFINER = CURRENT_USER SQL SECURITY DEFINER`), so they see the
+rows of every login, also of one that may only INSERT (`gateway-writer`, `chlog-writer`). While the views
+exist that user must exist too.
 A view that fails fails the insert that triggered it: that is how every materialized view in this
 platform (the audit mirror, the trace-id index) behaves.
 

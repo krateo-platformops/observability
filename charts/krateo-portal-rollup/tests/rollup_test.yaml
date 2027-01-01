@@ -40,19 +40,19 @@ tests:
     asserts:
       - matchRegex:
           path: data["krateo_portal_error_1m.mv.sql"]
-          pattern: CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_error_1m_mv TO krateo_portal_error_1m AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
+          pattern: CREATE MATERIALIZED VIEW IF NOT EXISTS krateo_portal_error_1m_mv TO krateo_portal_error_1m\s+DEFINER = CURRENT_USER SQL SECURITY DEFINER AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
       - matchRegex:
           path: data["krateo_portal_usage_1m.mv.sql"]
-          pattern: TO krateo_portal_usage_1m AS[\s\S]*TimeUnix >= toDateTime\(@CUTOVER@\)
+          pattern: TO krateo_portal_usage_1m\s+DEFINER = CURRENT_USER SQL SECURITY DEFINER AS[\s\S]*TimeUnix >= toDateTime\(@CUTOVER@\)
       - matchRegex:
           path: data["krateo_portal_hist_1m.mv.sql"]
-          pattern: TO krateo_portal_hist_1m AS[\s\S]*TimeUnix >= toDateTime\(@CUTOVER@\)
+          pattern: TO krateo_portal_hist_1m\s+DEFINER = CURRENT_USER SQL SECURITY DEFINER AS[\s\S]*TimeUnix >= toDateTime\(@CUTOVER@\)
       - matchRegex:
           path: data["krateo_portal_log_stream.mv.sql"]
-          pattern: TO krateo_portal_log_stream AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
+          pattern: TO krateo_portal_log_stream\s+DEFINER = CURRENT_USER SQL SECURITY DEFINER AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
       - matchRegex:
           path: data["krateo_portal_log_services.mv.sql"]
-          pattern: TO krateo_portal_log_services AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
+          pattern: TO krateo_portal_log_services\s+DEFINER = CURRENT_USER SQL SECURITY DEFINER AS[\s\S]*TimestampTime >= toDateTime\(@CUTOVER@\)
       - notMatchRegex:
           path: data["krateo_portal_error_1m.mv.sql"]
           pattern: REFRESH
@@ -195,3 +195,30 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: twice each of the first two must stay below the third
+  - it: the tables that count rows take the source's dedup window, the backfill is never deduplicated, and an old view or table ends the run red
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_error_1m\n[^;]*non_replicated_deduplication_window = @WINDOW_LOGS@;
+      - matchRegex:
+          path: data["krateo_portal_error_1m.backfill.sql"]
+          pattern: INSERT INTO krateo_portal_error_1m\s+SETTINGS deduplicate_insert_select = 'disable'\s+SELECT
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_usage_1m\n[^;]*non_replicated_deduplication_window = @WINDOW_GAUGE@;
+      - matchRegex:
+          path: data["krateo_portal_usage_1m.backfill.sql"]
+          pattern: INSERT INTO krateo_portal_usage_1m\s+SETTINGS deduplicate_insert_select = 'disable'\s+SELECT
+      - matchRegex:
+          path: data["tables.sql"]
+          pattern: CREATE TABLE IF NOT EXISTS krateo_portal_log_stream\n[^;]*non_replicated_deduplication_window = @WINDOW_LOGS@;
+      - matchRegex:
+          path: data["krateo_portal_log_stream.backfill.sql"]
+          pattern: INSERT INTO krateo_portal_log_stream\s+SETTINGS deduplicate_insert_select = 'disable'\s+SELECT
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: s/@WINDOW_LOGS@/\$W_LOGS/g; s/@WINDOW_GAUGE@/\$W_GAUGE/g
+      - matchRegex:
+          path: data["apply.sh"]
+          pattern: NOT LIKE '%SQL SECURITY DEFINER%'[\s\S]*FAIL=1; continue

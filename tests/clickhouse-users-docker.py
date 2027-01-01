@@ -112,7 +112,8 @@ USERS = {
                   "portal_reader", d("otel_logs", "krateo_audit")),
     "snowplow_reader": ("CLICKHOUSE_USER_SNOWPLOW_READER_SHA256", "clickhouse-snowplow-reader-credentials",
                         "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", "krateo_maintenance_windows", *PORTAL_ROLLUPS,
-                          "krateo_audit_page", "page_check")),   # 0.1.129: the Audit page's view and its check table
+                          "krateo_audit_page", "page_check",   # 0.1.129: the Audit page's view and its check table
+                          "otel_traces_trace_id_ts")),   # 0.1.143: ids, start and end of each trace
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
@@ -172,7 +173,7 @@ USERS = {
     # The view's definer, and the only user that creates it (the writer chart's initContainer): CREATE VIEW in llm_usage and
     # SELECT on five columns of otel_logs. One statement.
     "llm_usage_ddl": ("CLICKHOUSE_USER_LLM_USAGE_DDL_SHA256", "clickhouse-llm-usage-ddl-credentials", "default",
-                      {"llm_usage.*": "CREATE VIEW, DROP VIEW", "default.otel_logs": "SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId)"}),
+                      {"llm_usage.*": "CREATE VIEW, DROP VIEW", "default.otel_logs": "SELECT(Timestamp, TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId)"}),
     # The showback service's own user (0.1.84), in place of `default`. One statement; SYSTEM RELOAD DICTIONARY is ON *.* because
     # ClickHouse refuses it on a database (INVALID_GRANT, proven in check_showback_app). check_showback_app proves what it can do.
     "showback_app": ("CLICKHOUSE_USER_SHOWBACK_APP_SHA256", "clickhouse-showback-credentials", "default",
@@ -1849,6 +1850,20 @@ def check_clickhouse(euc, schema_data):
                            ("ALTER DELETE ON default.krateo_maintenance_windows", False)):
             check(ch(port, f"CHECK GRANT {g}", "snowplow_reader", k) == (True, "1" if allowed else "0"),
                   f"[ch] snowplow_reader: CHECK GRANT {g} = {int(allowed)}")
+        # 0.1.143: the trace-time lookup table, and nothing next to it. The two tables it is refused are made here where no earlier step made
+        # them, so that the refusal is ACCESS_DENIED (497) on a table that exists and not an unknown table.
+        for t in ("krateo_portal_rollup_state", "krateo_audit_seal"):
+            check(ch(port, f"CREATE TABLE IF NOT EXISTS default.{t} (x UInt8) ENGINE = MergeTree ORDER BY x")[0], f"[ch] default.{t} is there")
+            got = ch(port, f"SELECT count() FROM default.{t}", "snowplow_reader", k)
+            check(got == (False, "497"), f"[ch] snowplow_reader: still cannot read {t} ({got})")
+        got = ch(port, "SELECT count() FROM default.otel_traces_trace_id_ts", "snowplow_reader", k)
+        check(got[0] and got[1].isdigit(), f"[ch] snowplow_reader reads otel_traces_trace_id_ts ({got})")
+        got = ch(port, "INSERT INTO default.otel_traces_trace_id_ts VALUES ('t', now(), now())", "snowplow_reader", k)
+        check(got[0] is False and got[1] in ("497", "164"), f"[ch] snowplow_reader: cannot write otel_traces_trace_id_ts ({got})")
+        for g in ("SELECT ON default.krateo_audit_worm", "SELECT ON default.krateo_audit_checkpoint", "INSERT ON default.otel_traces_trace_id_ts",
+                  "ALTER DELETE ON default.otel_traces_trace_id_ts", "DROP TABLE ON default.otel_traces_trace_id_ts",
+                  "TRUNCATE ON default.otel_traces_trace_id_ts"):
+            check(ch(port, f"CHECK GRANT {g}", "snowplow_reader", k) == (True, "0"), f"[ch] snowplow_reader: CHECK GRANT {g} = 0")
         check_exec_reader(port, name)
         # billing-mv-definer: a login only ever happens inside the pod; over the network it is refused (516, AUTHENTICATION_FAILED).
         dk = pws["billing-mv-definer"]

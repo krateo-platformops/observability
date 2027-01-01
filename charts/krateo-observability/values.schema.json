@@ -1042,7 +1042,7 @@
         "read": {
           "type": "string",
           "enum": ["auto", "source", "table"],
-          "description": "auto: the view reads krateo_audit until the table is complete and the newest three checks show no difference, then the table. source: the view reads krateo_audit again (the way back). table: switch as soon as the table is complete, without waiting for the checks (tests)."
+          "description": "auto: the view reads krateo_audit until the table is complete and the newest three checks show no difference, then the table. source: the view reads krateo_audit again; every question to it then reads all of krateo_audit, so a page that needs a way back reads krateo_audit itself. table: switch as soon as the table is complete, without waiting for the checks (tests)."
         },
         "depthDays": {
           "type": "integer",

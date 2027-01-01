@@ -70,6 +70,11 @@ After the upgrade it checks:
        single-logger ClickHouse (0.1.70): settings.logger is set (information, 100M, 5, plus the CRD's own
                      defaults jsonLogs false and logToFile true) where the old one had none, and
                      settings.extraConfig.logger (the same three values) is gone;
+       timestamp-and-trace-times
+                     ClickHouse (0.1.143, from any release with snowplow_reader, which has no right on the trace-time lookup table yet):
+                     snowplow_reader's one GRANT gains SELECT on default.otel_traces_trace_id_ts at its END, and llm_usage_ddl's one grants
+                     item, where the old release has that user, gains the column Timestamp. users.d only. Named FIRST: the suffix is the
+                     outermost one, and usage-ddl-grant expects the statement without Timestamp;
        usage-collector
                      ClickHouse (0.1.47, from 0.1.45-0.1.46): the env variable CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256 and the
                      user usage_collector are added, analyst's one GRANT gains cmp.health_records and showback.usage_records,
@@ -1596,6 +1601,37 @@ def _strip_usage_ddl_grant(old, new):
     return problems
 
 
+USAGE_DDL_TIMESTAMP_GRANT = USAGE_DDL_NEW_GRANT.replace("SELECT(TimestampTime, ", "SELECT(Timestamp, TimestampTime, ")
+
+
+TRACE_TIMES_SUFFIX = ", SELECT ON default.otel_traces_trace_id_ts"
+
+
+def _strip_timestamp_and_trace_times(old, new):
+    """0.1.143 (from any release with snowplow_reader). snowplow_reader's ONE grants item gains TRACE_TIMES_SUFFIX at its end. llm_usage_ddl,
+    where the old release has it (0.1.83 and later), has its statement gain the column Timestamp; where it does not, llm-usage-writer adds the
+    user whole and is what compares it. Each user's other keys are identical. users.d only. Named FIRST, before every class that reads
+    snowplow_reader's suffix and before usage-ddl-grant."""
+    problems = _strip_end_suffix_grants(old, new, {"snowplow_reader": TRACE_TIMES_SUFFIX})
+    old_users = ((old.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    new_users = ((new.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    o, n = old_users.get("llm_usage_ddl"), new_users.get("llm_usage_ddl")
+    if o is None:
+        return problems
+    if n is None:
+        return problems + ["user llm_usage_ddl missing from the new spec"]
+    if o.get("grants") not in ([{"query": USAGE_DDL_OLD_GRANT}], [{"query": USAGE_DDL_NEW_GRANT}]):
+        problems.append(f"the old llm_usage_ddl.grants is {json.dumps(o.get('grants'))[:200]}, want one item without Timestamp")
+    if n.get("grants") != [{"query": USAGE_DDL_TIMESTAMP_GRANT}]:
+        problems.append(f"llm_usage_ddl.grants is {json.dumps(n.get('grants'))[:200]}, want one item: {USAGE_DDL_TIMESTAMP_GRANT}")
+    if {k: v for k, v in o.items() if k != "grants"} != {k: v for k, v in n.items() if k != "grants"}:
+        problems.append("llm_usage_ddl differs beyond its grants")
+    if not problems:
+        # what the older change expects: usage-ddl-grant's new statement where the old spec is older, the old statement itself otherwise
+        n["grants"] = [{"query": USAGE_DDL_NEW_GRANT}]
+    return problems
+
+
 SHOWBACK_OLD_GRANT = ("GRANT CREATE DATABASE, CREATE TABLE, CREATE DICTIONARY, DROP TABLE, DROP DICTIONARY, SELECT, INSERT, OPTIMIZE, "
                       "ALTER MODIFY TTL, dictGet, SYSTEM VIEWS ON showback.*, SYSTEM RELOAD DICTIONARY ON *.*")
 SHOWBACK_NEW_GRANT = SHOWBACK_OLD_GRANT.replace("ALTER MODIFY TTL, ", "ALTER MODIFY TTL, ALTER ADD COLUMN, ")
@@ -2310,6 +2346,7 @@ CHANGES = {
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
     "billing-views": ("clickhouse", _strip_billing_views),
+    "timestamp-and-trace-times": ("clickhouse", _strip_timestamp_and_trace_times),
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "showback-migrate-grants": ("clickhouse", _strip_showback_migrate_grants),
     "showback-alter-grant": ("clickhouse", _strip_showback_alter_grant),
@@ -2594,6 +2631,27 @@ def self_test():
         ud_users(n)["grants"] = [{"query": USAGE_DDL_NEW_GRANT}]
         fn(n)
         return n
+    UDT = ["timestamp-and-trace-times"]
+    udt_users = lambda n: n["settings"]["extraUsersConfig"]["users"]
+
+    def with_reader(base):
+        n = copy.deepcopy(base)
+        udt_users(n)["snowplow_reader"] = {"password_sha256_hex": {"@from_env": "P"}, "profile": "portal_reader_snowplow",
+                                           "grants": [{"query": "GRANT SELECT ON default.otel_traces"}]}
+        return n
+    udt_old = with_reader(with_ud())  # llm_usage_ddl with usage-ddl-grant's new statement
+    udt_older = with_reader(ud_old)  # llm_usage_ddl with the statement before it
+    udt_none = with_reader(ud_old)  # a release before 0.1.83: no llm_usage_ddl
+    del udt_users(udt_none)["llm_usage_ddl"]
+
+    def with_udt(fn=lambda n: None, base=udt_old):
+        n = copy.deepcopy(base)
+        udt_users(n)["snowplow_reader"]["grants"][0]["query"] += TRACE_TIMES_SUFFIX
+        if "llm_usage_ddl" in udt_users(n):
+            ud_users(n)["grants"] = [{"query": USAGE_DDL_TIMESTAMP_GRANT}]
+        fn(n)
+        return n
+    udt_reader = lambda n: udt_users(n)["snowplow_reader"]
     SAG = ["showback-alter-grant"]
     sag_users = lambda n: n["settings"]["extraUsersConfig"]["users"]["showback_app"]
     sag_old = with_sb(ch47, lambda n: sag_users(n).update({"profile": "default", "grants": [{"query": SHOWBACK_OLD_GRANT}]}))
@@ -3147,6 +3205,17 @@ def self_test():
         ("showback-user: another user as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"]["extraUsersConfig"]["users"].update({"evil": {}})), SBK, False),
         ("showback-user: a startup script as well", "clickhouse", ch47, with_sb(ch47, lambda n: n["settings"].setdefault("extraConfig", {}).update({"startup_scripts": {"scripts": [{"query": "SELECT 1"}]}})), SBK, False),
         ("showback-user: an unrelated field changed", "clickhouse", ch47, with_sb(ch47, lambda n: n.update({"replicas": 2})), SBK, False),
+        ("timestamp-and-trace-times: exactly the two new statements", "clickhouse", udt_old, with_udt(), UDT, True),
+        ("timestamp-and-trace-times: named first, beside usage-ddl-grant", "clickhouse", udt_older, with_udt(base=udt_older), UDT + UD, True),
+        ("timestamp-and-trace-times: a release without llm_usage_ddl", "clickhouse", udt_none, with_udt(base=udt_none), UDT, True),
+        ("timestamp-and-trace-times: changed, not named", "clickhouse", udt_old, with_udt(), [], False),
+        ("timestamp-and-trace-times: named, no change", "clickhouse", udt_old, udt_old, UDT, False),
+        ("timestamp-and-trace-times: the old spec already has both", "clickhouse", with_udt(), with_udt(), UDT, False),
+        ("timestamp-and-trace-times: snowplow_reader does not gain the table", "clickhouse", udt_old, with_udt(lambda n: udt_reader(n).update({"grants": udt_reader(udt_old)["grants"]})), UDT, False),
+        ("timestamp-and-trace-times: the column is missing", "clickhouse", udt_old, with_udt(lambda n: ud_users(n).update({"grants": [{"query": USAGE_DDL_NEW_GRANT}]})), UDT, False),
+        ("timestamp-and-trace-times: snowplow_reader also gains INSERT", "clickhouse", udt_old, with_udt(lambda n: udt_reader(n)["grants"][0].update({"query": "GRANT SELECT ON default.otel_traces, INSERT ON default.otel_traces" + TRACE_TIMES_SUFFIX})), UDT, False),
+        ("timestamp-and-trace-times: a broader usage statement", "clickhouse", udt_old, with_udt(lambda n: ud_users(n)["grants"][0].update({"query": USAGE_DDL_TIMESTAMP_GRANT + ", DROP TABLE ON llm_usage.*"})), UDT, False),
+        ("timestamp-and-trace-times: snowplow_reader's profile changed as well", "clickhouse", udt_old, with_udt(lambda n: udt_reader(n).update({"profile": "analyst"})), UDT, False),
         ("usage-ddl-grant: exactly the new statement", "clickhouse", ud_old, with_ud(), UD, True),
         ("usage-ddl-grant: beside gateway-writer", "clickhouse", ud_old, with_gateway(with_ud()), UD + GW, True),
         ("usage-ddl-grant: changed, not named", "clickhouse", ud_old, with_ud(), [], False),
@@ -3821,6 +3890,65 @@ def wait_stack(kube):
          report=lambda: pods_of(kube, *[p["metadata"]["name"] for p in hyperdx_pod(kube)])())
 
 
+def page_view(kube):
+    """The audit page's view as it is: (reads the prepared table, its columns)."""
+    q = ch(kube, "SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page'")
+    cols = ch(kube, "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.columns WHERE database = 'default' AND table = 'krateo_audit_page' ORDER BY position)")
+    return "krateo_audit_page_data" in q, cols.strip()
+
+
+def schema_runs_until(kube, label, done):
+    """Runs the schema CronJob's Job by hand, again and again, until done(); the switch of the page's view waits for three clean checks."""
+    for i in range(12):
+        name = f"schema-by-hand-{secrets.token_hex(4)}"
+        kube.kn("create", "job", name, "--from=cronjob/krateo-observability-clickhouse-schema")
+        end = wait(f"{label}: the Job {name} to end", lambda: (lambda s: "ok" if s.get("succeeded") == 1 else "failed" if any(
+            c["type"] == "Failed" and c["status"] == "True" for c in s.get("conditions", [])) else None)(kube.json("get", "job", name).get("status") or {}), timeout=900)
+        if end == "failed":
+            print("\n".join("       | " + _MASK.sub(lambda m: m.group(1) + "***", x)[:300] for x in kube.kn("logs", f"job/{name}", "--tail=30", check_=False).stdout.splitlines()))
+            return check(False, f"{label}: the schema CronJob's run ends green")
+        if done():
+            return True
+        time.sleep(30)
+    return False
+
+
+def and_back(kube, old, new, values, no_roll):
+    """After every other check: the old chart over the new one, and the new one again, each with `helm upgrade`. The page's view is each time the one of the
+    chart that is there, it answers, and the collected rows stay as they are."""
+    data = lambda: ch_snapshot(kube)["data"]
+    rows = lambda: ch(kube, "SELECT (SELECT count() FROM default.krateo_audit_page), (SELECT count() FROM default.krateo_audit)").split()
+    before, seen = data(), {}
+    schema_runs_until(kube, "before the way back", lambda: page_view(kube)[0])
+    seen["new"] = page_view(kube)
+    check(seen["new"][0] and "c_gap_" not in seen["new"][1], f"before the way back: the page's view names the table's columns ({seen['new']})")
+    for side, chart in (("old", old), ("new", new)):
+        label = f"helm upgrade to the {side} chart ({chart})"
+        step(label)
+        uid = pod_uids(kube).get(CH_POD)
+        spec = cr_specs(kube)["clickhouse"]
+        r = kube.helm("upgrade", REL, str(chart), "-n", NS, *values, "--timeout", "15m", check_=False)
+        check(r.returncode == 0, f"{label} succeeds" + ("" if r.returncode == 0 else f": {r.stderr.strip()[-400:]}"))
+        time.sleep(10)
+        wait_stack(kube)
+        envs = lambda s: json.dumps(((s.get("containerTemplate") or {}).get("env")), sort_keys=True)
+        if envs(spec) != envs(cr_specs(kube)["clickhouse"]):   # other password variables: the pod is replaced once
+            roll_to(kube, uid[0], label)
+            wait_stack(kube)
+        wait(f"{label}: the chart's own schema Job complete", lambda: any((j.get("status") or {}).get("succeeded") == 1 for j in kube.json(
+            "get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"] if not j["metadata"].get("ownerReferences")), timeout=900, every=10)
+        computed = "c_gap_count" in (pathlib.Path(chart) / "files" / "clickhouse-schema.yaml").read_text().split("- name: view-krateo_audit_page-table", 1)[-1]
+        ok = schema_runs_until(kube, label, lambda: (lambda v: v[0] and ("c_gap_count" in v[1]) == computed)(page_view(kube)))
+        seen[side] = page_view(kube)
+        check(ok, f"{label}: the page's view is the one of this chart, over the table ({seen[side]})")
+        a, b = rows()
+        check(a == b != "0", f"{label}: the view gives every record ({a} of {b})")
+        check(data() == before, f"{label}: otel_logs, otel_traces and krateo_audit are as they were")
+        if no_roll:
+            time.sleep(60)
+            check(pod_uids(kube).get(CH_POD) == uid and pod_ready(kube, CH_POD), f"{label}: ClickHouse is not restarted ({uid} -> {pod_uids(kube).get(CH_POD)})")
+
+
 def main():
     if "--self-test" in sys.argv:
         return self_test()
@@ -3844,6 +3972,9 @@ def main():
                     help="turn ClickHouse's TLS option on in the upgrade (settings.tls.enabled with a Secret this run makes) and run the TLS phase after the "
                          "other checks: plain clients keep working, the right CA is accepted, a wrong or missing one refused, a renewed certificate served "
                          "without a restart, `required` closes the plain ports, and the way back. Needs --expect-change clickhouse-tls, and the reverse.")
+    ap.add_argument("--and-back", action="store_true",
+                    help="after the other checks: helm upgrade to the old chart and to the new one again; the audit page's view follows each time and no row changes. "
+                         "For an old chart with that view (0.1.129 and later)")
     a = ap.parse_args()
     if a.expect_no_roll and not a.expect_change:
         ap.error("--expect-no-roll needs --expect-change")
@@ -4394,7 +4525,7 @@ def main():
                     # The named changes are users.d content only: the operator reloads it live, so the pod must stay as it is.
                     check(bool(now) and not moved and tracker.disruptions(cr_key) == 0,
                           f"{n}: NOT restarted by the upgrade although its spec changes ({', '.join(named)}): {tracker.disruptions(cr_key)} disruption(s) observed; "
-                          f"sequence: {tracker.report(cr_key)}")
+                          f"pod UID {uid} -> {now[0] if now else '?'}, restartCount {rs} -> {now[1] if now else '?'}; sequence: {tracker.report(cr_key)}")
                     check(pod_ready(kube, n), f"{n}: Ready")
                 elif named:
                     # A StatefulSet roll replaces the pod (new UID); an in-place restart raises restartCount. Once, not more.
@@ -4463,6 +4594,9 @@ def main():
 
         if tls_state:
             tls_phase(kube, new, values, tmp, *tls_state)
+
+        if a.and_back:
+            and_back(kube, old, new, values, a.expect_no_roll)
 
     finally:
         if hx:

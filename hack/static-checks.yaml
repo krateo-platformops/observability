@@ -210,9 +210,9 @@ checks:
   was: check-llm-usage-writer.yaml/unittest
   cmd: ["python3", "tests/llm-usage-writer-schema.py", "."]
 - id: unittest-llm-usage-writer
-  title: 'helm unittest: krateo-llm-usage-writer (floor counted 2026-12-26: 73 cases; raise it when cases are added)'
+  title: 'helm unittest: krateo-llm-usage-writer (floor counted 2027-01-01: 75 cases; raise it when cases are added)'
   was: check-llm-usage-writer.yaml/unittest
-  unittest: {"chart": "charts/krateo-llm-usage-writer", "min_cases": 73}
+  unittest: {"chart": "charts/krateo-llm-usage-writer", "min_cases": 75}
   inputs: ["charts/krateo-llm-usage-writer/Chart.yaml"]
 - id: unittest-portal-rollup
   title: 'helm unittest: krateo-portal-rollup (floor measured 2026-12-02: 10 cases)'

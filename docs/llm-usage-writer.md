@@ -178,7 +178,7 @@ only the first item; the test checks `SHOW GRANTS` of both):
 | user | profile | grant |
 |---|---|---|
 | `llm_usage_writer` (reads the view, posts) | read-only `batch_reader` | `GRANT SELECT ON llm_usage.gateway_cost` |
-| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs` |
+| `llm_usage_ddl` (creates the view, nothing else) | `default` | `GRANT CREATE VIEW, DROP VIEW ON llm_usage.*, SELECT(Timestamp, TimestampTime, ServiceName, ScopeName, LogAttributes, TraceId, SpanId) ON default.otel_logs` |
 
 The writer has no grant on `otel_logs`. The CronJob's pod runs an initContainer, `ensure-view`, as `llm_usage_ddl` (its
 Secret is mounted in that container alone; the main container has the reader's only):
@@ -195,10 +195,23 @@ SELECT TimestampTime, LogAttributes['owner'] AS owner, LogAttributes['tenant'] A
        if(<interval sources>, LogAttributes['session_id'], '') AS session_id,
        if(<interval sources>, 'interval', 'request') AS kind
 FROM default.otel_logs
-WHERE (<request sources>) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
-   OR (<interval sources>)      -- only when there is an interval source
+WHERE TimestampTime >= toDateTime({start:UInt32}) AND TimestampTime < toDateTime({end:UInt32})
+  AND Timestamp >= toDateTime64({start:UInt32}, 9) AND Timestamp < toDateTime64({end:UInt32}, 9)
+  AND ((<request sources>) AND (LogAttributes['cost_usd'] != '' OR LogAttributes['tokens_in'] != '' OR LogAttributes['gen_ai.usage.input_tokens'] != '')
+       OR (<interval sources>))      -- only when there is an interval source
 SETTINGS optimize_functions_to_subcolumns = 0
 ```
+
+**The view takes the read range** (0.4.1): `SELECT ... FROM llm_usage.gateway_cost(start = <unix seconds>, end = <unix seconds>)`; without the
+two parameters it can not be read. ClickHouse runs a view with `SQL SECURITY DEFINER` sealed: a condition of the query that reads it is
+applied to the view's rows and skips no data. Until 0.4.0 the range was such a condition, so a read went through the gateway's lines of the
+whole retention time. Now the view itself holds the bounds.
+
+**Both time columns.** `otel_logs` exists in two forms, partitioned and ordered by `TimestampTime` or by `Timestamp`, and a read skips
+data best on the one the table uses. The view is bounded on both; `TimestampTime` is `Timestamp` cut to the second, so the
+records are the same. `llm_usage_ddl` may read `Timestamp` from `krateo-observability` 0.1.143 on. Before it, ClickHouse refuses that
+view: the initContainer creates it bounded on `TimestampTime` alone and logs the warn line `the view is not bounded on Timestamp: ...`.
+The first pass after the upgrade of `krateo-observability` replaces the view.
 
 `<request sources>` and `<interval sources>` are ORs of `(ServiceName = '…' AND ScopeName = '…')` pairs, one per entry of the values
 list `costSources`, by `kind` (`request`, the default, or `interval`; `0` when a kind has no entry). With `costSources` empty or unset

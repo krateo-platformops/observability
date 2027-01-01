@@ -278,15 +278,20 @@ def main():
         else:
             return check(False, "the fake showback answers")
 
-        def ddl(host):
-            _, cmd = command(new, "ddl", [], {**new["ddl_env"], "CH_HOST": host, "CH_PORT": "9000", "CH_CONNECT_TIMEOUT": "3"}, None)
+        def ddl(host, chart=new):
+            _, cmd = command(chart, "ddl", [], {**chart["ddl_env"], "CH_HOST": host, "CH_PORT": "9000", "CH_CONNECT_TIMEOUT": "3"}, None)
             r = subprocess.run(cmd[:-1] + ["/scripts/ddl.sh"], capture_output=True, text=True, timeout=300)
             return r.returncode, parse(r.stdout)
         check(ch("CREATE DATABASE IF NOT EXISTS llm_usage")[0] and ch((ROOT / "tests/fixtures/otel_logs.sql").read_text())[0], "(setup) the database and otel_logs")
         rc, logs = ddl("llm-ch")
         check(rc == 0, f"(setup) the chart's ddl.sh makes the view ({rc}, {[x.get('error') for x in logs]})")
+        # Chart 0.3.5 reads a view without parameters: its passes get the one its own ddl.sh makes, under another name.
+        old["env"]["CH_VIEW"] = old["ddl_env"]["CH_VIEW"] = "llm_usage.gateway_cost_before"
+        rc, logs = ddl("llm-ch", old)
+        check(rc == 0, f"(setup) the ddl.sh of chart 0.3.5 makes its view ({rc}, {[x.get('error') for x in logs]})")
         ok, out = insert(ROWS)
-        check(ok and ch("SELECT count() FROM llm_usage.gateway_cost") == (True, str(len(ROWS))), f"(setup) {len(ROWS)} rows are in the view {out[:200]}")
+        check(ok and ch("SELECT count() FROM llm_usage.gateway_cost_before") == (True, str(len(ROWS))), f"(setup) {len(ROWS)} rows are in the view of chart 0.3.5 {out[:200]}")
+        check(ok and ch("SELECT count() FROM llm_usage.gateway_cost(start = 0, end = 4294967295)") == (True, str(len(ROWS))), f"(setup) {len(ROWS)} rows are in the view {out[:200]}")
 
         # ------------------------------------------------------------------------------ 1. older_block --
         body = new["run"]

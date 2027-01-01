@@ -158,6 +158,12 @@ def self_test(sv):
       h["Attributes"] == {"krateo.health.component": "c", "krateo.health.status": "OK", "krateo.health.reason": "up"}
       and h["ResourceAttributes"]["krateo.tenant"] == "t1" and h["MetricName"] == "krateo.service.health.status")
     t("a health row can have no component", "krateo.health.component" not in prow_health(sv, "s", None, "OK", T)[1]["Attributes"])
+    sealed = "ReadFromSealedView (default.v)\n  Parts: 36 | Granules: 385\n  Granules: 385/385\n  Granules: 385/385\n  Granules: 385/385"
+    t("a plan that reads everything behind a sealed view is red", plan_reads(sealed) == (True, 385, 385) and not reads_little(plan_reads(sealed)))
+    t("a plan that skips by partition and by key is green", plan_reads("Granules: 19/385\nGranules: 19/19\nGranules: 12/19") == (False, 12, 385) and reads_little((False, 12, 385)))
+    t("a plan that hides what it reads, a small table and a failed EXPLAIN are red", not any(map(reads_little, (plan_reads("ReadFromSealedView (default.v)"), (False, 1, 5), (None, None, None)))))
+    made = {"data": {"1-a.sql": "CREATE OR REPLACE VIEW d.v DEFINER = `x` SQL SECURITY DEFINER AS\nSELECT 1", "1-a.guard.sql": "SELECT 1", "2-b.sql": "CREATE MATERIALIZED VIEW IF NOT EXISTS d.m TO d.t AS SELECT 1"}}
+    t("the plain views of a schema are found, a materialized one is not one", plain_views(made) == {"d.v"})
     t("the diagnostic counts production rows without a tenant", "krateo.tenant'] = ''" in DIAGNOSTIC and "krateo.sandbox.run_id'] = ''" in DIAGNOSTIC)
     return 0 if ok else 1
 
@@ -287,6 +293,30 @@ def check_render(root, docs):
 
 # --- step 2: ClickHouse ---------------------------------------------------------------------------------------------
 
+# Every plain view of the schema (`kind: replace-view`) and the test that asks it a question with a time range and looks at what is read. A view with SQL SECURITY
+# DEFINER that does more than name columns does not hand the reader's range on to its table, and the answers are right all the same: only a look at the plan shows it.
+# A new view belongs here with such a test. (llm_usage.gateway_cost is made by krateo-llm-usage-writer: tests/llm-usage-writer-docker.py measures its reads.)
+PLAIN_VIEWS = {"default.krateo_audit_page": "tests/audit-page-table-docker.py", "krateo_security.v_security_rows": "tests/security-log-table-docker.py",
+               "krateo_security.v_otel_rows": "tests/security-log-table-docker.py"}
+
+
+def plain_views(cm):
+    """The plain views that a schema ConfigMap makes."""
+    return {m for k, v in cm["data"].items() if k.endswith(".sql") for m in re.findall(r"CREATE (?:OR REPLACE )?VIEW (?:IF NOT EXISTS )?(\S+)", v)}
+
+
+def plan_reads(text):
+    """What EXPLAIN indexes = 1 says of a question to ONE table: (sealed, granules read, granules there). (sealed, None, None) where the plan names no granules:
+    a login that may not see behind the view gets only the line ReadFromSealedView."""
+    pairs = [(int(a), int(b)) for a, b in re.findall(r"Granules: (\d+)/(\d+)", text)]
+    return "ReadFromSealedView" in text, min((a for a, _ in pairs), default=None), max((b for _, b in pairs), default=None)
+
+
+def reads_little(r):
+    """At most a third of a table of at least six granules is read. A plan without numbers is no proof and counts as red."""
+    return r[1] is not None and r[2] >= 6 and r[1] * 3 <= r[2]
+
+
 class Server:
     def __init__(self, name, pws):
         self.name, self.pws = name, pws
@@ -309,6 +339,11 @@ class Server:
         for table, rs in by.items():
             res.append(self.cli(f"INSERT INTO default.{table} FORMAT JSONEachRow", user, "\n".join(json.dumps(r) for r in rs) + "\n", settings))
         return res
+
+    def plan(self, sql, user="default"):
+        """plan_reads of a question, as `user`; an EXPLAIN that fails is (None, None, None), which reads_little refuses."""
+        ok, out = self.cli("EXPLAIN indexes = 1 " + sql, user)
+        return plan_reads(out) if ok else (None, None, None)
 
     def ready(self):
         for _ in range(120):
