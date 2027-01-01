@@ -211,7 +211,8 @@ def present(img):
 
 def bare(img):
     """repository:tag without a leading docker.io/ ; None for an image that is not on Docker Hub (a registry host in the first part)."""
-    ref = img[len("docker.io/"):] if img.startswith("docker.io/") else img
+    host, slash, rest = img.partition("/")
+    ref = rest if slash and host == "docker.io" else img
     first = ref.split("/")[0] if "/" in ref else ""
     if "." in first or ":" in first or first == "localhost":
         return None
