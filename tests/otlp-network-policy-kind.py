@@ -106,7 +106,7 @@ def main():
     images = (K.IMG, K.CH, K.PY)
     for i in images:
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     try:
         if CNI == "cilium":
             sh("bash", str(pathlib.Path(os.environ["CILIUM_SETUP_DIR"], "setup.sh")), CLUSTER, env=dict(os.environ, KUBECONFIG=KC))

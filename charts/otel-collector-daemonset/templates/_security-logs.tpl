@@ -140,18 +140,19 @@ lower case, and the escape of a capital letter has none.
 
 {{/*
 FORMAT authn: one JSON object per line (level, message, time and named fields). The listed fields are taken over when they are a text, a number or a boolean. `name` comes from
-the caller's request, so it stays only in the form of a Kubernetes name. error, err and reason can hold any text: their length is kept.
+the caller's request, so it stays only in the form of a Kubernetes name. session.id can come from the caller too and is written whole: its fingerprint is kept. error, err and reason can hold any text: their length is kept.
 */}}
 {{- define "otel-collector-daemonset.sec.format.authn" -}}
 {{- $s := include "otel-collector-daemonset.sec.lineStart" . | fromJsonArray }}
 {{- $s = append $s `set(cache["json"], ParseJSON(cache["line"])) where IsMatch(cache["line"], "^\\s*\\{")` }}
 {{- $s = concat $s (include "otel-collector-daemonset.sec.severity" `cache["json"]["level"]` | fromJsonArray) }}
 {{- $s = append $s `set(body, cache["json"]["message"]) where cache["json"] != nil and IsString(cache["json"]["message"])` }}
-{{- range $k := list "strategy" "refusal" "outcome" "code" "cause" "policyCode" "audience" "session.id" "version" "kid" "keyThumbprint" "uptimeSeconds" }}
+{{- range $k := list "strategy" "refusal" "outcome" "code" "cause" "policyCode" "audience" "version" "kid" "keyThumbprint" "uptimeSeconds" }}
 {{- $v := printf `cache["json"]["%s"]` $k }}
 {{- $s = append $s (printf `set(attributes["%s"], %s) where cache["json"] != nil and %s != nil and not IsMap(%s) and not IsList(%s)` $k $v $v $v $v) }}
 {{- end }}
 {{- $s = append $s `set(attributes["name"], cache["json"]["name"]) where cache["json"] != nil and IsString(cache["json"]["name"]) and IsMatch(cache["json"]["name"], "^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$")` }}
+{{- $s = append $s `set(attributes["session.id"], Concat(["sha256:", Substring(SHA256(String(cache["json"]["session.id"])), 0, 16)], "")) where cache["json"] != nil and cache["json"]["session.id"] != nil and cache["json"]["session.id"] != ""` }}
 {{- range $k := list "error" "err" "reason" }}
 {{- $s = append $s (printf `set(attributes["%s"], %s) where cache["json"] != nil and cache["json"]["%s"] != nil` $k (include "otel-collector-daemonset.sec.dropped" (printf `String(cache["json"]["%s"])` $k)) $k) }}
 {{- end }}

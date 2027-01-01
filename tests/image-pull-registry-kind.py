@@ -141,7 +141,7 @@ def main():
     try:
         for i in (BUSYBOX, FRONT_IMAGE, "registry:2"):
             if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-                sh("docker", "pull", "-q", i)
+                docker_guard.pull_image(i)
         cfg = WORK / "kind.yaml"
         cfg.write_text('kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\ncontainerdConfigPatches:\n- |-\n'
                        '  [plugins."io.containerd.grpc.v1.cri".registry]\n    config_path = "/etc/containerd/certs.d"\n')

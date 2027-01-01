@@ -28,6 +28,7 @@ The collector runs the rendered pipelines logs, logs/gateway, logs/audit and log
 Run: python3 tests/security-log-collector-docker.py [repo-root]     ONLY=class,fields,... runs some. Needs docker, helm, PyYAML.
 Exit 0 = every check passed, 1 = at least one did not."""
 import copy
+import hashlib
 import json
 import os
 import pathlib
@@ -300,7 +301,7 @@ def part_fields(rig, root):
     no_row = gateway_row("fields-refused", **{"http.status": 403, "reason": "Authorization", "error": m("error") + "x" * 40, "mcp.resource.uri": f"file:///x?k={m('resource-query')}"})
     status = rig.post([(m("gateway-body"), ok_row[1]), (m("gateway-body"), no_row[1])], resource={"service.name": "agentgateway", "made.up": m("resource-attribute")})
     rig.write("sign-in", "fields", [
-        json.dumps({"level": "warn", "message": "refused", "strategy": "oidc", "refusal": "no_group", "code": 403, "name": "my-config", "error": m("error"), "err": m("err"), "reason": m("reason"), "user": m("user"), "token": m("token"), "deep": {"a": m("deep")}}),
+        json.dumps({"level": "warn", "message": "refused", "strategy": "oidc", "refusal": "no_group", "code": 403, "name": "my-config", "session.id": m("sign-in-session"), "error": m("error"), "err": m("err"), "reason": m("reason"), "user": m("user"), "token": m("token"), "deep": {"a": m("deep")}}),
         json.dumps({"level": "error", "message": "bad name", "name": f"{m('name')} x"}), json.dumps({"level": "error", "message": {"a": m("object")}, "code": {"a": m("object")}}), f"not json {m('line')}", '{"level":"info","message":"' + m("cut")])
     head = "2026-12-27 10:11:12,345 "
     rig.write("identity", "fields", [
@@ -339,6 +340,9 @@ def part_fields(rig, root):
     r0 = next((r for r in s if r["Body"] == "refused"), {"LogAttributes": {}})
     check(r0["LogAttributes"].get("strategy") == "oidc" and r0["LogAttributes"].get("code") == "403" and r0["LogAttributes"].get("name") == "my-config" and r0.get("SeverityText") == "WARN"
           and all(str(r0["LogAttributes"].get(k)).startswith("text dropped (") for k in ("error", "err", "reason")), f"fields: authn's line ({json.dumps(r0)[:700]})")
+    want = "sha256:" + hashlib.sha256(m("sign-in-session").encode()).hexdigest()[:16]
+    check(r0["LogAttributes"].get("session.id") == want and m("sign-in-session") in plain, f"fields: authn's session id is a fingerprint, and otel_logs has it whole ({r0['LogAttributes'].get('session.id')})")
+    check(all("session.id" not in r["LogAttributes"] for r in s if r is not r0), "fields: a line of authn without a session id has no fingerprint either")
     check(len(s) == 5 and all(r["Class"] == "A" for r in s) and sum(r["Body"].startswith("text dropped (") for r in s) == 3, f"fields: authn: five lines, three without a readable text ({[r['Body'] for r in s]})")
     k = [r for r in rows if r["Source"] == "identity"]
     by = {r["LogAttributes"].get("error"): r["LogAttributes"] for r in k}

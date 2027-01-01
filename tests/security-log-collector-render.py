@@ -143,6 +143,8 @@ def main():
     wider = re.compile(read.pattern.replace("/bfnrt]", "/bfnrtu]"))
     check(bool(wider.search('["\\u0050latform-admins"]')) and "platform-admins" not in json.loads('["\\u0050latform-admins"]'.lower()), "3. CONTROL: a pattern that takes the escape reads the list, and the group is not found in it")
     check(any('delete_key(attributes, "mcp.session.id") where' in s and "^sha256:[0-9a-f]{16}$" in s for s in gw[0]["statements"]), "3. a session id that is not the fingerprint is deleted here too")
+    sid = [s for g in files for s in g["statements"] if 'attributes["session.id"]' in s]
+    check(len(sid) == 1 and sid[0].startswith('set(attributes["session.id"], Concat(["sha256:", Substring(SHA256('), f"3. authn's session id is written as its fingerprint only ({sid})")
     check('keep_keys(attributes, ["krateo.security.class"]) where attributes["krateo.security.source"] == nil' in sum((g["statements"] for g in files), []), "3. a line without a source keeps no attribute of its file")
     spaced = agent(docs(root, *f, "--set-json", f'{KEY}.adminGroups=[" Platform-Admins ", "/Operators"]'))["processors"]["transform/security-gateway"]
     check(spaced == c["processors"]["transform/security-gateway"], "3. a blank around a name in adminGroups makes no difference")

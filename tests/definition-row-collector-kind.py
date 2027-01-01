@@ -47,6 +47,7 @@ import uuid
 
 import yaml
 import chart_schema
+import docker_guard  # every docker call gets a time limit and every image a few tries
 from vendored import require as require_vendored
 
 DEPL_CHART, OBS_CHART, DEPL = "charts/otel-collector-deployment", "charts/krateo-observability", "depl"
@@ -166,7 +167,7 @@ def main():
     dimg = re.search(r'image:\s*"?([^"\s]+)"?', sh("helm", "template", DEPL, str(root / DEPL_CHART), "-n", NS)).group(1)
     for i in (ch_image, dimg, BUSY):
         if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            sh("docker", "pull", "-q", i)
+            docker_guard.pull_image(i)
     print(f"collector image {dimg}; ClickHouse {ch_image}", flush=True)
     try:
         sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "120s",

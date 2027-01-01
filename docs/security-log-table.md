@@ -108,12 +108,12 @@ The Secret `clickhouse-security-writer-credentials` has to be in the collector's
 
 **What a row holds.** Only the fields in the lists of `templates/_security-logs.tpl`. Every other field is left out, and a text that is left out reads
 `text dropped (N characters)`. An address is stored as its network (`/24`, `/48`), internal addresses too. Query strings are left out. A session id is stored as
-its fingerprint, or not at all.
+its fingerprint, or not at all. Whoever has a session id finds its rows with `concat('sha256:', substring(lower(hex(SHA256(id))), 1, 16))`.
 
 | Source | Kept | Class |
 |---|---|---|
 | gateway | who (user, kind of caller, tenant, team), what (route, agent, tool, method, path, host), the result, the reason of a refusal; the groups only on a refusal | B for a successful call of a signed-in person, or of an agent for one, whose list of groups is readable and holds none of `adminGroups`. Else A, also when the list writes a letter as an escape (`\u0041`). |
-| `authn` | level, message, strategy, refusal, outcome, code, cause, policyCode, audience, session.id, version, kid, keyThumbprint, uptimeSeconds; `name` in the form of a Kubernetes name | A |
+| `authn` | level, message, strategy, refusal, outcome, code, cause, policyCode, audience, the fingerprint of session.id, version, kid, keyThumbprint, uptimeSeconds; `name` in the form of a Kubernetes name | A |
 | `keycloak` | of an event: type, error, realm, client, user id, sign-in method, network, host of the redirect address; the username only of an account that exists. Of another line at WARN or above: its first line up to the first quote, apostrophe, `=`, `: ` or opening bracket, without addresses. Else time, level and logger | A |
 
 For Keycloak: do not set the category `org.keycloak.events` to TRACE, and leave its settings `sanitize` and `quotes` at their defaults. An event that does not
