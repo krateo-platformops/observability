@@ -205,6 +205,11 @@ checks:
   title: HyperDX over the encrypted ClickHouse port (the CA is in the pod with the switch off, the Secret says http or https, refusals)
   was: check-helm4-render.yaml/render
   cmd: ["python3", "tests/hyperdx-tls-render.py", ".", "${HELM3}"]
+- id: reader-endpoints-tls-render
+  title: The address of the readers in their Secrets (http, or https with a CA), and a Job name that follows every value of its pod
+  was: added with clickhouseEndpoints
+  cmd: ["python3", "tests/reader-endpoints-tls-render.py", ".", "${HELM3}"]
+  inputs: ["charts/krateo-observability/templates/_clickhouse-endpoints.tpl"]
 - id: tenant-shipper-helm4
   title: The tenant shipper renders the same under helm 3 and helm 4
   was: check-helm4-render.yaml/render

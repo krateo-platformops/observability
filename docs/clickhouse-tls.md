@@ -95,20 +95,23 @@ within about a minute). A client trusts the CA, not the certificate, so a renewa
    AND is_secure = 0 AND type = 'QueryStart' GROUP BY user` (add `AND interface IN (1, 2)` to leave out the interserver and system queries
    you know). Rows left are clients that are still plain. `is_secure` is a column of `system.query_log` in ClickHouse 26.10 (seen on 26.10.3.7) and is in the column list of 26.8; on any other version check `DESCRIBE system.query_log` first.
 6. Only when every client is on a secure port, set `required: true` (another restart). The plain ports close and the liveness probe
-   moves to the secure native port.
+   moves to the secure native port. `clickhouseEndpoints.portal.tls.enabled` and `clickhouseEndpoints.sandbox.tls.enabled` count here too, each where its reader is in use: with `required` and the switch
+   off, that reader's address is a closed port. The render does not refuse this, because a platform may not use that reader.
 
 Back: `required: false` (restart, plain ports return), then remove `tls` (restart, secure ports close). A client that is still on a secure
-port must have moved back first.
+port must have moved back first; the two readers with a Secret move back with their switches, after `required` is off and before `tls` is removed.
 
 ## Changing the CA
 
 - **A renewed certificate from the same CA** needs nothing at the clients: they trust the CA, not the certificate.
-- **A new CA** changes what every client must trust. The clients read the CA file once, when they start (the Go collectors and sse-proxy when the process starts, `clickhouse-client` when it starts, Node with `NODE_EXTRA_CA_CERTS` when the process is first launched), so a changed CA ConfigMap does nothing to a running client until it is restarted. Every client accepts a file that holds more than one certificate, which is what makes a change without a refusal in between possible. Do it in this order:
+- **A new CA** changes what every client must trust. The clients with a CA file read it once, when they start (the Go collectors and sse-proxy when the process starts, `clickhouse-client` when it starts, Node with `NODE_EXTRA_CA_CERTS` when the process is first launched), so a changed CA ConfigMap does nothing to a running client until it is restarted. Every client accepts a file that holds more than one certificate, which is what makes a change without a refusal in between possible. Do it in this order:
   1. Put **both** certificates, the old and the new one, one after the other, into the key of the CA ConfigMap that the clients use. If a `caBundle` is set for the server, give that Secret both certificates too.
+     Secrets `clickhouse-portal-endpoint` and `clickhouse-sandbox-endpoint` hold a copy of the CA while their switch is on: upgrade this release (a controller that renders with a lookup does it by itself), and where
+     `clickhouseEndpoints.caCertificate` is set put both certificates into that text first. Check that each of the two Secrets has both before step 3. The sandbox check itself reads the ConfigMap in its own namespace: change that one too.
   2. **Restart every long-running client**, so that it reads the file. Collectors: `kubectl rollout restart daemonset/<name>` (node agents), `deployment/<name>` (the cluster, gateway and tail-sampling collectors, and the audit collector without a disk queue) and `statefulset/<name>` (the audit collector with a disk queue), and the tenant shippers; sse-proxy: `kubectl rollout restart deployment/<name>`; HyperDX: `kubectl rollout restart` of its Deployment (the same restart as the one that picks up `NODE_EXTRA_CA_CERTS`). A CronJob needs nothing: each run is a new pod. If `caBundle` was changed, restart ClickHouse and Keeper, one resource at a time (whether the server would read it again without a restart is not measured here).
   3. Only then give the server the certificate issued by the new CA (the Secret named in `serverCertSecret`, or the issuer of the Certificate). The server serves it without a restart within about a minute.
   4. Check: the query of step 5 above (`is_secure`) must keep showing the secure clients, and the clients' logs must show no handshake error.
-  5. Last, take the old certificate out of the CA ConfigMap (and the `caBundle` Secret) and restart the clients and the resources once more.
+  5. Last, take the old certificate out of the CA ConfigMap (and the `caBundle` Secret) and restart the clients and the resources once more. Take it out of `caCertificate` too, and upgrade this release again.
 
 ## Keeper
 
@@ -126,6 +129,53 @@ port must have moved back first.
 - Way back: `enabled: false` and remove the annotation (the upgrade restarts HyperDX); the stored address returns to `http://...:8123` and the plain port must still be open. Do not close the plain ports (`required`) while HyperDX is on the plain one.
 - Not covered: HyperDX to MongoDB stays plain.
 
+## The readers with a Secret
+
+Two readers take ClickHouse's address and their login from a Secret of this chart: snowplow from `clickhouse-portal-endpoint`, the sandbox check from `clickhouse-sandbox-endpoint`. Their address can be https (`0.1.148`):
+
+```yaml
+clickhouseEndpoints:
+  portal: {tls: {enabled: true}}       # clickhouse-portal-endpoint
+  sandbox: {tls: {enabled: true}}      # clickhouse-sandbox-endpoint
+  caConfigMap: {name: krateo-internal-ca, key: ca.crt}   # the default
+  caCertificate: ""                    # or the CA as PEM text, which comes first
+```
+
+| | `enabled: false` (default) | `enabled: true` |
+|---|---|---|
+| `server-url` | `http://<headless service>.<namespace>.svc:8123` | `https://<headless service>.<namespace>.svc:8443` |
+| `certificate-authority-data` | not there | the CA's PEM as base64 text, as in a kubeconfig (so base64 twice in the Secret's `data`) |
+| `username`, `password` | the reader's login | the same |
+
+There is one switch for each Secret, because the two readers belong to different programs and change over, and go back, one at a time.
+
+- **The portal's Secret.** snowplow (read in its source at 1.12.102 and 1.12.113) needs nothing else: it reads the Secret again for a request, trusts only the CA in the key, and checks that the certificate is for the host in `server-url`.
+  The certificate this chart asks cert-manager for has that name; one of your own needs `<headless service>.<namespace>.svc`.
+- **The sandbox's Secret.** The sandbox check (the blueprint-sandbox chart, read at 0.2.175) has a switch of its own, `verdict.clickhouse.tls.enabled`, and takes the CA from a ConfigMap in its own namespace (`verdict.clickhouse.tls.caConfigMap`, key
+  `ca.crt`), not from this Secret. **Set both switches together, and take both back together.** With its switch on and http here it makes no call; with its switch off and https here it does not know the CA and its
+  calls fail. In both cases a run gets no verdict, and none is made up. Put the ConfigMap into its namespace first.
+- **What is refused at render.** A switch while `clickstack.clickhouse.cluster.spec.settings.tls.enabled` is not true: nothing would listen on 8443. A switch without a CA: no ConfigMap, no such key, an empty one, or a text that is not in PEM form: the BEGIN line, lines of base64 and the END line, each on a line of its own and not indented. A certificate on one line is refused,
+  and so is one broken block beside a good one. CRLF line ends are taken. Whether the base64 is a certificate inside is not checked: list all of them with `openssl crl2pkcs7 -nocrl -certfile ca.crt | openssl pkcs7 -print_certs -noout` (`openssl x509` reads only the first one).
+  An https address is never written without a CA beside it.
+- **A render that has no cluster to ask.** The ConfigMap is looked up at each render. `helm template`, a dry run on the client side and a controller that renders without a lookup find nothing and are refused, also when the ConfigMap is there. Give them the CA as text in
+  `caCertificate`. It comes before the ConfigMap, so leave it empty where the lookup works.
+- **The ConfigMap disappears while a switch is on.** The render is refused, and with it the **whole release**: nothing of this chart is installed, updated or repaired until the CA is there again. The two Secrets stay as they are and the readers go on
+  with their copy. Bring the ConfigMap back, or set `caCertificate`. The same holds for a first installation: create the ConfigMap before it.
+- **A change of the CA.** The Secret holds a copy. It follows the ConfigMap at the next upgrade of this release, or the next time a controller renders it with a lookup, and not by itself. So in step 1 of "Changing the CA" (both certificates in the ConfigMap)
+  upgrade this release as well, check that the Secret has both, and only then change the server's certificate. Upgrade once more when the old one is taken out. With `caCertificate` you change the text by hand; the alerts on
+  certificate authorities watch the ConfigMaps given to the certificate probe and not this text. A renewed
+  certificate from the same CA needs nothing.
+- **Restarts.** None: the switches change the two Secrets and no other object.
+- **Order.** ClickHouse's own TLS first, in an upgrade of its own, then these switches. Before you set `required`, the switch of each reader in use has to be on, or that reader reaches nothing (the render
+  does not refuse it). The way back is the reverse: `required` off, these switches off (the sandbox's together with its own), then ClickHouse's TLS off. Before you go back to a chart version before `0.1.148`, take the whole `clickhouseEndpoints` block out
+  of the values: the schema of those versions refuses it, also with both switches off.
+- **The fixed address elsewhere.** The `servers` entries of `files/sandbox-verdict.openapi.yaml` name both forms; nothing reads them. The Service `krateo-clickstack-api` leads to HyperDX and not to ClickHouse.
+
+## Changing `clickhouseClient.tls`
+
+The schema Job's name covers its whole pod (`0.1.148`), so this value can change, forward and back, without a new chart version. Up to `0.1.147` the name left it out, and Kubernetes refuses to change the pod of a Job (`field is immutable`): change the value there
+only together with the chart version.
+
 ## Not yet covered by the option
 
 Every chart of this repository that runs a ClickHouse client has the switch. A client from another chart is not covered here: before you set
@@ -139,7 +189,7 @@ derive their egress port from their ClickHouse port value follow it.
 
 ## Tests
 
-`tests/clickstack-render.py` (section 9) holds the render: off is unchanged, the refusals each beside a valid control, the Certificate's
+`tests/reader-endpoints-tls-render.py`, `tests/reader-endpoints-tls-docker.py` and `tests/schema-job-name-kind.py` hold the two sections about the readers with a Secret and about `clickhouseClient.tls`. `tests/clickstack-render.py` (section 9) holds the render: off is unchanged, the refusals each beside a valid control, the Certificate's
 names. `tests/clickstack-upgrade-kind.py --tls` upgrades a running stack with TLS on and then holds: plain clients still work, a right CA
 is accepted, a wrong CA, no CA and a wrong name are refused, a renewed certificate is served without a restart, `required` closes
 the plain ports, and the way back.

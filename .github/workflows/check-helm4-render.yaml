@@ -38,6 +38,7 @@ on:
       - "charts/krateo-sse-proxy/**"
       - "tests/clickhouse-client-tls-docker.py"
       - "tests/hyperdx-tls-docker.py"
+      - "tests/reader-endpoints-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
@@ -62,6 +63,7 @@ on:
       - "charts/krateo-sse-proxy/**"
       - "tests/clickhouse-client-tls-docker.py"
       - "tests/hyperdx-tls-docker.py"
+      - "tests/reader-endpoints-tls-docker.py"
       - "charts/otel-collector-deployment/**"
       - "charts/otel-collector-tailsampling/**"
       - "charts/otel-collector-gateway/**"
@@ -153,3 +155,23 @@ jobs:
         run: pip install --quiet pyyaml
       - name: HyperDX through the change-over, counted in the server
         run: python3 -u tests/hyperdx-tls-docker.py . --results "$RUNNER_TEMP/hyperdx"
+
+  # The readers that take ClickHouse's address, login and CA from a Secret: read over https with nothing but the rendered Secret; a wrong CA, no CA and another name are refused.
+  readers-counted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The readers' Secrets over https, with the controls
+        run: python3 -u tests/reader-endpoints-tls-docker.py . --results "$RUNNER_TEMP/readers"

@@ -271,6 +271,24 @@ hyperdxClickhouse:
       name: krateo-internal-ca
       key: ca.crt
 
+# clickhouseEndpoints (0.1.148): the address in the two Secrets that a reader takes its address and login from. portal: clickhouse-portal-endpoint; sandbox:
+# clickhouse-sandbox-endpoint. Each has a switch of its own, because the readers change over, and go back, one at a time. false: server-url is http://<headless service>.<namespace>.svc:8123,
+# as before. true: https://<headless service>.<namespace>.svc:8443 and one key more, certificate-authority-data (the base64 text of the CA's PEM), with which the reader checks the
+# server's certificate. Needs clickstack.clickhouse.cluster.spec.settings.tls.enabled, in an earlier step. No pod restarts for it. docs/clickhouse-tls.md, "The readers with a Secret".
+# The CA: the key of a ConfigMap in this release's namespace, looked up at each render, or its PEM as text in caCertificate, which comes first when it is set (for a render that has
+# no cluster to ask). The render is refused without one. The Secret has a copy: after a change of the CA it is the old one until the next upgrade of this release.
+clickhouseEndpoints:
+  portal:
+    tls:
+      enabled: false
+  sandbox:
+    tls:
+      enabled: false
+  caConfigMap:
+    name: krateo-internal-ca
+    key: ca.crt
+  caCertificate: ""
+
 # maintenanceSync (0.1.109): the CronJob that copies the declared MaintenanceWindow objects (observability.krateo.io/v1alpha1, a
 # cluster-scoped kind shipped by the alert-provider-crds chart) into ClickHouse, table krateo_maintenance_windows, which the
 # maintenance-aware SLO statements and the dashboard's maintenance tiles read (templates/maintenance-sync.yaml, files/maintenance-sync.sh,

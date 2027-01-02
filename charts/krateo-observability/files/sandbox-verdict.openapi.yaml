@@ -13,6 +13,8 @@ info:
 servers:
   - url: http://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:8123
     description: The ClickHouse HTTP port, as in Secret clickhouse-sandbox-endpoint (server-url).
+  - url: https://krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc:8443
+    description: The same with clickhouseEndpoints.sandbox.tls.enabled (docs/clickhouse-tls.md).
 security:
   - clickhouseBasic: []
 paths:

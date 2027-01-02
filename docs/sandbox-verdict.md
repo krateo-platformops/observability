@@ -23,6 +23,7 @@ and whether the service said it was healthy. It is a ClickHouse `predefined_quer
 - The OpenAPI 3 document: `charts/krateo-observability/files/sandbox-verdict.openapi.yaml`, the contract of the call
   (`GET /sandbox-verdict`, basic authentication, response 200). The consumer is a platform Job that calls the endpoint
   directly; nothing is generated from the document.
+- The address can be https: `clickhouseEndpoints.sandbox.tls.enabled` (`0.1.148`), together with the caller's own switch, see [clickhouse-tls](clickhouse-tls.md#the-readers-with-a-secret).
 - The login: Secret `clickhouse-sandbox-endpoint` (`server-url`, `username`, `password`), the ClickHouse user
   `sandbox-reader`. Secret `sandbox-reader` holds the same login with `password_sha256_hex`, and stays in the release
   namespace (ClickHouse reads its hash there).
