@@ -1,0 +1,32 @@
+{{- /*
+The operator has its rights in the namespaces it watches. Two upstream values make that one setting, and this file keeps them together:
+  operator.rbac.namespaced: true               upstream renders the manager's rights as a Role in the release namespace
+  operator.controller.watchNamespaces: [...]   the namespaces the operator watches (WATCH_NAMESPACE); empty = all of them
+With one and not the other the operator asks for what it may not read, or has rights where it does not look: such values do not render.
+For every further namespace of the list this file renders the same Role and RoleBinding as upstream's, read from upstream's own templates.
+*/ -}}
+{{- $op := .Subcharts.operator }}
+{{- $release := .Release.Namespace }}
+{{- $watch := ($op.Values.controller).watchNamespaces | default list }}
+{{- if hasKey (($op.Values.manager).envOverrides | default dict) "WATCH_NAMESPACE" }}
+  {{- fail "clickhouse-operator: set the watched namespaces in operator.controller.watchNamespaces, not WATCH_NAMESPACE in operator.manager.envOverrides: the operator's rights are made from that list" }}
+{{- end }}
+{{- if ($op.Values.rbac).namespaced }}
+  {{- if not (has $release $watch) }}
+    {{- fail (printf "clickhouse-operator: operator.controller.watchNamespaces is %s and the release namespace is %q. The operator has its rights in the namespaces of that list, and the release namespace must be one of them. Set operator.controller.watchNamespaces to [%s], and add every other namespace with a ClickHouseCluster or a KeeperCluster. To watch all namespaces set operator.rbac.namespaced to false and operator.controller.watchNamespaces to []" (toJson $watch) $release $release) }}
+  {{- end }}
+  {{- $role := include "clickhouse-operator/charts/operator/templates/rbac/manager-role.yaml" $op | fromYaml }}
+  {{- $binding := include "clickhouse-operator/charts/operator/templates/rbac/manager-rolebinding.yaml" $op | fromYaml }}
+  {{- if not (and (eq ($role.kind | default "") "Role") $role.rules (eq ($binding.kind | default "") "RoleBinding") $binding.subjects) }}
+    {{- fail "clickhouse-operator: the upstream chart's manager Role and RoleBinding are not where this chart reads them (templates/rbac/manager-role.yaml, manager-rolebinding.yaml)" }}
+  {{- end }}
+  {{- range $ns := without $watch $release | uniq }}
+    {{- range $object := list $role $binding }}
+      {{- $_ := set $object.metadata "namespace" $ns }}
+---
+{{ toYaml $object }}
+    {{- end }}
+  {{- end }}
+{{- else if $watch }}
+  {{- fail (printf "clickhouse-operator: operator.rbac.namespaced is false, so the operator has its rights in all namespaces, and it would watch only %s. Set operator.rbac.namespaced to true, or operator.controller.watchNamespaces to [] to watch all namespaces" (toJson $watch)) }}
+{{- end }}

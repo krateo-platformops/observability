@@ -101,6 +101,11 @@ checks:
   was: check-slo-defaults.yaml/compare
   unittest: {"chart": "charts/clickhouse-operator", "min_cases": 1}
   inputs: ["charts/clickhouse-operator/Chart.yaml"]
+- id: clickhouse-operator-rights-render
+  title: 'The ClickHouse operator has its rights in the namespaces it watches, and values that separate the two do not render'
+  was: added with the operator's rights by namespace
+  cmd: ["python3", "tests/clickhouse-operator-rights-render.py", "."]
+  inputs: ["charts/clickhouse-operator/values.yaml"]
 - id: sse-proxy-render
   title: 'krateo-sse-proxy: every knob renders as specified'
   was: check-sse-proxy-render.yaml/render

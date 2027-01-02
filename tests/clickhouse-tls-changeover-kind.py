@@ -352,7 +352,7 @@ spec: {ca: {secretName: krateo-root-ca-key-pair}}
     ca = base64.b64decode(k("get", "secret", ROOT_SECRET, "-o", "jsonpath={.data.tls\\.crt}", ns="cert-manager").stdout).decode()
     k("create", "ns", NS, check_=False)
     k("apply", "-f", "-", input_=yaml.safe_dump({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": CA_CM}, "data": {"ca.crt": ca}}))
-    helm("upgrade", "--install", "ch-operator", str(ROOT / "charts/clickhouse-operator"), "-n", "clickhouse-operator", "--create-namespace", "--wait", "--timeout", "10m")
+    helm("upgrade", "--install", "ch-operator", str(ROOT / "charts/clickhouse-operator"), "-n", "clickhouse-operator", "--create-namespace", "--set", f"operator.controller.watchNamespaces={{clickhouse-operator,{NS}}}", "--wait", "--timeout", "10m")
     docs = [d for d in render([]) if d["kind"] in FIRST_KINDS]
     apply(docs, "first")
     wait("ClickHouse and Keeper pods Ready", lambda: pod_ready(CH_POD) and pod_ready(KP_POD), 900, 5)

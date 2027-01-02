@@ -46,13 +46,13 @@ spec:
             capabilities:
               drop: [ALL]
           {{- $mem := include "krateo-otlp-receiver.goMemLimit" . }}
-          {{- if or $mem (not .Values.auth.insecureNoToken) }}
+          {{- if or $mem (include "krateo-otlp-receiver.token" .) }}
           env:
             {{- if $mem }}
             - name: GOMEMLIMIT
               value: {{ $mem | quote }}
             {{- end }}
-            {{- if not .Values.auth.insecureNoToken }}
+            {{- if include "krateo-otlp-receiver.token" . }}
             - name: OTLP_RECEIVER_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -91,6 +91,11 @@ spec:
             - name: tls
               mountPath: /etc/otlp-receiver/tls
               readOnly: true
+            {{- if include "krateo-otlp-receiver.certManager" . }}
+            - name: client-ca
+              mountPath: /etc/otlp-receiver/client-ca
+              readOnly: true
+            {{- end }}
             {{- end }}
             {{- if .Values.store.enabled }}
             - name: store
@@ -106,8 +111,17 @@ spec:
         {{- if not .Values.tls.insecurePlaintext }}
         - name: tls
           secret:
-            secretName: {{ .Values.tls.existingSecret.name }}
+            secretName: {{ ternary (printf "%s-server" (include "krateo-otlp-receiver.fullname" .)) .Values.tls.existingSecret.name (eq (include "krateo-otlp-receiver.certManager" .) "true") }}
             defaultMode: 0440
+        {{- if include "krateo-otlp-receiver.certManager" . }}
+        # Empty until the publisher in the sender's namespace has written it: the pod waits.
+        - name: client-ca
+          configMap:
+            name: {{ include "krateo-otlp-receiver.fullname" . }}-client-ca-public
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
         {{- end }}
         {{- if .Values.store.enabled }}
         - name: store

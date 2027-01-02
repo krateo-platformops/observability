@@ -6,9 +6,16 @@ tls:
   cert_file: /etc/otlp-receiver/tls/tls.crt
   key_file: /etc/otlp-receiver/tls/tls.key
   min_version: "1.2"
+  {{- if include "krateo-otlp-receiver.certManager" . }}
+  # Who shows no certificate of this CA is refused. The file is looked at again at a connection, at most once a second.
+  client_ca_file: /etc/otlp-receiver/client-ca/ca.crt
+  client_ca_file_reload: true
+  reload_interval: {{ .Values.certManager.reloadInterval }}
+  {{- else }}
   reload_interval: 1h
+  {{- end }}
 {{- end }}
-{{- if not .Values.auth.insecureNoToken }}
+{{- if include "krateo-otlp-receiver.token" . }}
 auth:
   authenticator: bearertokenauth
 {{- end }}
@@ -25,7 +32,7 @@ data:
     extensions:
       health_check:
         endpoint: 0.0.0.0:13133
-      {{- if not .Values.auth.insecureNoToken }}
+      {{- if include "krateo-otlp-receiver.token" . }}
       # `tokens` and not `filename` or `token`: an entry of this list is compared whole. The other two take the first word of each line, so that a
       # value with "Bearer" in front would make that word the token.
       bearertokenauth:
@@ -61,7 +68,7 @@ data:
         logs:
           log_record:
             - attributes["event.name"] == "audit"
-      {{- if not .Values.auth.insecureNoToken }}
+      {{- if include "krateo-otlp-receiver.token" . }}
       # In no pipeline. It is here because its configuration is checked before anything is opened: with a token shorter than 32 bytes, or an empty
       # one, the collector does not start, and the error names this processor and the length, never the value.
       redaction/the_token_needs_32_characters:
@@ -102,7 +109,7 @@ data:
       {{- end }}
 
     service:
-      extensions: [health_check{{ if not .Values.auth.insecureNoToken }}, bearertokenauth{{ end }}]
+      extensions: [health_check{{ if include "krateo-otlp-receiver.token" . }}, bearertokenauth{{ end }}]
       pipelines:
         logs:
           receivers: [otlp]

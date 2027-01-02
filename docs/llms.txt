@@ -4,7 +4,7 @@
 # krateo-platformops/otel-collector and krateo-platformops/sse-proxy, versioned at the
 # IMAGE tags the charts pin. Read this repo's docs at the tag matching the deployed
 # chart version (cluster-observable from CompositionDefinition.spec.chart.version).
-# Current chart pins: clickhouse-operator 0.1.0, mongodb-operator 0.1.0,
+# Current chart pins: clickhouse-operator 0.1.8, mongodb-operator 0.1.0,
 # krateo-observability 0.1.11, otel-collector-deployment 0.3.3,
 # otel-collector-daemonset 0.1.5, krateo-sse-proxy 0.1.6.
 docs/index.md: the map — what this chart repo is + links to everything below
@@ -32,7 +32,7 @@ examples/standalone-operators/mongodb-values.yaml: MongoDB operator overrides �
 ops/README.md: index of the deployment-adjacent reference config folded in from the former code repo
 compositiondefinition.yaml: registers the wrapper standalone (outside the installer)
 # Charts (ground truth for every doc claim; read values.yaml comment blocks):
-charts/clickhouse-operator/values.yaml: operator wrapper — webhook + cert-manager off; operator: passthrough over clickhouse-operator-helm 0.0.5
+charts/clickhouse-operator/values.yaml: operator wrapper — webhook + cert-manager off; rights in the watched namespaces; operator: passthrough over clickhouse-operator-helm 0.0.7
 charts/mongodb-operator/values.yaml: operator wrapper — empty passthrough over community-operator 0.13.0 (operator: {})
 charts/krateo-observability/values.yaml: the ClickStack wrapper surface + the /events handler + retention TTLs
 charts/otel-collector-deployment/values.yaml: cluster-level collector (events + cluster metrics, compositionresolver)

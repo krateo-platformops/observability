@@ -5,6 +5,33 @@
   "additionalProperties": false,
   "properties": {
     "global": {"type": "object", "additionalProperties": true, "description": "Global values shared across charts."},
+    "certManager": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Certificates of both sides from cert-manager, without a Secret made by hand. Needs cert-manager in the cluster.",
+      "properties": {
+        "enabled": {"type": "boolean", "description": "Issue and renew them, and accept only senders with a certificate of the client CA. Takes the place of tls.existingSecret and auth.existingSecret."},
+        "duration": {"type": "string", "description": "How long a certificate is valid, in hours (2160h)."},
+        "renewBefore": {"type": "string", "description": "How long before its end it is renewed, in hours (720h)."},
+        "reloadInterval": {"type": "string", "description": "How often the receiver reads its own certificate again (5m)."},
+        "publisher": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The pod on each side that hands the public certificate of its CA to the other side.",
+          "properties": {
+            "image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "repository": {"type": "string"},
+                "tag": {"type": "string"},
+                "pullPolicy": {"type": "string", "enum": ["Always", "IfNotPresent", "Never"]}
+              }
+            }
+          }
+        }
+      }
+    },
     "tls": {
       "type": "object",
       "additionalProperties": false,
@@ -13,7 +40,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "name": {"type": "string", "description": "The kubernetes.io/tls Secret of the server certificate. Required unless insecurePlaintext is true."}
+            "name": {"type": "string", "description": "The kubernetes.io/tls Secret of the server certificate. Required unless insecurePlaintext or certManager.enabled is true."}
           }
         },
         "insecurePlaintext": {"type": "boolean", "description": "No TLS. Only together with auth.insecureNoToken."}
@@ -27,7 +54,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "name": {"type": "string", "description": "The Secret of the bearer token. Required unless insecureNoToken is true."},
+            "name": {"type": "string", "description": "The Secret of the bearer token. Required unless insecureNoToken or certManager.enabled is true."},
             "key": {"type": "string", "description": "Its key. The value is the token alone, without the word Bearer and without a line break, at least 32 letters and digits."}
           }
         },

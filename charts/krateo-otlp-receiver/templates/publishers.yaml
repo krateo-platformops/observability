@@ -1,0 +1,184 @@
+{{- /*
+  certManager.enabled: each side has to know the other side's CA certificate. That certificate is public; its private key never leaves its namespace.
+  On each side one small pod has the certificate mounted, and nothing else of that Secret, and writes it into ONE object of the other namespace, which
+  this chart creates without content: a Secret for the sender (otel-collector-export reads a CA from a Secret), a ConfigMap for this receiver.
+  Its account may `patch` that one object by name. It can read no other Secret.
+*/}}
+{{- if include "krateo-otlp-receiver.certManager" . }}
+{{- $name := include "krateo-otlp-receiver.fullname" . }}
+{{- $pub := printf "%s-publisher" $name }}
+{{- $script := .Files.Get "files/publish.py" }}
+{{- $image := .Values.certManager.publisher.image }}
+{{- range $side := list
+  (dict "who" "server" "from" .Release.Namespace "to" .Values.sender.namespace "kind" "Secret" "resource" "secrets" "field" "stringData")
+  (dict "who" "client" "from" .Values.sender.namespace "to" .Release.Namespace "kind" "ConfigMap" "resource" "configmaps" "field" "data") }}
+{{- $target := printf "%s-%s-ca-public" $name $side.who }}
+---
+# Written by the publisher in {{ $side.from }}: the public certificate of the {{ $side.who }} CA, key ca.crt. No private key.
+apiVersion: v1
+kind: {{ $side.kind }}
+metadata:
+  name: {{ $target }}
+  namespace: {{ $side.to }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $target }}
+  namespace: {{ $side.to }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [{{ $side.resource }}]
+    resourceNames: [{{ $target }}]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $target }}
+  namespace: {{ $side.to }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $target }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $pub }}
+    namespace: {{ $side.from }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $pub }}
+  namespace: {{ $side.from }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $pub }}
+  namespace: {{ $side.from }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+data:
+  publish.py: {{ $script | toJson }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $pub }}
+  namespace: {{ $side.from }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "krateo-otlp-receiver.publisherLabels" $ | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/script: {{ $script | sha256sum | quote }}
+      labels:
+        {{- include "krateo-otlp-receiver.publisherLabels" $ | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $pub }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: publisher
+          image: "{{ $image.repository }}:{{ $image.tag }}"
+          imagePullPolicy: {{ $image.pullPolicy }}
+          command: ["python3", "-I", "-S", "-u", "/script/publish.py"]
+          env:
+            - name: TARGET
+              value: /api/v1/namespaces/{{ $side.to }}/{{ $side.resource }}/{{ $target }}
+            - name: FIELD
+              value: {{ $side.field }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Ready = the last write was accepted.
+          readinessProbe:
+            exec:
+              command: ["test", "-e", "/state/published"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            limits: {cpu: 100m, memory: 64Mi}
+            requests: {cpu: 5m, memory: 24Mi}
+          volumeMounts:
+            - name: script
+              mountPath: /script
+              readOnly: true
+            - name: source
+              mountPath: /source
+              readOnly: true
+            - name: state
+              mountPath: /state
+      volumes:
+        - name: script
+          configMap:
+            name: {{ $pub }}
+        # Only ca.crt. It is the CA of the certificate that is in use, as cert-manager wrote it when it issued that one.
+        - name: source
+          secret:
+            secretName: {{ $name }}-{{ $side.who }}
+            defaultMode: 0440
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: state
+          emptyDir:
+            sizeLimit: 1Mi
+      {{- with $.Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if $.Values.networkPolicy.enabled }}
+---
+# Nobody connects to the publisher. What it may open is not limited here: it speaks to the Kubernetes API server only, whose address a chart cannot know.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $pub }}
+  namespace: {{ $side.from }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "krateo-otlp-receiver.publisherLabels" $ | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress: []
+{{- end }}
+{{- end }}
+{{- end }}

@@ -72,6 +72,7 @@ render itself checks everything the schema cannot (below).
 | `destinations[].tls.caSecretRef.name` / `.key` | string | none | A PEM CA bundle from a Secret, to verify the server with. Both or neither. |
 | `destinations[].tls.clientCertSecretRef.name` | string | none | Mutual TLS: the Secret holding the client certificate and key. |
 | `destinations[].tls.clientCertSecretRef.certKey` / `.keyKey` | string | `tls.crt` / `tls.key` | The Secret keys of the PEM certificate and private key. |
+| `destinations[].tls.reloadInterval` | string | none | How often the client certificate and key are read again, such as `5m`. Omitted: at the start only. Needs `clientCertSecretRef`. |
 | `destinations[].compression` | string | `gzip` | `gzip` or `none`. |
 | `destinations[].timeout` | string | `10s` | One export request. |
 | `externalSecrets` | list of objects | `[]` | ExternalSecrets (`external-secrets.io/v1`) this chart renders, each creating the Secret a destination's `secretKeyRef`, `caSecretRef` or `clientCertSecretRef` names. Empty: nothing is rendered and the Secrets are the operator's own. |
@@ -217,7 +218,8 @@ non-empty strings, a name listed twice, a flag that is not true/false, `fields.m
         - {name: Authorization, secretKeyRef: {name: export-credentials, key: authorization}}
   ```
 - A Secret that changes is **not seen until the pod restarts**: the pod's `checksum/config` follows the ConfigMap, and the
-  Secret's values are not in it.
+  Secret's values are not in it. The one exception is a client certificate with `tls.reloadInterval` (from 0.1.11): a renewed one is used for the
+  connections opened after that time. The CA of `caSecretRef` is read at the start only.
 
 ## What leaves and what never leaves
 

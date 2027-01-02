@@ -89,7 +89,8 @@ Order matters: the two operators first (they install the `ClickHouseCluster` / `
 `otel-clickhouse-credentials` Secret both collectors mount), collectors after. The MongoDB
 operator watches its **own namespace** by default, so install it where the `MongoDBCommunity`
 CR will live (here `krateo-system`) or set `operator.watchNamespace: "*"`; the ClickHouse
-operator watches all namespaces at defaults. The hardcoded ClickHouse Service references
+operator, from 0.1.8, watches `krateo-system` by default; for another or several namespaces see
+[configuration](./configuration.md#the-namespaces-of-the-operator). The hardcoded ClickHouse Service references
 (`krateo-clickstack-clickhouse-clickhouse-headless.krateo-system.svc`) assume the
 `krateo-system` namespace and the wrapper's `clickstack.fullnameOverride: krateo-clickstack`
 — see [configuration](./configuration.md) before deviating.

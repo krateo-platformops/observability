@@ -1,0 +1,86 @@
+{{- /*
+  certManager.enabled: everything both sides need, without a Secret made by a person. Two certificate authorities, for this pair only, each with its
+  private key in its own namespace:
+    here ................ the server CA and the certificate of this receiver;
+    sender.namespace .... the client CA and the certificate the sender shows. This receiver accepts certificates of that CA and no others.
+  A cert-manager Issuer signs for its own namespace only, so nobody can get a certificate of either CA from another namespace.
+  The CAs keep their key when they are renewed (rotationPolicy Never), so what the other side has already still verifies the new certificates.
+*/}}
+{{- if include "krateo-otlp-receiver.certManager" . }}
+{{- $name := include "krateo-otlp-receiver.fullname" . }}
+{{- $host := printf "%s.%s.svc" $name .Release.Namespace }}
+{{- range $side := list (dict "ns" .Release.Namespace "who" "server" "names" (list $host (printf "%s.cluster.local" $host))) (dict "ns" .Values.sender.namespace "who" "client") }}
+{{- $ca := printf "%s-%s-ca" $name $side.who }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $name }}-selfsigned
+  namespace: {{ $side.ns }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $ca }}
+  namespace: {{ $side.ns }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $ca }}
+  secretName: {{ $ca }}
+  # Ten years, renewed after five: who still holds the old one has five years to read the new one.
+  duration: 87600h
+  renewBefore: 43800h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Never
+  usages: [digital signature, cert sign, crl sign]
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: {{ $name }}-selfsigned
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $ca }}
+  namespace: {{ $side.ns }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $ca }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}-{{ $side.who }}
+  namespace: {{ $side.ns }}
+  labels:
+    {{- include "krateo-otlp-receiver.labels" $ | nindent 4 }}
+spec:
+  commonName: {{ $name }}-{{ $side.who }}
+  secretName: {{ $name }}-{{ $side.who }}
+  duration: {{ $.Values.certManager.duration }}
+  renewBefore: {{ $.Values.certManager.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages: [digital signature, {{ $side.who }} auth]
+  {{- with $side.names }}
+  dnsNames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: {{ $ca }}
+{{- end }}
+{{- end }}

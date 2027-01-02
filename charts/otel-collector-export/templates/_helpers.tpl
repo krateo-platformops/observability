@@ -221,6 +221,16 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- if and (eq $protocol "http") $insecure -}}
 {{- fail (printf "otel-collector-export: %s.tls.insecure is for protocol grpc only; for protocol http, write the endpoint as http://... (and note that headers are refused on a plaintext destination)." $at) -}}
 {{- end -}}
+{{- $reload := "" -}}
+{{- if and (hasKey $tls "reloadInterval") (not (kindIs "invalid" $tls.reloadInterval)) -}}{{- $reload = $tls.reloadInterval -}}{{- end -}}
+{{- if $reload -}}
+{{- if not (and (kindIs "string" $reload) (regexMatch "^[1-9][0-9]*(s|m|h)$" $reload)) -}}
+{{- fail (printf "otel-collector-export: %s.tls.reloadInterval %s is not valid: use a duration such as 5m." $at (toString $reload | quote)) -}}
+{{- end -}}
+{{- if not $ccName -}}
+{{- fail (printf "otel-collector-export: %s.tls.reloadInterval is set without tls.clientCertSecretRef: only the client certificate is read again, never the CA." $at) -}}
+{{- end -}}
+{{- end -}}
 {{- $plain := or (and (eq $protocol "grpc") $insecure) (and (eq $protocol "http") (hasPrefix "http://" $endpoint)) -}}
 {{- if and $plain (or $caName $ccName $skip) -}}
 {{- fail (printf "otel-collector-export: %s sends in plaintext (tls.insecure, or an http:// endpoint), so it cannot also set a CA, a client certificate or insecureSkipVerify: they would be ignored." $at) -}}
@@ -273,7 +283,7 @@ values.yaml, because Helm replaces a list whole: an entry the user writes never 
 {{- if $caName -}}{{- $caOut = dict "name" $caName "key" $caKey -}}{{- end -}}
 {{- $ccOut := dict -}}
 {{- if $ccName -}}{{- $ccOut = dict "name" $ccName "certKey" $ccCert "keyKey" $ccKey -}}{{- end -}}
-{{- $out = append $out (dict "name" $name "endpoint" $endpoint "protocol" $protocol "signals" $signals "compression" $compression "timeout" $timeout "headers" $headers "insecure" $insecure "skipVerify" $skip "ca" $caOut "cert" $ccOut) -}}
+{{- $out = append $out (dict "name" $name "endpoint" $endpoint "protocol" $protocol "signals" $signals "compression" $compression "timeout" $timeout "headers" $headers "insecure" $insecure "skipVerify" $skip "ca" $caOut "cert" $ccOut "reload" $reload) -}}
 {{- end -}}
 
 {{- $scope := dict -}}
@@ -535,6 +545,7 @@ No secret value is ever in this text, so it is safe in a ConfigMap.
 {{- if $dest.cert -}}
 {{- $_ := set $tls "cert_file" (printf "%s/%s" (include "otel-collector-export.certDir" $dest.name) $dest.cert.certKey) -}}
 {{- $_ := set $tls "key_file" (printf "%s/%s" (include "otel-collector-export.certDir" $dest.name) $dest.cert.keyKey) -}}
+{{- with $dest.reload -}}{{- $_ := set $tls "reload_interval" . -}}{{- end -}}
 {{- end -}}
 {{- if $dest.skipVerify -}}{{- $_ := set $tls "insecure_skip_verify" true -}}{{- end -}}
 {{- if $tls -}}{{- $_ := set $ex "tls" $tls -}}{{- end -}}

@@ -27,7 +27,10 @@ type: application
 # 0.1.10 (also), for EVERY installation: the export's memory limits. GOMEMLIMIT is 80% of the container's memory limit; the memory limiter refuses from 45% (it was 55%); an exporter with its queue in memory sends requests of at most 4 MiB, so the second copy each consumer makes is bounded; the receivers' limit of 4 MiB for one request, the collector's default until now, is written down. No value added, renamed or removed. See docs/export.md, "Memory".
 # 0.1.10: the export's queue can be kept on disk: `delivery.queueStorage` (default off: the render is that of 0.1.9 apart from the memory limits, the icon and this version in the labels and the checksum/config annotation they feed). true renders a StatefulSet (a volume per replica) instead of the Deployment, a headless Service, and a queue per destination and kind limited in bytes (`queueBytes`) in a file. An init container (the k8s-sidecar image krateo-observability runs) moves aside a queue file the collector could not open. Added value paths: delivery.queueStorage.{enabled,size,storageClassName,queueBytes,fsync,fileCheck.image.{repository,tag,pullPolicy}}. No value renamed or removed. See docs/export.md, "The queue on disk", for the way there and back.
 # 0.1.10 (also): the collector's own counters of records not delivered can go to the store, for an alert: `selfTelemetry.endpoint` (default empty: nothing is sent and the render is unchanged) names an OTLP/gRPC receiver of a collector that writes metrics to the store. One metric, krateo_export_records_lost. Added value paths: selfTelemetry.{enabled,endpoint,intervalSeconds,peers}.
-version: 0.1.10
+# 0.1.11: `destinations[].tls.reloadInterval` (default: omitted, the render is that of 0.1.10 apart from this version in the labels and the checksum/config
+# annotation they feed): the client certificate and its key are read again from the mounted Secret at a new connection, so a renewed certificate needs no
+# restart. Refused without clientCertSecretRef. The CA is still read at the start only. Added value path: destinations[].tls.reloadInterval. None renamed or removed.
+version: 0.1.11
 # The collector this chart runs: keep equal to the other collector charts' appVersion.
 appVersion: "0.167.0"
 home: https://krateo.io

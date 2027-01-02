@@ -787,7 +787,9 @@ def alert_tools(srv, on):
         return "quiet" if n == "0" else "fires" if n == "5" else n
 
     def look():
-        """One more row of the check table, by the view itself."""
+        """One more row of the check table, by the view itself. checked_at has whole seconds: a second row in the same one would be as new as the first, so the next second is waited for."""
+        if not wait(lambda: srv.s(f"SELECT now() > maxIf(checked_at, checked_at <= now()) FROM {CHECK}") == "1", 5):
+            return False
         n = int(srv.s(f"SELECT count() FROM {CHECK}"))
         srv.s("SYSTEM FLUSH LOGS")
         srv.s(f"SYSTEM REFRESH VIEW {CHECKER}")

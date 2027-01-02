@@ -8,7 +8,13 @@ type: application
 # namespace of its own: the render refuses krateo-system and the sender's namespace. TLS and a bearer token, each from a Secret that exists,
 # are required unless tls.insecurePlaintext and auth.insecureNoToken say otherwise; the collector does not start with a token under 32 characters. NetworkPolicy on. `store.enabled` (off) keeps what
 # arrives in files on a volume. See docs/otlp-receiver.md.
-version: 0.1.0
+# 0.1.1: `certManager.enabled` (off: the render is that of 0.1.0 apart from this version in the labels) makes a Secret made by hand unnecessary. cert-manager
+# issues and renews the certificates of both sides, from two certificate authorities for this pair only, one in each namespace, and the receiver accepts only
+# senders with a certificate of the client CA, without a token. On each side a small pod writes its CA's public certificate into one object of the other
+# namespace; no private key leaves its namespace. The sender needs otel-collector-export 0.1.11 (destinations[].tls.reloadInterval). Added value paths:
+# certManager.{enabled,duration,renewBefore,reloadInterval,publisher.image.{repository,tag,pullPolicy}}. No value renamed or removed. An upgrade from 0.1.0 with
+# --reuse-values works; to set certManager.enabled at the same time, use --reset-then-reuse-values.
+version: 0.1.1
 # The collector this chart runs: keep equal to the other collector charts' appVersion.
 appVersion: "0.167.0"
 home: https://krateo.io
@@ -25,4 +31,5 @@ annotations:
   org.opencontainers.image.source: https://github.com/krateo-platformops/observability
   krateo.io/images: |
     ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0
+    quay.io/kiwigrid/k8s-sidecar:2.10.1
   krateo.io/display-name: OTLP Receiver

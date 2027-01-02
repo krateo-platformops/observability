@@ -63,7 +63,8 @@
                   "certKey": {"type": "string"},
                   "keyKey": {"type": "string"}
                 }
-              }
+              },
+              "reloadInterval": {"type": "string", "description": "How often the client certificate and its key are read again from the Secret, such as 5m. Omitted: at the start only. The CA is read at the start only."}
             }
           },
           "compression": {"type": "string", "enum": ["gzip", "none"]},

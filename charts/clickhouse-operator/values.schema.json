@@ -26,6 +26,27 @@
           "additionalProperties": true,
           "properties": { "enable": { "type": "boolean" } }
         },
+        "rbac": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "namespaced": {
+              "type": "boolean",
+              "description": "true: the operator has its rights in the namespaces of controller.watchNamespaces. false: in all namespaces; then watchNamespaces has to be empty."
+            }
+          }
+        },
+        "controller": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "watchNamespaces": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63 },
+              "description": "The namespaces the operator watches and has its rights in: the release namespace and every other one with a ClickHouseCluster or a KeeperCluster. Empty only with rbac.namespaced false: all namespaces."
+            }
+          }
+        },
         "manager": {
           "type": "object",
           "additionalProperties": true,
