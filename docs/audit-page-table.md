@@ -60,16 +60,16 @@ offers it. The table, both fills, the refresh, the two views and the state are m
 | `c_grant_target_namespace` | `grant.target_namespace` |
 | `c_decision_text` | the record's text (`Body`), if it is `access request approved` or `access request rejected`; otherwise empty |
 
-**The six columns of 0.1.146** (`columns_version` 3). Each is a raw fact of the record; who acted is for the reader to decide:
+**The six columns of 0.1.146** (`columns_version` 3). Each is a raw fact of the record; who acted is for the reader to decide. Names of attributes without `krateo.audit.`, except `user.id`, which is the whole name:
 
 | Column | What it holds |
 |---|---|
-| `c_idp_impersonated` | `1` if the record has any attribute whose name begins with `krateo.audit.identity_provider.impersonator.`, also one with an empty value; otherwise empty |
-| `c_idp_impersonator_name` | the attribute `krateo.audit.identity_provider.impersonator.name` |
-| `c_idp_impersonator_id` | the attribute `krateo.audit.identity_provider.impersonator.id` |
+| `c_idp_impersonated` | `1` if the record has any attribute whose name begins with `identity_provider.impersonator.`, also one with an empty value; otherwise empty |
+| `c_idp_impersonator_name` | the attribute `identity_provider.impersonator.name` |
+| `c_idp_impersonator_id` | the attribute `identity_provider.impersonator.id` |
 | `c_user_id` | the attribute `user.id` |
-| `c_decision_reason` | the attribute `krateo.audit.decision_reason` |
-| `c_idp_resource_path` | the attribute `krateo.audit.identity_provider.resource_path` |
+| `c_decision_reason` | the attribute `decision_reason` |
+| `c_idp_resource_path` | the attribute `identity_provider.resource_path` |
 
 ## The two tables
 
