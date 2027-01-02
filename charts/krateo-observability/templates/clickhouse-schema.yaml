@@ -13,7 +13,7 @@
                waited for inside the reconcile of the release, is not part of the release manifest (so the controller's
                comparison of the rendered chart with the release never sees it) and is deleted by its delete policy before the
                next one. A plain Job is part of the manifest: the controller sees it, `helm uninstall` removes it, and its
-               NAME carries a hash of the ConfigMap content, the image and the chart version, so an upgrade that changes the
+               NAME carries a hash of the ConfigMap content, the pod and the chart version, so an upgrade that changes the
                DDL renders a NEW Job (a Job's pod template is immutable, a changed one under the same name would fail the
                upgrade) and Helm deletes the previous one. A reconcile that changes nothing renders the same Job and does
                nothing. The Job is not deleted by a TTL (a manifest object that vanished would make the next upgrade fail).
@@ -223,8 +223,10 @@
 {{- $img := default (dict) (dig "containerTemplate" "image" (dict) $spec) }}
 {{- $image := printf "%s:%s" (default "docker.io/clickhouse/clickhouse-server" $img.repository) (toString (required "clickstack.clickhouse.cluster.spec.containerTemplate.image.tag must be set: the schema Job runs clickhouse-client from the server image" $img.tag)) }}
 {{- $host := printf "%s-clickhouse-headless.%s.svc" (include "clickstack.clickhouse.fullname" (dict "Values" .Values.clickstack "Chart" (dict "Name" "clickstack") "Release" .Release)) .Release.Namespace }}
-{{- /* The limits are part of the name: a Job's pod template cannot change, so a new limit is a new Job. */ -}}
-{{- $hash := (printf "%s|%s|%s|%s|%v|%v" (toJson $data) $image $host .Chart.Version .Values.schemaApplier.connectTimeoutSeconds .Values.schemaApplier.queryTimeoutSeconds) | sha256sum | trunc 8 }}
+{{- /* A Job's pod template cannot change, so a new pod template is a new Job: the whole pod, rendered once without its name, is part of the name. A value that reaches the pod is covered
+       without being listed here (0.1.148; before that clickhouseClient.tls was not). */ -}}
+{{- $podArgs := dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" true "run" "job" }}
+{{- $hash := (printf "%s|%s|%s" (toJson $data) .Chart.Version (include "krateo-observability.schemaPod" (merge (dict "name" "") $podArgs))) | sha256sum | trunc 8 }}
 {{- $name := "krateo-observability-clickhouse-schema" }}
 {{- if or (ge (mul 2 (int .Values.schemaApplier.queryTimeoutSeconds)) 1800) (ge (mul 2 (int .Values.schemaApplier.connectTimeoutSeconds)) 1800) }}
 {{- fail (printf "schemaApplier.queryTimeoutSeconds is %d and schemaApplier.connectTimeoutSeconds is %d: twice each must stay below 1800, the deadline of the self-healing CronJob, so one hung call still leaves the run time to retry and to say what happened" (int .Values.schemaApplier.queryTimeoutSeconds) (int .Values.schemaApplier.connectTimeoutSeconds)) }}
@@ -259,7 +261,7 @@ spec:
         app.kubernetes.io/component: clickhouse-schema
         app.kubernetes.io/part-of: krateo-observability-stack
     spec:
-{{- include "krateo-observability.schemaPod" (dict "image" $image "host" $host "tls" .Values.clickhouseClient.tls "name" (printf "%s-%s" $name $hash) "connect" .Values.schemaApplier.connectTimeoutSeconds "query" .Values.schemaApplier.queryTimeoutSeconds "pageDdl" true "run" "job") | nindent 6 }}
+{{- include "krateo-observability.schemaPod" (merge (dict "name" (printf "%s-%s" $name $hash)) $podArgs) | nindent 6 }}
 {{- if .Values.schemaApplier.cronjob.enabled }}
 {{- /* A schedule of every N minutes has exactly one run in the first N minutes of a day: that one writes the warnings. Any other schedule writes them in every run. */}}
 {{- $every := regexFind "^\\*/[1-9][0-9]? \\* \\* \\* \\*$" .Values.schemaApplier.cronjob.schedule | trimPrefix "*/" | trimSuffix " * * * *" }}

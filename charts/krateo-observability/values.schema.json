@@ -1213,6 +1213,63 @@
         }
       }
     },
+    "clickhouseEndpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The address in the Secrets clickhouse-portal-endpoint and clickhouse-sandbox-endpoint: http on 8123, or https on 8443 with the key certificate-authority-data.",
+      "properties": {
+        "portal": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tls": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "https in Secret clickhouse-portal-endpoint. Needs ClickHouse's own TLS and a CA."
+                }
+              }
+            }
+          }
+        },
+        "sandbox": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tls": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "https in Secret clickhouse-sandbox-endpoint. Needs ClickHouse's own TLS and a CA."
+                }
+              }
+            }
+          }
+        },
+        "caConfigMap": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The ConfigMap with the CA, in the release's namespace. Looked up at each render.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "caCertificate": {
+          "type": "string",
+          "description": "The CA as PEM text. Used instead of the ConfigMap when it is not empty."
+        }
+      }
+    },
     "hyperdxClickhouse": {
       "type": "object",
       "additionalProperties": false,

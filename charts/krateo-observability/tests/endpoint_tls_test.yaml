@@ -1,0 +1,462 @@
+suite: the address of the readers that take it from a Secret (clickhouseEndpoints), with a cluster that answers the lookup
+release:
+  name: some-release
+  namespace: some-namespace
+templates:
+  - templates/clickhouse-user-credentials.yaml
+kubernetesProvider:
+  scheme:
+    "v1/ConfigMap":
+      gvr: {version: v1, resource: configmaps}
+      namespaced: true
+    "v1/Secret":
+      gvr: {version: v1, resource: secrets}
+      namespaced: true
+tests:
+  - it: off, the portal's Secret says http and has no CA
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cDovL2tyYXRlby1jbGlja3N0YWNrLWNsaWNraG91c2UtY2xpY2tob3VzZS1oZWFkbGVzcy5zb21lLW5hbWVzcGFjZS5zdmM6ODEyMw==}
+      - notExists: {path: 'data["certificate-authority-data"]'}
+  - it: off, the sandbox's Secret says http and has no CA
+    documentSelector: {path: metadata.name, value: clickhouse-sandbox-endpoint}
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cDovL2tyYXRlby1jbGlja3N0YWNrLWNsaWNraG91c2UtY2xpY2tob3VzZS1oZWFkbGVzcy5zb21lLW5hbWVzcGFjZS5zdmM6ODEyMw==}
+      - notExists: {path: 'data["certificate-authority-data"]'}
+  - it: off, a CA that is there changes nothing
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cDovL2tyYXRlby1jbGlja3N0YWNrLWNsaWNraG91c2UtY2xpY2tob3VzZS1oZWFkbGVzcy5zb21lLW5hbWVzcGFjZS5zdmM6ODEyMw==}
+      - notExists: {path: 'data["certificate-authority-data"]'}
+  - it: on for the portal, the address is https and the CA is the one of the ConfigMap
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cHM6Ly9rcmF0ZW8tY2xpY2tzdGFjay1jbGlja2hvdXNlLWNsaWNraG91c2UtaGVhZGxlc3Muc29tZS1uYW1lc3BhY2Uuc3ZjOjg0NDM=}
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySXllR3NLTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW89}
+  - it: on for the portal, the sandbox's Secret stays as it was
+    documentSelector: {path: metadata.name, value: clickhouse-sandbox-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cDovL2tyYXRlby1jbGlja3N0YWNrLWNsaWNraG91c2UtY2xpY2tob3VzZS1oZWFkbGVzcy5zb21lLW5hbWVzcGFjZS5zdmM6ODEyMw==}
+      - notExists: {path: 'data["certificate-authority-data"]'}
+  - it: on for the sandbox, its address is https with the CA
+    documentSelector: {path: metadata.name, value: clickhouse-sandbox-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.sandbox.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cHM6Ly9rcmF0ZW8tY2xpY2tzdGFjay1jbGlja2hvdXNlLWNsaWNraG91c2UtaGVhZGxlc3Muc29tZS1uYW1lc3BhY2Uuc3ZjOjg0NDM=}
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySXllR3NLTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW89}
+  - it: on for the sandbox, the portal's Secret stays as it was
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.sandbox.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cDovL2tyYXRlby1jbGlja3N0YWNrLWNsaWNraG91c2UtY2xpY2tob3VzZS1oZWFkbGVzcy5zb21lLW5hbWVzcGFjZS5zdmM6ODEyMw==}
+      - notExists: {path: 'data["certificate-authority-data"]'}
+  - it: the sandbox's Secret in a namespace of its own takes the CA from the release's namespace
+    documentSelector: {path: metadata.name, value: clickhouse-sandbox-endpoint}
+    set:
+      sandboxVerdict.endpointSecret.namespace: readers
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.sandbox.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cHM6Ly9rcmF0ZW8tY2xpY2tzdGFjay1jbGlja2hvdXNlLWNsaWNraG91c2UtaGVhZGxlc3Muc29tZS1uYW1lc3BhY2Uuc3ZjOjg0NDM=}
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySXllR3NLTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW89}
+  - it: both certificates of a ConfigMap with two are taken over
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgbmV3
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cHM6Ly9rcmF0ZW8tY2xpY2tzdGFjay1jbGlja2hvdXNlLWNsaWNraG91c2UtaGVhZGxlc3Muc29tZS1uYW1lc3BhY2Uuc3ZjOjg0NDM=}
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySXllR3NLTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW90TFMwdExVSkZSMGxPSUVORlVsUkpSa2xEUVZSRkxTMHRMUzBLWWxkR2ExcFRRakZqUTNkblltMVdNd290TFMwdExVVk9SQ0JEUlZKVVNVWkpRMEZVUlMwdExTMHRDZz09}
+  - it: another name and key of the ConfigMap
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caConfigMap.name: other
+      clickhouseEndpoints.caConfigMap.key: root.pem
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: other, namespace: some-namespace}
+          data:
+            root.pem: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgbmV3
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cHM6Ly9rcmF0ZW8tY2xpY2tzdGFjay1jbGlja2hvdXNlLWNsaWNraG91c2UtaGVhZGxlc3Muc29tZS1uYW1lc3BhY2Uuc3ZjOjg0NDM=}
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySnRWak1LTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW89}
+  - it: the CA as text comes before the ConfigMap
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: |
+        -----BEGIN CERTIFICATE-----
+        bWFkZSB1cCwgbmV3
+        -----END CERTIFICATE-----
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cHM6Ly9rcmF0ZW8tY2xpY2tzdGFjay1jbGlja2hvdXNlLWNsaWNraG91c2UtaGVhZGxlc3Muc29tZS1uYW1lc3BhY2Uuc3ZjOjg0NDM=}
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySnRWak1LTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW89}
+  - it: only certificates are taken over from the text
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: |
+        # a note
+        -----BEGIN CERTIFICATE-----
+        bWFkZSB1cCwgb2xk
+        -----END CERTIFICATE-----
+        another line
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cHM6Ly9rcmF0ZW8tY2xpY2tzdGFjay1jbGlja2hvdXNlLWNsaWNraG91c2UtaGVhZGxlc3Muc29tZS1uYW1lc3BhY2Uuc3ZjOjg0NDM=}
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySXllR3NLTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW89}
+  - it: no ConfigMap is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: another-one, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - failedTemplate: {errorPattern: 'clickhouseEndpoints.portal.tls.enabled is true but ConfigMap "krateo-internal-ca" does not exist in namespace some-namespace'}
+  - it: a ConfigMap in another namespace is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.sandbox.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: elsewhere}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - failedTemplate: {errorPattern: 'clickhouseEndpoints.sandbox.tls.enabled is true but ConfigMap "krateo-internal-ca" does not exist'}
+  - it: a ConfigMap without the key is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            other: text
+    asserts:
+      - failedTemplate: {errorPattern: 'key ca.crt of ConfigMap krateo-internal-ca holds no certificate'}
+  - it: an empty CA is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: ""
+    asserts:
+      - failedTemplate: {errorPattern: 'key ca.crt of ConfigMap krateo-internal-ca holds no certificate'}
+  - it: a certificate that is not whole is refused, also beside a whole one
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgbmV3
+    asserts:
+      - failedTemplate: {errorPattern: 'or one that is not whole'}
+  - it: no name and no text is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caConfigMap.name: ""
+    asserts:
+      - failedTemplate: {errorPattern: 'no CA is named'}
+  - it: on while ClickHouse has no TLS of its own is refused
+    set:
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: |
+              -----BEGIN CERTIFICATE-----
+              bWFkZSB1cCwgb2xk
+              -----END CERTIFICATE-----
+    asserts:
+      - failedTemplate: {errorPattern: 'clickstack.clickhouse.cluster.spec.settings.tls.enabled is not'}
+  - it: values without the block render as before
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseEndpoints: null
+    asserts:
+      - equal: {path: 'data["server-url"]', value: aHR0cDovL2tyYXRlby1jbGlja3N0YWNrLWNsaWNraG91c2UtY2xpY2tob3VzZS1oZWFkbGVzcy5zb21lLW5hbWVzcGFjZS5zdmM6ODEyMw==}
+      - notExists: {path: 'data["certificate-authority-data"]'}
+  - it: a certificate on one line is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: "-----BEGIN CERTIFICATE----- bWFkZSB1cCwgb2xk -----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: a certificate on one line is refused as text too
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "-----BEGIN CERTIFICATE----- bWFkZSB1cCwgb2xk -----END CERTIFICATE-----"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: an END line that is indented is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "-----BEGIN CERTIFICATE-----\nbWFkZSB1cCwgb2xk\n  -----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: a BEGIN line that is indented is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "  -----BEGIN CERTIFICATE-----\nbWFkZSB1cCwgb2xk\n-----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: text behind the BEGIN line is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "-----BEGIN CERTIFICATE----- bWFkZSB1cCwgb2xk\n-----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: content of padding only is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "-----BEGIN CERTIFICATE-----\n=\n-----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: content with a letter missing is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "-----BEGIN CERTIFICATE-----\nbWFkZSB1cCwgb2x\n-----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: content with other characters is refused
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "-----BEGIN CERTIFICATE-----\nmade up!\n-----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: one that is no base64 is refused beside a good one
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: "-----BEGIN CERTIFICATE-----\nbWFkZSB1cCwgb2xk\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nbWFkZSB1cCwgb2x\n-----END CERTIFICATE-----\n"
+    asserts:
+      - failedTemplate: {errorPattern: 'holds no certificate in PEM form, or one that is not whole'}
+  - it: two certificates with CRLF line ends are taken, with LF
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+    kubernetesProvider:
+      objects:
+        - apiVersion: v1
+          kind: ConfigMap
+          metadata: {name: krateo-internal-ca, namespace: some-namespace}
+          data:
+            ca.crt: "-----BEGIN CERTIFICATE-----\r\nbWFkZSB1cCwgb2xk\r\n-----END CERTIFICATE-----\r\n-----BEGIN CERTIFICATE-----\r\nbWFkZSB1cCwgbmV3\r\n-----END CERTIFICATE-----\r\n"
+    asserts:
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4WTBOM1oySXllR3NLTFMwdExTMUZUa1FnUTBWU1ZFbEdTVU5CVkVVdExTMHRMUW90TFMwdExVSkZSMGxPSUVORlVsUkpSa2xEUVZSRkxTMHRMUzBLWWxkR2ExcFRRakZqUTNkblltMVdNd290TFMwdExVVk9SQ0JEUlZKVVNVWkpRMEZVUlMwdExTMHRDZz09}
+  - it: blanks at the ends of lines and text around are left out
+    documentSelector: {path: metadata.name, value: clickhouse-portal-endpoint}
+    set:
+      clickhouseTls.serverSecretsExist: true
+      clickstack.clickhouse.cluster.spec.settings.tls.enabled: true
+      clickstack.clickhouse.cluster.spec.settings.tls.serverCertSecret.name: server-cert
+      clickhouseEndpoints.portal.tls.enabled: true
+      clickhouseEndpoints.caCertificate: "a name\n-----BEGIN CERTIFICATE-----  \nbWFkZSB1\t\ncCwgb2xk\n-----END CERTIFICATE----- \nmore"
+    asserts:
+      - equal: {path: 'data["certificate-authority-data"]', value: TFMwdExTMUNSVWRKVGlCRFJWSlVTVVpKUTBGVVJTMHRMUzB0Q21KWFJtdGFVMEl4Q21ORGQyZGlNbmhyQ2kwdExTMHRSVTVFSUVORlVsUkpSa2xEUVZSRkxTMHRMUzBL}

@@ -893,7 +893,10 @@ type: application
 # otel-collector-daemonset 0.1.79 stores with config.kyvernoQueue.enabled (without it the alert is silent). Both read defaultAlerts.kyverno.namespace (kyverno). Three are off until their switch is set:
 # sre-control-plane-rollback-repeated (defaultAlerts.gates.controlPlaneRollback), sre-usage-not-written and sre-usage-window-lost (both defaultAlerts.gates.usageNotWritten). docs/alerts.md.
 # 0.1.147 (also): four new values, none renamed or removed. An existing alert, a table and a user stay as they are. Way back: take the new values out, then the previous chart version.
-version: 0.1.147
+# 0.1.148: the address of the readers can be https: clickhouseEndpoints, off by default, one switch each for the Secrets clickhouse-portal-endpoint and clickhouse-sandbox-endpoint (server-url on 8443,
+# and the key certificate-authority-data). Needs ClickHouse's own TLS. The name of the schema Job covers its whole pod, so clickhouseClient.tls can change without a new chart version.
+# Way back from 0.1.148: clickhouseEndpoints off and out of the values, then the previous version. Going back with clickhouseClient.tls on is a new chart version and so a new Job.
+version: 0.1.148
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

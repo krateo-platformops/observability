@@ -229,7 +229,9 @@ top-level `global` propagates into clickstack and all its subcharts
   `default`, which the `0.1.68` switch can close.
 - **Portal endpoint** (`0.1.57`): Secret `clickhouse-portal-endpoint` in the release namespace, with
   `server-url`, `username` and `password` of `snowplow_reader`, the shape snowplow reads an `endpointRef`
-  in. The portal chart names it; nothing else reads it. The password is the user's own Secret's.
+  in. The portal chart names it; nothing else reads it. The password is the user's own Secret's. The address can be
+  https, with the CA in the key `certificate-authority-data`: `clickhouseEndpoints` (`0.1.148`, off by default), one switch for this Secret and
+  one for `clickhouse-sandbox-endpoint`, see [clickhouse-tls](clickhouse-tls.md#the-readers-with-a-secret).
 - **Portal reader users** (`0.1.41`): `sse_proxy` (profile `portal_reader`, SELECT on
   `otel_logs` and `krateo_audit`) and `snowplow_reader` (profile `portal_reader_snowplow`, SELECT
   on `otel_logs`, `otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum`,
@@ -374,8 +376,8 @@ one, the server starts anyway, and nothing runs them again before the next start
 - **Job.** `templates/clickhouse-schema.yaml` renders a ConfigMap (one `<n>-<step>.sql` and `.guard.sql` per step, and `apply.sh`), a Job and a
   CronJob. The Job is a plain Job, not a Helm hook: this chart is installed by composition-dynamic-controller through the helm library, where
   a hook is not part of the release manifest the controller compares, runs inside the reconcile and is deleted by its policy. A plain Job is in the
-  manifest and removed with the release. Its name carries a hash of the ConfigMap content, the image and the chart version
-  (`krateo-observability-clickhouse-schema-<hash>`): an upgrade that changes any DDL, the image or the chart version renders a NEW Job (a
+  manifest and removed with the release. Its name carries a hash of the ConfigMap content, the whole pod (since `0.1.148`; before, the image, the address and the two limits) and the chart version
+  (`krateo-observability-clickhouse-schema-<hash>`): an upgrade that changes any DDL, a value of the pod or the chart version renders a NEW Job (a
   Job's pod template is immutable) and Helm deletes the previous one; a reconcile that changes nothing renders the same Job. No TTL deletes it.
 - **One change at a time** (`0.1.140`). An install or upgrade starts its Job while a run of the CronJob may still be at work. Every statement that changes the
   schema therefore carries a fixed query id, and ClickHouse refuses a second query with the id of one that is still running: the other run waits and asks
