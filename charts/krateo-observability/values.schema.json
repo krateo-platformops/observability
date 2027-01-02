@@ -679,6 +679,30 @@
             "nightlyReview": {
               "type": "boolean",
               "description": "Ship sre-nightly-review-partial and sre-nightly-review-not-running, over the last line of a nightly review. Turn it on after the first review has written that line, and only where a review runs every night: without one the second alert would fire for ever."
+            },
+            "controlPlaneRollback": {
+              "type": "boolean",
+              "description": "Ship sre-control-plane-rollback-repeated, over the line a virtual cluster's control plane writes when it takes an update back. Turn it on where virtual clusters run."
+            },
+            "usageNotWritten": {
+              "type": "boolean",
+              "description": "Ship sre-usage-not-written and sre-usage-window-lost, over the lines cmp-usage-collector's child-reader writes when a write failed and when it gives a window of usage up. Turn it on where that program runs."
+            }
+          }
+        },
+        "kyverno": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+              "description": "The namespace Kyverno runs in; sre-kyverno-requests-dropped and sre-kyverno-queue-long read only that one."
+            },
+            "queueAtLeast": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "sre-kyverno-queue-long fires when at least so many update requests waited in every reading of 15 minutes."
             }
           }
         },
@@ -1347,6 +1371,8 @@
             "gates.authnRunningLine",
             "gates.authnCertificateTimeouts",
             "gates.nightlyReview",
+            "gates.controlPlaneRollback",
+            "gates.usageNotWritten",
             "maintenanceSync",
             "auditPage",
             "schemaApplier",

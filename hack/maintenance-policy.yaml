@@ -68,6 +68,11 @@ sre-audit-retention-too-short: {policy: Ignore, why: "downtime never changes a t
 sre-authn-sign-in-errors: {policy: Suppress, why: "planned work on authn or its identity provider fails sign-ins, and a state that stays fires after the window"}
 sre-nightly-review-partial: {policy: Suppress, why: "planned work takes a source away for one night; the state is held until the next review, so it fires after the window"}
 sre-nightly-review-not-running: {policy: Suppress, why: "planned work can cost one night's review, and a state that stays fires after the window"}
+sre-kyverno-requests-dropped: {policy: Ignore, why: "a request that was not taken is not made again by itself, so one that falls inside a window would be lost"}
+sre-kyverno-queue-long: {policy: Suppress, why: "a roll gives Kyverno many requests at once; a queue that stays long fires after the window"}
+sre-control-plane-rollback-repeated: {policy: Suppress, why: "planned work is when an update is tried; one that is still refused after the window fires then"}
+sre-usage-not-written: {policy: Suppress, why: "planned work takes the receiver away; each poll tries again, and a state that stays fires after the window"}
+sre-usage-window-lost: {policy: Ignore, why: "usage that was given up is not written later, so a line that falls inside a maintenance window would be missed"}
 sre-authn-signing-key-changed: {policy: Ignore, why: "downtime never changes a key, and a key changed without a plan must not be missed"}
 sre-collector-queue-filling: {policy: Suppress, why: "a collector's queue fills while ClickHouse restarts or is upgraded; the data is held, not lost"}
 sre-snowplow-register-filling: {policy: Suppress, why: "a restart empties and refills the register, and a state that stays fires after the window"}

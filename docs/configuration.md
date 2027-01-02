@@ -868,6 +868,12 @@ Wraps the same upstream chart in `daemonset` mode, stock
   `sre-clickhouse-disk-headroom` (krateo-observability 0.1.60) reads the first. It needs no kubelet, so
   a child has it too. Only the agent on ClickHouse's node scrapes (a `spec.nodeName` selector); the
   `Disk*` rows are not used, they read `nan` in `system.asynchronous_metrics`.
+- **Kyverno's queue** (`config.kyvernoQueue`, 0.1.79, off by default): receiver `prometheus/kyverno-queue` reads, every 60 seconds, port 8000 (`/metrics`) of the running pods with the label
+  `app.kubernetes.io/component=background-controller` in `config.kyvernoQueue.namespace` (`kyverno`) and keeps one metric, `kyverno_updaterequest_total`: how many update requests exist. Pipeline
+  `metrics/kyverno-queue` writes it to `otel_metrics_gauge`; it is not part of the copy for the export collector. The chart also renders a Role and its RoleBinding in that namespace (get, list
+  and watch on pods), so the namespace must exist first. That Role is what the scrape needs when `clusterRole.rules` gives the agent no
+  pods; the chart's own ClusterRole lists pods in every namespace already. Set the same namespace in krateo-observability (`defaultAlerts.kyverno.namespace`), whose alert
+  `sre-kyverno-queue-long` (0.1.147) reads the metric. Kyverno offers it from version 1.19 on; its background controller's metrics must be on, for Prometheus, on port 8000 and without TLS, as its chart has them by default. A network policy around Kyverno has to let the collector reach port 8000.
 - **Tenant shipper** (`tenantShipper`, 0.1.41, named from `tenantShipper.name` since 0.1.43, off by default): the
   platform's per-child log shipper. The platform installs it as a composition of this chart in
   `krateo-tenant-logs`, so the release namespace is the shipper's namespace. With `tenantShipper.enabled` the

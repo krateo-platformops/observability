@@ -66,6 +66,7 @@ import uuid
 
 import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # the tests folder is not on the path under `python3 -I`
+from free_ports import free_port  # noqa: E402
 import docker_guard  # noqa: E402,F401  (every docker call has a time limit and says where it stopped)
 
 CLUSTER = "tship-" + uuid.uuid4().hex[:6]
@@ -114,8 +115,8 @@ WORK = pathlib.Path(tempfile.mkdtemp(prefix="tship-kind-"))
 KC = str(WORK / "kubeconfig")
 FORWARDS = []
 START = time.monotonic()
-CHILDREN = {"a": {"name": "ca", "ns": "tenant-a", "port": 18443, "pod": "logger", "vns": "app-a", "tag": "A"},
-            "b": {"name": "cb", "ns": "tenant-b", "port": 18444, "pod": "logger", "vns": "app-b", "tag": "B"}}
+CHILDREN = {"a": {"name": "ca", "ns": "tenant-a", "port": free_port(), "pod": "logger", "vns": "app-a", "tag": "A"},
+            "b": {"name": "cb", "ns": "tenant-b", "port": free_port(), "pod": "logger", "vns": "app-b", "tag": "B"}}
 
 
 def check(ok, msg):

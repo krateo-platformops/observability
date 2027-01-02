@@ -103,3 +103,8 @@ sre-snowplow-watch-quiet: "OK also comes when the pod's readings stop, after a r
 sre-authn-sign-in-errors: 'OK also comes when nobody tries to sign in, or when the counter stops arriving; a person closes it'
 sre-nightly-review-partial: 'OK also comes when the newest review grows too old, not only when a review had all its sources'
 sre-nightly-review-not-running: 'OK also comes when the older container logs leave the store, and after a review started by hand, not only when the nightly one runs again'
+sre-kyverno-requests-dropped: 'a one-off line with a 24 hour look-back: OK says only that no new one came, not that the objects that are missing were made; a person closes it'
+sre-kyverno-queue-long: "OK also comes when the readings stop, not only when the queue is short; a person closes it"
+sre-control-plane-rollback-repeated: 'OK also comes when the control plane is stopped and writes nothing; a person closes it'
+sre-usage-not-written: 'OK also comes when the program is gone and writes nothing, and it does not say that the missing usage was written; a person closes it'
+sre-usage-window-lost: 'a one-off line with a 24 hour look-back: OK says only that no new one came, not that the lost usage was written; a person closes it'

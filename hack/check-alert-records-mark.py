@@ -21,12 +21,12 @@ import sys
 import yaml
 
 KEY, VALUE = "observability.krateo.io/records", "context"
-MARKED = 44
+MARKED = 49
 # these have a subquery and still pick their own rows: the subquery only leaves rows out or narrows them
 OWN_ROWS = {"sre-krateo-composition-reconcile-error", "sre-krateo-composition-refused", "sre-krateo-composition-observe-failure", "sre-krateo-provider-connection-failure",
             "sre-krateo-definition-stuck-converging", "sre-krateo-definition-waiting-for-controller"}
 CHART = "charts/krateo-observability"
-ON = [x for g in ("postgresBackupCheck", "certificateAuthorities", "authnRunningLine", "authnCertificateTimeouts", "nightlyReview") for x in ("--set", f"defaultAlerts.gates.{g}=true")] + [
+ON = [x for g in ("postgresBackupCheck", "certificateAuthorities", "authnRunningLine", "authnCertificateTimeouts", "nightlyReview", "controlPlaneRollback", "usageNotWritten") for x in ("--set", f"defaultAlerts.gates.{g}=true")] + [
     "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.extended=true"]
 
 

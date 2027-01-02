@@ -89,6 +89,10 @@ OTHERS = {
                                       "a line of the schema Job, whose container is not in jsonOnlyContainers"),
     "sre-export-records-not-delivered": ({"tokens: corrupted database file renamed", r"^[0-9]{4}-[0-9:.TZ+-]+\\s+\\w+\\s+(\\S+\\s+)?Corrupted database file renamed"},
                                          "a line of the export collector, whose container is not in jsonOnlyContainers"),
+    "sre-kyverno-requests-dropped": ({"tokens: number updaterequests exceeds threshold", "the number of updaterequests exceeds the threshold"},
+                                     "a line of Kyverno's controllers, whose containers are not in jsonOnlyContainers"),
+    "sre-control-plane-rollback-repeated": ({"tokens: rolling back release", "rolling back release"},
+                                            "a line of a virtual cluster's control plane, whose container is not in jsonOnlyContainers"),
 }
 CONTAINERS = ["kagent"]  # the default of jsonOnlyContainers; the reasons above hold for this list
 FAILS = []

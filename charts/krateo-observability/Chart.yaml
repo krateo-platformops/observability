@@ -889,7 +889,11 @@ type: application
 # stay and are not used: a person removes them (docs/audit-page-table.md, "Removing the objects of 0.1.145").
 # 0.1.146 (ClickHouse): users.d text only, no new variable: page_ddl, page_feed, page_view, snowplow_reader and hyperdx have their rights on the names with _3, and none on those with _2. The three alerts about the table read page_check_3.
 # Way back from 0.1.146: to 0.1.144 or earlier as from 0.1.145. To 0.1.145: it fills its own table, and until its schema has switched the view every question to krateo_audit_page fails (error 497, never a short answer), and the reader asks krateo_audit.
-version: 0.1.146
+# 0.1.147 (all): five new default alerts. Two are on: sre-kyverno-requests-dropped reads a line of Kyverno's controllers, sre-kyverno-queue-long the gauge kyverno_updaterequest_total, which
+# otel-collector-daemonset 0.1.79 stores with config.kyvernoQueue.enabled (without it the alert is silent). Both read defaultAlerts.kyverno.namespace (kyverno). Three are off until their switch is set:
+# sre-control-plane-rollback-repeated (defaultAlerts.gates.controlPlaneRollback), sre-usage-not-written and sre-usage-window-lost (both defaultAlerts.gates.usageNotWritten). docs/alerts.md.
+# 0.1.147 (also): four new values, none renamed or removed. An existing alert, a table and a user stay as they are. Way back: take the new values out, then the previous chart version.
+version: 0.1.147
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

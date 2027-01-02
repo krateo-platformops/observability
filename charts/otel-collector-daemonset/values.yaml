@@ -332,6 +332,15 @@ opentelemetry-collector:
         # queue in memory in every case.
         onDisk: false
 
+    # KYVERNO'S QUEUE (0.1.79, templates/_kyverno-queue.tpl). Off: nothing of it is rendered. On: receiver prometheus/kyverno-queue reads, every 60 seconds, port 8000 (/metrics) of the pods
+    # with the label app.kubernetes.io/component=background-controller in `namespace`, and keeps one metric, kyverno_updaterequest_total: how many update requests exist.
+    # Pipeline metrics/kyverno-queue writes it to otel_metrics_gauge. The chart also renders a Role and its RoleBinding in that namespace (get, list and watch on pods), so the namespace must
+    # exist before the switch is set. krateo-observability's alert sre-kyverno-queue-long reads the metric (defaultAlerts.kyverno.namespace there must be the same).
+    # Kyverno offers the metric from version 1.19 on, with its background controller's metrics on for Prometheus, port 8000, no TLS (the default of its chart). Otherwise no reading arrives.
+    kyvernoQueue:
+      enabled: false
+      namespace: kyverno
+
     # THE PLATFORM'S NAMES ON PUSHED METRICS (0.1.73, the same template). krateo.tenant, krateo.org and krateo.blueprint are set by the platform, in the host's
     # gateway collector. A metric sent to this collector with one of them is counted: krateo.collector.intake.platform_name, with the sending pod.
     #   count    the names stay as sent, the counter says action="would_remove".

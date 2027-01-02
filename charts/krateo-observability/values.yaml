@@ -542,6 +542,8 @@ defaultAlerts:
   #   nightlyReview: sre-nightly-review-partial and sre-nightly-review-not-running, over the line "[run] Completed: ..." or "[run] PartiallyCompleted: ..." that nightly-review
   #     writes at the end of a review (settings: defaultAlerts.nightlyReview). Turn it on after the first review has written that line, and only where a review runs every night:
   #     without one the second alert would fire for ever.
+  #   controlPlaneRollback: sre-control-plane-rollback-repeated, over the line a virtual cluster's control plane writes when it takes an update back. Turn it on where virtual clusters run.
+  #   usageNotWritten: sre-usage-not-written and sre-usage-window-lost, over three lines of cmp-usage-collector's child-reader. Turn it on where that program runs.
   gates:
     gatewayRejectsMetric: false
     postgresBackupCheck: false
@@ -550,6 +552,15 @@ defaultAlerts:
     authnRunningLine: false
     authnCertificateTimeouts: false
     nightlyReview: false
+    controlPlaneRollback: false
+    usageNotWritten: false
+
+  # Kyverno's queue of update requests. namespace: where Kyverno runs; sre-kyverno-requests-dropped and sre-kyverno-queue-long read only that one.
+  # queueAtLeast: sre-kyverno-queue-long fires when at least so many requests waited in every reading of 15 minutes. The readings need otel-collector-daemonset
+  # 0.1.79 with config.kyvernoQueue.enabled (and the same namespace there). 100 is a starting value: set it anew after a week of your own readings.
+  kyverno:
+    namespace: kyverno
+    queueAtLeast: 100
 
   # The nightly review (gate nightlyReview). namespace: where its CronJob runs; empty = this release's namespace.
   # expectedMissing: the sources this installation does not have, by the names in the review's last line (degraded=[...]). A review that is only without
@@ -2430,6 +2441,90 @@ defaultAlerts:
       interval: 1h
       description: "No nightly review has written its last line for defaultAlerts.nightlyReview.maxAgeHours hours (27 by default), while other container logs arrive. It did not start, was stopped, or broke. It waits until the store holds container logs older than that, so a new platform does not raise it on its first day. A review started by hand writes the same line, so it can hide a missed night. Turn the alert off (defaultAlerts.gates.nightlyReview) where the review is suspended or does not run every night. The rows HyperDX shows with this alert are not the cause (it counts every log row while the gate holds); the query in the runbook is."
       runbook: "1. When did the last review finish: SELECT Timestamp, ResourceAttributes['k8s.pod.name'] AS pod, JSONExtractString(Body, 'msg') AS line FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND ResourceAttributes['k8s.namespace.name'] = '<the review namespace>' AND ResourceAttributes['k8s.container.name'] = 'review' AND (startsWith(JSONExtractString(Body, 'msg'), '[run] Completed: ') OR startsWith(JSONExtractString(Body, 'msg'), '[run] PartiallyCompleted: ')) AND Timestamp >= now() - INTERVAL 7 DAY ORDER BY Timestamp DESC . 2. kubectl get cronjob,jobs -n NAMESPACE: is the CronJob suspended, and did a Job start last night? 3. A Job that failed: kubectl describe job and the pod's log; sre-job-failed may be on too. A Job that ended well without the line found another review still running. 4. The review ran and its line is not in the store: the node collectors may have been away at that time."
+    # Kyverno's queue (0.1.147). Its update requests are the work orders of the policies that generate objects or change existing ones. The rows these five alerts count (%OTHER_ROWS%) are ordinary ones: no line of a control plane or of the usage collector is shown with an alert. Two alerts: the line Kyverno writes when it takes no
+    # further request, and the number that waits (the gauge kyverno_updaterequest_total, scraped by otel-collector-daemonset 0.1.79 with config.kyvernoQueue.enabled). Both read one namespace,
+    # defaultAlerts.kyverno.namespace. The second is a log alert with a gate, like sre-collector-queue-filling: HyperDX takes only the last reading of a gauge in an interval, and the gate takes
+    # the lowest of all. A point that only marks the end of a series (bit 1 of Flags, stored with the value 0) is no reading. Every copy of the controller reports the same number, so the readings are never added. tests/kyverno-and-tenant-alerts-docker.py.
+    - name: sre-kyverno-requests-dropped
+      metadataAnnotations:
+        observability.krateo.io/records: context
+      # requests that were not taken are not made again by themselves, so objects can be missing until a person looks. Looks back a day, so a line that is stored late counts too.
+      severity: High
+      maintenancePolicy: Ignore
+      tier: core
+      signal: containerLogs
+      displayName: Kyverno drops update requests
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND %COLLECTED_LINE% AND %OWN_KYVERNO% AND %LOG_NAMESPACE% = ''%KYVERNO_NAMESPACE%'' AND ServiceName NOT IN (''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-alert-provider'', ''autopilot'') AND hasAllTokens(lower(Body), [''number'', ''updaterequests'', ''exceeds'', ''threshold'']) AND positionCaseInsensitive(Body, ''the number of updaterequests exceeds the threshold'') > 0 AND Timestamp >= now() - INTERVAL 86400 SECOND AND TimestampTime >= now() - INTERVAL 86400 SECOND) > 0 AND %OTHER_ROWS%'
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The rows HyperDX shows with this alert are not the cause (it counts other log rows while the gate holds); the query in the runbook names the pod. In the last 24 hours Kyverno wrote that the number of its update requests exceeds its threshold. While that is so it takes no further request, so objects that a policy should generate or change can be missing, and nothing makes up for them at once. One line is enough. It reads the lines of Kyverno's admission and background controllers in one namespace (defaultAlerts.kyverno.namespace, kyverno by default). One line holds the alert for a day, also one that is stored late. OK means only that no new line came for a day, not that the missing objects were made."
+      runbook: "1. Since when, and which pod: SELECT ResourceAttributes['k8s.pod.name'] AS pod, count() AS lines, min(Timestamp) AS first_line, max(Timestamp) AS last_line FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND ResourceAttributes['k8s.namespace.name'] = '<the Kyverno namespace>' AND hasAllTokens(lower(Body), ['number', 'updaterequests', 'exceeds', 'threshold']) AND positionCaseInsensitive(Body, 'the number of updaterequests exceeds the threshold') > 0 AND Timestamp >= now() - INTERVAL 1 DAY AND TimestampTime >= now() - INTERVAL 1 DAY GROUP BY pod ORDER BY last_line DESC LIMIT 20 . 2. How many wait, and which policy makes them: kubectl get updaterequests.kyverno.io -n NAMESPACE -o custom-columns=POLICY:.spec.policy --no-headers | sort | uniq -c . 3. Do not restart or update Kyverno now. Stop what makes the requests if it can wait, and let the queue get empty. 4. Then compare: for each of these policies, does every object exist that it generates? One that is missing comes with the next change of the object that triggers the policy, or with Kyverno's next regular pass if the policy has one. 5. Close the incident when nothing is missing."
+    - name: sre-kyverno-queue-long
+      metadataAnnotations:
+        observability.krateo.io/records: context
+      # the work is done late, none of it is lost yet; look within the day.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      displayName: Kyverno's queue of update requests is long
+      where: '(SELECT count() FROM (SELECT uniqExact(toStartOfMinute(TimeUnix)) AS minutes, min(Value) AS least FROM otel_metrics_gauge WHERE MetricName = ''kyverno_updaterequest_total'' AND ResourceAttributes[''k8s.namespace.name''] = ''%KYVERNO_NAMESPACE%'' AND bitAnd(Flags, 1) = 0 AND TimeUnix > now() - INTERVAL 900 SECOND) WHERE minutes >= 12 AND least >= %KYVERNO_QUEUE_AT_LEAST%) > 0 AND %OTHER_ROWS%'
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The rows HyperDX shows with this alert are not the cause (it counts other log rows while the gate holds); the query in the runbook is. Kyverno has had many update requests waiting for 15 minutes: every reading of that time was at least defaultAlerts.kyverno.queueAtLeast (100 by default), with a reading in at least 12 of the 15 minutes. Objects that a policy generates or changes come late. One lower reading keeps it quiet. Each copy of the controller reports the same number, so the lowest counts and nothing is added up. It needs otel-collector-daemonset 0.1.79 with config.kyvernoQueue.enabled, and Kyverno 1.19 or later with its metrics on port 8000. Limit: without readings it is silent, so when the controller stands still, cannot be read or is not read at all, OK says nothing; the alerts on pods report a controller that is down."
+      runbook: "1. How many, minute by minute: SELECT toStartOfMinute(TimeUnix) AS minute, min(Value) AS least, max(Value) AS most, uniqExact(ResourceAttributes['k8s.pod.name']) AS copies FROM otel_metrics_gauge WHERE MetricName = 'kyverno_updaterequest_total' AND ResourceAttributes['k8s.namespace.name'] = '<the Kyverno namespace>' AND bitAnd(Flags, 1) = 0 AND TimeUnix > now() - INTERVAL 3 HOUR GROUP BY minute ORDER BY minute DESC LIMIT 180 . 2. Is it going down? Then wait: do not restart or update Kyverno while it is long. 3. Which policy makes the requests: kubectl get updaterequests.kyverno.io -n NAMESPACE -o custom-columns=POLICY:.spec.policy --no-headers | sort | uniq -c . Look for what changes the objects that trigger it, or for a policy changed today. 4. It does not go down: read the log of the background controller's pods in that namespace for a request that fails again and again. 5. If sre-kyverno-requests-dropped fires too, begin there. 6. The limit: 100 for 15 minutes is a starting value, not measured with every set of policies. Policies that make one request for each object can put hundreds into the queue for less than a minute, so the duration matters, not a short peak. Look at a week of this platform's own readings (query 1 with INTERVAL 7 DAY and LIMIT 10080) and set defaultAlerts.kyverno.queueAtLeast anew."
+    # A virtual cluster's control plane takes an update back again and again (0.1.147), OFF by default (defaultAlerts.gates.controlPlaneRollback). The line is counted per namespace, in the namespace of
+    # the log file's path; the alert names the namespace and never the text of a line. A pod the virtual cluster copied to this cluster (<name>-x-<namespace>-x-<virtual cluster>) is no control plane.
+    - name: sre-control-plane-rollback-repeated
+      metadataAnnotations:
+        observability.krateo.io/records: context
+      # the control plane keeps running as it was before; the update does not arrive.
+      severity: Medium
+      tier: core
+      signal: containerLogs
+      gate: gates.controlPlaneRollback
+      displayName: A virtual cluster's control plane repeats an update that is refused
+      where: '(SELECT count() FROM (SELECT %LOG_NAMESPACE% AS namespace FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND %COLLECTED_LINE% AND %OWN_CONTROL_PLANE% AND NOT match(LogAttributes[''log.file.path''], ''^/var/log/pods/[^_/]+_[^_/]+-x-[^_/]+-x-[^_/]+_'') AND ServiceName NOT IN (''krateo-clickstack'', ''krateo-clickstack-clickhouse-clickhouse'', ''krateo-alert-provider'', ''autopilot'') AND hasAllTokens(lower(Body), [''rolling'', ''back'', ''release'']) AND positionCaseInsensitive(Body, ''rolling back release'') > 0 AND Timestamp >= now() - INTERVAL 600 SECOND AND TimestampTime >= now() - INTERVAL 600 SECOND GROUP BY namespace HAVING namespace != '''' AND count() >= 4)) > 0 AND %OTHER_ROWS%'
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The rows HyperDX shows with this alert are not the cause (it counts other log rows while the gate holds); the query in the runbook names the namespace. The control plane of a virtual cluster wrote more than 3 times in 10 minutes that it rolls back a release: an update of something it installs is refused, taken back and tried again. What ran before keeps running, the update does not arrive. Lines are counted for each namespace by itself, so virtual clusters in different namespaces with a few lines each do not add up. The alert has one state for all: a second namespace joins the same incident. Limit: a control plane that is stopped writes no line, so OK is not proof; the alerts on pods report one that is down."
+      runbook: "1. Which namespace, and since when: SELECT extract(LogAttributes['log.file.path'], '^/var/log/pods/([^_/]+)_') AS namespace, count() AS lines, min(Timestamp) AS first_line, max(Timestamp) AS last_line FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND ResourceAttributes['k8s.container.name'] = 'syncer' AND hasAllTokens(lower(Body), ['rolling', 'back', 'release']) AND positionCaseInsensitive(Body, 'rolling back release') > 0 AND Timestamp >= now() - INTERVAL 10 MINUTE AND TimestampTime >= now() - INTERVAL 10 MINUTE GROUP BY namespace HAVING lines >= 4 ORDER BY lines DESC LIMIT 100 . 2. The reason is only in the control plane's own log. It can quote values of that platform: read it there, and copy nothing of it into the incident, a ticket or a message. Ordinary reasons: a field that cannot be changed, a refused object, a time-out. 3. What changed: compare the versions and the values of what the virtual cluster installs with the ones before. Correct the values, or go back to the version before, in the object that owns the virtual cluster, not by hand inside it. 4. One namespace: its own settings. Several at once: the update itself; stop it for the others. 5. Close the incident when the release is installed and no line came for 10 minutes."
+    # Usage that is not written (0.1.147), OFF by default (defaultAlerts.gates.usageNotWritten): the line cmp-usage-collector's child-reader writes when a write failed and waits for the next poll.
+    # Level, logger and msg are compared whole, and the lines are counted per value of the line's field tenant. The program reads once a minute and writes a line for each failed write, so 10 in 30 minutes is a third of the attempts.
+    - name: sre-usage-not-written
+      metadataAnnotations:
+        observability.krateo.io/records: context
+      # usage that is not written is missing in the figures; each poll tries again.
+      severity: High
+      tier: core
+      signal: containerLogs
+      gate: gates.usageNotWritten
+      displayName: A tenant's usage is not being written
+      where: '(SELECT count() FROM (SELECT JSONExtractString(Body, ''tenant'') AS tenant FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND %COLLECTED_LINE% AND %OWN_USAGE_COLLECTOR% AND hasAllTokens(lower(Body), [''post'', ''failed'', ''retried'', ''next'', ''poll'']) AND JSONExtractString(Body, ''msg'') = ''post failed; retried next poll'' AND JSONExtractString(Body, ''logger'') = ''child-reader'' AND JSONExtractString(Body, ''level'') = ''ERROR'' AND Timestamp >= now() - INTERVAL 1800 SECOND AND TimestampTime >= now() - INTERVAL 1800 SECOND GROUP BY tenant HAVING count() >= 10)) > 0 AND %OTHER_ROWS%'
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The rows HyperDX shows with this alert are not the cause (it counts other log rows while the gate holds); the query in the runbook names the tenant. In 30 minutes the usage collector wrote at least 10 times for the same tenant that it could not write that tenant's usage and tries again with the next poll. So that usage is not in the figures yet. Lines are counted for each tenant by itself (field tenant), so a few failures of many tenants do not add up. Lines without a tenant count together as one. The alert has one state for all: a second tenant joins the same incident. Limit: when the program itself is gone it writes no line and this alert is silent; the alerts on pods report that."
+      runbook: "1. Which tenant, and since when: SELECT JSONExtractString(Body, 'tenant') AS tenant, count() AS lines, min(Timestamp) AS first_line, max(Timestamp) AS last_line FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['post', 'failed', 'retried', 'next', 'poll']) AND JSONExtractString(Body, 'msg') = 'post failed; retried next poll' AND JSONExtractString(Body, 'logger') = 'child-reader' AND JSONExtractString(Body, 'level') = 'ERROR' AND Timestamp >= now() - INTERVAL 30 MINUTE AND TimestampTime >= now() - INTERVAL 30 MINUTE GROUP BY tenant HAVING lines >= 10 ORDER BY lines DESC LIMIT 100 . 2. All tenants at once: the service the collector writes to. Is it running, does it answer from the collector's namespace, does it accept the collector's login? 3. One tenant: what was changed for it last? The reason is only in the program's own log. It can quote values: read it there and copy nothing of it into the incident. 4. When the cause is gone the next poll writes again. A window that waits too long is given up: sre-usage-window-lost. Compare that tenant's usage for the time since first_line before you close the incident, and note a period that stays empty for whoever keeps the figures."
+    # Usage that is lost (0.1.147), behind the same switch: the two lines the same program writes when it gives a window of usage up. One line is enough, whatever its level.
+    - name: sre-usage-window-lost
+      metadataAnnotations:
+        observability.krateo.io/records: context
+      # nothing tries again: the usage of that time stays out of the figures until a person acts.
+      severity: High
+      maintenancePolicy: Ignore
+      tier: core
+      signal: containerLogs
+      gate: gates.usageNotWritten
+      displayName: A tenant's usage of a period is lost
+      where: '(SELECT count() FROM otel_logs WHERE ResourceAttributes[''telemetry.source''] = '''' AND %COLLECTED_LINE% AND %OWN_USAGE_COLLECTOR% AND hasAllTokens(lower(Body), [''child'', ''reader'', ''window'']) AND JSONExtractString(Body, ''msg'') IN (''showback refused the window; not retried'', ''window dropped after the late limit'') AND JSONExtractString(Body, ''logger'') = ''child-reader'' AND Timestamp >= now() - INTERVAL 86400 SECOND AND TimestampTime >= now() - INTERVAL 86400 SECOND) > 0 AND %OTHER_ROWS%'
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The rows HyperDX shows with this alert are not the cause (it counts other log rows while the gate holds); the query in the runbook names the tenant. In the last 24 hours the usage collector gave up a window of a tenant's usage: the service it writes to refused it, or it was still not written when the limit for late windows passed. It is not tried again, so that usage is missing in the figures. One line is enough. The alert has one state for all tenants: a second one joins the same incident. One line holds the alert for a day, also one that is stored late. OK means only that no new line came for a day, not that the missing usage was written. Limit: when the program itself is gone it writes no line and this alert is silent; the alerts on pods report that."
+      runbook: "1. Which tenant, which of the two, and when: SELECT JSONExtractString(Body, 'tenant') AS tenant, JSONExtractString(Body, 'msg') AS what, count() AS lines, min(Timestamp) AS first_line, max(Timestamp) AS last_line FROM otel_logs WHERE ResourceAttributes['telemetry.source'] = '' AND hasAllTokens(lower(Body), ['child', 'reader', 'window']) AND JSONExtractString(Body, 'msg') IN ('showback refused the window; not retried', 'window dropped after the late limit') AND JSONExtractString(Body, 'logger') = 'child-reader' AND Timestamp >= now() - INTERVAL 1 DAY AND TimestampTime >= now() - INTERVAL 1 DAY GROUP BY tenant, what ORDER BY last_line DESC LIMIT 100 . 2. Refused: the service got the usage and did not accept it. Compare the versions of the two programs and what was changed last. Dropped after the late limit: writing failed for too long before; see sre-usage-not-written, and whether that service runs and answers. 3. The reason is only in the program's own log. It can quote values: read it there and copy nothing of it into the incident. 4. Stop the cause first, or the next window is lost too. 5. Compare that tenant's usage around first_line with the time before, and tell whoever keeps the figures which period is missing. Close the incident when that is noted and no new line comes."
     # The LLM usage writer's three fixed lines (krateo-llm-usage-writer 0.4.0, docs/llm-usage-writer.md). Without that version both alerts are silent.
     # PAIRING: a failure counts until an accepted line comes after it, per namespace and per part. The writer's pods live for one pass, so a pod's name
     # is no key, and the service name of a CronJob's pod is not relied on. An older part sends another block each pass: a good block must not

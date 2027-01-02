@@ -1,0 +1,41 @@
+{{- /* The pods of Kyverno's namespace, for the scrape of config.kyvernoQueue (_kyverno-queue.tpl). Only while it is enabled. */ -}}
+{{- $sub := index .Values "opentelemetry-collector" }}
+{{- $kq := ($sub.config | default dict).kyvernoQueue | default dict }}
+{{- if and .Values.hostAgent.enabled $kq.enabled }}
+{{- $ctx := index .Subcharts "opentelemetry-collector" }}
+{{- $ns := include "otel-collector-daemonset.kyvernoQueueNamespace" $kq }}
+{{- $name := printf "%s-kyverno-queue" (include "opentelemetry-collector.fullname" $ctx | trunc 49 | trimSuffix "-") }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/part-of: krateo
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/part-of: krateo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opentelemetry-collector.serviceAccountName" $ctx }}
+    namespace: {{ include "opentelemetry-collector.namespace" $ctx }}
+{{- end }}
