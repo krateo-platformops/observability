@@ -558,7 +558,7 @@ def check_render(root, docs):
 DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
 
 
-SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data(_2)? SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page(_state)? ")
+SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data(_2)? SETTINGS max_memory_usage = \d+, max_bytes_before_external_sort = \d+, max_bytes_ratio_before_external_sort = 0, min_free_disk_space_for_temporary_data = \d+ SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page(_state)? ")
 # The step for the seal table's four columns (0.1.140), whole: another column or another change in it is refused.
 SEAL_COLUMNS_STEP = """ALTER TABLE default.krateo_audit_seal
     ADD COLUMN IF NOT EXISTS seal_form UInt8 DEFAULT 1,
