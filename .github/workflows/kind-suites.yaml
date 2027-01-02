@@ -463,8 +463,8 @@ jobs:
     # SELECT on otel_traces_trace_id_ts at its end, and llm_usage_ddl's, where the old release has that user, gains the column Timestamp. It adds no
     # variable. The last entry (0.1.136, --expect-no-roll) holds that the ClickHouse pod keeps its UID and restartCount through the upgrade.
     # Every old chart with --expect-change flags also gets audit-page-state (0.1.145), named FIRST: snowplow_reader gains the rights for the view
-    # krateo_audit_page_state and page_check_2 at the end of its one grants item, hyperdx reads page_check_2 in the place of page_check, and page_ddl, page_feed and page_view, where the
-    # old release has them, hold the statements for the table krateo_audit_page_data_2. It adds no variable.
+    # krateo_audit_page_state and page_check_3 at the end of its one grants item, hyperdx reads page_check_3 in the place of page_check, and page_ddl, page_feed and page_view, where the
+    # old release has them, hold the statements for the table krateo_audit_page_data_3. It adds no variable.
     # The entries from a release with chart_ddl (no schema-job) also get seal-columns (0.1.140), named FIRST, before collector-user-grants: chart_ddl's one
     # grants item gains the right to add four named columns to the seal table, the outermost suffix. It adds no variable. In the other entries schema-job
     # compares the whole statement.

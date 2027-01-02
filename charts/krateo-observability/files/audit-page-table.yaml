@@ -1,4 +1,4 @@
-# The Audit page's prepared table krateo_audit_page_data_2 (docs/audit-page-table.md): its columns, its order key and its indexes. This is the one place for all three. The statement that makes the table,
+# The Audit page's prepared table krateo_audit_page_data_3 (docs/audit-page-table.md): its columns, its order key and its indexes. This is the one place for all three. The statement that makes the table,
 # the two fills, the refresh, the view over the table, the view over krateo_audit, the check of the contents and the numbers of columns_version are all built from it (templates/clickhouse-schema.yaml).
 #   orderBy  the order key
 #   indexes  lines of the CREATE TABLE, for example "INDEX idx_x c_x TYPE set(0) GRANULARITY 4"
@@ -79,3 +79,11 @@ columns:
   - {name: c_grant_scope_name, type: String, set: 2, expr: "LogAttributes['krateo.audit.grant.scope_name']"}
   - {name: c_grant_target_namespace, type: String, set: 2, expr: "LogAttributes['krateo.audit.grant.target_namespace']"}
   - {name: c_decision_text, type: LowCardinality(String), set: 2, expr: "if(Body IN ('access request approved', 'access request rejected'), Body, '')"}
+  # set 3 (0.1.146): who stood behind a session at the identity provider, the user's id, why a decision was made, and what was asked of the identity provider
+  # '1' if any key begins with this text, also a key with an empty value; otherwise ''
+  - {name: c_idp_impersonated, type: LowCardinality(String), set: 3, expr: "if(arrayExists(k -> startsWith(k, 'krateo.audit.identity_provider.impersonator.'), mapKeys(LogAttributes)), '1', '')"}
+  - {name: c_idp_impersonator_name, type: String, set: 3, expr: "LogAttributes['krateo.audit.identity_provider.impersonator.name']"}
+  - {name: c_idp_impersonator_id, type: String, set: 3, expr: "LogAttributes['krateo.audit.identity_provider.impersonator.id']"}
+  - {name: c_user_id, type: String, set: 3, expr: "LogAttributes['user.id']"}
+  - {name: c_decision_reason, type: String, set: 3, expr: "LogAttributes['krateo.audit.decision_reason']"}
+  - {name: c_idp_resource_path, type: String, set: 3, expr: "LogAttributes['krateo.audit.identity_provider.resource_path']"}

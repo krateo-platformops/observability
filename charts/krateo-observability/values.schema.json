@@ -1071,7 +1071,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1440,
-          "description": "How long after the creation of page_check_2 an empty page_check_2 stays quiet in the alert about a check that never started: the first fill of the table takes this long at most."
+          "description": "How long after the creation of page_check_3 an empty page_check_3 stays quiet in the alert about a check that never started: the first fill of the table takes this long at most."
         }
       }
     },

@@ -882,7 +882,14 @@ type: application
 # Way back from 0.1.145: an earlier version puts its own view over the older table back in its first schema run, or, when one of that table's newest three checks found a difference (a late record), in a later run of the
 # CronJob. Until then every question to krateo_audit_page fails (error 497, never a short answer), and the reader asks krateo_audit. With the older table removed, or to avoid the gap, set
 # auditPage.read: source before it (docs/audit-page-table.md, "The way back, piece by piece").
-version: 0.1.145
+# 0.1.146: six more columns for the Audit page (columns_version 3): c_idp_impersonated ('1' when a record has any attribute that begins with krateo.audit.identity_provider.impersonator., also an empty one; otherwise ''), c_idp_impersonator_name,
+# c_idp_impersonator_id, c_user_id, c_decision_reason and c_idp_resource_path. They are in a table of its own name, krateo_audit_page_data_3, with page_check_3, rv_page_3 and rv_check_3, in the place of the four names with _2. From 0.1.144 or earlier
+# the update is the one described for 0.1.145, with one table made beside the older one: krateo_audit_page reads the older table until every day is filled and checked, then one statement changes the view and what krateo_audit_page_state says.
+# From 0.1.145: the table is filled anew. Until it is complete and checked, questions to krateo_audit_page fail and krateo_audit_page_state says "not complete", or fails too: a reader that keeps the rule asks krateo_audit. The four objects of 0.1.145
+# stay and are not used: a person removes them (docs/audit-page-table.md, "Removing the objects of 0.1.145").
+# 0.1.146 (ClickHouse): users.d text only, no new variable: page_ddl, page_feed, page_view, snowplow_reader and hyperdx have their rights on the names with _3, and none on those with _2. The three alerts about the table read page_check_3.
+# Way back from 0.1.146: to 0.1.144 or earlier as from 0.1.145. To 0.1.145: it fills its own table, and until its schema has switched the view every question to krateo_audit_page fails (error 497, never a short answer), and the reader asks krateo_audit.
+version: 0.1.146
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack
