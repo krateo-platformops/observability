@@ -1318,6 +1318,12 @@ def state(srv, user="snowplow_reader"):
     return got if len(got) == 2 and "\n" not in out else None
 
 
+def whole_state(srv):
+    """The row's three values from one question, as a reader asks: the switch must not fall between two questions. None: refused, or no such view."""
+    ok, out = srv.cli("SELECT reads_table, toString(complete_from), columns_version FROM default.krateo_audit_page_state FORMAT TSVRaw", "snowplow_reader")
+    return tuple(out.strip().split("\t")) if ok and out.strip() else None
+
+
 def column_set(srv):
     return n(srv, "SELECT columns_version FROM default.krateo_audit_page_state", "snowplow_reader")
 
@@ -1844,8 +1850,7 @@ class Answers:
 
     def once(self):
         """One round: [(set, got)] of the wrong answers."""
-        st = state(self.srv)
-        now_ = (*st, column_set(self.srv)) if st else None
+        now_ = whole_state(self.srv)
         if now_ not in self.seen[-1:]:
             self.seen.append(now_)
         wrong = []

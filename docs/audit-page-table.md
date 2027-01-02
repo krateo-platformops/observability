@@ -33,31 +33,31 @@ offers it. The table, both fills, the refresh, the two views and the state are m
 
 **The 24 columns of 0.1.145** (`columns_version` 2):
 
-| Column | What it holds in `krateo_audit` |
+| Column | What it holds: the attribute of this name in `krateo_audit`, with `krateo.audit.` before it |
 |---|---|
-| `c_access_basis` | `krateo.audit.access.basis` |
-| `c_access_recipients` | `krateo.audit.access.recipients` |
-| `c_access_recipients_before` | `krateo.audit.access.recipients_before` |
-| `c_access_recipients_before_count` | `krateo.audit.access.recipients_before_count` |
-| `c_access_recipients_count` | `krateo.audit.access.recipients_count` |
-| `c_access_role_kind` | `krateo.audit.access.role_kind` |
-| `c_access_role_name` | `krateo.audit.access.role_name` |
-| `c_access_rules_added_count` | `krateo.audit.access.rules_added_count` |
-| `c_access_rules_removed_count` | `krateo.audit.access.rules_removed_count` |
-| `c_account_groups` | `krateo.audit.account.groups` |
-| `c_account_groups_before` | `krateo.audit.account.groups_before` |
-| `c_account_groups_before_count` | `krateo.audit.account.groups_before_count` |
-| `c_account_groups_count` | `krateo.audit.account.groups_count` |
-| `c_acted_by_name` | `krateo.audit.acted_by.name` |
-| `c_acted_by_program` | `krateo.audit.acted_by.program` |
-| `c_actor_class` | `krateo.audit.actor_class` |
-| `c_approval_state` | `krateo.audit.approval.state` |
-| `c_decision` | `krateo.audit.decision` |
-| `c_grant_expires_at` | `krateo.audit.grant.expires_at` |
-| `c_grant_not_before` | `krateo.audit.grant.not_before` |
-| `c_grant_scope` | `krateo.audit.grant.scope` |
-| `c_grant_scope_name` | `krateo.audit.grant.scope_name` |
-| `c_grant_target_namespace` | `krateo.audit.grant.target_namespace` |
+| `c_access_basis` | `access.basis` |
+| `c_access_recipients` | `access.recipients` |
+| `c_access_recipients_before` | `access.recipients_before` |
+| `c_access_recipients_before_count` | `access.recipients_before_count` |
+| `c_access_recipients_count` | `access.recipients_count` |
+| `c_access_role_kind` | `access.role_kind` |
+| `c_access_role_name` | `access.role_name` |
+| `c_access_rules_added_count` | `access.rules_added_count` |
+| `c_access_rules_removed_count` | `access.rules_removed_count` |
+| `c_account_groups` | `account.groups` |
+| `c_account_groups_before` | `account.groups_before` |
+| `c_account_groups_before_count` | `account.groups_before_count` |
+| `c_account_groups_count` | `account.groups_count` |
+| `c_acted_by_name` | `acted_by.name` |
+| `c_acted_by_program` | `acted_by.program` |
+| `c_actor_class` | `actor_class` |
+| `c_approval_state` | `approval.state` |
+| `c_decision` | `decision` |
+| `c_grant_expires_at` | `grant.expires_at` |
+| `c_grant_not_before` | `grant.not_before` |
+| `c_grant_scope` | `grant.scope` |
+| `c_grant_scope_name` | `grant.scope_name` |
+| `c_grant_target_namespace` | `grant.target_namespace` |
 | `c_decision_text` | the record's text (`Body`), if it is `access request approved` or `access request rejected`; otherwise empty |
 
 ## The two tables
