@@ -1490,6 +1490,10 @@ def state_cases(B, srv, usersd, chc, cm, cm_src, cm_off, deeper, flatter, whole)
         """The day `back` days ago, filled by hand with the chart's own statement for an older day."""
         return srv.cli(text_of("-backfill-depth.sql").replace("@DAY@", n(srv, f"SELECT toString(toDate(now()) - {back})")).replace(*swap), "page_ddl")
 
+    def let_go():
+        """The refresh has let go of the oldest of the nine days, or is about to, or midnight has just passed (docs/audit-page-table.md, "Who writes which day")."""
+        return n(srv, "SELECT toHour(now() + INTERVAL 10 MINUTE) IN (23, 0)") == "1"
+
     def refresh_error(*texts):
         """Waits until a refresh of rv_page_3 ends with one of these texts in its error: (seconds or None, the error)."""
         why = lambda: n(srv, "SELECT exception FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page_3'")
@@ -1617,9 +1621,18 @@ def state_cases(B, srv, usersd, chc, cm, cm_src, cm_off, deeper, flatter, whole)
     check(by_the_rule(srv) == [], "and gets the right counts")
     with Watch(srv) as w:
         run(slowed(cm, 2.25), "the table is made again")
-        got = wait_until(lambda: state(srv) == ("1", day_start(srv, 35)), 40 * EVERY, 2)
+        got = wait_until(lambda: state(srv) == ("1", day_start(srv, 35)) or (let_go() and state(srv) == ("1", day_start(srv, 7))), 40 * EVERY, 2)
+        near_midnight = let_go()
     w.result("the table is made again while the page's view names it")
-    check(got is not None and len(w.seen) > 2, f"in the end it is complete again ({got} s, {w.seen})")
+    check(got is not None and len(w.seen) > 2, f"in the end it is complete again, or, near midnight, from the day on that the refresh still writes ({got} s, {w.seen})")
+    if near_midnight:
+        # rv_page_3 has outlived the table, so the refresh fills the newest days, and from 23:00 on it leaves the oldest of them to the first run after midnight
+        info(f"between 22:50 and 00:50 the oldest day is copied by hand ({state(srv)})")
+        srv.s("SYSTEM STOP VIEW default.rv_page_3")   # one writer at a time
+        idle = wait_until(lambda: n(srv, "SELECT status FROM system.view_refreshes WHERE database = 'default' AND view = 'rv_page_3'") == "Disabled", 60, 1)
+        check(idle is not None and all(fill(b)[0] for b in (8, 9)), "(setup) the day is filled by hand, also when midnight has just passed")
+        srv.s("SYSTEM START VIEW default.rv_page_3")
+        wait_until(lambda: state(srv) == ("1", day_start(srv, 35)), 30 * EVERY, 2)
     expect_state(srv, "the table is made again", 1, 35)
 
     step_("the oldest day that the check counts, from its first moment on")
@@ -1652,7 +1665,7 @@ def state_cases(B, srv, usersd, chc, cm, cm_src, cm_off, deeper, flatter, whole)
     check(seen == ("1 1", "0 0"), f"at 23:30, when the refresh has let go of that day, the check still counts it and finds the record; (control) with the refresh's limit it would not ({seen})")
     # first the check has to see it: until then the state is the one from before the record (docs: until the next check)
     expect_state(srv, "a record at the start of that day", 1, 7, limit=3 * EVERY, early=True)
-    if n(srv, "SELECT toHour(now() + INTERVAL 10 MINUTE) IN (23, 0)") == "1":
+    if let_go():
         info("between 22:50 and midnight the refresh lets go of that day, so the record is copied by hand and the refresh is not judged")
         check(fill(8)[0], "(setup) the day is filled by hand")   # before the refresh runs again: one writer at a time
     srv.s("SYSTEM START VIEW default.rv_page_3")
