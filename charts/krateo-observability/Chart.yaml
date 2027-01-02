@@ -860,7 +860,15 @@ type: application
 # (docs/audit-page-table.md). No login, right or table changes; the schema Job or its CronJob replaces the view. The view over krateo_audit (first fill, auditPage.read: source) has the same columns.
 # 0.1.143 (also): v_otel_rows (securityLogs, off by default) holds the last 80 minutes, so that the check every checkSeconds reads that time of otel_logs and not all of it.
 # 0.1.143 (also): changed Alerts, texts only, no condition: sre-audit-page-table-behind and sre-audit-page-check-stopped name the page reading krateo_audit itself as the way back, not auditPage.read: source.
-version: 0.1.143
+# 0.1.144: a record of who read the table for security logs, OFF by default (global.securityLogReads.enabled, docs/security-log-table.md, "Who read the table"). On, statements about the table and its record
+# are copied from system.query_log into krateo_security.krateo_security_reads and kept securityLogDays; people get a login of their own with an end date. It needs roles and a settings profile in
+# extraUsersConfig, and the chart refuses to render without them, and with a role still there while the record is off. Off, the ClickHouseCluster is the same as in 0.1.143: no restart.
+# Set clickhouseErrorContainers in otel-collector-daemonset (0.1.78 or later) before it (docs/security-log-table.md, "Switching it on").
+# 0.1.144 (also): with that switch, two alerts: sre-security-reads-not-recorded (High) when no copy has succeeded for an hour, or the record differs from the server's log, and sre-security-reads-expiry-too-short (Medium). They read the new check table
+# default.security_reads_check, filled every five minutes by a second view. docs/alerts.md.
+# 0.1.144 (also): global.otelRetention.securityLogOrdinaryDays is 180 by default (was 366). It applies to a table that is created; one that exists is not altered, and the schema Job writes one WARN line.
+# Way back from 0.1.144: with the record off, as from any version. With the record on, switch it off on 0.1.144 first (docs/security-log-table.md, "Going back to an earlier version"): an earlier version does not render with the two roles in the values.
+version: 0.1.144
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

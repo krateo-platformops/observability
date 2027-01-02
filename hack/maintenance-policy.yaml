@@ -110,3 +110,5 @@ sre-kubernetes-events-missing: {policy: Suppress, why: "no data is what a restar
 sre-audit-page-table-behind: {policy: Ignore, why: "it reads the page's own check table: a stopped refresh makes the Audit page stale whether or not a window is open, and a window hides nothing the page's users should not be told"}
 sre-audit-page-table-doubled: {policy: Ignore, why: "rows copied twice never heal and are not caused by planned downtime"}
 sre-audit-page-check-stopped: {policy: Ignore, why: "the check not running leaves the table unwatched; a restart of ClickHouse gives a gap of minutes, not ten intervals"}
+sre-security-reads-not-recorded: {policy: Ignore, why: "the record is to be kept in a window too; after a start of ClickHouse the ages count from the 15th minute on, when a copy has run"}
+sre-security-reads-expiry-too-short: {policy: Ignore, why: "downtime never changes a table's limit, and rows are deleted for good"}

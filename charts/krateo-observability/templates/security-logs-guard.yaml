@@ -2,3 +2,57 @@
 {{- if and .Values.securityLogs.enabled (not (and .Values.clickstack.clickhouse.enabled .Values.schemaApplier.enabled)) }}
 {{- fail "securityLogs.enabled is true, and the table is made by the schema applier: it needs schemaApplier.enabled and clickstack.clickhouse.enabled" }}
 {{- end }}
+{{- /* global.securityLogReads (docs/security-log-table.md, "Who read the table"): what it needs. */}}
+{{- $u := dig "cluster" "spec" "settings" "extraUsersConfig" (dict) .Values.clickstack.clickhouse }}
+{{- if dig "securityLogReads" "enabled" false .Values.global }}
+{{- if not .Values.securityLogs.enabled }}{{ fail "global.securityLogReads.enabled is true and securityLogs.enabled is false: there is no table whose reads could be recorded" }}{{ end }}
+{{- if not (dig "clickhouseDefaultUser" "closed" false .Values.global) }}{{ fail "global.securityLogReads.enabled is true and global.clickhouseDefaultUser.closed is false: the record names a reader by the login, so default must be closed" }}{{ end }}
+{{- range $r, $t := dict "security_log_reader" "table" "security_reads_reader" "record" }}
+{{- $want := printf "GRANT SELECT ON {{ include \"krateo-observability.recordOfReads.%s\" . }}" $t }}
+{{- $got := list }}{{ range (dig "roles" $r "grants" (list) $u) }}{{ $got = append $got (toString .query) }}{{ end }}
+{{- if ne (join "|" $got) $want }}{{ fail (printf "global.securityLogReads.enabled is true: clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.roles.%s must have the one grant '%s' (docs/security-log-table.md)" $r $want) }}{{ end }}
+{{- end }}
+{{- $p := dig "profiles" "security_read" (dict) $u }}
+{{- $prof := "global.securityLogReads.enabled is true: clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.profiles.security_read" }}
+{{- $fixed := dict "readonly" "1" "log_queries" "1" "log_queries_min_type" "QUERY_START" "log_queries_min_query_duration_ms" "0" "log_queries_probability" "1" "log_queries_cut_to_length" "0" "log_query_settings" "1" "log_formatted_queries" "1" "max_query_size" "65536" }}
+{{- range $k, $v := $fixed }}
+{{- if ne (toString (dig $k "" $p)) $v }}{{ fail (printf "%s.%s must be %s (docs/security-log-table.md)" $prof $k $v) }}{{ end }}
+{{- end }}
+{{- /* A limit of 0 is no limit. */}}
+{{- $time := int64 (dig "max_execution_time" 0 $p) }}
+{{- if or (lt $time 1) (gt $time 300) }}{{ fail (printf "%s.max_execution_time must be between 1 and 300 (docs/security-log-table.md)" $prof) }}{{ end }}
+{{- if lt (int64 (dig "max_memory_usage" 0 $p)) 1 }}{{ fail (printf "%s.max_memory_usage must be above 0 (docs/security-log-table.md)" $prof) }}{{ end }}
+{{- /* The profile holds these entries and no other. */}}
+{{- range $k, $v := $p }}{{ if not (or (hasKey $fixed $k) (has $k (list "max_execution_time" "max_memory_usage"))) }}{{ fail (printf "%s has the entry %q, which is not one of docs/security-log-table.md: take it out" $prof $k) }}{{ end }}{{ end }}
+{{- /* The chart's own two logins for the table: a list of grants in the values takes the place of the chart's. security_reader reads the check table only, security_writer writes only. */}}
+{{- range $n := list "security_reader" "security_writer" }}
+{{- range (dig "users" $n "grants" (list) $u) }}
+{{- $q := regexReplaceAll "(?s)\\{\\{ if dig .*?\\}\\}(.*?)\\{\\{ else \\}\\}.*?\\{\\{ end \\}\\}" (toString .query) "${1}" }}
+{{- if or (and (regexMatch "(?i)\\b(SELECT|ALL)\\b" $q) (or (contains "krateo_security" $q) (regexMatch "(?i)\\sON\\s+[^.,\\s]*[*]" $q))) (regexMatch "security_(log|reads)_reader" $q) }}{{ fail (printf "global.securityLogReads.enabled is true: clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.users.%s has SELECT on the security logs in the values: take the grants out of the values, the chart has them (docs/security-log-table.md)" $n) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- /* Other logins and roles: the grants as they stand in the values. */}}
+{{- $own := list "backup" "chart_ddl" "security_writer" "security_reader" "security_check" "default" }}
+{{- range $kind := list "users" "roles" }}
+{{- range $n, $x := (dig $kind (dict) $u) }}
+{{- if not (or (and (eq $kind "users") (has $n $own)) (and (eq $kind "roles") (has $n (list "security_log_reader" "security_reads_reader")))) }}
+{{- $where := printf "global.securityLogReads.enabled is true: clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.%s.%s" $kind $n }}
+{{- if and (eq $kind "users") (not (dig "grants" (list) ($x | default dict))) }}{{ fail (printf "%s has no grants (or is null): every login needs a grant of its own here" $where) }}{{ end }}
+{{- range (dig "grants" (list) ($x | default dict)) }}
+{{- $q := toString .query }}{{ $wide := false }}
+{{- if or (contains "krateo_security" $q) (contains "security_log_reader" $q) (contains "security_reads_reader" $q) }}{{ $wide = true }}{{ end }}
+{{- /* With a * in the name of the database only SHOW, SYSTEM and CREATE TEMPORARY TABLE pass. */}}
+{{- range regexFindAll "(?is).+?\\sON\\s+[^,\\s]+" $q -1 }}
+{{- if and (regexMatch "(?is)\\sON\\s+[^.,\\s]*[*][^,\\s]*$" .) (not (regexMatch "(?is)^[\\s,]*(GRANT\\s+)?((SHOW|SYSTEM|CREATE TEMPORARY TABLE)[ A-Z]*\\s*(,\\s*)?)+\\sON\\s+[^,\\s]+$" .)) }}{{ $wide = true }}{{ end }}
+{{- end }}
+{{- if $wide }}{{ fail (printf "%s has a right on the security logs, or on everything: people read them with a login of their own (docs/security-log-table.md, A login for one person)" $where) }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- else }}
+{{- /* Off: the two roles belong to the record. */}}
+{{- range $r := list "security_log_reader" "security_reads_reader" }}
+{{- if dig "roles" $r "" $u }}{{ fail (printf "global.securityLogReads.enabled is false and clickstack.clickhouse.cluster.spec.settings.extraUsersConfig.roles.%s is set: the two roles are allowed only with the record. Take them out of the values as well, or switch the record on (docs/security-log-table.md, Switching it on)" $r) }}{{ end }}
+{{- end }}
+{{- end }}

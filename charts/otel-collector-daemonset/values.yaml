@@ -203,9 +203,12 @@ opentelemetry-collector:
 
   clusterRole:
     create: true
+    # The agent reads the kubelet with nodes/stats and nodes/pods: kubeletstats asks it for /stats/summary (nodes/stats, added by the kubeletMetrics preset) and for
+    # /pods (nodes/pods), which says what type a volume is and what a pod requests and may use. `pods` is the API server's list, for the scrape jobs' discovery. Kubernetes before
+    # 1.33 does not know nodes/pods: no kubelet metric arrives there with this list (docs/configuration.md, "Rights on the kubelet"). A list of your own REPLACES this one whole.
     rules:
       - apiGroups: [""]
-        resources: [nodes/proxy, pods]
+        resources: [nodes/pods, pods]
         verbs: [get, list, watch]
 
   presets:
@@ -275,6 +278,13 @@ opentelemetry-collector:
       enabled: true
       namespaces:
         - krateo-incident-checks
+      # THE ERROR TEXTS OF CLICKHOUSE ARE NOT STORED (templates/_script-output.tpl), off by default. Of an error of ClickHouse
+      # the code is stored, and not its text. Of a row of level Error, Critical or Fatal time, thread, query id, level, the part of
+      # the server and the error's code stay; all the rest, also of a crash report, reads "(text not stored)". A row that is not a line of ClickHouse's own log, such as a line of a stack trace, reads "text not stored, not a line of
+      # ClickHouse's log". The whole text stays in the pod's own log. The container of the operator's ClickHouse is `clickhouse-server`. It is
+      # part of switching on the record of who read the table for security logs (docs/security-log-table.md). Keep the server's text log at the
+      # level `information`, as krateo-observability sets it.
+      clickhouseErrorContainers: []
 
     # CONTAINERS THAT WRITE ONLY JSON LINES (0.1.73, templates/_script-output.tpl): the assistants' runtime. The file reader passes a line above 100 KiB on in
     # parts, and only the first part has the field the rules for these lines go by. So in these containers a row that does not begin with {"level":" reads

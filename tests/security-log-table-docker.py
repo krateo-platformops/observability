@@ -125,7 +125,10 @@ def check_render(B, root):
     check(all((q.startswith("SELECT ") if warn else allowed.match(q)) for _, q, _, warn in st) and [n_ for n_, _, _, w in st if w] == ["expiry-krateo_security_logs"],
           "they create, replace the two narrow views, change the check view in place, and one step only warns: none alters or drops the table")
     check(all(g.startswith("SELECT ") for _, _, g, _ in st), "every step has a guard that is a SELECT")
-    every = B.plain_views(B.schema_cm(render(B, root, auditPage={"enabled": True})))
+    spec = importlib.util.spec_from_file_location("security_log_reads_docker", root / "tests/security-log-reads-docker.py")
+    with_reads = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(with_reads)
+    every = B.plain_views(B.schema_cm(render(B, root, auditPage={"enabled": True}))) | B.plain_views(B.schema_cm(with_reads.render(root)))   # with the record of reads on, two more
     check(every == set(B.PLAIN_VIEWS), f"every plain view of the schema is one whose reads a test looks at (PLAIN_VIEWS in tests/billing-views-docker.py): {sorted(every ^ set(B.PLAIN_VIEWS)) or 'all'}")
     other = lambda docs: [(re.sub(r"^\d+-", "", s["name"]), s["guard"], s["query"]) for s in B.steps_of(B.schema_cm(docs)) if "security" not in s["query"]]
     check(other(on) == other(off), "every other statement of the schema is the same with it and without it")
@@ -231,20 +234,20 @@ def rights(srv, users):
 
 def expiry(srv, cm):
     create = next(s["query"] for s in B_steps(cm) if s["name"].endswith("-table-krateo_security_logs"))
-    days = "if(Class = 'B', 366, 732)"
+    days = "if(Class = 'B', 180, 732)"
     check(create.count(days) == 1, f"the table's expiry is {days} days with the default values")
     ctl = create.replace(TABLE, "krateo_security.control").replace(days, "732")
     check(srv.cli(ctl)[0], "(control) the same table with one period for both classes")
     d = 86400
-    rows = [(400 * d, "A 400", sec("x")), (400 * d, "B 400", sec("x", "B")), (800 * d, "A 800", sec("x")), (300 * d, "B 300", sec("x", "B"))]
+    rows = [(400 * d, "A 400", sec("x")), (400 * d, "B 400", sec("x", "B")), (800 * d, "A 800", sec("x")), (170 * d, "B 170", sec("x", "B")), (190 * d, "B 190", sec("x", "B"))]
     for t in (TABLE, "krateo_security.control"):
         srv.s(f"SYSTEM STOP TTL MERGES {t}")
         ok, out = put(srv, t, rows, "default")
-        check(ok and srv.s(f"SELECT count() FROM {t}") == "4", f"{t}: four rows of 300 to 800 days ago are planted {out}")
+        check(ok and srv.s(f"SELECT count() FROM {t}") == "5", f"{t}: five rows of 170 to 800 days ago are planted {out}")
     one = srv.s("SELECT max(c) FROM (SELECT _part, uniqExact(Class) AS c FROM krateo_security.krateo_security_logs GROUP BY _part)")
     check(one == "1", "a part holds rows of one class")
     left = {}
-    for t, want in ((TABLE, "A 400,B 300"), ("krateo_security.control", "A 400,B 300,B 400")):
+    for t, want in ((TABLE, "A 400,B 170"), ("krateo_security.control", "A 400,B 170,B 190,B 400")):
         srv.s(f"SYSTEM START TTL MERGES {t}")
         read = lambda: srv.s(f"SELECT arrayStringConcat(arraySort(groupArray(Body)), ',') FROM {t}")
 
@@ -407,8 +410,8 @@ def run_server(B, root, on):
         step = next(s for s in B_steps(cm) if s["name"].endswith("-expiry-krateo_security_logs"))
         ttl = re.search(r" TTL (.+?) SETTINGS ", made)
         base = "toDateTime(Timestamp) + "
-        for label, expr, word in (("class B shorter", base + "toIntervalDay(if(Class = 'B', 365, 732))", "too short"), ("the rest shorter", base + "toIntervalDay(if(Class = 'B', 366, 731))", "too short"),
-                                  ("one shorter, one longer", base + "toIntervalDay(if(Class = 'B', 400, 700))", "too short"), ("both longer", base + "toIntervalDay(if(Class = 'B', 367, 733))", "too long"),
+        for label, expr, word in (("class B shorter", base + "toIntervalDay(if(Class = 'B', 179, 732))", "too short"), ("the rest shorter", base + "toIntervalDay(if(Class = 'B', 180, 731))", "too short"),
+                                  ("one shorter, one longer", base + "toIntervalDay(if(Class = 'B', 400, 700))", "too short"), ("both longer", base + "toIntervalDay(if(Class = 'B', 181, 733))", "too long"),
                                   ("one period for all", base + "toIntervalDay(732)", "not as expected"), ("months", base + "toIntervalMonth(if(Class = 'B', 12, 24))", "not as expected"), ("no expiry", None, "missing")):
             name = "krateo_security_logs_made_up"
             srv.s(f"DROP TABLE IF EXISTS krateo_security.{name} SYNC")

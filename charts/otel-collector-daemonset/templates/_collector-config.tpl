@@ -80,10 +80,13 @@ upstream rendered the ConfigMap.
 {{- $_ := unset $ctx.Values.config "addressMinimisation" }}
 {{- /* config.scriptOutput is this chart's own key too: read it, take it out of the copy. Its groups run before every other one of `transform`. */}}
 {{- $so := include "otel-collector-daemonset.scriptOutput.groups" (dict "so" $ctx.Values.config.scriptOutput "own" $ctx.Release.Namespace "shipper" false) | fromYamlArray }}
+{{- $chErr := ($ctx.Values.config.scriptOutput | default dict).clickhouseErrorContainers | default list }}
 {{- $_ := unset $ctx.Values.config "scriptOutput" }}
 {{- /* config.jsonOnlyContainers is this chart's own key too: read it, take it out of the copy. Its groups follow the ones above. */}}
 {{- $so = concat $so (include "otel-collector-daemonset.jsonOnly.groups" (dict "names" $ctx.Values.config.jsonOnlyContainers) | fromYamlArray) }}
 {{- $_ := unset $ctx.Values.config "jsonOnlyContainers" }}
+{{- /* config.scriptOutput.clickhouseErrorContainers: its groups follow the ones above. */}}
+{{- $so = concat $so (include "otel-collector-daemonset.clickhouseErrors.groups" (dict "names" $chErr) | fromYamlArray) }}
 {{- /* config.gatewayLogNamespaces is this chart's own key too: read it, take it out of the copy. */}}
 {{- $gln := $ctx.Values.config.gatewayLogNamespaces }}
 {{- $_ := unset $ctx.Values.config "gatewayLogNamespaces" }}
@@ -835,7 +838,7 @@ clickhouse/audit exporter, which is what creates krateo_audit in the child.
   {{- if (index $presets $p | default dict).enabled }}{{ $on = append $on $p }}{{ end }}
 {{- end }}
 {{- if $on }}
-{{- fail (printf "opentelemetry-collector.mode is deployment (a child cluster), and presets %s are enabled. They read the node: hostPath volumes, hostmetrics, kubeletstats, which a child's baseline Pod Security Standard refuses. Set opentelemetry-collector.presets.<name>.enabled to false for logsCollection, hostMetrics and kubeletMetrics (and opentelemetry-collector.clusterRole.rules to [] to drop nodes/proxy)." (join ", " $on)) }}
+{{- fail (printf "opentelemetry-collector.mode is deployment (a child cluster), and presets %s are enabled. They read the node: hostPath volumes, hostmetrics, kubeletstats, which a child's baseline Pod Security Standard refuses. Set opentelemetry-collector.presets.<name>.enabled to false for logsCollection, hostMetrics and kubeletMetrics (and opentelemetry-collector.clusterRole.rules to [] to drop nodes/pods)." (join ", " $on)) }}
 {{- end }}
 {{- $cfg := include "opentelemetry-collector.deploymentConfig" . | fromYaml }}
 {{- if hasKey $cfg "Error" }}{{ fail "child mode: opentelemetry-collector.config is not valid YAML" }}{{ end }}

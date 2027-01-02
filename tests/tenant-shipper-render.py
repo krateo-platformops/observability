@@ -231,8 +231,9 @@ FP_DEL = []
 # undo_sign_in_parameters_and_live_list, and what 0.1.72 changes by undo_gateway_error_fields, undo_resource_names and undo_script_output, and what 0.1.73 changes by
 # undo_method_limit, undo_pushed_logs, undo_console_entries, undo_intake_counts and undo_event_name, in without_this_release below; child mode's identity transforms (0.1.73) are undone in the new render while the base has none there.
 # What 0.1.77 changes in the config is undone in both renders by undo_claimed_addresses, also in without_this_release; what 0.1.75 and 0.1.76 changed is in the base. The entry of 0.1.73 (the audit collector's memory limits) is in the base.
-INTENDED_ADDED = {}
-INTENDED_REMOVED = {}
+# 0.1.78: the node agent's ClusterRole names nodes/pods where the base names nodes/proxy. The child mode's list is empty in both.
+INTENDED_ADDED = {k: ["  - nodes/pods"] for k in ("default values", "auditCollector on")}
+INTENDED_REMOVED = {k: ["  - nodes/proxy"] for k in ("default values", "auditCollector on")}
 
 
 def without_url_masking(text):

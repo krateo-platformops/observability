@@ -62,6 +62,17 @@
       "additionalProperties": true,
       "description": "Global values propagated to clickstack and its subcharts. global.storageClassName is not read and clickstack 3.6.0 refuses it: set a volume's class in its volume claim spec.",
       "properties": {
+        "securityLogReads": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "A record of who read the table for security logs, off by default (docs/security-log-table.md, Who read the table).",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Needs securityLogs.enabled, global.clickhouseDefaultUser.closed, and the roles and the profile of docs/security-log-table.md in extraUsersConfig."
+            }
+          }
+        },
         "otelRetention": {
           "type": "object",
           "additionalProperties": false,
@@ -1338,9 +1349,10 @@
             "gates.nightlyReview",
             "maintenanceSync",
             "auditPage",
-            "schemaApplier"
+            "schemaApplier",
+            "securityLogReads"
           ],
-          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; withoutContainerLogs = defaultAlerts.containerLogs is false; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists); auditPage = ClickHouse, the schema applier and auditPage all enabled (the page's check table exists); schemaApplier = ClickHouse and the schema applier enabled (the schema Job writes its lines). Without the switch the entry is not rendered. Absent: not gated."
+          "description": "A values switch the entry waits for: sessionRelay = defaultAlerts.sessionRelay.enabled; withoutContainerLogs = defaultAlerts.containerLogs is false; gates.<name> = defaultAlerts.gates.<name>; maintenanceSync = ClickHouse, the schema applier and maintenanceSync all enabled (the table of declared maintenance windows exists); auditPage = ClickHouse, the schema applier and auditPage all enabled (the page's check table exists); schemaApplier = ClickHouse and the schema applier enabled (the schema Job writes its lines). securityLogReads = global.securityLogReads.enabled (the record of who read the security logs is made). Without the switch the entry is not rendered. Absent: not gated."
         },
         "metricRef": {
           "type": "string",

@@ -47,7 +47,7 @@
 {{- $sec := .Values.securityLogs }}
 {{- $secOn := $sec.enabled }}
 {{- $secDays := int (dig "otelRetention" "securityLogDays" 732 .Values.global) }}
-{{- $secOrdinary := int (dig "otelRetention" "securityLogOrdinaryDays" 366 .Values.global) }}
+{{- $secOrdinary := int (dig "otelRetention" "securityLogOrdinaryDays" 180 .Values.global) }}
 {{- if gt $secOrdinary $secDays }}
 {{- fail (printf "global.otelRetention.securityLogOrdinaryDays is %d and securityLogDays is %d: ordinary rows must not be kept longer than the others" $secOrdinary $secDays) }}
 {{- end }}
@@ -61,6 +61,7 @@
 {{- if eq $when "auditPage" }}{{ $on = $pageOn }}{{ end }}
 {{- if eq $when "auditPageOff" }}{{ $on = not $pageOn }}{{ end }}
 {{- if eq $when "securityLogs" }}{{ $on = $secOn }}{{ end }}
+{{- if eq $when "securityLogReads" }}{{ $on = and $secOn (dig "securityLogReads" "enabled" false $.Values.global) }}{{ end }}
 {{- if eq $when "auditPageTable" }}{{ $on = and $pageOn (ne $pageRead "source") }}{{ end }}
 {{- if eq $when "auditPageSource" }}{{ $on = and $pageOn (eq $pageRead "source") }}{{ end }}
 {{- if $on }}
@@ -94,10 +95,13 @@
 {{- else if eq (default "" $s.kind) "replace-view" }}
 {{- /* A plain view that is replaced whole and atomically (CREATE OR REPLACE VIEW). Its COMMENT holds a hash of its definition. `replace`:
        absent = only when the view does not exist; absent-or-changed = also when its comment differs; changed = only an existing view whose
-       comment differs. `ready` is one more SQL condition. */}}
+       comment differs. `ready` is one more SQL condition. The view runs with the rights of its `definer`, or with `invoker: true` with the rights
+       of whoever asks; ClickHouse then also passes a condition of the question on to the table behind it. */}}
+{{- if eq (empty $s.definer) (empty $s.invoker) }}{{ fail (printf "schema step %s: set either definer or invoker" $s.name) }}{{ end }}
+{{- $rights := ternary "SQL SECURITY INVOKER" (printf "DEFINER = `%s` SQL SECURITY DEFINER" (default "" $s.definer)) (default false $s.invoker) }}
 {{- $parts := splitList "." $s.view }}
 {{- $body := trim $s.body }}
-{{- $marker := printf "chart-ddl:%s" (printf "%s|%s|%s" "view" $s.definer $body | sha256sum | trunc 16) }}
+{{- $marker := printf "chart-ddl:%s" (printf "%s|%s|%s" "view" (default "invoker" $s.definer) $body | sha256sum | trunc 16) }}
 {{- $absent := printf "(SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" (index $parts 0) (index $parts 1) }}
 {{- $changed := printf "(SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s' AND comment != '%s') = 1" (index $parts 0) (index $parts 1) $marker }}
 {{- $mode := dict "absent" $absent "absent-or-changed" (printf "(%s OR %s)" $absent $changed) "changed" $changed }}
@@ -105,7 +109,7 @@
 {{- $steps = append $steps (dict "name" $s.name "login" $login
       "guard" (printf "SELECT %s AND %s%s" $needs $cond (ternary (printf " AND %s" $s.ready) "" (ne (default "" $s.ready) "")))
       "pending" (ternary (printf "SELECT %s AND %s" $needs $cond) "" (ne (default "" $s.ready) ""))
-      "query" (printf "CREATE OR REPLACE VIEW %s DEFINER = `%s` SQL SECURITY DEFINER AS\n%s\nCOMMENT '%s'" $s.view $s.definer $body $marker)) }}
+      "query" (printf "CREATE OR REPLACE VIEW %s %s AS\n%s\nCOMMENT '%s'" $s.view $rights $body $marker)) }}
 {{- else if $s.each }}
 {{- /* One statement per day that the `each` query returns; the guard is "it returns a day" (and the step's needs and also). */}}
 {{- $steps = append $steps (dict "name" $s.name "login" $login "lock" (default "" $s.lock) "each" $s.each

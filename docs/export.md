@@ -289,7 +289,7 @@ bounded.
   (otel-collector-daemonset 0.1.74, otel-collector-tailsampling 0.1.33); another sender whose batches can grow above 4 MiB needs a limit in bytes on its own exporter.
 - **This collector down.** The senders repeat their copies briefly (below, "While the pod is replaced"), then give them up and count them; what they write to ClickHouse is not affected
   (that is the senders' side of the contract).
-- **A signal nobody lists** is refused (above); a destination that is added later takes effect with the next rollout.
+- **A signal nobody lists** is accepted and discarded (above); a destination that is added later takes effect with the next rollout.
 - **A restart** empties the queue in memory: what waits there for a destination that is away is not sent. The queue on disk (next section) keeps it.
 - **Within the retry time** (`delivery.retryMaxElapsedTime`, by default 2 minutes) **records arrive at least once:** after an interruption, a timeout,
   or a stop of the pod with the queue on disk, a record can arrive more than once, and the receiver removes the duplicates. Spans are told apart by

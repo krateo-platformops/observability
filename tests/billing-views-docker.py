@@ -295,9 +295,10 @@ def check_render(root, docs):
 
 # Every plain view of the schema (`kind: replace-view`) and the test that asks it a question with a time range and looks at what is read. A view with SQL SECURITY
 # DEFINER that does more than name columns does not hand the reader's range on to its table, and the answers are right all the same: only a look at the plan shows it.
-# A new view belongs here with such a test. (llm_usage.gateway_cost is made by krateo-llm-usage-writer: tests/llm-usage-writer-docker.py measures its reads.)
+# A view that runs with the caller's rights hands it on. A new view of either kind belongs here with such a test. (llm_usage.gateway_cost is made by krateo-llm-usage-writer: tests/llm-usage-writer-docker.py measures its reads.)
 PLAIN_VIEWS = {"default.krateo_audit_page": "tests/audit-page-table-docker.py", "krateo_security.v_security_rows": "tests/security-log-table-docker.py",
-               "krateo_security.v_otel_rows": "tests/security-log-table-docker.py"}
+               "krateo_security.v_otel_rows": "tests/security-log-table-docker.py",
+               "krateo_security.v_security_read_log": "tests/security-log-reads-docker.py", "krateo_security.v_security_reads_check": "tests/security-log-reads-docker.py"}   # these two run with the caller's rights
 
 
 def plain_views(cm):

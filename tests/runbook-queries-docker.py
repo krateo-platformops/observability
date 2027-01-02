@@ -359,6 +359,7 @@ def main():
     spec.loader.exec_module(B)
 
     values = yaml.safe_load((root / MAIN / "values.yaml").read_text())["defaultAlerts"]
+    values["alerts"] = [a for a in values["alerts"] if a.get("gate") != "securityLogReads"]   # the two alerts of the record of reads render only with global.securityLogReads and the roles it needs: tests/security-log-reads-docker.py has them, and runs their queries
     gates = [x for g in sorted(values["gates"]) for x in ("--set", f"defaultAlerts.gates.{g}=true")]
     every = ["--set", "global.clickhouseDefaultUser.closed=false", "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true",
              "--set", "defaultAlerts.certificateProbe.expected=true", *gates]

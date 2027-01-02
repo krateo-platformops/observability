@@ -95,7 +95,16 @@ global:
     auditDays: 732
     healthDays: 400
     securityLogDays: 732
-    securityLogOrdinaryDays: 366
+    securityLogOrdinaryDays: 180
+
+  # securityLogReads.enabled: a record of who read the table for security logs, when, and with which statement, OFF by default
+  # (docs/security-log-table.md, "Who read the table"). It needs securityLogs.enabled, clickhouseDefaultUser.closed, and the roles and the
+  # settings profile of that page in extraUsersConfig: the chart refuses to render without them, and with a role but without the switch. On: the schema applier makes
+  # krateo_security.krateo_security_reads (kept securityLogDays) and a refreshable view that fills it from system.query_log;
+  # chart_ddl, security_check and backup gain the rights for it, and the login security_reader no longer reads the table.
+  # It is under `global` for the reason given at clickhouseDefaultUser: it changes grant statements of the users' config (a reload, no restart).
+  securityLogReads:
+    enabled: false
 
 # ---------------------------------------------------------------------------
 # Krateo additions (rendered by this chart's own templates)
@@ -2553,6 +2562,36 @@ defaultAlerts:
       interval: 5m
       description: "The query in this alert's where only checks that page_check has no row for longer than auditPage.firstFillMinutes since the table was created (the first fill is not complete), or that its newest check is older than ten refresh intervals (five minutes at the default), so the rows shown with it are not the cause. The check (the refreshable view rv_check) writes one row per day every auditPage.refreshSeconds; with it stopped nothing says whether the Audit page's table is current. While the table is younger than that (the schema applier starts the check after the first fill) an empty page_check is quiet and the page reads the audit log; a table that the alert's login cannot see in system.tables counts as old, so the alert is never blind."
       runbook: "0. No check yet, and the table is older than auditPage.firstFillMinutes: the first fill is not complete (the page still reads the audit log). Read the log of the Job krateo-observability-clickhouse-schema (and of the CronJob of the same name): it lists each day it filled and each step that failed. A day that stays different: SELECT d, sum(a), sum(b) FROM (SELECT toDate(Timestamp) AS d, count() AS a, 0 AS b FROM krateo_audit GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, 0, count() FROM krateo_audit_page_data GROUP BY d) GROUP BY d HAVING sum(a) != sum(b); a day with more rows in the table is the case of the runbook of sre-audit-page-table-doubled. 1. See the last check: SELECT max(checked_at), count() FROM page_check. 2. See the two views: SELECT view, status, last_success_time, exception FROM system.view_refreshes WHERE view IN ('rv_page', 'rv_check'). Disabled means SYSTEM STOP VIEW was run; START VIEW restarts it. A view that is missing is created again by the schema CronJob within its schedule (the job krateo-observability-clickhouse-schema). 3. If ClickHouse was down or restarting, the check resumes by itself. 4. If the page has to go on without the table meanwhile, let it read krateo_audit itself (a change of the page, not of this chart). Do not set auditPage.read to source for that: every question to the view then reads all of krateo_audit, whatever its time range."
+    # THE RECORD OF READS (0.1.144, docs/security-log-table.md, "Who read the table"): two alerts over default.security_reads_check, rendered only with global.securityLogReads.enabled. They read no
+    # line of a log, so they need no container logs; the rows counted are any stored log rows (docs/alerts.md). The first asks for the age of the last good copy, for a difference between the record
+    # and the server's log, and for a rise of the server's count of failed writes: each row is compared with the row before it. In the server's first 15 minutes the ages do not count.
+    # The where may not name the record's table: a look of the alert is not a read.
+    - name: sre-security-reads-not-recorded
+      severity: High
+      maintenancePolicy: Ignore
+      tier: core
+      gate: securityLogReads
+      displayName: The record of who read the security logs is behind or incomplete
+      where: '(uptime() > 900 AND (SELECT if(max(copied_at) <= toDateTime(0), (SELECT count() FROM system.tables WHERE database = ''default'' AND name = ''security_reads_check'' AND metadata_modification_time >= now() - INTERVAL 1 HOUR) = 0, least(max(copied_at), max(log_at)) < now() - INTERVAL 1 HOUR) FROM default.security_reads_check WHERE checked_at <= now() AND copied_at <= checked_at + INTERVAL 1 MINUTE AND log_at <= checked_at + INTERVAL 1 MINUTE) > 0 OR (SELECT argMax(missing, checked_at) FROM default.security_reads_check WHERE checked_at >= now() - INTERVAL 1 HOUR AND checked_at <= now()) > 0 OR (SELECT count() FROM (SELECT checked_at, flush_errors, lagInFrame(flush_errors, 1, flush_errors) OVER (ORDER BY checked_at ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS errors_before FROM default.security_reads_check WHERE checked_at <= now()) WHERE checked_at >= now() - INTERVAL 1 HOUR AND (flush_errors > errors_before OR (flush_errors < errors_before AND flush_errors > 0))) > 0)'
+      threshold: 1
+      thresholdType: above
+      interval: 5m
+      description: "The query in this alert's where only checks the check table, so the rows shown with it are not the cause; the evidence is the query in the runbook. A ClickHouse view copies every five minutes who read the security logs, from the server's own log into krateo_security_reads. It fires when for an hour no copy has succeeded, or the server's log or the check table has no new line; when the record differs from the server's log; and when the server has counted a failed write of one of its own logs. A copy looks back six hours, and the server keeps its log for three days: repair it within that time. Nobody reading is no reason for this alert. After the switch-on, and after a start of ClickHouse, it waits until a copy can have run."
+      runbook: "1. What stopped, and since when: SELECT checked_at, copied_at, log_at, missing, flush_errors FROM default.security_reads_check ORDER BY checked_at DESC LIMIT 24. copied_at is old: the copy stopped, go to 2. log_at is old: the server does not write its log, go to 4. checked_at itself is old: the check stopped, go to 2; the copy may still run. missing is above 0 while copied_at is fresh: go to 5. flush_errors rose: go to 4, and write the time into the incident: it lies between that row and the row before it. 2. As the user default, inside the ClickHouse pod: SELECT view, status, last_success_time, exception FROM system.view_refreshes WHERE database = 'krateo_security' ORDER BY view. rv_security_reads copies and rv_security_reads_check checks. Disabled: SYSTEM START VIEW krateo_security.rv_security_reads starts it. An exception with code 497: a right is missing, compare the users of the ClickHouseCluster with the chart's. Code 241: a statement in the server's log is too large for a copy. Copy the others by hand (step 6) with one more condition, length(Statement) < 10000000, and write the large one into the incident. 3. A view is missing: the CronJob krateo-observability-clickhouse-schema makes it again within 15 minutes; when it did not, read the log of its last Job. 4. Is the disk of ClickHouse full (sre-clickhouse-disk-headroom)? Then repair that first. Else look in the log of the ClickHouse pod for SystemLog and query_log. 5. The record differs from the server's log: the next query, as the user default, shows the changes of the views and of the record: SELECT EventTime, User, Kind, Statement FROM krateo_security.v_security_read_log WHERE EventDay >= today() - 1 AND Kind NOT IN ('Select', '') ORDER BY EventTime DESC LIMIT 50. A view that was changed: drop it, and the CronJob makes it again from the chart. 6. When it runs again, the next copy takes the last six hours by itself. A longer time is copied by hand, within three days of its beginning: docs/security-log-table.md of the krateo-observability repository, Copying a longer time by hand. 7. Write into the incident from when to when nothing was copied, and what was copied by hand."
+      metadataAnnotations: {observability.krateo.io/records: context}
+    - name: sre-security-reads-expiry-too-short
+      severity: Medium
+      maintenancePolicy: Ignore
+      tier: core
+      gate: securityLogReads
+      displayName: The record of who read the security logs is deleted earlier than set
+      where: '(SELECT argMax(expiry != '''' AND period_days < expected_days, checked_at) FROM default.security_reads_check WHERE checked_at >= now() - INTERVAL 1 DAY AND checked_at <= now()) > 0'
+      threshold: 1
+      thresholdType: above
+      interval: 15m
+      description: "The query in this alert's where only checks the newest row of the check table, so the rows shown with it are not the cause; the evidence is the query in the runbook. The table with the record of who read the security logs deletes its rows earlier than global.otelRetention.securityLogDays, the time the security logs of class A are kept, or has an expiry in a form the check cannot read. The chart never changes the expiry of a table that exists. It goes quiet with the next check, at most five minutes after the repair."
+      runbook: "1. What was found and expected: SELECT checked_at, expiry, period_days, expected_days FROM default.security_reads_check ORDER BY checked_at DESC LIMIT 1. period_days 0 with a text in expiry: another form, read it first. 2. Is the setting itself wrong? Then correct global.otelRetention.securityLogDays instead. 3. Else raise the expiry by hand as the user default, docs/security-log-table.md of the krateo-observability repository, Another expiry. Never lower it: that deletes rows for good. 4. Look in the backups for rows the table no longer has."
+      metadataAnnotations: {observability.krateo.io/records: context}
     # THE SESSION RELAY ALERTS (0.1.105): four metric alerts over what the session relay pushes about its billing records and
     # its credit state. Each reads one metric of the relay, picked by the resource attribute service.name
     # (defaultAlerts.sessionRelay.serviceName, token %SESSION_RELAY_SERVICE%). The relay exports every 60 s,
@@ -3707,7 +3746,7 @@ clickstack:
                       BACKUP, SELECT ON default.krateo_audit_checkpoint,
                       BACKUP, SELECT ON default.krateo_audit_export, BACKUP, SELECT ON default.krateo_audit_export_verify,
                       READ, WRITE ON S3, SELECT ON system.backups,
-                      BACKUP, SELECT ON krateo_security.krateo_security_logs
+                      BACKUP, SELECT ON krateo_security.krateo_security_logs{{ if dig "securityLogReads" "enabled" false .Values.global }}, BACKUP, SELECT ON krateo_security.krateo_security_reads{{ end }}
               # otel_writer: for the three collectors; the charts' default login is still otelcollector, which has the same rights. Per table:
               # - INSERT, the rows;
               # - CREATE TABLE, because CREATE TABLE IF NOT EXISTS on an existing table still checks it;
@@ -3748,7 +3787,7 @@ clickstack:
                       SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum,
                       SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit,
                       SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows,
-                      SELECT ON default.page_check, SELECT ON default.security_log_check
+                      SELECT ON default.page_check, SELECT ON default.security_log_check{{ if dig "securityLogReads" "enabled" false .Values.global }}, SELECT ON default.security_reads_check{{ end }}
               # slo_rollup: krateo-slo-rollup, off by default. Here so enabling it later neither
               # needs otelcollector nor restarts ClickHouse. (SHOW GRANTS names ALTER MODIFY TTL
               # `ALTER TTL` and ALTER MODIFY ORDER BY `ALTER ORDER BY`.) 0.1.110, for chart 0.1.9 of
@@ -3987,7 +4026,7 @@ clickstack:
                       CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON krateo_security.rv_security_log_check,
                       CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_security_rows, CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_otel_rows,
                       SET DEFINER ON security_check,
-                      SHOW TABLES ON default.krateo_audit_worm_mv,
+                      {{ if dig "securityLogReads" "enabled" false .Values.global }}SELECT(event_date, event_time, event_time_microseconds, type, user, authenticated_user, query_id, query_kind, query, tables, result_rows, read_rows, exception_code, Settings, formatted_query, log_comment) ON system.query_log, CREATE TABLE, SELECT, INSERT ON krateo_security.krateo_security_reads, CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_security_read_log, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON krateo_security.rv_security_reads, SELECT(database, view, last_success_time) ON system.view_refreshes, SELECT(event, value) ON system.events, CREATE TABLE, SELECT, INSERT ON default.security_reads_check, CREATE VIEW, DROP VIEW, SELECT ON krateo_security.v_security_reads_check, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON krateo_security.rv_security_reads_check, {{ end }}SHOW TABLES ON default.krateo_audit_worm_mv,
                       ALTER ADD COLUMN(earlier, newest_ns, period_days, seal_form) ON default.krateo_audit_seal
               # maintenance_sync: the maintenance-window sync CronJob (0.1.109, templates/maintenance-sync.yaml). It reads the
               # declared windows from the Kubernetes API and writes their state into krateo_maintenance_windows, which chart_ddl
@@ -4062,6 +4101,9 @@ clickstack:
               #   security_reader  SELECT on that one table, read-only profile. No program of this chart uses it.
               #   security_check   the DEFINER of the check view, localhost only, never logs in. It counts: of the log table it reads the columns
               #                    Timestamp and Source and no other, and it writes the check table. Of otel_logs it reads the four columns of the comparison.
+              # With global.securityLogReads.enabled: security_reader, a shared login, reads the check table only, and people get a
+              # login of their own (docs/security-log-table.md); security_check is also the definer of the record of reads and reads sixteen columns of
+              # system.query_log for it, the text of the statements among them; backup and chart_ddl gain their rights on the record.
               security_writer:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_SECURITY_WRITER_SHA256
@@ -4073,7 +4115,7 @@ clickstack:
                   "@from_env": CLICKHOUSE_USER_SECURITY_READER_SHA256
                 profile: audit_readonly
                 grants:
-                  - query: "GRANT SELECT ON krateo_security.krateo_security_logs"
+                  - query: 'GRANT SELECT ON {{ if dig "securityLogReads" "enabled" false .Values.global }}default.security_log_check{{ else }}krateo_security.krateo_security_logs{{ end }}'
               security_check:
                 password_sha256_hex:
                   "@from_env": CLICKHOUSE_USER_SECURITY_CHECK_SHA256
@@ -4087,7 +4129,7 @@ clickstack:
                       GRANT SELECT(Source, Timestamp) ON krateo_security.krateo_security_logs,
                       SELECT(Body, ResourceAttributes, ScopeName, Timestamp) ON default.otel_logs,
                       SELECT, INSERT ON default.security_log_check,
-                      SELECT ON krateo_security.v_security_rows, SELECT ON krateo_security.v_otel_rows
+                      SELECT ON krateo_security.v_security_rows, SELECT ON krateo_security.v_otel_rows{{ if dig "securityLogReads" "enabled" false .Values.global }}, SELECT(event_date, event_time, event_time_microseconds, type, user, authenticated_user, query_id, query_kind, query, tables, result_rows, read_rows, exception_code, Settings, formatted_query, log_comment) ON system.query_log, SELECT ON krateo_security.v_security_read_log, SELECT, INSERT ON krateo_security.krateo_security_reads, SHOW TABLES ON krateo_security.rv_security_reads, SELECT(database, view, last_success_time) ON system.view_refreshes, SELECT(event, value) ON system.events, SELECT ON krateo_security.v_security_reads_check, SELECT, INSERT ON default.security_reads_check{{ end }}
               # exec_reader: people and sessions reading with `kubectl exec <pod> -- clickhouse-client
               # --user exec_reader` (Diego, 2026-11-24). No password, and only from inside the pod: it
               # takes the place of `default` there before `default` gets a password. Whoever may exec

@@ -159,6 +159,7 @@ What is new here, and the reason each line exists:
 {{- if $statements }}
 {{- $so := include "otel-collector-daemonset.scriptOutput.groups" (dict "so" $host.scriptOutput "own" (include "otel-collector-daemonset.namespace" .) "shipper" true) | fromYamlArray }}
 {{- $so = concat $so (include "otel-collector-daemonset.jsonOnly.groups" (dict "names" $host.jsonOnlyContainers) | fromYamlArray) }}
+{{- $so = concat $so (include "otel-collector-daemonset.clickhouseErrors.groups" (dict "names" (($host.scriptOutput | default dict).clickhouseErrorContainers | default list)) | fromYamlArray) }}
 {{- $statements = concat $so $statements | toYaml | fromYamlArray }}
 {{- include "krateo-collector.prefixGroups" (dict "groups" $statements) }}
 {{- end }}
