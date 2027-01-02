@@ -277,6 +277,11 @@ checks:
   was: added with krateo.request.claimed_addresses
   cmd: ["python3", "tests/claimed-addresses-render.py", "."]
   inputs: ["charts/otel-collector-daemonset/templates/_address-minimise.tpl"]
+- id: kubelet-rights-render
+  title: 'The node agent reads the kubelet with nodes/stats and nodes/pods, and no rule of a chart has a wider right on nodes'
+  was: added with the node agent's nodes/pods
+  cmd: ["python3", "tests/kubelet-rights-render.py", "."]
+  inputs: ["charts/otel-collector-daemonset/values.yaml"]
 - id: alert-own-text-selftest
   title: 'No log alert finds its own query: the check finds what it must'
   was: added with the own-text check of the alerts

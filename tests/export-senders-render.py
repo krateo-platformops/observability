@@ -298,6 +298,13 @@ def off_by_default(base):
             check(len(wait.findall(new.stdout)) == len(grace.findall(new.stdout)) == len(re.findall(r"^ +terminationGracePeriodSeconds: 30$", old.stdout, re.M)) == 1,
                   f"{chart} [{name}]: the pod gained the one preStop wait of 40 s and the grace period went from 30 s to 75 s")
             new = types.SimpleNamespace(stdout=grace.sub(r"\g<1>30", wait.sub("", new.stdout)), stderr=new.stderr, returncode=new.returncode)
+        # DECLARED change (0.1.78): the node agent's ClusterRole names nodes/pods where the branch point names nodes/proxy. One line; read back in the new render only, and only against
+        # a branch point that still has the old one.
+        narrow, wide = re.compile(r"^( +- )nodes/pods$", re.M), re.compile(r"^ +- nodes/proxy$", re.M)
+        if chart == DS and wide.search(old.stdout) and not wide.search(new.stdout):
+            check(len(narrow.findall(new.stdout)) == len(wide.findall(old.stdout)) == 1 and not narrow.search(old.stdout),
+                  f"{chart} [{name}]: the ClusterRole's one rule on the kubelet moved from nodes/proxy to nodes/pods")
+            new = types.SimpleNamespace(stdout=narrow.sub(r"\g<1>nodes/proxy", new.stdout), stderr=new.stderr, returncode=new.returncode)
         # The pushed-identity change is a declared difference only against a branch point that does not have it yet. Once
         # the base carries the transforms (every pull request after the one that introduced them), nothing is undone and
         # the comparison is byte for byte again, so this section keeps guarding "the key unset changes nothing".

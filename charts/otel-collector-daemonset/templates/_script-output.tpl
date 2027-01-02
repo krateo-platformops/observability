@@ -139,3 +139,40 @@ Call with (dict "names" <config.jsonOnlyContainers>). Gives a list of log_statem
 {{- "[]" }}
 {{- end }}
 {{- end }}
+
+{{/*
+THE ERROR TEXTS OF CLICKHOUSE ARE NOT STORED (config.scriptOutput.clickhouseErrorContainers, off by default). Of an error of ClickHouse
+the code is stored, and not its text. The rule goes by the form of the line. For lines read from a log file in a container of the list:
+  1. a row that does not begin as a line of ClickHouse's own log does (2027.01.31 18:00:00.123456 [ 7 ] {query id} <Error>): "text not stored, not a line of
+     ClickHouse's log", krateo.not_stored = "not a line of ClickHouse's log". Such a row is a line of a stack trace, the later part of a long line, or a line of a start script;
+  2. a row of level Error, Critical or Fatal keeps time, thread, query id, level, the part of the server, and the code and class of an exception that stands right behind it. All
+     the rest reads "(text not stored)", whatever it is: an error's text, its statement, the settings in a crash report;
+  3. a row of another level keeps its text up to an exception's text, a statement in brackets, or the first line break.
+Call with (dict "names" <config.scriptOutput.clickhouseErrorContainers>). Gives a list of log_statements groups, empty for an empty list. tests/clickhouse-error-lines-docker.py.
+*/}}
+{{- define "otel-collector-daemonset.clickhouseErrors.groups" -}}
+{{- $where := "opentelemetry-collector.config.scriptOutput.clickhouseErrorContainers" }}
+{{- if not (kindIs "slice" .names) }}
+{{- fail (printf "%s must be a list of container names; [] switches the rule off." $where) }}
+{{- end }}
+{{- range $n := .names }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" ($n | toString)) }}
+{{- fail (printf "%s: %q is not a container name." $where ($n | toString)) }}
+{{- end }}
+{{- end }}
+{{- if .names }}
+{{- $in := printf "attributes[\"log.file.path\"] != nil and IsMatch(resource.attributes[\"k8s.container.name\"], \"^(?:%s)$\") and attributes[\"krateo.not_stored\"] == nil" (join "|" .names) }}
+{{- $line := `IsMatch(body.string, "^\\d{4}\\.\\d\\d\\.\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{6} \\[ \\d+ \\] \\{[^\\n]*\\} <[A-Z][a-z]+> ")` }}
+{{- toYaml (list
+      (dict "context" "log" "conditions" (list (printf "%s and not %s" $in $line))
+            "statements" (list `set(body, "text not stored, not a line of ClickHouse's log")` "set(severity_number, 0)" "set(severity_text, \"\")" "set(trace_id, TraceID(0x00000000000000000000000000000000))" "set(span_id, SpanID(0x0000000000000000))" "keep_keys(attributes, [\"log.iostream\", \"log.file.path\"])" `set(attributes["krateo.not_stored"], "not a line of ClickHouse's log")`))
+      (dict "context" "log" "conditions" (list (printf "%s and %s" $in $line))
+            "statements" (list
+              `replace_pattern(body.string, "((?:Code: \\d+\\. )?[A-Za-z_]+::[A-Za-z]*[Ee]xception)(?s:.*)$", "$$1: (text not stored)")`
+              `replace_pattern(body.string, "(<(?:Error|Critical|Fatal)> [^\\n]*?: (?:(?:Code: \\d+\\. )?[A-Za-z_]+::[A-Za-z]*[Ee]xception: )?)(?s:.*)$", "$$1(text not stored)")`
+              `replace_pattern(body.string, "( \\((?:in )?query: )(?s:.*)$", "$$1(text not stored)")`
+              `replace_pattern(body.string, "(\\n)(?s:.*)$", "$$1(text not stored)")`))) }}
+{{- else }}
+{{- "[]" }}
+{{- end }}
+{{- end }}

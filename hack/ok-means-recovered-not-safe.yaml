@@ -92,6 +92,8 @@ sre-kubernetes-warning-burst: not measured yet, treated as a one-off event (a bu
 sre-audit-page-table-behind: "its evidence is the page's check table, not a stream of rows: the alert is quiet whenever one check agrees, which a refresh that has only just resumed can also give; a person closes it"
 sre-audit-page-table-doubled: "rows copied twice are not repaired by anything, so quiet after ten intervals means only that the checks stopped seeing them; a person closes it"
 sre-audit-page-check-stopped: "its evidence is the page's check table, not a stream of rows; a person closes it"
+sre-security-reads-not-recorded: "OK says that copies run again; whether a longer time was copied by hand is for a person to say, who closes it"
+sre-security-reads-expiry-too-short: "its evidence is a check table, not a stream of rows; a person closes it"
 sre-snowplow-register-filling: "OK also comes when the pod's readings stop, not only when its register has room; a person closes it"
 sre-snowplow-register-full: "OK also comes when the pod's readings stop, and a restart without a higher limit fills the register again; a person closes it"
 sre-snowplow-memory-full: "OK also comes when the pod is gone, and a new pod fills the same store again; a person closes it"

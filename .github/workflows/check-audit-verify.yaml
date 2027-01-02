@@ -16,6 +16,7 @@
 #   store-backup-flow      full, incremental, a table written during a backup, restore into a scratch and an empty database
 #   store-backup-failures  every failure, nothing a failed run leaves is ever a base, the grants element by element
 #   store-backup-prune     whole-chain pruning, a refused delete
+#   store-backup-frequent  a set with mode frequent: what each copy builds on, waiting for another backup, its clean-up
 #   store-backup-buckets   a plain, a versioned and an Object Lock bucket with the minimal writer policy
 #   store-backup-counts    metadata.json counts for Replacing, Aggregating and TTL tables, the FINAL bound, a restore with merges stopped;
 #                          and a backup made with a shorter retention period, restored in the README's order (expiry dates renewed first)
@@ -27,6 +28,8 @@
 #   store-backup-refusal   a store that refuses for 12 s: the CLI rides it out; AccessDenied and a lasting refusal end red; the mutant; what ClickHouse's own upload does
 #   store-backup-profile   the platform's backup-user profile (6 h limit, 2 GiB, 4 threads), two sets at once, and a profile timeout
 #   store-backup-alerts    both Alerts' where, run in ClickHouse, including a set that never succeeded
+#   store-backup-copies    the set's earlier copies are not listed any more: each run's lines, the alert, the README's policies and its way back;
+#                          and the same for a frequent set beside an ordinary one, each with its own bucket, retention and clean-up
 #
 # The job `store-backup-unit` of this file (no docker, only the repository and helm) is now entries of hack/static-checks.yaml, run with the
 # other static checks in the one job of check-static.yaml.
@@ -461,6 +464,25 @@ jobs:
       - name: Pruning whole chains, and a refused delete
         run: python3 charts/krateo-store-backup/tests/backup-prune-docker.py
 
+  store-backup-frequent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: A set every few minutes, what it builds on, waiting, stopping, its clean-up
+        run: python3 charts/krateo-store-backup/tests/backup-frequent-docker.py
+
   store-backup-secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -498,6 +520,27 @@ jobs:
         run: pip install --quiet pyyaml
       - name: Both Alerts, including a set that never succeeded
         run: python3 charts/krateo-store-backup/tests/backup-alerts-docker.py
+
+  store-backup-copies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: Earlier copies that are not listed any more, and bringing hidden ones back
+        run: python3 charts/krateo-store-backup/tests/backup-copies-docker.py
+      - name: The same check on a frequent set beside an ordinary one
+        run: python3 charts/krateo-store-backup/tests/backup-frequent-copies-docker.py
 
   store-backup-profile:
     runs-on: ubuntu-latest

@@ -715,3 +715,230 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: twice each must stay below activeDeadlineSeconds
+
+  - it: a frequent set takes tables, store and key pair from its base set and has limits of its own
+    template: cronjob.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, s3: {bucket: bk2}, frequent: {baseSet: audit}}
+    documentSelector: {path: metadata.name, value: krateo-store-backup-audit-recent}
+    asserts:
+      - equal: {path: spec.concurrencyPolicy, value: Forbid}
+      - equal: {path: spec.startingDeadlineSeconds, value: 240}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 240}
+      - equal: {path: "spec.jobTemplate.spec.template.spec.volumes[0].configMap.name", value: krateo-store-backup-scripts-frequent}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: TABLES, value: "default.a,default.b"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: S3_BUCKET, value: "bk2"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: S3_PREFIX, value: "pre"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: BASE_BUCKET, value: "bk"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: BASE_SETP, value: "pre/audit"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: WAIT_SECONDS, value: "45"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: BACKUP_TIMEOUT_SECONDS, value: "120"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: STORE_RETRY_SECONDS, value: "15"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: CH_QUERY_TIMEOUT, value: "20"}}
+      - contains: {path: "spec.jobTemplate.spec.template.spec.initContainers[1].env", content: {name: AWS_ACCESS_KEY_ID, valueFrom: {secretKeyRef: {name: s3keys, key: k1}}}}
+
+  - it: its clean-up is a CronJob of its own, and the run removes nothing
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    asserts:
+      - hasDocuments: {count: 3}
+        template: cronjob.yaml
+      - equal: {path: spec.schedule, value: "23 * * * *"}
+        template: cronjob.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit-recent-cleanup}
+      - equal: {path: "metadata.labels[\"krateo.io/backup-set\"]", value: audit-recent}
+        template: cronjob.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit-recent-cleanup}
+      - notMatchRegex: {path: 'data["finalize.sh"]', pattern: 'prune\(\)'}
+        template: configmap-scripts.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-scripts-frequent}
+      - exists: {path: 'data["cleanup.sh"]'}
+        template: configmap-scripts.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-scripts-frequent}
+
+  - it: beside a frequent set an ordinary one keeps its scripts, its limits and its alerts
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    asserts:
+      - notExists: {path: 'data["cleanup.sh"]'}
+        template: configmap-scripts.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-scripts}
+      - matchRegex: {path: 'data["finalize.sh"]', pattern: 'prune\(\)'}
+        template: configmap-scripts.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-scripts}
+      - equal: {path: "spec.jobTemplate.spec.template.spec.volumes[0].configMap.name", value: krateo-store-backup-scripts}
+        template: cronjob.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 21600}
+        template: cronjob.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit}
+      - equal: {path: spec.interval, value: 15m}
+        template: alerts.yaml
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit-stale}
+
+  - it: a frequent set has a stale alert every 5 minutes over 12 minutes, one for the clean-up, and none for a failed run
+    template: alerts.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    asserts:
+      - hasDocuments: {count: 4}
+      - equal: {path: spec.interval, value: 5m}
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit-recent-stale}
+      - matchRegex: {path: spec.where, pattern: "INTERVAL 720 SECOND"}
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit-recent-stale}
+      - matchRegex: {path: spec.where, pattern: "krateo.backup.cleanup.*INTERVAL 21600 SECOND"}
+        documentSelector: {path: metadata.name, value: krateo-store-backup-audit-recent-cleanup}
+
+  - it: refuses a frequent set whose base set is not there
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: other}}
+    asserts:
+      - failedTemplate: {errorPattern: 'needs frequent.baseSet'}
+
+  - it: refuses a frequent set on itself
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit-recent}}
+    asserts:
+      - failedTemplate: {errorPattern: 'needs frequent.baseSet'}
+
+  - it: refuses tables on a frequent set
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}, tables: [default.a]}
+    asserts:
+      - failedTemplate: {errorPattern: 'tables is not for a set with mode frequent'}
+
+  - it: refuses another endpoint on a frequent set
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}, s3: {endpoint: "http://other:9000"}}
+    asserts:
+      - failedTemplate: {errorPattern: 's3.endpoint is not for a set'}
+
+  - it: refuses a run that does not fit between two starts
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit, runSeconds: 290}}
+    asserts:
+      - failedTemplate: {errorPattern: 'do not fit into the 5 minutes'}
+
+  - it: refuses steps that do not fit into the run
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit, backupSeconds: 200}}
+    asserts:
+      - failedTemplate: {errorPattern: 'must fit into frequent.runSeconds 240'}
+
+  - it: refuses a schedule of a frequent set whose gaps are not known
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1,6,11 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    asserts:
+      - failedTemplate: {errorPattern: 'the schedule is written'}
+
+  - it: refuses a frequent set that outlives the backups it builds on
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 34, frequent: {baseSet: audit}}
+    asserts:
+      - failedTemplate: {errorPattern: 'needs retentionDays of at least 36'}
+
+  - it: refuses a frequent set whose clean-up job would have too long a name
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: audit-recent-of-all-tables, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    asserts:
+      - failedTemplate: {errorPattern: 'longer than 52 characters'}
+
+  - it: refuses a frequent block without the mode
+    template: networkpolicy.yaml
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys, accessKeyIdKey: k1, secretAccessKeyKey: k2}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, tables: [default.a, default.b], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+        - {name: x, tables: [default.a], schedule: "1 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    asserts:
+      - failedTemplate: {errorPattern: 'but not mode frequent'}

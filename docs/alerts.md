@@ -239,6 +239,8 @@ about whether your cluster has that problem.
 | `sre-audit-records-waiting` | core | logs, a gate on `otel_metrics_gauge`: the newest reading of `krateo.audit.queue.waiting.oldest_age` of some program (not older than 3 minutes) is above 300 s | above 1 | 15m | only while `containerLogs` is `false` (0.1.139); needs the audit library v0.35.0 or later in the program |
 | `sre-audit-program-metrics-stopped` | core | logs, a gate on `otel_metrics_gauge` and `otel_metrics_sum`: snowplow or authn sent metrics in the last 24 h, none in the last 10 min, and a pod of it was Ready all that time | above 1 | 15m | only while `containerLogs` is `false` (0.1.139) |
 | `sre-audit-retention-too-short` | core | logs, the schema Job's line `schema: WARN table ...: expiry too short` or `... not as expected` about `krateo_audit` or `krateo_security_logs` in the last 49 h, from the release's own namespace | above 1 | 15m | n/a (0.1.139; fires at once where a table was made with a shorter limit) |
+| `sre-security-reads-not-recorded` | core | `security_reads_check`: for 60 min no good copy of the reads of the security logs, or no new line in the server's own log or in the check; or the record differs from the server's log; or the server counted a failed write of one of its own logs; only with `global.securityLogReads.enabled` | above 1 | 5m | n/a (0.1.144) |
+| `sre-security-reads-expiry-too-short` | core | `security_reads_check`: the expiry of the record of reads is shorter than `global.otelRetention.securityLogDays`, or cannot be read; only with `global.securityLogReads.enabled` | above 1 | 15m | n/a (0.1.144) |
 | `sre-authn-not-running` | core | logs, no line `authn is running` of any authn pod for 130 minutes while other container logs of the namespace arrive | above 1 | 15m | n/a (off by default, `defaultAlerts.gates.authnRunningLine`) |
 | `sre-authn-signing-key-changed` | core | logs, a new `keyThumbprint` in authn's hourly line in the last 24 h, or pods that show different ones for two windows of 65 minutes | above 1 | 15m | n/a (off by default, `defaultAlerts.gates.authnRunningLine`) |
 | `sre-authn-certificates-not-issued` | core | logs, a gate: authn's line `certificate not issued in time` or a rise of `authn.certificate.wait.timed_out`, while `authn.certificate.issued` rose in no authn pod for about 9 minutes, or authn sends no metrics (0.1.138) | above 1 | 5m | n/a (0.1.137, off by default, `defaultAlerts.gates.authnCertificateTimeouts`, needs authn 0.108.0) |
@@ -374,6 +376,8 @@ in `values.yaml` and in this table:
 | `sre-audit-records-waiting` | core | High | only without container logs: audit records have waited in a program for more than 5 minutes. |
 | `sre-audit-program-metrics-stopped` | core | High | only without container logs: snowplow or authn runs, but nothing it sends has arrived for 10 minutes. It comes 10 to 25 minutes after the outage begins. |
 | `sre-audit-retention-too-short` | core | Medium | records are deleted earlier than set, or the table's limit cannot be read; the date on which the first one goes is known in advance, so it is a planned repair. |
+| `sre-security-reads-not-recorded` | core | High | the record of reads is behind or incomplete. A copy takes the last six hours by itself, and up to three days are copied by hand. |
+| `sre-security-reads-expiry-too-short` | core | Medium | the record of reads is deleted earlier than set; a planned repair. |
 | `sre-nightly-review-partial` | core | Medium | the review ran with fewer sources, so its findings are incomplete; look within the day |
 | `sre-nightly-review-not-running` | core | Medium | nobody reviewed the platform last night; look within the day |
 | `sre-authn-sign-in-errors` | core | Medium | sign-ins fail at one address of authn; open sessions go on. When nobody gets a certificate, `sre-authn-certificates-not-issued` is the High one |
@@ -439,6 +443,7 @@ own fields while the switch is `true`; with `false` the entry renders as it stan
 | `sre-audit-queue-not-sent` | core | both | a gate on `otel_metrics_sum` (a counter series of `krateo.audit.queue.not_sent` rose in the last 24 h) in both cases; with container logs also the queue's own shutdown message, without them the record `audit.gap` in `krateo_audit` (0.1.139, `fromContainerLogs`); the rows counted are any log rows |
 | `sre-audit-records-waiting`, `sre-audit-program-metrics-stopped` | core | stand-in | render only while the switch is `false` (`gate: withoutContainerLogs`, 0.1.139): gates on stored metrics, in place of the programs' own lines |
 | `sre-audit-retention-too-short` | core | gate | the schema Job's own line, `telemetry.source = ''`, container `apply`, the start of the line; the rows counted are any log rows. Without container logs nothing takes its place; with the schema applier off it is left out (`gate: schemaApplier`) |
+| `sre-security-reads-not-recorded`, `sre-security-reads-expiry-too-short` | core | not a container-log rule | `default.security_reads_check` only, so they render in both cases; the rows counted are any log rows (`gate: securityLogReads`) |
 | `sre-llm-usage-not-accepted`, `sre-llm-usage-record-refused` | core | gate | the fixed lines of krateo-llm-usage-writer, `telemetry.source = ''`, the exact `msg` and `component`; the rows counted are any log rows |
 | `sre-collector-audit-records-lost`, `sre-collector-losing-data`, `sre-collector-queue-filling` | core | both | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h) or, for the queue, on `otel_metrics_gauge`: the collectors' own readings, stored with and without container logs, so the alerts render in both cases with the same condition (0.1.139, `fromContainerLogs`); the rows counted are any log rows. Only `evidenceWhere` differs: a container line, or without container logs a log row in the same five minutes as a reading of a collector's queue |
 | `sre-export-records-not-delivered` | core | gate | a gate on `otel_metrics_sum` (the export collector's own count) and on that pod's own lines, `telemetry.source = ''`, containers `queue-file-check` and `otel-collector-export`; the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
@@ -1923,6 +1928,32 @@ second refreshable view fills (`hyperdx` may read it), and on container-log rows
 newest ten checks (the refresh is stopped or failing, and the page is stale while it reads the table; or the table holds more rows). `-doubled`: a day holds more rows in the table than in the source in the
 last five minutes (rows may have been copied twice; nothing heals this by itself, and the runbook asks for the comparison before anything is rebuilt). `-check-stopped`: the newest check is older than five minutes, or there is none and the table is older than `auditPage.firstFillMinutes` (60 by default; an empty `page_check` is quiet until then, because the schema applier starts the check after the first fill). The audit log itself is
 never touched; the runbooks give the queries and the way back: the page reads `krateo_audit` itself ([why not `auditPage.read: source`](audit-page-table.md#the-way-back-piece-by-piece)).
+
+## `sre-security-reads-not-recorded` and `sre-security-reads-expiry-too-short` (0.1.144)
+
+Two alerts for the record of who read the table for security logs ([security-log-table.md](security-log-table.md#who-read-the-table)), rendered only with `global.securityLogReads.enabled`. Both read
+`default.security_reads_check`, the small table that the view `krateo_security.rv_security_reads_check` fills every five minutes; `hyperdx` may read it. It holds times and the expiry, no statement.
+
+**Not recorded** (High, `Ignore`, 5m). It fires when one of these is so:
+
+1. For 60 minutes there was no good copy, or no new line in ClickHouse's own log or in the check table. After the switch-on, and after a start of ClickHouse, it waits until a copy can have run.
+2. The record differs from the server's log for a statement of the last three hours (`missing`).
+3. ClickHouse counted a failed write of one of its own logs (`flush_errors` rose), and a check of the last hour saw it. Write the time into the incident, and look at the disk first. An hour later the alert is quiet; a person closes the incident.
+
+Nobody reading the security logs does not set it off. A view that is not there is made again by the schema CronJob within 15 minutes, normally before this alert. If HyperDX shows an error at this alert, look whether the check table is there; the CronJob
+makes it again as well.
+
+**What to keep on beside it.** The rows both alerts count come from `otel_logs`, so keep `sre-clickhouse-disk-headroom`, which covers the disk, and the alerts of the collectors on. See [Scope of the record](security-log-table.md#scope-of-the-record).
+
+- **See it:** `SELECT checked_at, copied_at, log_at, missing, flush_errors FROM default.security_reads_check ORDER BY checked_at DESC LIMIT 24`, for example as `exec_reader`. `copied_at` stands still: the copy. `log_at` stands still: the server's log.
+  `checked_at` stands still: the check. `missing` above 0: `SELECT EventTime, User, Kind, Statement FROM krateo_security.v_security_read_log WHERE EventDay >= today() - 1 AND Kind NOT IN ('Select', '') ORDER BY EventTime DESC LIMIT 50` as `default` shows the changes of the views and of the record.
+- **Repair it** as `default`, which sees the views: `SELECT view, status, last_success_time, exception FROM system.view_refreshes WHERE database = 'krateo_security'`. A view that is `Disabled` is started with
+  `SYSTEM START VIEW`; code 497 is a missing right; a missing view comes back with the CronJob `krateo-observability-clickhouse-schema`, whose log says why when it does not. A view that differs from the chart's: drop it. The one the CronJob makes
+  copies the last six hours again.
+- **Copy what is behind.** The next good copy takes the last six hours by itself. Up to three days are copied by hand, so do it within that time: [Copying a longer time by hand](security-log-table.md#copying-a-longer-time-by-hand).
+
+**Expiry too short** (Medium, `Ignore`, 15m). The table of the record deletes its rows earlier than class A of the security logs is kept, or its expiry has another form than the chart gives it. Raise it by hand:
+[Another expiry](security-log-table.md#another-expiry). The schema Job writes its WARN line about the same table as before.
 
 ## `sre-llm-usage-not-accepted` and `sre-llm-usage-record-refused` (0.1.131)
 

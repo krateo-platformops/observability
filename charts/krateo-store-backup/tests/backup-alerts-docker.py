@@ -167,6 +167,24 @@ try:
     m = re.search(r"SELECT .*? ORDER BY Timestamp DESC", failed["runbook"])
     out = L.ch(m.group(0).replace("INTERVAL 7200 SECOND", "INTERVAL 1 DAY") + " FORMAT TSV") if m else ""
     ok(OTHER_NS in out, "the runbook query returns the failed run with its pod namespace", out)
+    # a frequent set: stale over minutes, evaluated every 5, and the clean-up's own alert
+    docsf = L.render(L.sets_values([SET, {"name": "recent", "mode": "frequent", "schedule": "1-59/5 * * * *", "retentionDays": 3, "frequent": {"baseSet": "audit"}}], s3={"endpoint": "http://x:9000", "bucket": "b"}))
+    fa = {d["metadata"]["name"]: d["spec"] for d in docsf if d["kind"] == "Alert" and "-recent-" in d["metadata"]["name"]}
+    ok(sorted(fa) == ["krateo-store-backup-recent-cleanup", "krateo-store-backup-recent-stale"], "a frequent set has a stale and a clean-up alert, no failed one", sorted(fa))
+    fs, fc = fa["krateo-store-backup-recent-stale"], fa["krateo-store-backup-recent-cleanup"]
+    interval.update({"5m": "5 MINUTE", "1h": "1 HOUR"})
+    clean = lambda result: json.dumps({"event": "krateo.backup.cleanup", "set": "recent", "result": result, "reason": "", "deleted": 1, "refused": 0, "duration_seconds": 1}, separators=(",", ":"))  # noqa: E731
+    reset(); L.ch(heartbeat)
+    ok(fires(fs) and fires(fc), "a frequent set that never ran: both fire")
+    L.ch(row(13 * 60, line("recent", "success"))); L.ch(row(60, line("recent", "failed"))); L.ch(row(60, line("audit", "success")))
+    ok(fires(fs), "last good copy 13 minutes ago, a failed one since, another set's success: stale fires")
+    L.ch(row(11 * 60, line("recent", "success")))
+    ok(not fires(fs), "last good copy 11 minutes ago (one run missed): quiet")
+    L.ch(row(3600, clean("failed"))); L.ch(row(3600, clean("partial")))
+    ok(fires(fc), "only failed and partial clean-ups: the clean-up alert fires")
+    L.ch(row(7200, clean("success")))
+    ok(not fires(fc), "a clean-up that ended well 2 hours ago: quiet")
+
     # the rendered annotation is the name both wheres look for
     cron = next(d for d in docs if d["kind"] == "CronJob")
     svc = cron["spec"]["jobTemplate"]["spec"]["template"]["metadata"]["annotations"]["resource.opentelemetry.io/service.name"]

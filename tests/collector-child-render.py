@@ -18,7 +18,7 @@ Checked, on the child render:
      no filelog, hostmetrics or kubeletstats receiver, no pipeline without a receiver, no pipeline
      naming an undeclared receiver, no ${env:K8S_NODE_NAME} or ${env:K8S_NODE_IP}, and no node filter on k8sattributes;
   4. the <release>-local Service selects the Deployment's pods (every selector label is a label of
-     the pod template) and has internalTrafficPolicy Cluster; the ClusterRole has no nodes/proxy;
+     the pod template) and has internalTrafficPolicy Cluster; the ClusterRole has no right on nodes;
   5. with auditCollector on, its Deployment is also free of all of the above (a second pod spec).
 Refused (each must fail to render, naming the preset): mode deployment with logsCollection on,
 hostMetrics on or kubeletMetrics on, each alone, and with the chart's own defaults.
@@ -194,8 +194,8 @@ def test_child(root):
     missing = {k: v for k, v in headless["spec"]["selector"].items() if pod_labels.get(k) != v}
     check(not missing, f"child: the collector's own Service selects the Deployment too (unmatched: {missing})")
     role = next(d for d in docs if d["kind"] == "ClusterRole")
-    check(not any("nodes/proxy" in (r.get("resources") or []) for r in role["rules"]), "child: the ClusterRole has no nodes/proxy")
-    check(not any("nodes" in (r.get("resources") or []) for r in role["rules"]), "child: the ClusterRole has no access to nodes")
+    on_nodes = sorted({x for r in role["rules"] for x in r.get("resources") or [] if x == "*" or x.split("/")[0] == "nodes"})
+    check(not on_nodes, f"child: the ClusterRole has no right on nodes, nodes/stats and nodes/pods included {on_nodes or ''}")
 
     # The audit collector, a second Deployment beside it.
     r = helm_template(root, "-f", str(root / CHILD), "--set", "auditCollector.enabled=true")

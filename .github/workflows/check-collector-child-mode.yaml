@@ -9,6 +9,8 @@
 #            disk-headroom alert reads, and nothing else from that endpoint.
 #   pss      a kind namespace that enforces baseline: the child's pod is admitted and Ready, its
 #            Service has an endpoint, krateo_audit exists; the daemonset beside it is refused.
+#   kubelet  the node agent's rights on the kubelet, nodes/stats and nodes/pods, on Kubernetes 1.36 and on 1.32: every kubelet
+#            metric arrives on the first, and on the second with the rule the documentation gives for it.
 #
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
@@ -33,6 +35,7 @@ on:
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-config-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
+      - "tests/kubelet-rights-kind.py"
       - "tests/collector-deployment-tls-kind.py"
       - "hack/templates/_clickhouse-tls.tpl"
       - "tests/clickhouse-disk-scrape-docker.py"
@@ -67,6 +70,7 @@ on:
       - "tests/collector-child-validate-docker.py"
       - "tests/collector-config-validate-docker.py"
       - "tests/collector-child-pss-kind.py"
+      - "tests/kubelet-rights-kind.py"
       - "tests/collector-deployment-tls-kind.py"
       - "hack/templates/_clickhouse-tls.tpl"
       - "tests/clickhouse-disk-scrape-docker.py"
@@ -188,3 +192,43 @@ jobs:
         run: python3 tests/collector-child-pss-kind.py .
       - name: The deployment collector over TLS to ClickHouse, counted, with a control
         run: python3 tests/collector-deployment-tls-kind.py .
+
+  kubelet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kubernetes: "1.36"
+            node: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          - kubernetes: "1.32" # the kubelet does not know nodes/pods yet
+            node: kindest/node:v1.32.11@sha256:5fc52d52a7b9574015299724bd68f183702956aa4a2116ae75a63cb574b35af8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      # Not the kind of .github/actions/install-kind: `kind load` into a node image of Kubernetes 1.36 needs kind 0.32 or later. The same download script, and
+      # the sha256 GitHub's release API publishes for the asset.
+      - name: Install kind v0.33.0 (pinned sha256)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash .github/actions/install-kind/fetch-release-asset.sh kubernetes-sigs/kind v0.33.0 kind-linux-amd64 \
+            aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "${RUNNER_TEMP}/kind-linux-amd64"
+          sudo install -m 0755 "${RUNNER_TEMP}/kind-linux-amd64" /usr/local/bin/kind
+          kind version
+      - name: The node agent reads the kubelet with nodes/stats and nodes/pods (Kubernetes ${{ matrix.kubernetes }})
+        env:
+          KIND_NODE_IMAGE: ${{ matrix.node }}
+        run: python3 tests/kubelet-rights-kind.py .

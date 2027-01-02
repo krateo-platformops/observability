@@ -18,6 +18,9 @@
   (docs/alerts.md, "No data"), which is what makes an empty window an alarm here. The same rows are absent when the log
   pipeline itself is down, and then this fires together with sre-telemetry-pipeline-stalled, as every `below` rule on logs does.
   The where reads now() in a subquery and the table must be written otel_logs (the convergence alerts do the same).
+
+  A set with mode frequent has other two: <set>-stale, evaluated every frequent.alertInterval (5m) because its maxAge is minutes, and <set>-cleanup, no clean-up
+  that ended well for 6 hours. It has no <set>-failed: the next run, minutes later, holds everything a failed one would have held, and runs that go on failing are stale.
 */ -}}
 {{- if .Values.alerting.enabled }}
 {{- $sets := include "krateo-store-backup.sets" . | fromJsonArray }}
@@ -33,6 +36,8 @@
        reach us, and its runbook query shows the pod's namespace. But a success clears only a failure of the SAME namespace: the failure is
        paired with the later success by (set, namespace), so a customer's success of a set of the same name cannot clear ours, nor ours theirs. */}}
 {{- $successHere := printf "%s AND ResourceAttributes['k8s.namespace.name'] = '%s'" $success ($.Release.Namespace | replace "'" "''") }}
+{{- $frequent := eq $s.mode "frequent" }}
+{{- if not $frequent }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -52,6 +57,7 @@ spec:
   interval: 15m
   description: {{ printf "The last backup of set %s failed (see the reason in its krateo.backup.run line), and no run has succeeded since." $s.name | quote }}
   runbook: {{ printf "The failed runs, and whose they are: SELECT Timestamp, ResourceAttributes['k8s.namespace.name'] AS pod_namespace, JSONExtractString(Body, 'reason') AS reason, JSONExtractString(Body, 'kind') AS kind FROM otel_logs WHERE %s AND JSONExtractString(Body, 'result') = 'failed' AND Timestamp >= now() - INTERVAL %d SECOND ORDER BY Timestamp DESC. pod_namespace is the namespace of the pod that ran the backup: another namespace than the platform's own is a customer platform's backup (a copy of its pod)." $line (int $s.maxAgeSeconds) | quote }}
+{{- end }}
 ---
 apiVersion: observability.krateo.io/v1alpha1
 kind: Alert
@@ -68,8 +74,30 @@ spec:
   where: {{ printf "(SELECT count() FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL %d SECOND) > 0" $successHere (int $s.maxAgeSeconds) | quote }}
   threshold: 1
   thresholdType: below
-  interval: 15m
+  interval: {{ $frequent | ternary $s.alertInterval "15m" }}
   description: {{ printf "No backup of set %s has succeeded in the last %d seconds, or none has ever succeeded (or the job never ran)." $s.name (int $s.maxAgeSeconds) | quote }}
+{{- if $frequent }}
+  runbook: {{ printf "1. The last runs and why they failed: SELECT Timestamp, JSONExtractString(Body, 'result') AS result, JSONExtractString(Body, 'reason') AS reason, JSONExtractInt(Body, 'duration_seconds') AS seconds FROM otel_logs WHERE %s AND Timestamp >= now() - INTERVAL 1 HOUR ORDER BY Timestamp DESC. 2. no_base or base_version: start the base set %s once by hand. other_backup_running: another backup or a restore is taking longer than the gap between two runs. store_unreachable, store_credentials, backup_timeout: the object store. 3. No line at all: the CronJob is suspended or its pods do not start. The next good run holds everything; nothing has to be repeated by hand." $line $s.baseSet | quote }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ printf "%s-%s-cleanup" $fn $s.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "krateo-store-backup.labels" $ | nindent 4 }}
+    krateo.io/backup-set: {{ $s.name }}
+spec:
+  displayName: {{ printf "Backup set %s: expired copies are not being removed" $s.name | quote }}
+  # the copies themselves go on; the bucket grows.
+  severity: Medium
+  where: {{ printf "(SELECT count() FROM otel_logs WHERE ServiceName = '%s' AND JSONExtractString(Body, 'event') = 'krateo.backup.cleanup' AND JSONExtractString(Body, 'set') = '%s' AND JSONExtractString(Body, 'result') = 'success' AND ResourceAttributes['k8s.namespace.name'] = '%s' AND Timestamp >= now() - INTERVAL 21600 SECOND) > 0" $svc $s.name ($.Release.Namespace | replace "'" "''") | quote }}
+  threshold: 1
+  thresholdType: below
+  interval: 1h
+  description: {{ printf "No clean-up of set %s has ended well in the last 6 hours, so copies older than %d days stay in the bucket. On a new set it ends with the first clean-up." $s.name (int $s.retentionDays) | quote }}
+  runbook: {{ printf "The last clean-ups: SELECT Timestamp, Body FROM otel_logs WHERE ServiceName = '%s' AND JSONExtractString(Body, 'event') = 'krateo.backup.cleanup' AND JSONExtractString(Body, 'set') = '%s' ORDER BY Timestamp DESC LIMIT 5. delete_refused: the key may not delete, or the bucket has a retention lock longer than the set's retentionDays. partial: more copies expire than one run removes, raise frequent.cleanupSeconds." $svc $s.name | quote }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

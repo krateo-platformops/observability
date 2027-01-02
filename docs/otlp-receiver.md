@@ -44,7 +44,8 @@ in another form (with `Bearer ` in front, with a line break) lets in nobody who 
 that data arrives ("See that it arrives"), not only that the pod is Ready.
 
 **The token is read at the start only.** To change or withdraw it, change the Secret **and** restart the pod
-(`kubectl -n otlp-receiver rollout restart deploy/krateo-otlp-receiver`): until then the old one stays valid. A renewed certificate is read within an
+(`kubectl -n otlp-receiver rollout restart deploy/krateo-otlp-receiver`): until then the old one stays valid. The export reads its
+Secret at the start too: change the token there as well and restart the export's pod. A renewed certificate is read within an
 hour, without a restart (a setting of the collector; not covered by the tests).
 
 **Who can read what.** Everybody who may read Secrets in this namespace, create a pod in it or open a shell in the receiver's pod can get the token, the

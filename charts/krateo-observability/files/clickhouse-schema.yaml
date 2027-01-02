@@ -3,7 +3,8 @@
 # per statement. One list, in apply order. Each step:
 #   name   the step's name, in the Job's log
 #   when   `dedup`: rendered only when global.otelDedup.window > 0
-#          `auditPage`, `auditPageTable`, `auditPageSource`, `auditPageOff`: by auditPage.enabled and .read; `securityLogs`: when it is enabled
+#          `auditPage`, `auditPageTable`, `auditPageSource`, `auditPageOff`: by auditPage.enabled and .read; `securityLogs`: when it is enabled;
+#          `securityLogReads`: when global.securityLogReads.enabled is set
 #   guard  a SELECT that returns 1 when the step still has to run and 0 when the schema already has what it makes. A step whose guard
 #          returns 0 issues NO DDL, so a run against a complete schema writes nothing to the Replicated `default` database's DDL log.
 #   query  the one statement
@@ -926,6 +927,142 @@
             SELECT name FROM krateo_security.v_otel_rows WHERE Timestamp >= toStartOfMinute(now()) - INTERVAL 70 MINUTE AND Timestamp < toStartOfMinute(now()) - INTERVAL 10 MINUTE
         ) WHERE name != '' GROUP BY name
     ) AS l ON l.name = s.name
+
+# Who read the table for security logs (global.securityLogReads, docs/security-log-table.md): one row per event of a statement, no row of its answer.
+# The server logs statements in system.query_log, which is kept for three days; the view below copies those about the two tables.
+- name: table-krateo_security_reads
+  when: securityLogReads
+  guard: "SELECT count() = 0 FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_reads'"
+  query: |
+    CREATE TABLE IF NOT EXISTS krateo_security.krateo_security_reads (
+        `EventTime` DateTime64(6, 'UTC') COMMENT 'when the event happened',
+        `Event` LowCardinality(String) COMMENT 'QueryStart, QueryFinish, ExceptionBeforeStart (refused or not understood) or ExceptionWhileProcessing',
+        `User` LowCardinality(String) COMMENT 'the login the statement ran as',
+        `SignedInAs` LowCardinality(String) COMMENT 'the login that signed in; another one than User after EXECUTE AS',
+        `QueryId` String COMMENT 'joins the events of one statement',
+        `Kind` LowCardinality(String) COMMENT 'Select, Backup, Create, ...; empty when the statement was not understood',
+        `Statement` String COMMENT 'the text of the statement as it was sent; the server hides secrets' CODEC(ZSTD(1)),
+        `ResultRows` UInt64 COMMENT 'how many rows the answer had, of a statement that finished (Event = QueryFinish)',
+        `ReadRows` UInt64 COMMENT 'how many rows the server had read until this event, also of a statement that did not finish',
+        `ErrorCode` Int32 COMMENT '0 = no error; 497 = refused for missing rights',
+        `Settings` Map(String, String) COMMENT 'the settings the statement ran with that differ from the default; filter, select and order change what is read' CODEC(ZSTD(1)),
+        `AsRun` String COMMENT 'the statement as the server ran it, with the filter, the order and the parameters sent beside it; only for a login with the profile security_read' CODEC(ZSTD(1)),
+        `Incomplete` UInt8 COMMENT '1 = query text incomplete, see docs/security-log-table.md'
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(EventTime)
+    ORDER BY (EventTime, QueryId)
+    TTL toDateTime(EventTime) + toIntervalDay({{ .secDays }})
+    SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1
+
+- name: expiry-krateo_security_reads
+  when: securityLogReads
+  warn: true
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_reads' AND extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') != 'toDateTime(EventTime) + toIntervalDay({{ .secDays }})'"
+  query: |
+    SELECT concat('table krateo_security.krateo_security_reads: expiry ', multiIf(t = '', 'missing', d = 0, 'not as expected', d < {{ .secDays }}, 'too short', 'too long'), ': found: ', if(t = '', 'none', t), ', expected: {{ .secDays }} days (global.otelRetention.securityLogDays). Nothing was changed. To set it by hand, as a user that may alter the table (rows older than that are then deleted): ALTER TABLE krateo_security.krateo_security_reads MODIFY TTL toDateTime(EventTime) + toIntervalDay({{ .secDays }})') FROM (SELECT extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)') AS t, toUInt32OrZero(extract(t, '^toDateTime[(]EventTime[)] [+] toIntervalDay[(]([0-9]+)[)]$')) AS d FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_reads') FORMAT TSVRaw
+
+# Which statements count (docs/security-log-table.md, "What is recorded"): by the login, by the tables the server found in the statement, by a name in its text, and by its kind. The routine
+# statements of the chart's own programs are not part of it. Incomplete = 1 marks a statement whose query text is incomplete.
+# A later change of this text, or of a column, writes the last six hours once more beside the rows that are there. Say so in that version's release text.
+# The column rights suffice for a plain view; see the note at v_security_rows. It runs with the rights of whoever asks (security_check in the two refreshable views), and ClickHouse hands a condition on EventDay
+# and EventSecond on to the server's log. EventTime is computed: a question bounded on it alone reads the whole log, so bound EventDay and EventSecond as well.
+- name: view-v_security_read_log
+  kind: replace-view
+  when: securityLogReads
+  view: krateo_security.v_security_read_log
+  invoker: true
+  replace: absent-or-changed
+  needs: [system.query_log]
+  body: |
+    SELECT event_date AS EventDay, event_time AS EventSecond, toTimeZone(event_time_microseconds, 'UTC') AS EventTime, toString(type) AS Event, user AS User, authenticated_user AS SignedInAs,
+        query_id AS QueryId, query_kind AS Kind, query AS Statement, result_rows AS ResultRows, read_rows AS ReadRows, exception_code AS ErrorCode, CAST(Settings, 'Map(String, String)') AS UsedSettings, formatted_query AS AsRun,
+        toUInt8((formatted_query = '' AND length(query) >= 100000) OR (query_kind IN ('Select', 'Insert') OR (query_kind = 'Create' AND match(query, '(?i)select|from')) OR hasAny(tables, ['krateo_security.krateo_security_logs', 'krateo_security.krateo_security_reads'])
+            OR startsWith(user, 'security-read-') OR startsWith(authenticated_user, 'security-read-')) AND (position(query, '[HIDDEN]') > 0 OR position(formatted_query, '[HIDDEN]') > 0
+            OR match(concat(query, ' ', formatted_query), '(?i)currentRequestURL|getClientHTTPHeader|query_id|queryid[[:space:]]*[(]|initial_?query_?(id|start)|getSetting|__getScalar')
+            OR (type != 'ExceptionBeforeStart' AND formatted_query = '')
+            OR arrayExists(t -> t NOT IN ('krateo_security.krateo_security_logs', 'krateo_security.krateo_security_reads'), tables))) AS Incomplete
+    FROM system.query_log
+    WHERE NOT (user = 'chart_ddl' AND authenticated_user IN ('chart_ddl', '') AND query_kind = 'Select'
+            AND NOT hasAny(tables, ['krateo_security.krateo_security_logs', 'krateo_security.krateo_security_reads']))
+        AND NOT (user = 'hyperdx' AND authenticated_user IN ('hyperdx', '') AND query_kind = 'Select' AND notEmpty(tables) AND NOT hasAny(tables, ['krateo_security.krateo_security_logs', 'krateo_security.krateo_security_reads']))
+        AND NOT (user = '' AND authenticated_user = '' AND match(log_comment, '^refresh of krateo_security[.]rv_security_(reads|reads_check|log_check)( |$)'))
+        AND NOT (user = 'security_writer' AND query_kind IN ('Insert', 'AsyncInsertFlush'))
+        AND (startsWith(user, 'security-read-') OR startsWith(authenticated_user, 'security-read-')
+            OR query_kind IN ('Backup', 'Restore')
+            OR (query_kind != 'Select' AND (has(tables, 'default.security_reads_check') OR position(query, 'security_reads_check') > 0))
+            OR hasAny(tables, ['krateo_security.krateo_security_logs', 'krateo_security.krateo_security_reads'])
+            OR multiSearchAny(query, ['krateo_security', 'security_log_reader', 'security_reads_reader', 'security-read-'])
+            OR (user = 'default' AND match(query, '(?i)merge[[:space:]]*[(]')))
+
+# Every five minutes, over the last six hours: a run that failed, a restart or a late write of the server's log is made up for by the next one. A row that is there is not
+# written again; one that differs from the server's log in any column does not count as there, and the right one is written beside it.
+- name: view-rv_security_reads
+  kind: view
+  when: securityLogReads
+  view: krateo_security.rv_security_reads
+  target: krateo_security.krateo_security_reads
+  definer: security_check
+  refresh: "EVERY 300 SECOND APPEND"
+  needs: [krateo_security.krateo_security_reads, krateo_security.v_security_read_log]
+  body: |
+    SELECT EventTime, Event, User, SignedInAs, QueryId, Kind, Statement, ResultRows, ReadRows, ErrorCode, UsedSettings AS Settings, AsRun, Incomplete
+    FROM krateo_security.v_security_read_log
+    WHERE EventDay >= toDate(now() - INTERVAL 6 HOUR) AND EventSecond >= now() - INTERVAL 6 HOUR
+        AND (EventTime, QueryId, Event, cityHash64(User, SignedInAs, Kind, Statement, ResultRows, ReadRows, ErrorCode, toString(UsedSettings), AsRun, Incomplete))
+            NOT IN (SELECT EventTime, QueryId, toString(Event), cityHash64(User, SignedInAs, Kind, Statement, ResultRows, ReadRows, ErrorCode, toString(Settings), AsRun, Incomplete) FROM krateo_security.krateo_security_reads WHERE EventTime >= now() - INTERVAL 7 HOUR)
+
+# The state of the record: one row every five minutes, for the two alerts sre-security-reads-not-recorded and sre-security-reads-expiry-too-short (docs/alerts.md): when the last
+# good copy began, the newest line of the server's log of the last hour, the expiry the record has, how many statements of the last three hours differ between the record and the server's log,
+# and the server's count of failed writes of its own logs. No text of a statement is in it, so the login of the alerts may read it. The alert also reads the age of the newest row.
+# The table's name must not hold a name v_security_read_log looks for: a look of the alert is not a read.
+- name: table-security_reads_check
+  when: securityLogReads
+  guard: "SELECT count() = 0 FROM system.tables WHERE database = 'default' AND name = 'security_reads_check'"
+  query: |
+    CREATE TABLE IF NOT EXISTS default.security_reads_check (
+        `checked_at` DateTime('UTC'),
+        `copied_at` DateTime('UTC') COMMENT 'when the last good copy began; 1970-01-01 = none since the server started, or the view is not there',
+        `log_at` DateTime('UTC') COMMENT 'newest line of system.query_log in the last hour; 1970-01-01 = none',
+        `expiry` String COMMENT 'the expiry of krateo_security_reads as the table has it; empty = none',
+        `period_days` UInt32 COMMENT 'the same in days; 0 = none, or in another form',
+        `expected_days` UInt32 COMMENT 'global.otelRetention.securityLogDays',
+        `missing` UInt64 COMMENT 'events of the last three hours that count and are not in the record as the server logged them, although a good copy began at least five minutes after them',
+        `flush_errors` UInt64 COMMENT 'how often the server could not write one of its own logs since its start, see docs/alerts.md'
+    ) ENGINE = MergeTree()
+    ORDER BY checked_at
+    TTL checked_at + INTERVAL 30 DAY
+
+# A plain view, for the column rights: see the note at v_security_rows. With the rights of whoever asks, as v_security_read_log.
+- name: view-v_security_reads_check
+  kind: replace-view
+  when: securityLogReads
+  view: krateo_security.v_security_reads_check
+  invoker: true
+  replace: absent-or-changed
+  needs: [system.query_log, krateo_security.krateo_security_reads, krateo_security.v_security_read_log]
+  body: |
+    SELECT now('UTC') AS checked_at,
+        ifNull((SELECT max(toDateTime(ifNull(last_success_time, toDateTime(0)), 'UTC')) FROM system.view_refreshes WHERE database = 'krateo_security' AND view = 'rv_security_reads'), toDateTime(0, 'UTC')) AS copied_at,
+        ifNull((SELECT max(toDateTime(event_time, 'UTC')) FROM system.query_log WHERE event_date >= toDate(now() - INTERVAL 1 HOUR) AND event_time >= now() - INTERVAL 1 HOUR AND event_time <= now()), toDateTime(0, 'UTC')) AS log_at,
+        ifNull((SELECT max(extract(engine_full, ' TTL (.+?)(?: SETTINGS |$)')) FROM system.tables WHERE database = 'krateo_security' AND name = 'krateo_security_reads'), '') AS expiry,
+        toUInt32OrZero(extract(expiry, '^toDateTime[(]EventTime[)] [+] toIntervalDay[(]([0-9]+)[)]$')) AS period_days,
+        toUInt32({{ .secDays }}) AS expected_days,
+        ifNull((SELECT count() FROM krateo_security.v_security_read_log WHERE EventDay >= toDate(now() - INTERVAL 3 HOUR) AND EventSecond >= now() - INTERVAL 3 HOUR
+            AND EventSecond + INTERVAL 5 MINUTE < (SELECT max(ifNull(last_success_time, toDateTime(0))) FROM system.view_refreshes WHERE database = 'krateo_security' AND view = 'rv_security_reads')
+            AND (EventTime, QueryId, Event, cityHash64(User, SignedInAs, Kind, Statement, ResultRows, ReadRows, ErrorCode, toString(UsedSettings), AsRun, Incomplete))
+                NOT IN (SELECT EventTime, QueryId, toString(Event), cityHash64(User, SignedInAs, Kind, Statement, ResultRows, ReadRows, ErrorCode, toString(Settings), AsRun, Incomplete) FROM krateo_security.krateo_security_reads WHERE EventTime >= now() - INTERVAL 4 HOUR)), 0) AS missing,
+        ifNull((SELECT sum(value) FROM system.events WHERE event = 'SystemLogErrorOnFlush'), 0) AS flush_errors
+
+- name: view-rv_security_reads_check
+  kind: view
+  when: securityLogReads
+  view: krateo_security.rv_security_reads_check
+  target: default.security_reads_check
+  definer: security_check
+  refresh: "EVERY 300 SECOND APPEND"
+  needs: [security_reads_check, krateo_security.v_security_reads_check]
+  body: |
+    SELECT checked_at, copied_at, log_at, expiry, period_days, expected_days, missing, flush_errors FROM krateo_security.v_security_reads_check
 
 - name: database-llm_usage
   guard: "SELECT count() = 0 FROM system.databases WHERE name = 'llm_usage'"

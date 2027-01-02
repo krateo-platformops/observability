@@ -306,13 +306,14 @@ class Lab:
             v[k] = val
         return v
 
-    def run(self, docs, set_name, key=None, secret=None, ch_pw=None, env_extra=None, watch=None, shims=None, stage_env=None, allow_retries=False, extra_mounts=None):
+    def run(self, docs, set_name, key=None, secret=None, ch_pw=None, env_extra=None, watch=None, shims=None, stage_env=None, allow_retries=False, extra_mounts=None, job=None):
         """Run one CronJob of the render as three containers. Returns (exit code of the last, the three outputs, the run line or None).
         watch(stage, container name, process) is called while a stage runs. shims: a directory of wrapper scripts put first on PATH
         (the secrets test records every argument vector of clickhouse-client and aws with them). extra_mounts: container name -> a list of docker arguments
-        (the TLS test mounts the CA and the client config the chart's volumes name, into the backup container only)."""
-        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["labels"].get("krateo.io/backup-set") == set_name)
-        cm = next(d for d in docs if d["kind"] == "ConfigMap" and "plan.sh" in (d.get("data") or {}))  # the scripts, not the client config the TLS switch adds
+        (the TLS test mounts the CA and the client config the chart's volumes name, into the backup container only). job: "cleanup" for a frequent set's clean-up CronJob."""
+        cj = next(d for d in docs if d["kind"] == "CronJob" and d["metadata"]["labels"].get("krateo.io/backup-set") == set_name and d["metadata"]["labels"].get("krateo.io/backup-job") == job)
+        vol = next(v for v in cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["volumes"] if v["name"] == "scripts")["configMap"]["name"]
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == vol)  # the scripts THIS job mounts
         tag = uuid.uuid4().hex[:6]
         sd = self.tmp / f"scripts-{tag}"
         sd.mkdir()
@@ -330,7 +331,7 @@ class Lab:
         secrets_by = {"s3keys": {"accessKeyId": key or self.root_key, "secretAccessKey": secret or self.root_secret},
                       "chcreds": {"username": self.user, "password": ch_pw or self.user_pw}}
         outs, rc = [], 0
-        for c in pod["initContainers"] + pod["containers"]:
+        for c in pod.get("initContainers", []) + pod["containers"]:
             envf = self.tmp / f"{tag}-{c['name']}.env"
             lines = []
             for e in c["env"]:
@@ -366,7 +367,7 @@ class Lab:
         text = "\n".join(o for _, _, o in outs)
         line = None
         for ln in text.splitlines():
-            if ln.startswith('{"event":"krateo.backup.run"'):
+            if ln.startswith(('{"event":"krateo.backup.run"', '{"event":"krateo.backup.cleanup"')):
                 line = json.loads(ln)
         self.last_work = work
         if line and line.get("store_retries", 0) > 0 and not allow_retries:

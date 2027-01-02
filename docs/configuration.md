@@ -207,7 +207,7 @@ top-level `global` propagates into clickstack and all its subcharts
   | `audit_export_verifier` (independent check of the export, `0.1.113`) | `default` | SELECT on `krateo_audit_export`; SELECT, INSERT, CREATE TABLE on `krateo_audit_export_verify`, its only writable table. Secret `clickhouse-audit-export-verifier-credentials`. It cannot write the export table or an audit table. Adding it rolls ClickHouse once |
   | `audit_export_reader` (a check outside the chart, `0.1.113`) | `audit_readonly`: readonly=2 | exactly one grant: SELECT on `krateo_audit_export`. Secret `clickhouse-audit-export-reader-credentials`. It cannot read `krateo_audit`, `krateo_audit_worm` or `krateo_audit_export_verify` |
   | `maintenance_sync` (maintenance-window sync, `0.1.109`) | `default` | SELECT, INSERT on `krateo_maintenance_windows`, the one table it writes (created by `chart_ddl`). Secret `clickhouse-maintenance-sync-credentials`. Adding it rolls ClickHouse once. `hyperdx` also reads that table, and `chart_ddl` may CREATE it |
-  | `security_writer`, `security_reader`, `security_check` (`0.1.134`) | `default`, `audit_readonly`, `default` | the logins of the table for security logs: INSERT on it; SELECT on it; the definer of its check view (localhost only). See [security-log-table](security-log-table.md). Adding them rolls ClickHouse once |
+  | `security_writer`, `security_reader`, `security_check` (`0.1.134`) | `default`, `audit_readonly`, `default` | the logins of the table for security logs: INSERT on it; SELECT on it; the definer of its check view (localhost only). With `global.securityLogReads.enabled` (`0.1.144`) `security_reader` reads the check table only, people get a login of their own, and `security_check` and `chart_ddl` read sixteen columns of `system.query_log`. See [security-log-table](security-log-table.md#who-read-the-table). Adding them rolls ClickHouse once |
   | `backup` (native BACKUP, `0.1.112`) | `backup`: readonly=0, 6 h (not raisable), 4 threads, 2 GiB, 8 at a time (2 in `0.1.112`) | BACKUP and SELECT on `showback.*` and on `krateo_audit`, `krateo_audit_seal`, `krateo_audit_worm` and `krateo_audit_checkpoint` and, since `0.1.113`, `krateo_audit_export` and `krateo_audit_export_verify` (the records that decide which copy in the bucket is genuine; not `krateo_audit_signer_state`); READ and WRITE on S3; SELECT on `system.backups`. Secret `clickhouse-backup-credentials`. Valid before `showback` exists. **READ, WRITE ON S3 cannot be limited to a bucket**: this user may use the `s3()` functions on any URL. It cannot INSERT, ALTER, DROP, CREATE or TRUNCATE, reads no other table and cannot BACKUP another one. Adding it rolls ClickHouse once. |
   | `otel_writer`, and since `0.1.138` `otelcollector` with the same rights (for the collectors; the charts' default login is still `otelcollector`) | `default` | SELECT, INSERT, CREATE TABLE on the eight `otel_*` tables (with `otel_traces_trace_id_ts`) and `krateo_audit`; CREATE VIEW on `otel_traces_trace_id_ts_mv`. Nothing on `krateo_audit_worm`/`_seal` |
   | `hyperdx` (HyperDX UI and alerts) | `hyperdx`: readonly=2, 60 s | SELECT on the five telemetry tables `mcp_reader` reads and on `krateo_audit`, on `krateo_maintenance_windows` (`0.1.109`) and on `system.data_skipping_indices` |
@@ -362,7 +362,7 @@ Days, written into the TTL of a table when the schema Job creates it. The expiry
 | `auditDays` | 732 | `krateo_audit`; keep it equal to the retention of krateo-audit-worm |
 | `healthDays` (`0.1.132`) | 400 | `cmp.health_records`, counted from `checked_at` |
 | `securityLogDays` (`0.1.134`) | 732 | `krateo_security.krateo_security_logs`, class A; only with `securityLogs.enabled` ([security-log-table](security-log-table.md)) |
-| `securityLogOrdinaryDays` (`0.1.134`) | 366 | the same table, class B |
+| `securityLogOrdinaryDays` (`0.1.134`) | 180 (366 before `0.1.144`) | the same table, class B |
 
 Health records expire after `global.otelRetention.healthDays` (400 days by default) in new installations. A `cmp.health_records` that exists without
 that expiry, or with another one, stays as it is: the schema Job, and the CronJob once a day, write one line that begins with
@@ -781,6 +781,18 @@ Wraps the same upstream chart in `daemonset` mode, stock
   limit/request utilization and uptime metrics).
   From 0.1.70 `container.cpu.usage`, `k8s.pod.cpu.usage` and `k8s.node.cpu.usage`, and the utilization metrics derived from
   them, are the average over the time between two scrapes (60 s), and have no value on the first scrape after a start.
+- **Rights on the kubelet** (`opentelemetry-collector.clusterRole.rules`, 0.1.78): the agent reads the kubelet with `nodes/stats` and
+  `nodes/pods`. `kubeletstats` asks it for `/stats/summary` (`nodes/stats`, a rule the `kubeletMetrics` preset adds) and for `/pods`
+  (`nodes/pods`), which says what type a volume is and what a pod requests and may use. Up to 0.1.77 the second rule was `nodes/proxy`. The metrics
+  are the same.
+  - **A list in your own values replaces the chart's list whole**, so a list set there keeps the rule it has, `nodes/proxy` included. Take it out,
+    or set the chart's: `rules: [{apiGroups: [""], resources: [nodes/pods, pods], verbs: [get, list, watch]}]`. That value also works with an
+    earlier version of this chart.
+  - **Kubernetes before 1.33.** The kubelet knows `nodes/pods` from 1.32 (feature gate `KubeletFineGrainedAuthz`: off by default in 1.32, on from
+    1.33, always on from 1.36). Without it the kubelet refuses `/pods`, and then **no metric of `kubeletstats` arrives**: nodes, pods,
+    containers and volumes, and the volume alerts have nothing to read. The agent's log says `call to /pods endpoint failed`. In such a cluster switch the gate on in 1.32, or set the
+    rule by value: `rules: [{apiGroups: [""], resources: [nodes/proxy, pods], verbs: [get, list, watch]}]`, until the cluster is updated.
+  - `tests/kubelet-rights-render.py` (the rules of every chart) and `tests/kubelet-rights-kind.py` (the metrics on Kubernetes 1.36 and 1.32).
 - **Volume metrics** (0.1.19, installer#393): `kubeletstats` adds the `volume` group, keeping
   `k8s.volume.available` and `k8s.volume.capacity` and turning the inode metrics off.
   `filter/pvc-volumes` keeps only PersistentVolumeClaims, because most pod volumes are
@@ -890,7 +902,7 @@ Wraps the same upstream chart in `daemonset` mode, stock
       hostMetrics: {enabled: false}
       kubeletMetrics: {enabled: false}
     clusterRole:
-      rules: []      # drops nodes/proxy; the pods, namespaces and replicasets k8sattributes reads stay
+      rules: []      # drops nodes/pods (a child reads no kubelet); the pods, namespaces and replicasets k8sattributes reads stay
     tolerations: []  # the node agent's default (every taint) is refused in a Deployment (0.1.56)
   ```
 
@@ -1240,6 +1252,15 @@ Three more texts are left out, by the message of the line, compared whole:
 - **Before you add a container:** in a container of this list, the alerts `sre-krateo-composition-reconcile-error` and `sre-audit-queue-not-sent` don't see a line that is not JSON. Do not add a Krateo controller or a program that writes audit records unless all its lines are JSON.
 - The list takes container names in every namespace. The render refuses `agentgateway`, which writes text lines and has the rules described under the gateway proxy.
 
+**The error texts of ClickHouse** (`opentelemetry-collector.config.scriptOutput.clickhouseErrorContainers`, default `[]`, off; otel-collector-daemonset 0.1.78 or later). Of an error of ClickHouse the code is stored, and not its text. It works with `scriptOutput.enabled: false` too. Set the list to `[clickhouse-server]`, the container of the operator's ClickHouse, and both are left out.
+
+- A row of level `Error`, `Critical` or `Fatal` keeps time, thread, query id, level, the part of the server and, when it stands right behind, the code and class of the error: `... <Error> executeQuery: Code: 6. DB::Exception: (text not stored)`. Everything else of it is left out, whatever it is, in a crash report the changed settings too. What a code means: `SELECT errorCodeToName(6)`.
+- A row of another level keeps its text, up to the text of an error, a statement in brackets (`(query: `, `(in query: `) or a line break.
+- Of such a row no phrase is named. The alerts that look for `Connection refused` or `Permission denied` leave out the chart's own ClickHouse (service `krateo-clickstack-clickhouse-clickhouse`) anyway; for a ClickHouse with another release name, or a tenant's own, they no longer count its errors once its container is on the list.
+- A row that does not begin as a line of ClickHouse's own log reads `text not stored, not a line of ClickHouse's log` and carries `krateo.not_stored`. That is so for the lines of a stack trace.
+- The whole text stays in the pod's log on the node (`kubectl logs`) and in ClickHouse's own tables, `system.query_log` for three days; how to set their expiry: [Scope of the record](security-log-table.md#scope-of-the-record).
+- Keep the text log at level `information`, which krateo-observability sets. With `jsonLogs` of the operator every row is left out.
+
 Rows stored before the upgrade stay as they are.
 
 ### Visitors' addresses are shortened (`addressMinimisation`, 0.1.59)
@@ -1584,7 +1605,10 @@ reference: [the chart's README](../charts/krateo-store-backup/README.md).
   (`existingSecret`, or `externalSecret` rendered at `external-secrets.io/v1`: `storeRef{name,kind}`, `accessKeyId.remoteRef{key,property}`, `secretAccessKey.remoteRef{key,property}`), `clickhouse` (`host`, `port`, `user`, `credentialsSecret`), `sets` (a list: `name`, `databases` and/or `tables`,
   `schedule`, `mode` `full` or `incremental`, `fullEvery`, `retentionDays`, `maxAge`, `suspend`, and optional `s3` and
   `credentials`), `alerting` (`enabled`, `maxAge`, `failedWindow`) and `networkPolicy`.
+- **A frequent set (0.1.10, off by default).** A set with `mode: frequent` and `frequent.baseSet: <another set>` takes a copy every few minutes (`schedule: "1-59/5 * * * *"`), an incremental on the newest backup of that set, kept for
+  `retentionDays` (3, say). Settings with their defaults: `runSeconds` 240, `backupSeconds` 120, `waitSeconds` 45, `alertInterval` 5m, `cleanupSchedule` `23 * * * *`, `cleanupSeconds` 1200. See the README, "A frequent set".
 - **Limits and counts.** `backupTimeoutSeconds` (chart or set; by default `activeDeadlineSeconds` minus 1800) cancels a backup that does not finish and logs reason `backup_timeout` (as does a `max_execution_time` of the ClickHouse user's profile, code 159, with the profile named in the detail); a user at its `max_concurrent_queries_for_user` (code 202) logs `query_limit`, and the chart needs `krateo-observability` 0.1.113 or later, whose backup profile allows 8; `alerting.logRetention` (default 7d) is the log table's TTL, and a `maxAge` that is not shorter than it is refused; `counts.maxSeconds`, `counts.maxMemoryBytes` and `counts.finalMaxRows` (a set: `finalCountMaxRows`, `dayColumns`) bound the row counts in `metadata.json`, which also carry the engine, whether the table merges rows away or has a row TTL, and `count() FINAL` for the merging engines.
+- **Earlier copies that are not listed any more (0.1.10, off by default).** With `copiesCheck.enabled: true` each set writes what it finds in the store and what it leaves there (`krateo.backup.copies`; a frequent set in its clean-up), and the alert `<set>-copies-missing` compares one run with the one before, at the same place. What a set clears by its own `retentionDays` is counted. A set's `copiesConfirmedAt` (a UTC time) confirms a wanted removal.
 - **One CronJob per set**, `concurrencyPolicy: Forbid`, three containers: plan, backup, finalize. An incremental's base is the
   latest FULL only; a chain is one full and its incrementals. Objects are `<prefix>/<set>/<chain>/<backup>/`, with a
   `metadata.json` written beside each good backup (set, chain, id, kind, times, ClickHouse version, size, and per table

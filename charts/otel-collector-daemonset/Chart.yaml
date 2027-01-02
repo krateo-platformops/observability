@@ -480,7 +480,13 @@ type: application
 # record that is not an audit record loses the field. tests/claimed-addresses-render.py, tests/claimed-addresses-clickhouse-docker.py, tests/address-shortening-docker.py, tests/address-equality-docker.py, tests/audit-only-keys-docker.py.
 # 0.1.77 (all): the pods restart on the roll (new config, about 42 kB larger). No new value, none renamed or removed. Rows stored before stay as they are. Update the collectors before a program that
 # writes the field. Way back: the previous chart version, which stores the field as it came.
-version: 0.1.77
+# 0.1.78: the error texts of ClickHouse can be left out of the pod logs (config.scriptOutput.clickhouseErrorContainers, a list of container names, [] = off by default, docs/configuration.md). Of an error of ClickHouse the code is
+# stored, and not its text. krateo-observability 0.1.144 asks for it before its record of reads is switched on.
+# 0.1.78 (also): the agent reads the kubelet with nodes/stats and nodes/pods; the ClusterRole's nodes/proxy is gone (clusterRole.rules). The metrics are the same. Kubernetes before 1.33 needs the earlier
+# rule by value, or no kubelet metric arrives there. A clusterRole.rules in your own values replaces the chart's list and keeps what it holds. docs/configuration.md, tests/kubelet-rights-kind.py.
+# 0.1.78 (all): without the setting the collector's configuration is that of 0.1.77. One new value, none renamed or removed. Rows stored before stay as they are. Way back: take clickhouseErrorContainers out of
+# the values first, then the previous chart version: it does not render with the key.
+version: 0.1.78
 appVersion: "0.167.0"
 dependencies:
   - name: opentelemetry-collector

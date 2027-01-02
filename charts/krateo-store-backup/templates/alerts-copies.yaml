@@ -1,0 +1,53 @@
+{{- /*
+  With copiesCheck.enabled (off by default) one Alert per set that is not suspended, over the `krateo.backup.copies` lines: <set>-copies-missing, the set's earlier copies are not listed any more.
+
+  Every run of a full or incremental set writes what it finds in the store before it does anything (at: start) and what it leaves there (at: end, also before each chain it removes): the number
+  of chains and the newest complete one. So the start of a run can be compared with the line before it, at the same place and from the same namespace: fewer chains, or an
+  older newest one (none at all included), has another cause than the set's own clearing. The job can't compare by itself: it has no memory of
+  earlier runs, and its ClickHouse user may not read the logs.
+  Quiet without a line before: the first run ever, a new set, and a set with another store, bucket or prefix (`place` is another one). A removal somebody wanted is
+  confirmed with the set's copiesConfirmedAt. Lines are compared within alerting.logRetention; a finding stays for 7 days, or as long as the lines live.
+  Not limited to this release's namespace, as <set>-failed isn't, and for the same reason.
+  A frequent set has the same lines from its clean-up job, and only from there: `chains` is the number of its good copies, every one of them, because each stands alone. The
+  clean-up counts what it removes itself by retentionDays, so a copy that has reached its age never fires it. Its `place` is its own path, so the two sets are never compared.
+*/ -}}
+{{- if and .Values.alerting.enabled .Values.copiesCheck.enabled }}
+{{- $fn := include "krateo-store-backup.fullname" . }}
+{{- $svc := include "krateo-store-backup.name" . | replace "'" "''" }}
+{{- $ns := .Release.Namespace | replace "'" "''" }}
+{{- $keep := include "krateo-store-backup.seconds" .Values.alerting.logRetention | int }}
+{{- range $s := include "krateo-store-backup.sets" . | fromJsonArray }}
+{{- if not $s.suspend }}
+{{- $frequent := eq $s.mode "frequent" }}
+{{- $line := printf "ServiceName = '%s' AND JSONExtractString(Body, 'event') = 'krateo.backup.copies' AND JSONExtractString(Body, 'set') = '%s' AND Timestamp >= now() - INTERVAL %d SECOND" $svc $s.name $keep }}
+{{- $confirmed := "" }}
+{{- with $s.copiesConfirmedAt }}
+{{- $confirmed = printf " AND (ResourceAttributes['k8s.namespace.name'] != '%s' OR tupleElement(x, 1) > parseDateTimeBestEffort('%s', 'UTC'))" $ns . }}
+{{- end }}
+{{- $lines := "arraySort(groupArray((Timestamp, JSONExtractString(Body, 'at'), JSONExtractInt(Body, 'chains'), JSONExtractString(Body, 'newest'))))" }}
+---
+apiVersion: observability.krateo.io/v1alpha1
+kind: Alert
+metadata:
+  name: {{ printf "%s-%s-copies-missing" $fn $s.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "krateo-store-backup.labels" $ | nindent 4 }}
+    krateo.io/backup-set: {{ $s.name }}
+spec:
+  displayName: {{ printf "Backup set %s: the set's earlier copies are not listed any more" $s.name | quote }}
+  # the time one can go back to is shorter than the set promises, or there is nothing to go back to.
+  severity: High
+  where: {{ printf "(SELECT count() FROM (SELECT %s AS l FROM otel_logs WHERE %s GROUP BY ResourceAttributes['k8s.namespace.name'], JSONExtractString(Body, 'place') HAVING arrayExists((x, p) -> tupleElement(x, 2) = 'start' AND (tupleElement(x, 3) < tupleElement(p, 3) OR tupleElement(x, 4) < tupleElement(p, 4)) AND tupleElement(x, 1) >= now() - INTERVAL %d SECOND%s, l, arrayPopBack(arrayPushFront(l, l[1]))))) > 0" $lines $line (min $keep 604800) $confirmed | quote }}
+  threshold: 1
+  thresholdType: above
+  interval: 15m
+  {{- if $frequent }}
+  description: {{ printf "The clean-up of set %s found fewer good copies in the store than the clean-up before it had left, or an older newest one. What it removes itself is counted, so this has another cause. New copies are taken as usual." $s.name | quote }}
+  {{- else }}
+  description: {{ printf "A run of set %s found fewer chains of copies in the store than the run before it had left, or an older newest one. The set's own clearing is counted, so this has another cause. New copies are taken as usual." $s.name | quote }}
+  {{- end }}
+  runbook: {{ printf "1. What the %s found (at start) and left (at end): SELECT Timestamp, ResourceAttributes['k8s.namespace.name'] AS pod_namespace, JSONExtractString(Body, 'at') AS step, JSONExtractInt(Body, 'chains') AS chains, JSONExtractString(Body, 'newest') AS newest, JSONExtractString(Body, 'place') AS place FROM otel_logs WHERE %s ORDER BY Timestamp DESC. The first start line with less than the line below it is the moment. 2. Don't remove anything and don't change the store's rules. In a store that keeps old versions the copies may only be hidden: the chart's README, \"When earlier copies are not listed any more\", says how to look and how to bring them back. 3. Was it wanted (somebody cleared the place by hand), or are log lines missing while the set cleared %s? Then confirm it: copiesConfirmedAt of the set, with the time of now (UTC). Otherwise the alert stays for up to 7 days." (ternary "clean-ups" "runs" $frequent) $line (ternary "a copy" "a chain" $frequent) | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

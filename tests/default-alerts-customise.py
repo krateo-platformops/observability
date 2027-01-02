@@ -85,7 +85,8 @@ def main():
     values = yaml.safe_load((root / CHART / "values.yaml").read_text())
     da = values["defaultAlerts"]
     written = da["alerts"]
-    da["alerts"] = platform_parts.expand(da)   # as they render: an alert per part of the platform
+    da["alerts"] = [a for a in platform_parts.expand(da) if a.get("gate") != "securityLogReads"]   # as they render: an alert per part of the platform
+    # the two alerts of the record of reads render only with global.securityLogReads and the roles it needs: tests/security-log-reads-docker.py has them
     PART, parts = "sre-platform-part-down", da["platformParts"]
     tier = lambda a: (a.get("fromMaintenanceSync") or {}).get("tier") or a.get("tier", "core")   # the sync is on by default, so an entry's form for it is what renders
     core = [a["name"] for a in da["alerts"] if tier(a) != "extended" and a.get("gate", "maintenanceSync") in ("maintenanceSync", "auditPage", "schemaApplier")]  # a gated entry waits for its off-by-default switch; these three are on by default

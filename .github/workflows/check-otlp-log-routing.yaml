@@ -28,6 +28,7 @@ on:
       - "tests/gateway-proxy-warning-docker.py"
       - "tests/script-output-docker.py"
       - "tests/console-entries-docker.py"
+      - "tests/clickhouse-error-lines-docker.py"
       - "tests/security-log-collector-docker.py"
       - "tests/fixtures/security-logs-values.yaml"
       - "tests/billing-views-docker.py"
@@ -76,6 +77,7 @@ on:
       - "tests/gateway-proxy-warning-docker.py"
       - "tests/script-output-docker.py"
       - "tests/console-entries-docker.py"
+      - "tests/clickhouse-error-lines-docker.py"
       - "tests/security-log-collector-docker.py"
       - "tests/fixtures/security-logs-values.yaml"
       - "tests/billing-views-docker.py"
@@ -185,6 +187,10 @@ jobs:
       - name: Joined entries and containers that write only JSON lines (a real collector)
         if: ${{ !cancelled() }}
         run: python3 tests/console-entries-docker.py .
+      # The error texts of ClickHouse: the lines the pinned server writes, through the chart's own receiver; with the control that takes the rule out.
+      - name: The error texts of ClickHouse are not stored with the pod logs (ClickHouse, a real collector)
+        if: ${{ !cancelled() }}
+        run: python3 tests/clickhouse-error-lines-docker.py .
       # A line that is not JSON is stored without its text, and its row still opens the alert the line would have opened: both charts rendered, the rows in ClickHouse.
       - name: Rows without their text and the alerts that look for a phrase (a real collector, ClickHouse)
         if: ${{ !cancelled() }}

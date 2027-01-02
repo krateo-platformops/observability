@@ -1,0 +1,151 @@
+suite: krateo-store-backup, the copies lines and the alert over them
+templates:
+  - alerts-copies.yaml
+  - configmap-scripts.yaml
+tests:
+  - it: renders one Alert per set that is not suspended, High, above 1, every 15 minutes
+    set: &two
+      copiesCheck: {enabled: true}
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", mode: incremental, fullEvery: 7d, retentionDays: 35, maxAge: 2h}
+        - {name: billing, databases: [sb], schedule: "0 3 * * *", retentionDays: 35, suspend: true}
+    template: alerts-copies.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: krateo-store-backup-audit-copies-missing
+      - equal:
+          path: spec.severity
+          value: High
+      - equal:
+          path: spec.threshold
+          value: 1
+      - equal:
+          path: spec.thresholdType
+          value: above
+      - equal:
+          path: spec.interval
+          value: 15m
+      - matchRegex:
+          path: spec.where
+          pattern: "JSONExtractString\\(Body, 'event'\\) = 'krateo\\.backup\\.copies' AND JSONExtractString\\(Body, 'set'\\) = 'audit' AND Timestamp >= now\\(\\) - INTERVAL 604800 SECOND"
+      - notMatchRegex:
+          path: spec.where
+          pattern: parseDateTimeBestEffort
+  - it: with logs kept longer the lines are read over that time and a finding still ends after 7 days
+    set:
+      <<: *two
+      alerting: {logRetention: 30d}
+    template: alerts-copies.yaml
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "INTERVAL 2592000 SECOND GROUP BY .*INTERVAL 604800 SECOND, l,"
+  - it: copiesConfirmedAt leaves out what this namespace lost before it
+    set:
+      <<: *two
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", retentionDays: 35, copiesConfirmedAt: "2027-01-05T10:00:00Z"}
+    release: {namespace: obs}
+    template: alerts-copies.yaml
+    asserts:
+      - matchRegex:
+          path: spec.where
+          pattern: "AND \\(ResourceAttributes\\['k8s\\.namespace\\.name'\\] != 'obs' OR tupleElement\\(x, 1\\) > parseDateTimeBestEffort\\('2027-01-05T10:00:00Z', 'UTC'\\)\\)"
+  - it: refuses a copiesConfirmedAt that is not a UTC time, at the schema
+    set:
+      <<: *two
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", retentionDays: 35, copiesConfirmedAt: "yesterday"}
+    template: alerts-copies.yaml
+    asserts:
+      - failedTemplate: {}
+  - it: renders none without sets or with alerting off
+    set:
+      <<: *two
+      alerting: {enabled: false}
+    template: alerts-copies.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: is off by default, the Alert and the lines
+    set:
+      s3: {endpoint: "http://store.example:9000", bucket: bk, prefix: /pre/}
+      credentials: {existingSecret: {name: s3keys}}
+      clickhouse: {credentialsSecret: {name: chcreds}}
+      networkPolicy: {enabled: false}
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", mode: incremental, retentionDays: 35}
+        - {name: recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: alerts-copies.yaml
+      - notMatchRegex:
+          path: data["lib.sh"]
+          pattern: copies
+        template: configmap-scripts.yaml
+      - notMatchRegex:
+          path: data["finalize.sh"]
+          pattern: COPIES_|copies_line
+        template: configmap-scripts.yaml
+  - it: a frequent set has the Alert too, with its own copiesConfirmedAt, and speaks of clean-ups
+    set:
+      <<: *two
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", mode: incremental, retentionDays: 35}
+        - {name: recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, copiesConfirmedAt: "2027-01-05T10:00:00Z", frequent: {baseSet: audit}}
+    template: alerts-copies.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - notMatchRegex:
+          path: spec.where
+          pattern: parseDateTimeBestEffort
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: krateo-store-backup-recent-copies-missing
+        documentIndex: 1
+      - matchRegex:
+          path: spec.where
+          pattern: "'set'\\) = 'recent' AND .*parseDateTimeBestEffort\\('2027-01-05T10:00:00Z', 'UTC'\\)"
+        documentIndex: 1
+      - matchRegex:
+          path: spec.description
+          pattern: "^The clean-up of set recent found fewer good copies"
+        documentIndex: 1
+  - it: the frequent set's clean-up writes the lines, its copies do not
+    set:
+      <<: *two
+      sets:
+        - {name: audit, databases: [db1], schedule: "0 * * * *", mode: incremental, retentionDays: 35}
+        - {name: recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+    template: configmap-scripts.yaml
+    documentIndex: 1
+    asserts:
+      - matchRegex:
+          path: data["cleanup.sh"]
+          pattern: "(?s)copies_line start .*copies_line end \"\\$\\(\\(copies - 1\\)\\)\" \"\\$keep\"; fi\\s+if drop_meta"
+      - notMatchRegex:
+          path: data["plan.sh"]
+          pattern: copies_line
+      - notMatchRegex:
+          path: data["finalize.sh"]
+          pattern: copies_line
+  - it: the plan says what it found before it plans, and the clearing says what is left before it removes a chain
+    set: *two
+    template: configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["plan.sh"]
+          pattern: "(?s)copies_line start .*id=\\$\\(new_id\\)"
+      - matchRegex:
+          path: data["finalize.sh"]
+          pattern: "(?s)copies_line end \"\\$\\(\\( COPIES_LEFT - 1 \\)\\)\" \"\\$newest\"\\s+if delete_tree"

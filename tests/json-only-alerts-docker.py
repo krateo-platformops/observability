@@ -159,6 +159,7 @@ def nobody_decided(every):
 def every_alert(root):
     """-> ({name: spec} of all charts, the names of the values that did not render)"""
     values = yaml.safe_load((root / "charts/krateo-observability/values.yaml").read_text())["defaultAlerts"]
+    values["alerts"] = [a for a in values["alerts"] if a.get("gate") != "securityLogReads"]   # the two alerts of the record of reads render only with global.securityLogReads and the roles it needs: tests/security-log-reads-docker.py has them; they read no text of a line
     on = [y for g in values["gates"] for y in ("--set", f"defaultAlerts.gates.{g}=true")]
     out = da.render(root, "--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", *on)
     # an alert that stands in where container logs are not collected renders only there
