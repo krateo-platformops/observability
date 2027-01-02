@@ -344,7 +344,7 @@ def main():
         print("--- 1. without cert-manager", flush=True)
         r = subprocess.run(["helm", "--kubeconfig", R.KC, "--kube-context", f"kind-{R.CLUSTER}", "-n", NS, "upgrade", "--install", "r", str(root / "charts" / NAME), "-f", str(WORK / "receiver.yaml")],
                            capture_output=True, text=True)
-        check(r.returncode != 0 and 'no matches for kind "Certificate"' in r.stderr and "cert-manager.io" in r.stderr, "the install fails and names the missing kind")
+        check(r.returncode != 0 and 'no matches for kind "Certificate" in version "cert-manager.io/v1"' in r.stderr, "the install fails and names the missing kind")
         check(json.loads(R.helm(NS, "list", "-a", "-o", "json")) == [], "and leaves no release")
         R.helm("cert-manager", "upgrade", "--install", "cert-manager", "cert-manager", "--repo", "https://charts.jetstack.io", "--version", CM_VERSION,
                "--create-namespace", "--set", "crds.enabled=true", "--wait", "--timeout", "10m")
@@ -580,7 +580,7 @@ def main():
         changed("rollback", lambda: R.helm(NS, "rollback", "r", "1"), lambda: R.helm(PLATFORM, "rollback", "e", "1"),
                 lambda: check(helm_list(NS) == old_charts[NS], "rollback: the receiver is the published version again"))
         check({ns: helm_list(ns) for ns in old_charts} == old_charts, "rollback: both are the published versions again")
-        rest = [f"{ns}/{x}" for ns in left for x in ours(ns) if "publisher" in x or "-ca-public" in x or "cert-manager.io" in x]
+        rest = [f"{ns}/{x}" for ns in left for x in ours(ns) if "publisher" in x or "-ca-public" in x or x.split("/")[0].endswith(".cert-manager.io")]
         check(not rest and all(set(left[ns]) <= set(ours(ns)) for ns in left), f"rollback: of certManager only the four issued Secrets are left {rest or ''}")
     finally:
         if R.K.FAILS:
