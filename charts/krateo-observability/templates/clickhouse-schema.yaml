@@ -34,16 +34,93 @@
 {{- $pageRead := .Values.auditPage.read }}
 {{- $pageDepth := int .Values.auditPage.depthDays }}
 {{- $pageEvery := int .Values.auditPage.refreshSeconds }}
-{{- /* Which side writes which day of krateo_audit_page_data: decided here and nowhere else (docs/audit-page-table.md, "Who writes which day").
-       pageNewestFrom   the oldest of the newest nine days: the first fill, before rv_page exists.
-       pageRefreshFrom  the oldest day of rv_page and rv_check: the same nine days, but the oldest is let go one hour before midnight.
+{{- /* Which side writes which day of krateo_audit_page_data_2: decided here and nowhere else (docs/audit-page-table.md, "Who writes which day").
+       pageNewestFrom   the oldest of the newest nine days: the first fill, before rv_page_2 exists.
+       pageRefreshFrom  the oldest day of rv_page_2: the same nine days, but the oldest is let go one hour before midnight.
+       pageCheckFrom    the oldest day of rv_check_2, which only counts: all nine days, each from its first moment, until midnight. So every day that the state can vouch for is counted whole by
+                        the check or, from midnight on, by the fill of the older days.
        pageOlderTo      the newest day of the fill of the older days: the day after midnight that the refresh let go of an hour before.
-       pageRefreshLimit the server stops a refresh of rv_page after this many seconds: well inside that hour, so none is at work when the fill takes the day. */}}
+       pageRefreshLimit the server stops a refresh of rv_page_2 after this many seconds: well inside that hour, so none is at work when the fill takes the day. */}}
 {{- $pageDays := 9 }}
 {{- $pageNewestFrom := printf "toDate(now()) - %d" (sub $pageDays 1) }}
 {{- $pageRefreshFrom := printf "toDate(now() + INTERVAL 1 HOUR) - %d" (sub $pageDays 1) }}
+{{- $pageCheckFrom := $pageNewestFrom }}
 {{- $pageOlderTo := printf "toDate(now()) - %d" $pageDays }}
 {{- $pageRefreshLimit := 1800 }}
+{{- /* What a fill and a refresh may take, so that inserts into krateo_audit keep their room (docs/audit-page-table.md, "Memory and disk"):
+       pageMinFree  free disk, in bytes, below which the prepared table takes no insert and no sort writes temporary data: the limit of sre-clickhouse-disk-headroom. krateo_audit has no such limit.
+       pageLimits   the SETTINGS of both: 2 GiB of memory; a sort of more than 512 MiB goes on on the disk. The ratio is off because it is one of the server's memory, which is more than the 2 GiB. */}}
+{{- $pageMinFree := "3221225472" }}
+{{- $pageLimits := printf "max_memory_usage = 2147483648, max_bytes_before_external_sort = 536870912, max_bytes_ratio_before_external_sort = 0, min_free_disk_space_for_temporary_data = %s" $pageMinFree }}
+{{- /* The columns, the order key and the indexes of the prepared table: files/audit-page-table.yaml, and nowhere else. From its list:
+       pageColumns      the lines of CREATE TABLE, c_hash and c_rn last, then the indexes.
+       pageNames        the names, in the table's order (the fills go by position).
+       pageSource       the same columns taken from a row of krateo_audit.
+       pageIdentity     c_hash, a row's identity, from a row of krateo_audit. It covers every column, so that two records that differ in one of them only are two rows. Its arguments stand side by side
+                        and not in a tuple, so that a LowCardinality column and a String with the same text give the same number.
+       pageContradicts  a row of the table whose stored columns do not give its c_hash (for example one whose columns were left empty): in the whole table until the page's view reads it, then in the
+                        newest two days. */}}
+{{- $pageTable := .Files.Get "files/audit-page-table.yaml" | fromYaml }}
+{{- $pageColumns := list }}{{ $pageNames := list }}{{ $pageSource := list }}{{ $pageIds := list }}{{ $pageStored := list }}{{ $pageTopSet := 1 }}
+{{- range $c := $pageTable.columns }}
+{{- $pageColumns = append $pageColumns (printf "`%s` %s CODEC(%s)" $c.name $c.type (default "ZSTD(1)" $c.codec)) }}
+{{- $pageNames = append $pageNames $c.name }}
+{{- $pageSource = append $pageSource (ternary (printf "%s AS %s" (default "" $c.expr) $c.name) $c.name (hasKey $c "expr")) }}
+{{- $pageIds = append $pageIds (default (default $c.name $c.expr) $c.id) }}
+{{- $pageStored = append $pageStored (ternary $c.name (default $c.name $c.id) (hasKey $c "expr")) }}
+{{- $pageTopSet = max $pageTopSet (int (default 1 $c.set)) }}
+{{- end }}
+{{- $pageColumns = concat $pageColumns (list "`c_hash` UInt64 CODEC(ZSTD(1))" "`c_rn` UInt32 CODEC(ZSTD(1))") ($pageTable.indexes | default list) }}
+{{- $pageIdentity := printf "cityHash64(%s)" (join ", " $pageIds) }}
+{{- /* The view krateo_audit_page_state (docs/audit-page-table.md, "Which of the two a reader asks"):
+       pageDef          the definition of the page's view in the database, '' when it is not there. Every value about the view comes from this one text, which the server reads once per question.
+       pageReadsFirst   SQL condition of a step: the page's view reads the first table, krateo_audit_page_data.
+       pageColumnSet    which set of columns the view offers, by the names in its definition: the numbers of files/audit-page-table.yaml; 0 = no view, or another set.
+       pageStateFrom    the oldest day that the state can vouch for: inside auditPage.depthDays, and two days before the table drops it.
+       pageCheckLate    seconds after which the newest check is too old to say anything: three intervals, at least a minute. Sooner than sre-audit-page-check-stopped, because a reader only asks krateo_audit then.
+       pageCheckWindow  how far back the last check of a day is looked for: the check counts a day until midnight and the fill takes it with the CronJob's next run. */}}
+{{- $pageDef := "ifNull((SELECT max(create_table_query) FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page' AND engine = 'View'), '')" }}
+{{- $pageOnFirst := printf "position(%s, 'krateo_audit_page_data') > 0 AND position(%s, 'krateo_audit_page_data_2') = 0" $pageDef $pageDef }}
+{{- $pageOnSecond := printf "position(%s, 'krateo_audit_page_data_2') > 0" $pageDef }}
+{{- $pageReadsFirst := printf "(%s)" $pageOnFirst }}
+{{- $pageContradicts := printf "toDate(Timestamp) >= toDate(now()) - if(%s, 1, %d) AND c_hash != cityHash64(%s)" $pageOnSecond $pageDepth (join ", " $pageStored) }}
+{{- $pageSets := "" }}
+{{- range $n := untilStep 1 (int (add1 $pageTopSet)) 1 }}
+{{- $names := list "c_hash" "c_rn" }}{{ range $c := $pageTable.columns }}{{ if le (int (default 1 $c.set)) $n }}{{ $names = append $names $c.name }}{{ end }}{{ end }}
+{{- $pageSets = printf "%snames = ['%s'], %d, " $pageSets (join "', '" (sortAlpha $names)) $n }}
+{{- end }}
+{{- $pageColumnSet := printf "toUInt16(ifNull((SELECT multiIf(%s0) FROM (SELECT arraySort(arrayFilter(c -> c != 'page_view', extractAll(splitByString(' AS SELECT ', %s)[1], '`([^`]+)`'))) AS names)), 0))" $pageSets $pageDef }}
+{{- $pageCheckLate := max 60 (mul 3 $pageEvery) }}
+{{- $pageCheckWindow := add 7200 $pageCheckLate }}
+{{- $pageReads := printf "toUInt8(position(%s, 'krateo_audit_page_data') > 0)" $pageDef }}
+{{- $pageStateArgs := dict "reads" $pageReads "set" $pageColumnSet "depth" $pageDepth "days" $pageDays "late" $pageCheckLate "window" $pageCheckWindow }}
+{{- $pageStateReady := include "krateo-observability.pageStateBody" (merge (dict "table" "krateo_audit_page_data_2" "check" "page_check_2" "on" $pageOnSecond) $pageStateArgs) }}
+{{- $pageStateFirst := include "krateo-observability.pageStateBody" (merge (dict "table" "krateo_audit_page_data" "check" "page_check" "on" $pageOnFirst) $pageStateArgs) }}
+{{- /* At most one of the two is about the table that the view reads; the other one says "not complete", which is the later date. */}}
+{{- $pageStateBoth := printf "SELECT max(reads_table) AS reads_table, min(complete_from) AS complete_from, max(columns_version) AS columns_version FROM (%s UNION ALL %s)" $pageStateFirst $pageStateReady }}
+{{- $pageStateWait := printf "SELECT %s AS reads_table, toDateTime64('2200-01-01 00:00:00', 9, 'UTC') AS complete_from, %s AS columns_version" $pageReads $pageColumnSet }}
+{{- $pageOldest := printf "toDate(now()) - %d" $pageDepth }}
+{{- $pageStateFrom := "toDate(now()) - least(%d, greatest(%s, 2) - 2)" }}
+{{- $pageFromSecond := printf $pageStateFrom $pageDepth (include "krateo-observability.pageKept" "krateo_audit_page_data_2") }}
+{{- $pageFromFirst := printf $pageStateFrom $pageDepth (include "krateo-observability.pageKept" "krateo_audit_page_data") }}
+{{- /* What a refresh of rv_page_2 looks at:
+       pageMax      the time of the table's newest record.
+       pageWindow   the records it takes: those after pageMax (and ten minutes before it), one day of them at most, and the days that differed in at least three of the checks of the last five intervals.
+       pageHeld     the rows of the table it compares them with. This may be more than pageWindow and never less, or rows would be copied a second time. The two conditions are evaluated one after the other, and a
+                    check can be written in between. So a day counts here from ONE difference in the last ten intervals on. Of the three checks that pageWindow asks for, which began before the refresh did,
+                    at most the newest can be written in between, because rv_check_2 never runs twice at once. */}}
+{{- $pageMax := "(SELECT max(Timestamp) FROM default.krateo_audit_page_data_2 WHERE toDate(Timestamp) = (SELECT max(toDate(Timestamp)) FROM default.krateo_audit_page_data_2))" }}
+{{- $pageWindow := printf "toDate(Timestamp) >= %s AND ((Timestamp > %s - INTERVAL 10 MINUTE AND Timestamp <= ((SELECT min(Timestamp) FROM default.krateo_audit WHERE toDate(Timestamp) >= %s AND Timestamp > %s) + INTERVAL 1 DAY)) OR toDate(Timestamp) IN (SELECT d FROM default.page_check_2 WHERE checked_at >= now() - INTERVAL %d SECOND AND checked_at <= now() AND diff > 0 GROUP BY d HAVING count() >= 3))" $pageRefreshFrom $pageMax $pageRefreshFrom $pageMax (mul 5 $pageEvery) }}
+{{- $pageHeld := printf "(Timestamp > %s - INTERVAL 10 MINUTE OR toDate(Timestamp) IN (SELECT d FROM default.page_check_2 WHERE checked_at >= now() - INTERVAL %d SECOND AND diff > 0))" $pageMax (mul 10 $pageEvery) }}
+{{- $pageArgs := dict
+      "pageColumns" (join ",\n      " $pageColumns) "pageOrderBy" $pageTable.orderBy "pageNames" (join ", " $pageNames) "pageSource" (join ", " $pageSource) "pageIdentity" $pageIdentity
+      "pageContradicts" $pageContradicts "pageRefreshed" $pageWindow "pageHeld" $pageHeld "pageCheckFrom" $pageCheckFrom "pageLimits" $pageLimits "pageMinFree" $pageMinFree "pageOffset" (div $pageEvery 2) "pageReadsFirst" $pageReadsFirst "pageStateWait" $pageStateWait "pageStateBoth" $pageStateBoth "pageStateReady" $pageStateReady
+      "pageDaysNewest" (include "krateo-observability.pageDays" (dict "table" "krateo_audit_page_data_2" "from" $pageNewestFrom "to" "toDate(now())" "settled" true))
+      "pageDaysOlder" (include "krateo-observability.pageDays" (dict "table" "krateo_audit_page_data_2" "from" $pageOldest "to" $pageOlderTo))
+      "pageDaysState" (include "krateo-observability.pageDays" (dict "table" "krateo_audit_page_data_2" "from" $pageFromSecond "to" $pageOlderTo))
+      "pageDaysDoubled" (include "krateo-observability.pageDays" (dict "table" "krateo_audit_page_data_2" "from" $pageOldest "to" "toDate(now())" "settled" true "having" "t > s"))
+      "pageDaysOlderFirst" (include "krateo-observability.pageDays" (dict "table" "krateo_audit_page_data" "from" $pageFromFirst "to" $pageOlderTo))
+      "pageDaysStateFirst" (include "krateo-observability.pageDays" (dict "table" "krateo_audit_page_data" "from" $pageFromFirst "to" $pageOlderTo)) }}
 {{- $sec := .Values.securityLogs }}
 {{- $secOn := $sec.enabled }}
 {{- $secDays := int (dig "otelRetention" "securityLogDays" 732 .Values.global) }}
@@ -54,7 +131,7 @@
 {{- $secArgs := dict "expected" "" "match" "0" "lookBack" 1 }}
 {{- if $secOn }}{{ $secArgs = include "krateo-observability.securityLogSources" $sec.sources | fromYaml }}{{ end }}
 {{- $steps := list }}
-{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays "healthTtlDays" $healthTtlDays "pageDepth" $pageDepth "pageTtl" (add $pageDepth 2) "pageEvery" $pageEvery "pageRead" $pageRead "pageNewestFrom" $pageNewestFrom "pageRefreshFrom" $pageRefreshFrom "pageOlderTo" $pageOlderTo "pageRefreshLimit" $pageRefreshLimit "secDays" $secDays "secOrdinary" $secOrdinary "secEvery" (int $sec.checkSeconds) "secExpected" $secArgs.expected "secMatch" $secArgs.match "secLookBack" (int $secArgs.lookBack)) | fromYamlArray) }}
+{{- range $s := (tpl (.Files.Get "files/clickhouse-schema.yaml") (merge (dict "window" $window "ttlDays" $ttlDays "auditTtlDays" $auditTtlDays "healthTtlDays" $healthTtlDays "pageTtl" (add $pageDepth 2) "pageEvery" $pageEvery "pageRead" $pageRead "pageRefreshFrom" $pageRefreshFrom "pageRefreshLimit" $pageRefreshLimit "secDays" $secDays "secOrdinary" $secOrdinary "secEvery" (int $sec.checkSeconds) "secExpected" $secArgs.expected "secMatch" $secArgs.match "secLookBack" (int $secArgs.lookBack)) $pageArgs) | fromYamlArray) }}
 {{- $when := default "" $s.when }}
 {{- $on := true }}
 {{- if eq $when "dedup" }}{{ $on = gt $window 0 }}{{ end }}
@@ -67,6 +144,8 @@
 {{- if $on }}
 {{- $login := default "" $s.login }}
 {{- $needs := include "krateo-observability.schemaNeeds" ($s.needs | default list) }}
+{{- $if := ternary (printf "SELECT %s" (default "" $s.if)) "" (ne (default "" $s.if) "") }}
+{{- if and $s.if (eq (default "" $s.kind) "view") }}{{ fail (printf "schema step %s: `if` is not built for kind view" $s.name) }}{{ end }}
 {{- if eq (default "" $s.kind) "view" }}
 {{- $parts := splitList "." $s.view }}
 {{- $tparts := splitList "." $s.target }}
@@ -95,7 +174,7 @@
 {{- else if eq (default "" $s.kind) "replace-view" }}
 {{- /* A plain view that is replaced whole and atomically (CREATE OR REPLACE VIEW). Its COMMENT holds a hash of its definition. `replace`:
        absent = only when the view does not exist; absent-or-changed = also when its comment differs; changed = only an existing view whose
-       comment differs. `ready` is one more SQL condition. The view runs with the rights of its `definer`, or with `invoker: true` with the rights
+       comment differs; absent-or-when = also when its comment differs and the SQL condition `redo` holds. `ready` is one more SQL condition. The view runs with the rights of its `definer`, or with `invoker: true` with the rights
        of whoever asks; ClickHouse then also passes a condition of the question on to the table behind it. */}}
 {{- if eq (empty $s.definer) (empty $s.invoker) }}{{ fail (printf "schema step %s: set either definer or invoker" $s.name) }}{{ end }}
 {{- $rights := ternary "SQL SECURITY INVOKER" (printf "DEFINER = `%s` SQL SECURITY DEFINER" (default "" $s.definer)) (default false $s.invoker) }}
@@ -104,19 +183,19 @@
 {{- $marker := printf "chart-ddl:%s" (printf "%s|%s|%s" "view" (default "invoker" $s.definer) $body | sha256sum | trunc 16) }}
 {{- $absent := printf "(SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 0" (index $parts 0) (index $parts 1) }}
 {{- $changed := printf "(SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s' AND comment != '%s') = 1" (index $parts 0) (index $parts 1) $marker }}
-{{- $mode := dict "absent" $absent "absent-or-changed" (printf "(%s OR %s)" $absent $changed) "changed" $changed }}
-{{- $cond := index $mode $s.replace | required (printf "schema step %s: replace must be absent, absent-or-changed or changed" $s.name) }}
-{{- $steps = append $steps (dict "name" $s.name "login" $login
+{{- $mode := dict "absent" $absent "absent-or-changed" (printf "(%s OR %s)" $absent $changed) "changed" $changed "absent-or-when" (ternary (printf "(%s OR (%s AND %s))" $absent $changed (default "" $s.redo)) "" (ne (default "" $s.redo) "")) }}
+{{- $cond := index $mode $s.replace | required (printf "schema step %s: replace must be absent, absent-or-changed, changed, or absent-or-when with redo" $s.name) }}
+{{- $steps = append $steps (dict "name" $s.name "login" $login "if" $if
       "guard" (printf "SELECT %s AND %s%s" $needs $cond (ternary (printf " AND %s" $s.ready) "" (ne (default "" $s.ready) "")))
       "pending" (ternary (printf "SELECT %s AND %s" $needs $cond) "" (ne (default "" $s.ready) ""))
       "query" (printf "CREATE OR REPLACE VIEW %s %s AS\n%s\nCOMMENT '%s'" $s.view $rights $body $marker)) }}
 {{- else if $s.each }}
 {{- /* One statement per day that the `each` query returns; the guard is "it returns a day" (and the step's needs and also). */}}
-{{- $steps = append $steps (dict "name" $s.name "login" $login "lock" (default "" $s.lock) "each" $s.each
+{{- $steps = append $steps (dict "name" $s.name "login" $login "if" $if "lock" (default "" $s.lock) "each" $s.each
       "guard" (printf "SELECT %s%s AND (SELECT count() FROM (%s)) > 0" $needs (ternary (printf " AND %s" $s.also) "" (ne (default "" $s.also) "")) $s.each)
       "query" (trim $s.query)) }}
 {{- else }}
-{{- $steps = append $steps (dict "name" $s.name "login" $login "guard" $s.guard "pending" (default "" $s.pending) "right" (default "" $s.right) "verify" (default false $s.verify) "query" (trim $s.query) "only" (default "" $s.only) "report" (default "" $s.report) "warn" (default false $s.warn)) }}
+{{- $steps = append $steps (dict "name" $s.name "login" $login "if" $if "guard" $s.guard "pending" (default "" $s.pending) "right" (default "" $s.right) "verify" (default false $s.verify) "query" (trim $s.query) "only" (default "" $s.only) "report" (default "" $s.report) "warn" (default false $s.warn)) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -127,6 +206,7 @@
 {{- $_ := set $data (printf "%s.sql" $key) $s.query }}
 {{- if $s.login }}{{ $_ := set $data (printf "%s.login" $key) $s.login }}{{ end }}
 {{- if $s.each }}{{ $_ := set $data (printf "%s.each.sql" $key) $s.each }}{{ end }}
+{{- if $s.if }}{{ $_ := set $data (printf "%s.if" $key) $s.if }}{{ end }}
 {{- if $s.pending }}{{ $_ := set $data (printf "%s.pending" $key) $s.pending }}{{ end }}
 {{- if $s.right }}{{ $_ := set $data (printf "%s.right" $key) $s.right }}{{ end }}
 {{- if $s.verify }}{{ $_ := set $data (printf "%s.verify" $key) "true" }}{{ end }}

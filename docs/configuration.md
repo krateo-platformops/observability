@@ -233,7 +233,7 @@ top-level `global` propagates into clickstack and all its subcharts
 - **Portal reader users** (`0.1.41`): `sse_proxy` (profile `portal_reader`, SELECT on
   `otel_logs` and `krateo_audit`) and `snowplow_reader` (profile `portal_reader_snowplow`, SELECT
   on `otel_logs`, `otel_traces`, `otel_metrics_gauge`, `otel_metrics_sum`,
-  `otel_metrics_histogram`, `krateo_audit` and, from `0.1.57`, `krateo_slo_daily`; from `0.1.78` also the five `krateo_portal_*` rollup tables of krateo-portal-rollup, see [portal-rollups](portal-rollups.md); from `0.1.129` `krateo_audit_page` and `page_check`, see [audit-page-table](audit-page-table.md); from `0.1.143` `otel_traces_trace_id_ts`, the ids, start and end of each trace, which shows nothing that `otel_traces` does not), under
+  `otel_metrics_histogram`, `krateo_audit` and, from `0.1.57`, `krateo_slo_daily`; from `0.1.78` also the five `krateo_portal_*` rollup tables of krateo-portal-rollup, see [portal-rollups](portal-rollups.md); from `0.1.129` `krateo_audit_page` and `page_check` and from `0.1.145` `krateo_audit_page_state` and `page_check_2`, see [audit-page-table](audit-page-table.md); from `0.1.143` `otel_traces_trace_id_ts`, the ids, start and end of each trace, which shows nothing that `otel_traces` does not), under
   `clickstack.clickhouse.cluster.spec.settings.extraUsersConfig`. Both profiles set `readonly: 2` and
   cancel-on-close, with constraints so a query can't raise the limits: `portal_reader` 8 s, 2 threads,
   16 at a time; `portal_reader_snowplow` 15 s (9 s from `0.1.120`: snowplow's page step waits 10 s and then answers 504, and a 5xx GET is sent once more, so ClickHouse must stop first), 4 threads, 16 at a time (8 s, 2 and 8 up to `0.1.56`), and from `0.1.120` it holds an answer

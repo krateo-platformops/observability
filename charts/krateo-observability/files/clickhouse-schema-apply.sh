@@ -30,6 +30,8 @@
 #    the other run, which is not a failure (the next run of the CronJob looks again). All the others share `krateo-schema-change` (0.1.140): such a change takes seconds, so an
 #    id that is held for all that time is a statement that hangs, another run's or this run's own after a timeout, and the step FAILS.
 #    "a statement with its query id is running" can also mean another step with the same id.
+#  - A step may have a file <n>-<name>.if: a SELECT that is asked before everything else. Anything but 1: the step does not apply to this server and counts as in place. Its guard is not sent
+#    then, because a query that names a table which is not there is an error, also where its condition would be false.
 #  - A step may have a file <n>-<name>.right: a CHECK GRANT, which returns 1 when the login has the right the step needs. It is asked before the guard,
 #    every SCHEMA_ACCESS_STEP seconds until SCHEMA_ACCESS_WAIT seconds after the start, and without the right the step fails: a guard cannot see a table the login has no right on.
 #  - A step may have a file <n>-<name>.verify: after its statement the guard is asked once more, and a guard that still says 1 fails the step.
@@ -157,6 +159,10 @@ for g in "$DIR"/*.guard.sql; do
   fi
   STEP_ID=""; [ -f "$base.lock" ] && STEP_ID=$(cat "$base.lock")
   _filled=0; _pass=0; _prev=""; _last=""; days=""
+  if [ -f "$base.if" ]; then
+    if ! retry "$step" condition "$base.if" >/dev/null; then fail_step "$step"; continue; fi
+    [ "$RETRY_OUT" = 1 ] || { skipped=$((skipped + 1)); continue; }
+  fi
   if [ -f "$base.right" ]; then
     while :; do
       if ! retry "$step" right "$base.right" >/dev/null; then fail_step "$step"; continue 2; fi

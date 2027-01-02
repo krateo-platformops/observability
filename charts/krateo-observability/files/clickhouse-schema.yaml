@@ -8,6 +8,7 @@
 #   guard  a SELECT that returns 1 when the step still has to run and 0 when the schema already has what it makes. A step whose guard
 #          returns 0 issues NO DDL, so a run against a complete schema writes nothing to the Replicated `default` database's DDL log.
 #   query  the one statement
+#   if     one SQL condition on system.tables that is asked before everything else; not true: the step does not apply here and its other queries are not sent (they may name a table that is not there)
 #   right  a CHECK GRANT that returns 1 when the login has the right the step needs; the step waits for it, and fails without it
 #   pending  a SELECT that returns 1 when the step has still to run but cannot yet; the run then reports it as `not yet`
 #   verify true: the guard is asked once more after the statement and must then return 0
@@ -577,79 +578,36 @@
       AND ResourceAttributes['k8s.namespace.name'] NOT LIKE 'bp-sbx-%'
       AND ResourceAttributes['krateo.tenant'] != ''
 
-# ---- The audit page's table (0.1.129, docs/audit-page-table.md). Every step below says `when:` one of the auditPage switches, and the steps that
+# ---- The audit page's tables (0.1.129, docs/audit-page-table.md). Every step below says `when:` one of the auditPage switches, and the steps that
 # need the second login say `login: page_ddl` (chart_ddl has no right on krateo_audit). Steps with `each` run their statement once for every day
 # their `each` query returns (newest first, @DAY@ is the day); the guard is "that query returns a day".
+# Since 0.1.145 there are two sets of objects. The set that this chart makes: krateo_audit_page_data_2, page_check_2, rv_page_2, rv_check_2. Its columns, key and indexes: files/audit-page-table.yaml.
+# The set of 0.1.129 to 0.1.144: krateo_audit_page_data, page_check, rv_page, rv_check. It is never made here and never removed while the page is on. Where it is there, its two views go on, the
+# page's view reads it until the other table is complete and checked, and a way back to an older chart finds it current. The steps about it have the word `first` in their names.
 # A record of audit records that could not be sent (action audit.gap; 0.1.138) has four values of its own: how many, the first and last time, the reason. The table keeps
-# them together in c_changed_fields, as a JSON list in this order, which such a record never uses, and the page's view gives that column as it is (0.1.143; from 0.1.138 to
-# 0.1.142 it took the list apart into four columns, c_gap_*). So the table's columns stay the same: no ALTER and no new right for page_ddl, and the fills of an older version
-# of this chart, which name no columns, still fit after a way back. c_hash stays the same too; it leaves these values out, so a row already copied is not copied again (its four values stay empty).
-- name: table-krateo_audit_page_data
+# them together in c_changed_fields, as a JSON list in this order, which such a record never uses, and the page's view gives that column as it is.
+# The table takes no insert while the disk has less free than min_free_disk_bytes_to_perform_insert: the copy stops before krateo_audit's own inserts do, and krateo_audit_page_state says so.
+- name: table-krateo_audit_page_data_2
   when: auditPage
   login: page_ddl
-  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit') = 1 AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data') = 0"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit') = 1 AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data_2') = 0"
   query: |
-    CREATE TABLE IF NOT EXISTS default.krateo_audit_page_data
+    CREATE TABLE IF NOT EXISTS default.krateo_audit_page_data_2
     (
-      `Timestamp` DateTime64(9) CODEC(Delta(8), ZSTD(1)),
-      `ScopeName` LowCardinality(String) CODEC(ZSTD(1)),
-      `TraceId` String CODEC(ZSTD(1)),
-      `c_action` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_phase` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_request_id` String CODEC(ZSTD(1)),
-      `c_outcome_a` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_outcome_b` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_source_event_id` String CODEC(ZSTD(1)),
-      `c_idp_client` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_session_hash` String CODEC(ZSTD(1)),
-      `c_idp_realm` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_idp_error_code` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_idp_broker` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_ns` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_resource` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_kind` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_subresource` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_k8s_resource` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_k8s_group` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_k8s_kind` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_k8s_name` String CODEC(ZSTD(1)),
-      `c_method` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_verb` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_status_code` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_denial_reason` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_status_reason` String CODEC(ZSTD(1)),
-      `c_incomplete` String CODEC(ZSTD(1)),
-      `c_no_trace_context` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_dry_run` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_user_name` String CODEC(ZSTD(1)),
-      `c_affected_uid` String CODEC(ZSTD(1)),
-      `c_affected_name` String CODEC(ZSTD(1)),
-      `c_membership_group` String CODEC(ZSTD(1)),
-      `c_pam_grant_id` String CODEC(ZSTD(1)),
-      `c_approver_name` String CODEC(ZSTD(1)),
-      `c_credential_type` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_changed_fields` String CODEC(ZSTD(1)),
-      `c_object_name` String CODEC(ZSTD(1)),
-      `c_api_group` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_scopekind` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_server_address` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_url_path` LowCardinality(String) CODEC(ZSTD(1)),
-      `c_repeated_count` String CODEC(ZSTD(1)),
-      `c_hash` UInt64 CODEC(ZSTD(1)),
-      `c_rn` UInt32 CODEC(ZSTD(1))
+      {{ .pageColumns }}
     )
     ENGINE = MergeTree
     PARTITION BY toDate(Timestamp)
-    ORDER BY (toStartOfFiveMinutes(Timestamp), ScopeName, Timestamp)
+    ORDER BY {{ .pageOrderBy }}
     TTL toDateTime(Timestamp) + toIntervalDay({{ .pageTtl }})
-    SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1
+    SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, min_free_disk_bytes_to_perform_insert = {{ .pageMinFree }}
 
-- name: table-page_check
+- name: table-page_check_2
   when: auditPage
   login: page_ddl
-  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'page_check') = 0"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'page_check_2') = 0"
   query: |
-    CREATE TABLE IF NOT EXISTS default.page_check
+    CREATE TABLE IF NOT EXISTS default.page_check_2
     (
       `checked_at` DateTime,
       `d` Date,
@@ -674,7 +632,7 @@
 
 # The view the page reads. Until the table is complete and checked it reads krateo_audit (the same answers); the switch below
 # replaces it. With auditPage.read source the view is put back to this text whenever it differs. It computes its columns, so a question with a time range reads all
-# of krateo_audit: for a page this text is a stopgap, not a way back (docs/audit-page-table.md). Its columns and their contents are those of the table.
+# of krateo_audit: for a page this text is a stopgap, not a way back (docs/audit-page-table.md). Its columns and their contents are those of the table, the ones of set 2 too.
 - name: view-krateo_audit_page-source
   kind: replace-view
   when: auditPageTable
@@ -684,7 +642,7 @@
   replace: absent
   needs: [krateo_audit]
   body: |
-    SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'] AS c_action, LogAttributes['krateo.audit.record_phase'] AS c_phase, LogAttributes['krateo.audit.request_id'] AS c_request_id, LogAttributes['krateo.audit.outcome'] AS c_outcome_a, LogAttributes['outcome'] AS c_outcome_b, LogAttributes['krateo.audit.source_event.id'] AS c_source_event_id, LogAttributes['krateo.audit.identity_provider.client_id'] AS c_idp_client, LogAttributes['krateo.audit.identity_provider.session_sha256'] AS c_session_hash, LogAttributes['krateo.audit.identity_provider.realm'] AS c_idp_realm, LogAttributes['krateo.audit.identity_provider.error_code'] AS c_idp_error_code, LogAttributes['krateo.audit.identity_provider.broker'] AS c_idp_broker, LogAttributes['k8s.namespace.name'] AS c_ns, LogAttributes['krateo.audit.object_ref.resource'] AS c_resource, LogAttributes['krateo.audit.object_ref.kind'] AS c_kind, LogAttributes['krateo.audit.object_ref.subresource'] AS c_subresource, LogAttributes['k8s.resource.resource'] AS c_k8s_resource, LogAttributes['k8s.resource.group'] AS c_k8s_group, LogAttributes['k8s.resource.kind'] AS c_k8s_kind, LogAttributes['k8s.resource.name'] AS c_k8s_name, LogAttributes['http.request.method'] AS c_method, LogAttributes['krateo.audit.verb'] AS c_verb, LogAttributes['http.response.status_code'] AS c_status_code, LogAttributes['krateo.audit.denial_reason'] AS c_denial_reason, LogAttributes['krateo.audit.status_reason'] AS c_status_reason, LogAttributes['krateo.audit.incomplete'] AS c_incomplete, LogAttributes['krateo.audit.no_trace_context'] AS c_no_trace_context, LogAttributes['krateo.audit.dry_run'] AS c_dry_run, LogAttributes['user.name'] AS c_user_name, LogAttributes['krateo.audit.affected_user.uid'] AS c_affected_uid, LogAttributes['krateo.audit.affected_user.name'] AS c_affected_name, LogAttributes['krateo.audit.membership.group'] AS c_membership_group, LogAttributes['krateo.audit.pam.grant_id'] AS c_pam_grant_id, LogAttributes['krateo.audit.approver.user.name'] AS c_approver_name, LogAttributes['krateo.audit.credential.type'] AS c_credential_type, if(LogAttributes['krateo.action'] = 'audit.gap', toJSONString([LogAttributes['krateo.audit.gap.count'], LogAttributes['krateo.audit.gap.first_unix_nano'], LogAttributes['krateo.audit.gap.last_unix_nano'], LogAttributes['krateo.audit.gap.reason']]), LogAttributes['krateo.audit.changed_fields']) AS c_changed_fields, LogAttributes['krateo.audit.object_ref.name'] AS c_object_name, LogAttributes['krateo.audit.object_ref.api_group'] AS c_api_group, LogAttributes['krateo.audit.object_ref.scope'] AS c_scopekind, LogAttributes['server.address'] AS c_server_address, LogAttributes['url.path'] AS c_url_path, LogAttributes['krateo.audit.repeated.count'] AS c_repeated_count, cityHash64(tuple(toUnixTimestamp64Nano(Timestamp), ScopeName, TraceId, toString(LogAttributes['krateo.action']), toString(LogAttributes['krateo.audit.record_phase']), toString(LogAttributes['krateo.audit.request_id']), toString(LogAttributes['krateo.audit.outcome']), toString(LogAttributes['outcome']), toString(LogAttributes['krateo.audit.source_event.id']), toString(LogAttributes['krateo.audit.identity_provider.client_id']), toString(LogAttributes['krateo.audit.identity_provider.session_sha256']), toString(LogAttributes['krateo.audit.identity_provider.realm']), toString(LogAttributes['krateo.audit.identity_provider.error_code']), toString(LogAttributes['krateo.audit.identity_provider.broker']), toString(LogAttributes['k8s.namespace.name']), toString(LogAttributes['krateo.audit.object_ref.resource']), toString(LogAttributes['krateo.audit.object_ref.kind']), toString(LogAttributes['krateo.audit.object_ref.subresource']), toString(LogAttributes['k8s.resource.resource']), toString(LogAttributes['k8s.resource.group']), toString(LogAttributes['k8s.resource.kind']), toString(LogAttributes['k8s.resource.name']), toString(LogAttributes['http.request.method']), toString(LogAttributes['krateo.audit.verb']), toString(LogAttributes['http.response.status_code']), toString(LogAttributes['krateo.audit.denial_reason']), toString(LogAttributes['krateo.audit.status_reason']), toString(LogAttributes['krateo.audit.incomplete']), toString(LogAttributes['krateo.audit.no_trace_context']), toString(LogAttributes['krateo.audit.dry_run']), toString(LogAttributes['user.name']), toString(LogAttributes['krateo.audit.affected_user.uid']), toString(LogAttributes['krateo.audit.affected_user.name']), toString(LogAttributes['krateo.audit.membership.group']), toString(LogAttributes['krateo.audit.pam.grant_id']), toString(LogAttributes['krateo.audit.approver.user.name']), toString(LogAttributes['krateo.audit.credential.type']), toString(LogAttributes['krateo.audit.changed_fields']), toString(LogAttributes['krateo.audit.object_ref.name']), toString(LogAttributes['krateo.audit.object_ref.api_group']), toString(LogAttributes['krateo.audit.object_ref.scope']), toString(LogAttributes['server.address']), toString(LogAttributes['url.path']), toString(LogAttributes['krateo.audit.repeated.count']))) AS c_hash, toUInt32(0) AS c_rn FROM default.krateo_audit
+    SELECT {{ .pageSource }}, {{ .pageIdentity }} AS c_hash, toUInt32(0) AS c_rn FROM default.krateo_audit
 
 - name: view-krateo_audit_page-back
   kind: replace-view
@@ -695,66 +653,145 @@
   replace: absent-or-changed
   needs: [krateo_audit]
   body: |
-    SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'] AS c_action, LogAttributes['krateo.audit.record_phase'] AS c_phase, LogAttributes['krateo.audit.request_id'] AS c_request_id, LogAttributes['krateo.audit.outcome'] AS c_outcome_a, LogAttributes['outcome'] AS c_outcome_b, LogAttributes['krateo.audit.source_event.id'] AS c_source_event_id, LogAttributes['krateo.audit.identity_provider.client_id'] AS c_idp_client, LogAttributes['krateo.audit.identity_provider.session_sha256'] AS c_session_hash, LogAttributes['krateo.audit.identity_provider.realm'] AS c_idp_realm, LogAttributes['krateo.audit.identity_provider.error_code'] AS c_idp_error_code, LogAttributes['krateo.audit.identity_provider.broker'] AS c_idp_broker, LogAttributes['k8s.namespace.name'] AS c_ns, LogAttributes['krateo.audit.object_ref.resource'] AS c_resource, LogAttributes['krateo.audit.object_ref.kind'] AS c_kind, LogAttributes['krateo.audit.object_ref.subresource'] AS c_subresource, LogAttributes['k8s.resource.resource'] AS c_k8s_resource, LogAttributes['k8s.resource.group'] AS c_k8s_group, LogAttributes['k8s.resource.kind'] AS c_k8s_kind, LogAttributes['k8s.resource.name'] AS c_k8s_name, LogAttributes['http.request.method'] AS c_method, LogAttributes['krateo.audit.verb'] AS c_verb, LogAttributes['http.response.status_code'] AS c_status_code, LogAttributes['krateo.audit.denial_reason'] AS c_denial_reason, LogAttributes['krateo.audit.status_reason'] AS c_status_reason, LogAttributes['krateo.audit.incomplete'] AS c_incomplete, LogAttributes['krateo.audit.no_trace_context'] AS c_no_trace_context, LogAttributes['krateo.audit.dry_run'] AS c_dry_run, LogAttributes['user.name'] AS c_user_name, LogAttributes['krateo.audit.affected_user.uid'] AS c_affected_uid, LogAttributes['krateo.audit.affected_user.name'] AS c_affected_name, LogAttributes['krateo.audit.membership.group'] AS c_membership_group, LogAttributes['krateo.audit.pam.grant_id'] AS c_pam_grant_id, LogAttributes['krateo.audit.approver.user.name'] AS c_approver_name, LogAttributes['krateo.audit.credential.type'] AS c_credential_type, if(LogAttributes['krateo.action'] = 'audit.gap', toJSONString([LogAttributes['krateo.audit.gap.count'], LogAttributes['krateo.audit.gap.first_unix_nano'], LogAttributes['krateo.audit.gap.last_unix_nano'], LogAttributes['krateo.audit.gap.reason']]), LogAttributes['krateo.audit.changed_fields']) AS c_changed_fields, LogAttributes['krateo.audit.object_ref.name'] AS c_object_name, LogAttributes['krateo.audit.object_ref.api_group'] AS c_api_group, LogAttributes['krateo.audit.object_ref.scope'] AS c_scopekind, LogAttributes['server.address'] AS c_server_address, LogAttributes['url.path'] AS c_url_path, LogAttributes['krateo.audit.repeated.count'] AS c_repeated_count, cityHash64(tuple(toUnixTimestamp64Nano(Timestamp), ScopeName, TraceId, toString(LogAttributes['krateo.action']), toString(LogAttributes['krateo.audit.record_phase']), toString(LogAttributes['krateo.audit.request_id']), toString(LogAttributes['krateo.audit.outcome']), toString(LogAttributes['outcome']), toString(LogAttributes['krateo.audit.source_event.id']), toString(LogAttributes['krateo.audit.identity_provider.client_id']), toString(LogAttributes['krateo.audit.identity_provider.session_sha256']), toString(LogAttributes['krateo.audit.identity_provider.realm']), toString(LogAttributes['krateo.audit.identity_provider.error_code']), toString(LogAttributes['krateo.audit.identity_provider.broker']), toString(LogAttributes['k8s.namespace.name']), toString(LogAttributes['krateo.audit.object_ref.resource']), toString(LogAttributes['krateo.audit.object_ref.kind']), toString(LogAttributes['krateo.audit.object_ref.subresource']), toString(LogAttributes['k8s.resource.resource']), toString(LogAttributes['k8s.resource.group']), toString(LogAttributes['k8s.resource.kind']), toString(LogAttributes['k8s.resource.name']), toString(LogAttributes['http.request.method']), toString(LogAttributes['krateo.audit.verb']), toString(LogAttributes['http.response.status_code']), toString(LogAttributes['krateo.audit.denial_reason']), toString(LogAttributes['krateo.audit.status_reason']), toString(LogAttributes['krateo.audit.incomplete']), toString(LogAttributes['krateo.audit.no_trace_context']), toString(LogAttributes['krateo.audit.dry_run']), toString(LogAttributes['user.name']), toString(LogAttributes['krateo.audit.affected_user.uid']), toString(LogAttributes['krateo.audit.affected_user.name']), toString(LogAttributes['krateo.audit.membership.group']), toString(LogAttributes['krateo.audit.pam.grant_id']), toString(LogAttributes['krateo.audit.approver.user.name']), toString(LogAttributes['krateo.audit.credential.type']), toString(LogAttributes['krateo.audit.changed_fields']), toString(LogAttributes['krateo.audit.object_ref.name']), toString(LogAttributes['krateo.audit.object_ref.api_group']), toString(LogAttributes['krateo.audit.object_ref.scope']), toString(LogAttributes['server.address']), toString(LogAttributes['url.path']), toString(LogAttributes['krateo.audit.repeated.count']))) AS c_hash, toUInt32(0) AS c_rn FROM default.krateo_audit
+    SELECT {{ .pageSource }}, {{ .pageIdentity }} AS c_hash, toUInt32(0) AS c_rn FROM default.krateo_audit
+
+# What the page's view can be asked (docs/audit-page-table.md, "Which of the two a reader asks"): one row, reads_table (the view krateo_audit_page reads a prepared table now),
+# complete_from (from this moment on that table holds what krateo_audit holds; 2200-01-01 = not complete) and columns_version (the set of columns the view offers; 0 = none that is known here).
+# It has three texts, built in templates/_clickhouse-schema.tpl, and each of them takes all it says about the view from one look at the view's definition, so they change with the view itself:
+#   wait   always "not complete". It is the first one, and it comes back before the fill of an older day begins, because a day that is being filled holds rows and not all of them.
+#   both   speaks of the table that the view names: of the first one until the switch, of the second one from the switch on. Only where the view reads the first table.
+#   ready  speaks of the second table and says "not complete" while the view does not read it.
+# The next two steps give the text wait: for the table that the view reads, or is about to read.
+- name: view-krateo_audit_page_state-wait
+  kind: replace-view
+  when: auditPage
+  login: page_ddl
+  view: default.krateo_audit_page_state
+  definer: page_view
+  replace: absent-or-when
+  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  redo: "NOT {{ .pageReadsFirst }} AND (SELECT count() FROM ({{ .pageDaysState }})) > 0"
+  body: |
+    {{ .pageStateWait }}
+
+- name: view-krateo_audit_page_state-wait-first
+  kind: replace-view
+  when: auditPageTable
+  login: page_ddl
+  if: "{{ .pageReadsFirst }} AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data') = 1"
+  view: default.krateo_audit_page_state
+  definer: page_view
+  replace: absent-or-when
+  needs: [krateo_audit, krateo_audit_page_data]
+  redo: "(SELECT count() FROM ({{ .pageDaysStateFirst }})) > 0"
+  body: |
+    {{ .pageStateWait }}
+
+# While the view reads the first table, its older days are kept complete as before (a record that arrives more than eight days late); its newest days are rv_page's. The statement is the one
+# it was filled with, columns by position. After the switch nobody does this: the older chart does it again after a way back.
+- name: backfill-depth-first
+  when: auditPageTable
+  login: page_ddl
+  lock: krateo-audit-page-fill
+  if: "{{ .pageReadsFirst }} AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data') = 1"
+  needs: [krateo_audit, krateo_audit_page_data]
+  each: "SELECT toString(d) FROM ({{ .pageDaysOlderFirst }}) ORDER BY d DESC"
+  query: |
+    INSERT INTO default.krateo_audit_page_data SETTINGS {{ .pageLimits }} SELECT Timestamp, ScopeName, TraceId, c_action, c_phase, c_request_id, c_outcome_a, c_outcome_b, c_source_event_id, c_idp_client, c_session_hash, c_idp_realm, c_idp_error_code, c_idp_broker, c_ns, c_resource, c_kind, c_subresource, c_k8s_resource, c_k8s_group, c_k8s_kind, c_k8s_name, c_method, c_verb, c_status_code, c_denial_reason, c_status_reason, c_incomplete, c_no_trace_context, c_dry_run, c_user_name, c_affected_uid, c_affected_name, c_membership_group, c_pam_grant_id, c_approver_name, c_credential_type, c_changed_fields, c_object_name, c_api_group, c_scopekind, c_server_address, c_url_path, c_repeated_count, h AS c_hash, rn AS c_rn FROM (SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'] AS c_action, LogAttributes['krateo.audit.record_phase'] AS c_phase, LogAttributes['krateo.audit.request_id'] AS c_request_id, LogAttributes['krateo.audit.outcome'] AS c_outcome_a, LogAttributes['outcome'] AS c_outcome_b, LogAttributes['krateo.audit.source_event.id'] AS c_source_event_id, LogAttributes['krateo.audit.identity_provider.client_id'] AS c_idp_client, LogAttributes['krateo.audit.identity_provider.session_sha256'] AS c_session_hash, LogAttributes['krateo.audit.identity_provider.realm'] AS c_idp_realm, LogAttributes['krateo.audit.identity_provider.error_code'] AS c_idp_error_code, LogAttributes['krateo.audit.identity_provider.broker'] AS c_idp_broker, LogAttributes['k8s.namespace.name'] AS c_ns, LogAttributes['krateo.audit.object_ref.resource'] AS c_resource, LogAttributes['krateo.audit.object_ref.kind'] AS c_kind, LogAttributes['krateo.audit.object_ref.subresource'] AS c_subresource, LogAttributes['k8s.resource.resource'] AS c_k8s_resource, LogAttributes['k8s.resource.group'] AS c_k8s_group, LogAttributes['k8s.resource.kind'] AS c_k8s_kind, LogAttributes['k8s.resource.name'] AS c_k8s_name, LogAttributes['http.request.method'] AS c_method, LogAttributes['krateo.audit.verb'] AS c_verb, LogAttributes['http.response.status_code'] AS c_status_code, LogAttributes['krateo.audit.denial_reason'] AS c_denial_reason, LogAttributes['krateo.audit.status_reason'] AS c_status_reason, LogAttributes['krateo.audit.incomplete'] AS c_incomplete, LogAttributes['krateo.audit.no_trace_context'] AS c_no_trace_context, LogAttributes['krateo.audit.dry_run'] AS c_dry_run, LogAttributes['user.name'] AS c_user_name, LogAttributes['krateo.audit.affected_user.uid'] AS c_affected_uid, LogAttributes['krateo.audit.affected_user.name'] AS c_affected_name, LogAttributes['krateo.audit.membership.group'] AS c_membership_group, LogAttributes['krateo.audit.pam.grant_id'] AS c_pam_grant_id, LogAttributes['krateo.audit.approver.user.name'] AS c_approver_name, LogAttributes['krateo.audit.credential.type'] AS c_credential_type, if(LogAttributes['krateo.action'] = 'audit.gap', toJSONString([LogAttributes['krateo.audit.gap.count'], LogAttributes['krateo.audit.gap.first_unix_nano'], LogAttributes['krateo.audit.gap.last_unix_nano'], LogAttributes['krateo.audit.gap.reason']]), LogAttributes['krateo.audit.changed_fields']) AS c_changed_fields, LogAttributes['krateo.audit.object_ref.name'] AS c_object_name, LogAttributes['krateo.audit.object_ref.api_group'] AS c_api_group, LogAttributes['krateo.audit.object_ref.scope'] AS c_scopekind, LogAttributes['server.address'] AS c_server_address, LogAttributes['url.path'] AS c_url_path, LogAttributes['krateo.audit.repeated.count'] AS c_repeated_count, cityHash64(tuple(toUnixTimestamp64Nano(Timestamp), ScopeName, TraceId, toString(LogAttributes['krateo.action']), toString(LogAttributes['krateo.audit.record_phase']), toString(LogAttributes['krateo.audit.request_id']), toString(LogAttributes['krateo.audit.outcome']), toString(LogAttributes['outcome']), toString(LogAttributes['krateo.audit.source_event.id']), toString(LogAttributes['krateo.audit.identity_provider.client_id']), toString(LogAttributes['krateo.audit.identity_provider.session_sha256']), toString(LogAttributes['krateo.audit.identity_provider.realm']), toString(LogAttributes['krateo.audit.identity_provider.error_code']), toString(LogAttributes['krateo.audit.identity_provider.broker']), toString(LogAttributes['k8s.namespace.name']), toString(LogAttributes['krateo.audit.object_ref.resource']), toString(LogAttributes['krateo.audit.object_ref.kind']), toString(LogAttributes['krateo.audit.object_ref.subresource']), toString(LogAttributes['k8s.resource.resource']), toString(LogAttributes['k8s.resource.group']), toString(LogAttributes['k8s.resource.kind']), toString(LogAttributes['k8s.resource.name']), toString(LogAttributes['http.request.method']), toString(LogAttributes['krateo.audit.verb']), toString(LogAttributes['http.response.status_code']), toString(LogAttributes['krateo.audit.denial_reason']), toString(LogAttributes['krateo.audit.status_reason']), toString(LogAttributes['krateo.audit.incomplete']), toString(LogAttributes['krateo.audit.no_trace_context']), toString(LogAttributes['krateo.audit.dry_run']), toString(LogAttributes['user.name']), toString(LogAttributes['krateo.audit.affected_user.uid']), toString(LogAttributes['krateo.audit.affected_user.name']), toString(LogAttributes['krateo.audit.membership.group']), toString(LogAttributes['krateo.audit.pam.grant_id']), toString(LogAttributes['krateo.audit.approver.user.name']), toString(LogAttributes['krateo.audit.credential.type']), toString(LogAttributes['krateo.audit.changed_fields']), toString(LogAttributes['krateo.audit.object_ref.name']), toString(LogAttributes['krateo.audit.object_ref.api_group']), toString(LogAttributes['krateo.audit.object_ref.scope']), toString(LogAttributes['server.address']), toString(LogAttributes['url.path']), toString(LogAttributes['krateo.audit.repeated.count']))) AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '@DAY@')
+
+- name: view-krateo_audit_page_state-both
+  kind: replace-view
+  when: auditPageTable
+  login: page_ddl
+  if: "{{ .pageReadsFirst }} AND (SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit_page_data', 'page_check', 'rv_page', 'rv_check')) = 4"
+  view: default.krateo_audit_page_state
+  definer: page_view
+  replace: changed
+  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  ready: "(SELECT count() FROM ({{ .pageDaysStateFirst }})) = 0"
+  body: |
+    {{ .pageStateBoth }}
 
 # First fill of the newest nine days, one INSERT per day, newest day first; idempotent (a row already in the table is not copied again). It runs only
-# while rv_page does not exist: once the refresh runs it heals those days itself, and a second writer would copy rows twice. The Job and the CronJob can
-# run at the same time: `lock` is a fixed query id, so of the statements that carry it (both fills and the creation of rv_page) the server runs one at a
-# time, and each fill compares with a table that holds everything the one before it wrote. The statement itself looks for rv_page again: a run may have
+# while rv_page_2 does not exist: once the refresh runs it heals those days itself, and a second writer would copy rows twice. The Job and the CronJob can
+# run at the same time: `lock` is a fixed query id, so of the statements that carry it (the fills and the creation of rv_page_2) the server runs one at a
+# time, and each fill compares with a table that holds everything the one before it wrote. The statement itself looks for rv_page_2 again: a run may have
 # asked its guard before another run created it.
 - name: backfill-recent
   when: auditPageTable
   login: page_ddl
   lock: krateo-audit-page-fill
-  needs: [krateo_audit, krateo_audit_page_data]
-  also: "(SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page') = 0"
-  each: "SELECT toString(d) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING s != t) ORDER BY d DESC"
+  needs: [krateo_audit, krateo_audit_page_data_2]
+  also: "(SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page_2') = 0"
+  each: "SELECT toString(d) FROM ({{ .pageDaysNewest }}) ORDER BY d DESC"
   query: |
-    INSERT INTO default.krateo_audit_page_data SELECT Timestamp, ScopeName, TraceId, c_action, c_phase, c_request_id, c_outcome_a, c_outcome_b, c_source_event_id, c_idp_client, c_session_hash, c_idp_realm, c_idp_error_code, c_idp_broker, c_ns, c_resource, c_kind, c_subresource, c_k8s_resource, c_k8s_group, c_k8s_kind, c_k8s_name, c_method, c_verb, c_status_code, c_denial_reason, c_status_reason, c_incomplete, c_no_trace_context, c_dry_run, c_user_name, c_affected_uid, c_affected_name, c_membership_group, c_pam_grant_id, c_approver_name, c_credential_type, c_changed_fields, c_object_name, c_api_group, c_scopekind, c_server_address, c_url_path, c_repeated_count, h AS c_hash, rn AS c_rn FROM (SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'] AS c_action, LogAttributes['krateo.audit.record_phase'] AS c_phase, LogAttributes['krateo.audit.request_id'] AS c_request_id, LogAttributes['krateo.audit.outcome'] AS c_outcome_a, LogAttributes['outcome'] AS c_outcome_b, LogAttributes['krateo.audit.source_event.id'] AS c_source_event_id, LogAttributes['krateo.audit.identity_provider.client_id'] AS c_idp_client, LogAttributes['krateo.audit.identity_provider.session_sha256'] AS c_session_hash, LogAttributes['krateo.audit.identity_provider.realm'] AS c_idp_realm, LogAttributes['krateo.audit.identity_provider.error_code'] AS c_idp_error_code, LogAttributes['krateo.audit.identity_provider.broker'] AS c_idp_broker, LogAttributes['k8s.namespace.name'] AS c_ns, LogAttributes['krateo.audit.object_ref.resource'] AS c_resource, LogAttributes['krateo.audit.object_ref.kind'] AS c_kind, LogAttributes['krateo.audit.object_ref.subresource'] AS c_subresource, LogAttributes['k8s.resource.resource'] AS c_k8s_resource, LogAttributes['k8s.resource.group'] AS c_k8s_group, LogAttributes['k8s.resource.kind'] AS c_k8s_kind, LogAttributes['k8s.resource.name'] AS c_k8s_name, LogAttributes['http.request.method'] AS c_method, LogAttributes['krateo.audit.verb'] AS c_verb, LogAttributes['http.response.status_code'] AS c_status_code, LogAttributes['krateo.audit.denial_reason'] AS c_denial_reason, LogAttributes['krateo.audit.status_reason'] AS c_status_reason, LogAttributes['krateo.audit.incomplete'] AS c_incomplete, LogAttributes['krateo.audit.no_trace_context'] AS c_no_trace_context, LogAttributes['krateo.audit.dry_run'] AS c_dry_run, LogAttributes['user.name'] AS c_user_name, LogAttributes['krateo.audit.affected_user.uid'] AS c_affected_uid, LogAttributes['krateo.audit.affected_user.name'] AS c_affected_name, LogAttributes['krateo.audit.membership.group'] AS c_membership_group, LogAttributes['krateo.audit.pam.grant_id'] AS c_pam_grant_id, LogAttributes['krateo.audit.approver.user.name'] AS c_approver_name, LogAttributes['krateo.audit.credential.type'] AS c_credential_type, if(LogAttributes['krateo.action'] = 'audit.gap', toJSONString([LogAttributes['krateo.audit.gap.count'], LogAttributes['krateo.audit.gap.first_unix_nano'], LogAttributes['krateo.audit.gap.last_unix_nano'], LogAttributes['krateo.audit.gap.reason']]), LogAttributes['krateo.audit.changed_fields']) AS c_changed_fields, LogAttributes['krateo.audit.object_ref.name'] AS c_object_name, LogAttributes['krateo.audit.object_ref.api_group'] AS c_api_group, LogAttributes['krateo.audit.object_ref.scope'] AS c_scopekind, LogAttributes['server.address'] AS c_server_address, LogAttributes['url.path'] AS c_url_path, LogAttributes['krateo.audit.repeated.count'] AS c_repeated_count, cityHash64(tuple(toUnixTimestamp64Nano(Timestamp), ScopeName, TraceId, toString(LogAttributes['krateo.action']), toString(LogAttributes['krateo.audit.record_phase']), toString(LogAttributes['krateo.audit.request_id']), toString(LogAttributes['krateo.audit.outcome']), toString(LogAttributes['outcome']), toString(LogAttributes['krateo.audit.source_event.id']), toString(LogAttributes['krateo.audit.identity_provider.client_id']), toString(LogAttributes['krateo.audit.identity_provider.session_sha256']), toString(LogAttributes['krateo.audit.identity_provider.realm']), toString(LogAttributes['krateo.audit.identity_provider.error_code']), toString(LogAttributes['krateo.audit.identity_provider.broker']), toString(LogAttributes['k8s.namespace.name']), toString(LogAttributes['krateo.audit.object_ref.resource']), toString(LogAttributes['krateo.audit.object_ref.kind']), toString(LogAttributes['krateo.audit.object_ref.subresource']), toString(LogAttributes['k8s.resource.resource']), toString(LogAttributes['k8s.resource.group']), toString(LogAttributes['k8s.resource.kind']), toString(LogAttributes['k8s.resource.name']), toString(LogAttributes['http.request.method']), toString(LogAttributes['krateo.audit.verb']), toString(LogAttributes['http.response.status_code']), toString(LogAttributes['krateo.audit.denial_reason']), toString(LogAttributes['krateo.audit.status_reason']), toString(LogAttributes['krateo.audit.incomplete']), toString(LogAttributes['krateo.audit.no_trace_context']), toString(LogAttributes['krateo.audit.dry_run']), toString(LogAttributes['user.name']), toString(LogAttributes['krateo.audit.affected_user.uid']), toString(LogAttributes['krateo.audit.affected_user.name']), toString(LogAttributes['krateo.audit.membership.group']), toString(LogAttributes['krateo.audit.pam.grant_id']), toString(LogAttributes['krateo.audit.approver.user.name']), toString(LogAttributes['krateo.audit.credential.type']), toString(LogAttributes['krateo.audit.changed_fields']), toString(LogAttributes['krateo.audit.object_ref.name']), toString(LogAttributes['krateo.audit.object_ref.api_group']), toString(LogAttributes['krateo.audit.object_ref.scope']), toString(LogAttributes['server.address']), toString(LogAttributes['url.path']), toString(LogAttributes['krateo.audit.repeated.count']))) AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '@DAY@') AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page') = 0
+    INSERT INTO default.krateo_audit_page_data_2 SETTINGS {{ .pageLimits }} SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_2 WHERE toDate(Timestamp) = '@DAY@') AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page_2') = 0
 
 # The refresh and the fill of the older days never write the same day: the limits (pageNewestFrom, pageRefreshFrom, pageOlderTo) are set in one place, in
 # templates/clickhouse-schema.yaml.
-# The two refreshable views start AFTER the first fill, so that page_check holds real differences from its first row on and the alerts stay quiet.
-- name: view-rv_page
+# rv_page_2 starts half an interval after the full one, so that it does not heal a day at the moment in which rv_page of the older set does. Its limits of memory and disk: pageLimits, there too.
+# The two refreshable views start AFTER the first fill, so that page_check_2 holds real differences from its first row on and the alerts stay quiet.
+- name: view-rv_page_2
   kind: view
   when: auditPageTable
   login: page_ddl
   lock: krateo-audit-page-fill
-  view: default.rv_page
-  target: default.krateo_audit_page_data
+  view: default.rv_page_2
+  target: default.krateo_audit_page_data_2
   definer: page_feed
-  refresh: "EVERY {{ .pageEvery }} SECOND APPEND"
-  needs: [krateo_audit, krateo_audit_page_data, page_check]
-  ready: "(SELECT count() FROM (SELECT toString(d) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING s != t) ORDER BY d DESC)) = 0"
+  refresh: "EVERY {{ .pageEvery }} SECOND OFFSET {{ .pageOffset }} SECOND APPEND"
+  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  ready: "(SELECT count() FROM ({{ .pageDaysNewest }})) = 0"
   body: |
-    SELECT Timestamp, ScopeName, TraceId, c_action, c_phase, c_request_id, c_outcome_a, c_outcome_b, c_source_event_id, c_idp_client, c_session_hash, c_idp_realm, c_idp_error_code, c_idp_broker, c_ns, c_resource, c_kind, c_subresource, c_k8s_resource, c_k8s_group, c_k8s_kind, c_k8s_name, c_method, c_verb, c_status_code, c_denial_reason, c_status_reason, c_incomplete, c_no_trace_context, c_dry_run, c_user_name, c_affected_uid, c_affected_name, c_membership_group, c_pam_grant_id, c_approver_name, c_credential_type, c_changed_fields, c_object_name, c_api_group, c_scopekind, c_server_address, c_url_path, c_repeated_count, h AS c_hash, rn AS c_rn FROM (SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'] AS c_action, LogAttributes['krateo.audit.record_phase'] AS c_phase, LogAttributes['krateo.audit.request_id'] AS c_request_id, LogAttributes['krateo.audit.outcome'] AS c_outcome_a, LogAttributes['outcome'] AS c_outcome_b, LogAttributes['krateo.audit.source_event.id'] AS c_source_event_id, LogAttributes['krateo.audit.identity_provider.client_id'] AS c_idp_client, LogAttributes['krateo.audit.identity_provider.session_sha256'] AS c_session_hash, LogAttributes['krateo.audit.identity_provider.realm'] AS c_idp_realm, LogAttributes['krateo.audit.identity_provider.error_code'] AS c_idp_error_code, LogAttributes['krateo.audit.identity_provider.broker'] AS c_idp_broker, LogAttributes['k8s.namespace.name'] AS c_ns, LogAttributes['krateo.audit.object_ref.resource'] AS c_resource, LogAttributes['krateo.audit.object_ref.kind'] AS c_kind, LogAttributes['krateo.audit.object_ref.subresource'] AS c_subresource, LogAttributes['k8s.resource.resource'] AS c_k8s_resource, LogAttributes['k8s.resource.group'] AS c_k8s_group, LogAttributes['k8s.resource.kind'] AS c_k8s_kind, LogAttributes['k8s.resource.name'] AS c_k8s_name, LogAttributes['http.request.method'] AS c_method, LogAttributes['krateo.audit.verb'] AS c_verb, LogAttributes['http.response.status_code'] AS c_status_code, LogAttributes['krateo.audit.denial_reason'] AS c_denial_reason, LogAttributes['krateo.audit.status_reason'] AS c_status_reason, LogAttributes['krateo.audit.incomplete'] AS c_incomplete, LogAttributes['krateo.audit.no_trace_context'] AS c_no_trace_context, LogAttributes['krateo.audit.dry_run'] AS c_dry_run, LogAttributes['user.name'] AS c_user_name, LogAttributes['krateo.audit.affected_user.uid'] AS c_affected_uid, LogAttributes['krateo.audit.affected_user.name'] AS c_affected_name, LogAttributes['krateo.audit.membership.group'] AS c_membership_group, LogAttributes['krateo.audit.pam.grant_id'] AS c_pam_grant_id, LogAttributes['krateo.audit.approver.user.name'] AS c_approver_name, LogAttributes['krateo.audit.credential.type'] AS c_credential_type, if(LogAttributes['krateo.action'] = 'audit.gap', toJSONString([LogAttributes['krateo.audit.gap.count'], LogAttributes['krateo.audit.gap.first_unix_nano'], LogAttributes['krateo.audit.gap.last_unix_nano'], LogAttributes['krateo.audit.gap.reason']]), LogAttributes['krateo.audit.changed_fields']) AS c_changed_fields, LogAttributes['krateo.audit.object_ref.name'] AS c_object_name, LogAttributes['krateo.audit.object_ref.api_group'] AS c_api_group, LogAttributes['krateo.audit.object_ref.scope'] AS c_scopekind, LogAttributes['server.address'] AS c_server_address, LogAttributes['url.path'] AS c_url_path, LogAttributes['krateo.audit.repeated.count'] AS c_repeated_count, cityHash64(tuple(toUnixTimestamp64Nano(Timestamp), ScopeName, TraceId, toString(LogAttributes['krateo.action']), toString(LogAttributes['krateo.audit.record_phase']), toString(LogAttributes['krateo.audit.request_id']), toString(LogAttributes['krateo.audit.outcome']), toString(LogAttributes['outcome']), toString(LogAttributes['krateo.audit.source_event.id']), toString(LogAttributes['krateo.audit.identity_provider.client_id']), toString(LogAttributes['krateo.audit.identity_provider.session_sha256']), toString(LogAttributes['krateo.audit.identity_provider.realm']), toString(LogAttributes['krateo.audit.identity_provider.error_code']), toString(LogAttributes['krateo.audit.identity_provider.broker']), toString(LogAttributes['k8s.namespace.name']), toString(LogAttributes['krateo.audit.object_ref.resource']), toString(LogAttributes['krateo.audit.object_ref.kind']), toString(LogAttributes['krateo.audit.object_ref.subresource']), toString(LogAttributes['k8s.resource.resource']), toString(LogAttributes['k8s.resource.group']), toString(LogAttributes['k8s.resource.kind']), toString(LogAttributes['k8s.resource.name']), toString(LogAttributes['http.request.method']), toString(LogAttributes['krateo.audit.verb']), toString(LogAttributes['http.response.status_code']), toString(LogAttributes['krateo.audit.denial_reason']), toString(LogAttributes['krateo.audit.status_reason']), toString(LogAttributes['krateo.audit.incomplete']), toString(LogAttributes['krateo.audit.no_trace_context']), toString(LogAttributes['krateo.audit.dry_run']), toString(LogAttributes['user.name']), toString(LogAttributes['krateo.audit.affected_user.uid']), toString(LogAttributes['krateo.audit.affected_user.name']), toString(LogAttributes['krateo.audit.membership.group']), toString(LogAttributes['krateo.audit.pam.grant_id']), toString(LogAttributes['krateo.audit.approver.user.name']), toString(LogAttributes['krateo.audit.credential.type']), toString(LogAttributes['krateo.audit.changed_fields']), toString(LogAttributes['krateo.audit.object_ref.name']), toString(LogAttributes['krateo.audit.object_ref.api_group']), toString(LogAttributes['krateo.audit.object_ref.scope']), toString(LogAttributes['server.address']), toString(LogAttributes['url.path']), toString(LogAttributes['krateo.audit.repeated.count']))) AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageRefreshFrom }} AND ((Timestamp > (SELECT max(Timestamp) FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = (SELECT max(toDate(Timestamp)) FROM default.krateo_audit_page_data)) - INTERVAL 10 MINUTE AND Timestamp <= ((SELECT min(Timestamp) FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageRefreshFrom }} AND Timestamp > (SELECT max(Timestamp) FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = (SELECT max(toDate(Timestamp)) FROM default.krateo_audit_page_data))) + INTERVAL 1 DAY)) OR toDate(Timestamp) IN (SELECT d FROM default.page_check WHERE checked_at >= now() - INTERVAL {{ mul 5 .pageEvery }} SECOND AND diff > 0 GROUP BY d HAVING count() >= 3))) WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= {{ .pageRefreshFrom }} AND ((Timestamp > (SELECT max(Timestamp) FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = (SELECT max(toDate(Timestamp)) FROM default.krateo_audit_page_data)) - INTERVAL 10 MINUTE AND Timestamp <= ((SELECT min(Timestamp) FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageRefreshFrom }} AND Timestamp > (SELECT max(Timestamp) FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = (SELECT max(toDate(Timestamp)) FROM default.krateo_audit_page_data))) + INTERVAL 1 DAY)) OR toDate(Timestamp) IN (SELECT d FROM default.page_check WHERE checked_at >= now() - INTERVAL {{ mul 5 .pageEvery }} SECOND AND diff > 0 GROUP BY d HAVING count() >= 3))) SETTINGS max_execution_time = {{ .pageRefreshLimit }}
+    SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE {{ .pageRefreshed }}) WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_2 WHERE {{ .pageHeld }}) SETTINGS max_execution_time = {{ .pageRefreshLimit }}, {{ .pageLimits }}
 
-- name: view-rv_check
+# The check counts nine days, each of them whole, also in the hour before midnight in which the refresh has let go of the oldest one: it writes no row of the table, and the state has to know.
+- name: view-rv_check_2
   kind: view
   when: auditPageTable
   login: page_ddl
-  view: default.rv_check
-  target: default.page_check
+  view: default.rv_check_2
+  target: default.page_check_2
   definer: page_feed
   refresh: "EVERY {{ .pageEvery }} SECOND APPEND"
-  needs: [krateo_audit, krateo_audit_page_data, page_check]
-  ready: "(SELECT count() FROM (SELECT toString(d) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING s != t) ORDER BY d DESC)) = 0"
+  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  ready: "(SELECT count() FROM ({{ .pageDaysNewest }})) = 0"
   body: |
-    SELECT now() AS checked_at, d, sumIf(n, src = 1) AS source_rows, sumIf(n, src = 0) AS page_rows, toInt64(source_rows) - toInt64(page_rows) AS diff FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageRefreshFrom }} AND Timestamp > now() - INTERVAL 8 DAY AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= {{ .pageRefreshFrom }} AND Timestamp > now() - INTERVAL 8 DAY AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d
+    SELECT now() AS checked_at, d, sumIf(n, src = 1) AS source_rows, sumIf(n, src = 0) AS page_rows, toInt64(source_rows) - toInt64(page_rows) AS diff FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageCheckFrom }} AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data_2 WHERE toDate(Timestamp) >= {{ .pageCheckFrom }} AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d
 
 # The older days, from nine days back to auditPage.depthDays, one INSERT per day. Nobody else writes those days (the refresh and its checks look at
-# the newest eight) but another run of the applier, which the `lock` holds back; a stopped fill simply resumes at the next run of the CronJob.
+# the newest nine) but another run of the applier, which the `lock` holds back; a stopped fill simply resumes at the next run of the CronJob.
 - name: backfill-depth
   when: auditPageTable
   login: page_ddl
   lock: krateo-audit-page-fill
-  needs: [krateo_audit, krateo_audit_page_data]
-  each: "SELECT toString(d) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= {{ .pageOlderTo }} GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= {{ .pageOlderTo }} GROUP BY d) GROUP BY d HAVING s != t) ORDER BY d DESC"
+  needs: [krateo_audit, krateo_audit_page_data_2]
+  each: "SELECT toString(d) FROM ({{ .pageDaysOlder }}) ORDER BY d DESC"
   query: |
-    INSERT INTO default.krateo_audit_page_data SELECT Timestamp, ScopeName, TraceId, c_action, c_phase, c_request_id, c_outcome_a, c_outcome_b, c_source_event_id, c_idp_client, c_session_hash, c_idp_realm, c_idp_error_code, c_idp_broker, c_ns, c_resource, c_kind, c_subresource, c_k8s_resource, c_k8s_group, c_k8s_kind, c_k8s_name, c_method, c_verb, c_status_code, c_denial_reason, c_status_reason, c_incomplete, c_no_trace_context, c_dry_run, c_user_name, c_affected_uid, c_affected_name, c_membership_group, c_pam_grant_id, c_approver_name, c_credential_type, c_changed_fields, c_object_name, c_api_group, c_scopekind, c_server_address, c_url_path, c_repeated_count, h AS c_hash, rn AS c_rn FROM (SELECT Timestamp, ScopeName, TraceId, LogAttributes['krateo.action'] AS c_action, LogAttributes['krateo.audit.record_phase'] AS c_phase, LogAttributes['krateo.audit.request_id'] AS c_request_id, LogAttributes['krateo.audit.outcome'] AS c_outcome_a, LogAttributes['outcome'] AS c_outcome_b, LogAttributes['krateo.audit.source_event.id'] AS c_source_event_id, LogAttributes['krateo.audit.identity_provider.client_id'] AS c_idp_client, LogAttributes['krateo.audit.identity_provider.session_sha256'] AS c_session_hash, LogAttributes['krateo.audit.identity_provider.realm'] AS c_idp_realm, LogAttributes['krateo.audit.identity_provider.error_code'] AS c_idp_error_code, LogAttributes['krateo.audit.identity_provider.broker'] AS c_idp_broker, LogAttributes['k8s.namespace.name'] AS c_ns, LogAttributes['krateo.audit.object_ref.resource'] AS c_resource, LogAttributes['krateo.audit.object_ref.kind'] AS c_kind, LogAttributes['krateo.audit.object_ref.subresource'] AS c_subresource, LogAttributes['k8s.resource.resource'] AS c_k8s_resource, LogAttributes['k8s.resource.group'] AS c_k8s_group, LogAttributes['k8s.resource.kind'] AS c_k8s_kind, LogAttributes['k8s.resource.name'] AS c_k8s_name, LogAttributes['http.request.method'] AS c_method, LogAttributes['krateo.audit.verb'] AS c_verb, LogAttributes['http.response.status_code'] AS c_status_code, LogAttributes['krateo.audit.denial_reason'] AS c_denial_reason, LogAttributes['krateo.audit.status_reason'] AS c_status_reason, LogAttributes['krateo.audit.incomplete'] AS c_incomplete, LogAttributes['krateo.audit.no_trace_context'] AS c_no_trace_context, LogAttributes['krateo.audit.dry_run'] AS c_dry_run, LogAttributes['user.name'] AS c_user_name, LogAttributes['krateo.audit.affected_user.uid'] AS c_affected_uid, LogAttributes['krateo.audit.affected_user.name'] AS c_affected_name, LogAttributes['krateo.audit.membership.group'] AS c_membership_group, LogAttributes['krateo.audit.pam.grant_id'] AS c_pam_grant_id, LogAttributes['krateo.audit.approver.user.name'] AS c_approver_name, LogAttributes['krateo.audit.credential.type'] AS c_credential_type, if(LogAttributes['krateo.action'] = 'audit.gap', toJSONString([LogAttributes['krateo.audit.gap.count'], LogAttributes['krateo.audit.gap.first_unix_nano'], LogAttributes['krateo.audit.gap.last_unix_nano'], LogAttributes['krateo.audit.gap.reason']]), LogAttributes['krateo.audit.changed_fields']) AS c_changed_fields, LogAttributes['krateo.audit.object_ref.name'] AS c_object_name, LogAttributes['krateo.audit.object_ref.api_group'] AS c_api_group, LogAttributes['krateo.audit.object_ref.scope'] AS c_scopekind, LogAttributes['server.address'] AS c_server_address, LogAttributes['url.path'] AS c_url_path, LogAttributes['krateo.audit.repeated.count'] AS c_repeated_count, cityHash64(tuple(toUnixTimestamp64Nano(Timestamp), ScopeName, TraceId, toString(LogAttributes['krateo.action']), toString(LogAttributes['krateo.audit.record_phase']), toString(LogAttributes['krateo.audit.request_id']), toString(LogAttributes['krateo.audit.outcome']), toString(LogAttributes['outcome']), toString(LogAttributes['krateo.audit.source_event.id']), toString(LogAttributes['krateo.audit.identity_provider.client_id']), toString(LogAttributes['krateo.audit.identity_provider.session_sha256']), toString(LogAttributes['krateo.audit.identity_provider.realm']), toString(LogAttributes['krateo.audit.identity_provider.error_code']), toString(LogAttributes['krateo.audit.identity_provider.broker']), toString(LogAttributes['k8s.namespace.name']), toString(LogAttributes['krateo.audit.object_ref.resource']), toString(LogAttributes['krateo.audit.object_ref.kind']), toString(LogAttributes['krateo.audit.object_ref.subresource']), toString(LogAttributes['k8s.resource.resource']), toString(LogAttributes['k8s.resource.group']), toString(LogAttributes['k8s.resource.kind']), toString(LogAttributes['k8s.resource.name']), toString(LogAttributes['http.request.method']), toString(LogAttributes['krateo.audit.verb']), toString(LogAttributes['http.response.status_code']), toString(LogAttributes['krateo.audit.denial_reason']), toString(LogAttributes['krateo.audit.status_reason']), toString(LogAttributes['krateo.audit.incomplete']), toString(LogAttributes['krateo.audit.no_trace_context']), toString(LogAttributes['krateo.audit.dry_run']), toString(LogAttributes['user.name']), toString(LogAttributes['krateo.audit.affected_user.uid']), toString(LogAttributes['krateo.audit.affected_user.name']), toString(LogAttributes['krateo.audit.membership.group']), toString(LogAttributes['krateo.audit.pam.grant_id']), toString(LogAttributes['krateo.audit.approver.user.name']), toString(LogAttributes['krateo.audit.credential.type']), toString(LogAttributes['krateo.audit.changed_fields']), toString(LogAttributes['krateo.audit.object_ref.name']), toString(LogAttributes['krateo.audit.object_ref.api_group']), toString(LogAttributes['krateo.audit.object_ref.scope']), toString(LogAttributes['server.address']), toString(LogAttributes['url.path']), toString(LogAttributes['krateo.audit.repeated.count']))) AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data WHERE toDate(Timestamp) = '@DAY@')
+    INSERT INTO default.krateo_audit_page_data_2 SETTINGS {{ .pageLimits }} SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_2 WHERE toDate(Timestamp) = '@DAY@')
 
-# The switch: the page's view now reads the table. Only when every day is filled, both refreshable views exist and (read: auto) the newest three checks
-# found no difference. read: table skips the checks. It is atomic (CREATE OR REPLACE VIEW) and krateo_audit is not changed by this; the table is a copy.
+# The state's text `ready`, where the view does not read the first table. It is made before the switch below and says "not complete" until the switch, so the values change in that one statement.
+# complete_from is the latest of:
+#   the first day inside auditPage.depthDays and inside the table's own expiry, two days before the table drops it;
+#   the day after the newest older day without any row in the table (a day without any record looks the same: then krateo_audit is asked, which costs time and hides nothing);
+#   the day after the newest day that differed in its last check, or of which the table now holds fewer rows than that check counted.
+# No check for three intervals (at least a minute): not complete. krateo_audit is not read. The step waits until every older day is equal; a changed depthDays makes a new text and waits again.
+- name: view-krateo_audit_page_state-ready
+  kind: replace-view
+  when: auditPageTable
+  login: page_ddl
+  if: "NOT {{ .pageReadsFirst }}"
+  view: default.krateo_audit_page_state
+  definer: page_view
+  replace: changed
+  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2, rv_page_2, rv_check_2]
+  ready: "(SELECT count() FROM ({{ .pageDaysState }})) = 0"
+  body: |
+    {{ .pageStateReady }}
+
+# The switch: the page's view now reads the table. Only when every day is filled, both refreshable views exist, no row's columns contradict its identity (c_hash covers them all, so a row
+# whose columns were left empty is found) and (read: auto) the newest three checks found no difference. read: table skips the checks of the counts.
+# It is atomic (CREATE OR REPLACE VIEW) and krateo_audit is not changed by this; the table is a copy.
 # Keep this SELECT to columns only. ClickHouse hands the reader's time range on to the table only then: an expression, a constant, a WHERE, SETTINGS, ORDER BY or LIMIT in a
 # view with SQL SECURITY DEFINER makes every question read the whole table (EXPLAIN: ReadFromSealedView). What has to be computed, the reader computes.
 - name: view-krateo_audit_page-table
@@ -764,10 +801,24 @@
   view: default.krateo_audit_page
   definer: page_view
   replace: changed
-  needs: [krateo_audit, krateo_audit_page_data, rv_page, rv_check]
-  ready: "(SELECT count() FROM (SELECT toString(d) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= {{ .pageNewestFrom }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING s != t) ORDER BY d DESC)) = 0 AND (SELECT count() FROM (SELECT toString(d) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= {{ .pageOlderTo }} GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= {{ .pageOlderTo }} GROUP BY d) GROUP BY d HAVING s != t) ORDER BY d DESC)) = 0{{ if eq .pageRead `auto` }} AND (SELECT count() FROM (SELECT DISTINCT checked_at FROM default.page_check ORDER BY checked_at DESC LIMIT 3)) = 3 AND (SELECT count() FROM default.page_check WHERE checked_at IN (SELECT DISTINCT checked_at FROM default.page_check ORDER BY checked_at DESC LIMIT 3) AND diff != 0) = 0{{ end }}"
+  needs: [krateo_audit, krateo_audit_page_data_2, rv_page_2, rv_check_2]
+  ready: "(SELECT count() FROM ({{ .pageDaysNewest }})) = 0 AND (SELECT count() FROM ({{ .pageDaysOlder }})) = 0 AND (SELECT count() FROM default.krateo_audit_page_data_2 WHERE {{ .pageContradicts }}) = 0{{ if eq .pageRead `auto` }} AND (SELECT count() FROM (SELECT DISTINCT checked_at FROM default.page_check_2 ORDER BY checked_at DESC LIMIT 3)) = 3 AND (SELECT count() FROM default.page_check_2 WHERE checked_at IN (SELECT DISTINCT checked_at FROM default.page_check_2 ORDER BY checked_at DESC LIMIT 3) AND diff != 0) = 0{{ end }}"
   body: |
-    SELECT Timestamp, ScopeName, TraceId, c_action, c_phase, c_request_id, c_outcome_a, c_outcome_b, c_source_event_id, c_idp_client, c_session_hash, c_idp_realm, c_idp_error_code, c_idp_broker, c_ns, c_resource, c_kind, c_subresource, c_k8s_resource, c_k8s_group, c_k8s_kind, c_k8s_name, c_method, c_verb, c_status_code, c_denial_reason, c_status_reason, c_incomplete, c_no_trace_context, c_dry_run, c_user_name, c_affected_uid, c_affected_name, c_membership_group, c_pam_grant_id, c_approver_name, c_credential_type, c_changed_fields, c_object_name, c_api_group, c_scopekind, c_server_address, c_url_path, c_repeated_count, c_hash, c_rn FROM default.krateo_audit_page_data
+    SELECT {{ .pageNames }}, c_hash, c_rn FROM default.krateo_audit_page_data_2
+
+# After a switch from the first table: the text `both` has done its work and names the first table, which a person may remove later. The same text as above.
+- name: view-krateo_audit_page_state-ready-after
+  kind: replace-view
+  when: auditPageTable
+  login: page_ddl
+  if: "NOT {{ .pageReadsFirst }}"
+  view: default.krateo_audit_page_state
+  definer: page_view
+  replace: changed
+  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2, rv_page_2, rv_check_2]
+  ready: "(SELECT count() FROM ({{ .pageDaysState }})) = 0"
+  body: |
+    {{ .pageStateReady }}
 
 # The report: a day whose table holds more rows than the audit log (rows copied twice). Nothing is changed by this step. It runs in the self-healing CronJob only (`only`),
 # and ends that run red with the days, both numbers and the runbook's name, after every other step has run (a failed step never stops the later ones). The whole depth is looked at.
@@ -776,13 +827,44 @@
   login: page_ddl
   only: cronjob
   report: "the Audit page table holds more rows than the audit log on these days (see the runbook of the alert sre-audit-page-table-doubled)"
-  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit', 'krateo_audit_page_data')) = 2 AND (SELECT count() FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING t > s)) > 0"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit', 'krateo_audit_page_data_2')) = 2 AND (SELECT count() FROM ({{ .pageDaysDoubled }})) > 0"
   query: |
-    SELECT concat('day ', toString(d), ' table ', toString(t), ' audit log ', toString(s)) FROM (SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data WHERE toDate(Timestamp) >= toDate(now()) - {{ .pageDepth }} AND toDate(Timestamp) <= toDate(now()) AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d HAVING t > s) ORDER BY d DESC LIMIT 5
+    SELECT concat('day ', toString(d), ' table ', toString(t), ' audit log ', toString(s)) FROM ({{ .pageDaysDoubled }}) ORDER BY d DESC LIMIT 5
 
-# auditPage.enabled: false (0.1.134): the three views of the audit page are removed. The two tables (krateo_audit_page_data, page_check) and krateo_audit
-# stay as they are, and switching the page on again makes the views anew. By name, one statement each, and only while the view exists; DROP VIEW refuses
-# a table. The refreshable views go first, so that none is at work while the page's view goes.
+# The second report: rows whose columns contradict their identity. Before the switch the whole table is looked at (such a row holds the switch back), after it the newest two days.
+- name: report-page-contents
+  when: auditPageTable
+  login: page_ddl
+  only: cronjob
+  report: "the Audit page table holds rows whose columns are not those of the audit log on these days (docs/audit-page-table.md, Rows with wrong contents)"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data_2') = 1 AND (SELECT count() FROM default.krateo_audit_page_data_2 WHERE {{ .pageContradicts }}) > 0"
+  query: |
+    SELECT concat('day ', toString(toDate(Timestamp)), ' rows ', toString(count())) FROM default.krateo_audit_page_data_2 WHERE {{ .pageContradicts }} GROUP BY toDate(Timestamp) ORDER BY toDate(Timestamp) DESC LIMIT 5
+
+# auditPage.enabled: false (0.1.134): the views of the audit page are removed, those of the first set too. The tables (krateo_audit_page_data_2, page_check_2, and krateo_audit_page_data, page_check
+# where they are) and krateo_audit stay as they are, and switching the page on again makes the views anew. By name, one statement each, and only while the view exists; DROP VIEW refuses
+# a table. The state goes first, so that no reader is sent to a view that is about to go; then the refreshable ones, so that none is at work while the page's view goes.
+- name: view-krateo_audit_page_state-remove
+  when: auditPageOff
+  login: page_ddl
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_state' AND engine = 'View'"
+  query: |
+    DROP VIEW IF EXISTS default.krateo_audit_page_state SYNC
+
+- name: view-rv_page_2-remove
+  when: auditPageOff
+  login: page_ddl
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_page_2' AND engine = 'MaterializedView'"
+  query: |
+    DROP VIEW IF EXISTS default.rv_page_2 SYNC
+
+- name: view-rv_check_2-remove
+  when: auditPageOff
+  login: page_ddl
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_check_2' AND engine = 'MaterializedView'"
+  query: |
+    DROP VIEW IF EXISTS default.rv_check_2 SYNC
+
 - name: view-rv_page-remove
   when: auditPageOff
   login: page_ddl

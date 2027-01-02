@@ -70,11 +70,17 @@ After the upgrade it checks:
        single-logger ClickHouse (0.1.70): settings.logger is set (information, 100M, 5, plus the CRD's own
                      defaults jsonLogs false and logToFile true) where the old one had none, and
                      settings.extraConfig.logger (the same three values) is gone;
+       audit-page-state
+                     ClickHouse (0.1.145, from any release with snowplow_reader and hyperdx): snowplow_reader's one GRANT gains SELECT on
+                     default.krateo_audit_page_state and default.page_check_2 at its END; hyperdx's has SELECT on default.page_check_2 in the place
+                     of default.page_check; page_ddl's, page_feed's and page_view's, where the old release has these three users, go from exactly the
+                     statement of 0.1.129 to 0.1.144 to exactly the fixture's (the table krateo_audit_page_data_2 and its objects). users.d only.
+                     Named FIRST, before timestamp-and-trace-times: its suffix is the outermost;
        timestamp-and-trace-times
                      ClickHouse (0.1.143, from any release with snowplow_reader, which has no right on the trace-time lookup table yet):
                      snowplow_reader's one GRANT gains SELECT on default.otel_traces_trace_id_ts at its END, and llm_usage_ddl's one grants
-                     item, where the old release has that user, gains the column Timestamp. users.d only. Named FIRST: the suffix is the
-                     outermost one, and usage-ddl-grant expects the statement without Timestamp;
+                     item, where the old release has that user, gains the column Timestamp. users.d only. Named before the older ones: its suffix is the
+                     next one, and usage-ddl-grant expects the statement without Timestamp;
        usage-collector
                      ClickHouse (0.1.47, from 0.1.45-0.1.46): the env variable CLICKHOUSE_USER_USAGE_COLLECTOR_SHA256 and the
                      user usage_collector are added, analyst's one GRANT gains cmp.health_records and showback.usage_records,
@@ -2078,6 +2084,41 @@ def _strip_audit_page_table(old, new):
     return problems
 
 
+PAGE_STATE_SUFFIX = ", SELECT ON default.krateo_audit_page_state, SELECT ON default.page_check_2"   # snowplow_reader's
+PAGE_STATE_HYPERDX = (", SELECT ON default.page_check_2", PAGE_HYPERDX_SUFFIX)   # what 0.1.145 has, what was there before
+# the whole statements of 0.1.134 to 0.1.144 (page_ddl before 0.1.134: without the two DROP VIEW at the end, which security-log-table adds)
+PAGE_STATE_BEFORE = {
+    "page_ddl": ("GRANT SELECT ON default.krateo_audit, CREATE TABLE, SELECT, INSERT ON default.krateo_audit_page_data, CREATE TABLE, SELECT, INSERT ON default.page_check"
+                 ", CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON default.krateo_audit_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_check"
+                 ", SET DEFINER ON page_feed, SET DEFINER ON page_view, DROP VIEW ON default.rv_page, DROP VIEW ON default.rv_check"),
+    "page_feed": "GRANT SELECT ON default.krateo_audit, SELECT, INSERT ON default.krateo_audit_page_data, SELECT, INSERT ON default.page_check",
+    "page_view": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_page_data"}
+
+
+def _strip_audit_page_state(old, new):
+    """0.1.145 (from any release with snowplow_reader and hyperdx). snowplow_reader's ONE grants item gains its suffix at the end; hyperdx's reads page_check_2 in the
+    place of page_check; page_ddl, page_feed and page_view, where the old release has them, hold exactly the fixture's statement, which is then compared as the one of
+    0.1.144. Nothing else of the users changes. (Where the old release does not have the three, audit-page-table adds them and compares the whole statement with the
+    fixture.) No variable, users.d only. Name this change FIRST: its suffix is the outermost."""
+    problems = []
+    users = lambda x: ((x.get("settings") or {}).get("extraUsersConfig") or {}).get("users") or {}
+    fixture = expected.fixture(pathlib.Path(__file__).resolve().parent.parent)["rendered"]
+    for user, before in PAGE_STATE_BEFORE.items():
+        o, n = users(old).get(user), users(new).get(user)
+        if o is None:
+            continue
+        if n is None or n.get("grants") != fixture.get(user) or "page_check_2" in json.dumps(o.get("grants")):
+            problems.append(f"{user}.grants is {json.dumps((n or {}).get('grants'))[:300]}, want the fixture's, and the old one without page_check_2")
+            continue
+        n["grants"] = [{"query": before}]
+    was, now = (((users(x).get("hyperdx") or {}).get("grants") or [{}]) for x in (old, new))
+    if len(now) != 1 or now[0].get("query", "").count(PAGE_STATE_HYPERDX[0]) != 1 or "page_check_2" in json.dumps(was):
+        problems.append(f"hyperdx.grants is {json.dumps(now)[:300]}, want SELECT on page_check_2 once, and the old one without it")
+    else:
+        now[0]["query"] = now[0]["query"].replace(*PAGE_STATE_HYPERDX)
+    return problems + _strip_end_suffix_grants(old, new, {"snowplow_reader": PAGE_STATE_SUFFIX})
+
+
 SECURITY_USERS = {"security_writer": ("CLICKHOUSE_USER_SECURITY_WRITER_SHA256", "clickhouse-security-writer-credentials", "default", False),
                   "security_reader": ("CLICKHOUSE_USER_SECURITY_READER_SHA256", "clickhouse-security-reader-credentials", "audit_readonly", False),
                   "security_check": ("CLICKHOUSE_USER_SECURITY_CHECK_SHA256", "clickhouse-security-check-credentials", "default", True)}
@@ -2346,6 +2387,7 @@ CHANGES = {
     "gateway-writer": ("clickhouse", _strip_gateway_writer),
     "sandbox-verdict": ("clickhouse", _strip_sandbox_verdict),
     "billing-views": ("clickhouse", _strip_billing_views),
+    "audit-page-state": ("clickhouse", _strip_audit_page_state),
     "timestamp-and-trace-times": ("clickhouse", _strip_timestamp_and_trace_times),
     "usage-ddl-grant": ("clickhouse", _strip_usage_ddl_grant),
     "showback-migrate-grants": ("clickhouse", _strip_showback_migrate_grants),
@@ -2775,7 +2817,23 @@ def self_test():
     SEC = ["security-log-table"]
     sec_old = with_apt()   # a release that has the audit page's logins; with chart_ddl and hyperdx, and a backup login
     apt_users(sec_old)["backup"] = {"password_sha256_hex": {"@from_env": "B"}, "profile": "backup", "grants": [{"query": "GRANT BACKUP, SELECT ON showback.*"}]}
-    apt_users(sec_old)["page_ddl"]["grants"][0]["query"] = apt_fixture["page_ddl"][0]["query"].removesuffix(SECURITY_SUFFIXES["page_ddl"])
+    apt_users(sec_old)["page_ddl"]["grants"][0]["query"] = PAGE_STATE_BEFORE["page_ddl"].removesuffix(SECURITY_SUFFIXES["page_ddl"])
+    APS = ["audit-page-state"]
+    aps_old = with_apt()   # a release with the page's users, before the state
+    for u_ in PAGE_STATE_BEFORE:
+        apt_users(aps_old)[u_]["grants"][0]["query"] = PAGE_STATE_BEFORE[u_]
+
+    def with_aps(fn=lambda n: None, base=None, leave=()):
+        n = copy.deepcopy(base or aps_old)
+        for user in PAGE_STATE_BEFORE:
+            if user not in leave:
+                apt_users(n)[user]["grants"] = copy.deepcopy(apt_fixture[user])
+        for user, new_ in (("snowplow_reader", lambda q: q + PAGE_STATE_SUFFIX), ("hyperdx", lambda q: q.replace(*PAGE_STATE_HYPERDX[::-1]))):
+            g = apt_users(n)[user]["grants"][0]
+            if user not in leave and "page_check_2" not in g["query"]:
+                g["query"] = new_(g["query"])
+        fn(n)
+        return n
 
     def with_sec(fn=lambda n: None, base=None, env=True, users=True, grants=True):
         n = copy.deepcopy(base or sec_old)
@@ -3454,6 +3512,16 @@ def self_test():
         ("maintenance-windows: another user as well", "clickhouse", mw_old, with_mw(fn=lambda n: mw_users(n).update({"evil": {}})), MW, False),
         ("maintenance-windows: an unrelated field changed", "clickhouse", mw_old, with_mw(fn=lambda n: n.update({"replicas": 2})), MW, False),
         ("maintenance-windows: the old spec has no hyperdx", "clickhouse", ch47, with_mw(base=ch47, grants=False), MW, False),
+        ("audit-page-state: exactly the five statements", "clickhouse", aps_old, with_aps(), APS, True),
+        ("audit-page-state: from a release without the page's users, named before audit-page-table", "clickhouse", apt_old, with_aps(base=with_apt()), APS + APT, True),
+        ("audit-page-state: named after audit-page-table is refused (name it first)", "clickhouse", apt_old, with_aps(base=with_apt()), APT + APS, False),
+        ("audit-page-state: changed, not named", "clickhouse", aps_old, with_aps(), [], False),
+        ("audit-page-state: named, no change", "clickhouse", aps_old, aps_old, APS, False),
+        ("audit-page-state: the old spec already has it", "clickhouse", with_aps(), with_aps(), APS, False),
+        *((f"audit-page-state: {u_} does not gain its rights", "clickhouse", aps_old, with_aps(leave=(u_,)), APS, False) for u_ in (*PAGE_STATE_BEFORE, "snowplow_reader", "hyperdx")),
+        ("audit-page-state: page_ddl gains DROP TABLE as well", "clickhouse", aps_old,
+         with_aps(lambda n: apt_users(n)["page_ddl"]["grants"][0].update({"query": "GRANT DROP TABLE ON default.page_check, " + apt_users(n)["page_ddl"]["grants"][0]["query"][6:]})), APS, False),
+        ("audit-page-state: page_view becomes reachable from the network", "clickhouse", aps_old, with_aps(lambda n: apt_users(n)["page_view"].pop("networks")), APS, False),
         ("audit-page-table: exactly its changes", "clickhouse", apt_old, with_apt(), APT, True),
         ("audit-page-table: changed, not named", "clickhouse", apt_old, with_apt(), [], False),
         ("audit-page-table: named, no change", "clickhouse", apt_old, apt_old, APT, False),
@@ -3891,10 +3959,10 @@ def wait_stack(kube):
 
 
 def page_view(kube):
-    """The audit page's view as it is: (reads the prepared table, its columns)."""
+    """The audit page's view as it is: (reads the prepared table of 0.1.145, reads any prepared table, its columns)."""
     q = ch(kube, "SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page'")
     cols = ch(kube, "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.columns WHERE database = 'default' AND table = 'krateo_audit_page' ORDER BY position)")
-    return "krateo_audit_page_data" in q, cols.strip()
+    return "krateo_audit_page_data_2" in q, "krateo_audit_page_data" in q, cols.strip()
 
 
 def schema_runs_until(kube, label, done):
@@ -3919,9 +3987,11 @@ def and_back(kube, old, new, values, no_roll):
     data = lambda: ch_snapshot(kube)["data"]
     rows = lambda: ch(kube, "SELECT (SELECT count() FROM default.krateo_audit_page), (SELECT count() FROM default.krateo_audit)").split()
     before, seen = data(), {}
+    # whether a chart makes the table of 0.1.145 or the one before it
+    second = lambda chart: "krateo_audit_page_data_2" in (pathlib.Path(chart) / "files" / "clickhouse-schema.yaml").read_text()
     schema_runs_until(kube, "before the way back", lambda: page_view(kube)[0])
     seen["new"] = page_view(kube)
-    check(seen["new"][0] and "c_gap_" not in seen["new"][1], f"before the way back: the page's view names the table's columns ({seen['new']})")
+    check(seen["new"][0] and "c_gap_" not in seen["new"][2], f"before the way back: the page's view names the table's columns ({seen['new']})")
     for side, chart in (("old", old), ("new", new)):
         label = f"helm upgrade to the {side} chart ({chart})"
         step(label)
@@ -3938,7 +4008,7 @@ def and_back(kube, old, new, values, no_roll):
         wait(f"{label}: the chart's own schema Job complete", lambda: any((j.get("status") or {}).get("succeeded") == 1 for j in kube.json(
             "get", "job", "-l", "app.kubernetes.io/component=clickhouse-schema")["items"] if not j["metadata"].get("ownerReferences")), timeout=900, every=10)
         computed = "c_gap_count" in (pathlib.Path(chart) / "files" / "clickhouse-schema.yaml").read_text().split("- name: view-krateo_audit_page-table", 1)[-1]
-        ok = schema_runs_until(kube, label, lambda: (lambda v: v[0] and ("c_gap_count" in v[1]) == computed)(page_view(kube)))
+        ok = schema_runs_until(kube, label, lambda: (lambda v: v[1] and v[0] == second(chart) and ("c_gap_count" in v[2]) == computed)(page_view(kube)))
         seen[side] = page_view(kube)
         check(ok, f"{label}: the page's view is the one of this chart, over the table ({seen[side]})")
         a, b = rows()

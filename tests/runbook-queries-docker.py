@@ -207,7 +207,7 @@ def moment(text):
 
 def judge_days(srv, sql):
     """The query that names the days on which the audit log and the page's table differ, over days given in the query itself: no row is written."""
-    for table, days in (("krateo_audit", "20, 20, 21, 21, 21, 23"), ("krateo_audit_page_data", "20, 20, 21, 22, 23")):
+    for table, days in (("krateo_audit", "20, 20, 21, 21, 21, 23"), ("krateo_audit_page_data_2", "20, 20, 21, 22, 23")):
         part = f"FROM {table} GROUP BY"
         if not check(sql.count(part) == 1, f"{PAGE}: the query reads {table} once"):
             return
@@ -432,7 +432,7 @@ def main():
             mine = [q for _, name, field, _, q in found if name == alert and field == "runbook" and f"'{metric}'" in q]
             if check(len(mine) == 1, f"{alert}: one query of its runbook reads {metric} ({len(mine)})"):
                 judge_counter(srv, alert, mine[0], now)
-        days = [q for _, name, field, _, q in found if name == PAGE and field == "runbook" and "krateo_audit_page_data" in q]
+        days = [q for _, name, field, _, q in found if name == PAGE and field == "runbook" and "krateo_audit_page_data_2" in q]
         if check(len(days) == 1, f"{PAGE}: one query of its runbook compares the days ({len(days)})"):
             judge_days(srv, days[0])
         if also:
