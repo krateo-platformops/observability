@@ -11,7 +11,7 @@ timestamp: 2027-01-02T00:00:00Z
 
 `krateo_audit` holds every audit record with all its attributes in maps. The Audit page needs about forty of them, for a range of up to thirty
 days, for several people at once. Since 0.1.129 the schema applier also makes a narrow copy,
-about a tenth of the size, and a view that the page reads. 0.1.145 adds 24 columns, in a second table: see [The two tables](#the-two-tables).
+about a tenth of the size, and a view that the page reads. 0.1.145 adds 24 columns and 0.1.146 six more, in a second table: see [The two tables](#the-two-tables).
 
 The table is a **copy**. `krateo_audit` is not changed by this. The audit log stays `krateo_audit`, and the page can read it again at any time, whatever state the table is in.
 
@@ -21,12 +21,12 @@ All of it in the database `default`, by the schema Job and CronJob (`templates/c
 
 | Object | What it is |
 |---|---|
-| `krateo_audit_page_data_2` | the copy: `Timestamp`, `ScopeName`, `TraceId`, the 65 columns the page's statements read (named `c_<name>`), and `c_hash` / `c_rn`, a row's identity (so that identical records without a request id keep distinct rows). `c_hash` covers every other column, so it also shows whether a row holds what was copied. Partitioned by day. TTL `auditPage.depthDays` + 2 days. |
+| `krateo_audit_page_data_3` | the copy: `Timestamp`, `ScopeName`, `TraceId`, the 71 columns the page's statements read (named `c_<name>`), and `c_hash` / `c_rn`, a row's identity (so that identical records without a request id keep distinct rows). `c_hash` covers every other column, so it also shows whether a row holds what was copied. Partitioned by day. TTL `auditPage.depthDays` + 2 days. |
 | `krateo_audit_page` | the view the page reads. `DEFINER = page_view`, so the portal's login needs no right on the table behind it. It reads `krateo_audit` until the table is complete and checked, then the table. Over the table it names columns only, see [What a question reads](#what-a-question-reads). |
 | `krateo_audit_page_state` | one row that tells a reader which of the two to ask (since 0.1.145), see [Which of the two a reader asks](#which-of-the-two-a-reader-asks). `DEFINER = page_view`. |
-| `page_check_2` | one row per day and per check: the rows of the source, the rows of the table, the difference. TTL 3 days. |
-| `rv_page_2` | refreshable materialized view (`REFRESH EVERY auditPage.refreshSeconds SECOND`, half an interval after the full one, `APPEND`, definer `page_feed`): copies what is new, and heals a day that has differed in three checks in a row (a late record). |
-| `rv_check_2` | refreshable materialized view (same interval, definer `page_feed`): counts the rows per day of today and the eight days before, each day from its first moment, in the source and in the table, leaving out records younger than two minutes, into `page_check_2`. |
+| `page_check_3` | one row per day and per check: the rows of the source, the rows of the table, the difference. TTL 3 days. |
+| `rv_page_3` | refreshable materialized view (`REFRESH EVERY auditPage.refreshSeconds SECOND`, half an interval after the full one, `APPEND`, definer `page_feed`): copies what is new, and heals a day that has differed in three checks in a row (a late record). |
+| `rv_check_3` | refreshable materialized view (same interval, definer `page_feed`): counts the rows per day of today and the eight days before, each day from its first moment, in the source and in the table, leaving out records younger than two minutes, into `page_check_3`. |
 
 **The columns in one place.** `charts/krateo-observability/files/audit-page-table.yaml` has the order key, the indexes and the list of columns: name, type, the expression in `krateo_audit`, and the number of `columns_version` from which the view
 offers it. The table, both fills, the refresh, the two views and the state are made of that list. An existing table is not altered: a changed key, index or column needs a table with another name.
@@ -60,10 +60,21 @@ offers it. The table, both fills, the refresh, the two views and the state are m
 | `c_grant_target_namespace` | `grant.target_namespace` |
 | `c_decision_text` | the record's text (`Body`), if it is `access request approved` or `access request rejected`; otherwise empty |
 
+**The six columns of 0.1.146** (`columns_version` 3). Each is a raw fact of the record; who acted is for the reader to decide. Names of attributes without `krateo.audit.`, except `user.id`, which is the whole name:
+
+| Column | What it holds |
+|---|---|
+| `c_idp_impersonated` | `1` if the record has any attribute whose name begins with `identity_provider.impersonator.`, also one with an empty value; otherwise empty |
+| `c_idp_impersonator_name` | the attribute `identity_provider.impersonator.name` |
+| `c_idp_impersonator_id` | the attribute `identity_provider.impersonator.id` |
+| `c_user_id` | the attribute `user.id` |
+| `c_decision_reason` | the attribute `decision_reason` |
+| `c_idp_resource_path` | the attribute `identity_provider.resource_path` |
+
 ## The two tables
 
-Up to 0.1.144 the table was `krateo_audit_page_data`, with `page_check`, `rv_page` and `rv_check` (the older set). From 0.1.145 on it is `krateo_audit_page_data_2`, with `page_check_2`, `rv_page_2` and `rv_check_2`.
-A new installation has the second set only.
+Up to 0.1.144 the table was `krateo_audit_page_data`, with `page_check`, `rv_page` and `rv_check` (the older set). From 0.1.146 on it is `krateo_audit_page_data_3`, with `page_check_3`, `rv_page_3` and `rv_check_3` (the second set).
+A new installation has the second set only. 0.1.145 alone has a set of its own, the same names with `_2`: see [From 0.1.145](#from-01145).
 
 On an update the schema Job fills the second table beside the older one. Until every day of it is filled and checked, `krateo_audit_page` reads the older table as before and has the older columns. Then one statement changes the view, and
 with it what `krateo_audit_page_state` says. A question for a new column fails until then; it never returns an empty value in its place.
@@ -81,12 +92,22 @@ If the disk is short all the same, the second table stops before `krateo_audit` 
 
 The alerts and the CronJob's reports look at the second set.
 
+### From 0.1.145
+
+0.1.145 keeps its 24 columns in `krateo_audit_page_data_2`, with `page_check_2`, `rv_page_2` and `rv_check_2`. This version does not read or fill them, and none of its logins has a right on them. The schema Job fills `krateo_audit_page_data_3` from
+`krateo_audit`, as on a new installation. From the moment the server has loaded this version's users until the switch, every question to `krateo_audit_page` fails (error 497) where the view reads the table of 0.1.145, and `krateo_audit_page_state`
+fails too or says "not complete": a reader that keeps [the rule](#which-of-the-two-a-reader-asks) asks `krateo_audit` and has every record. To keep the view answering meanwhile set `auditPage.read: source` on 0.1.145 first and
+wait for its schema Job; the view then reads `krateo_audit` until the switch, at the cost described under [What a question reads](#what-a-question-reads). Where 0.1.145 had not made its own switch yet, the view goes on answering from what it
+reads, and the state says "not complete" or speaks of the older table.
+
+Count the disk of one more table for the time until the four objects are removed.
+
 ### Removing the older table
 
 The chart never removes it. A person does, when no way back to 0.1.144 or earlier is wanted any more. Before that, both lines must be `1`:
 
 ```sql
-SELECT position(create_table_query, 'krateo_audit_page_data_2') > 0 FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page'
+SELECT position(create_table_query, 'krateo_audit_page_data_3') > 0 FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page'
 SELECT match(create_table_query, 'default\\.page_check( |\\))') = 0 FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_state'
 ```
 
@@ -100,6 +121,23 @@ DROP TABLE IF EXISTS default.page_check SYNC;
 ```
 
 `krateo_audit` is not touched, and nothing makes the four objects again.
+
+### Removing the objects of 0.1.145
+
+Only where 0.1.145 has run. The chart never removes them, `auditPage.enabled: false` does not either, and the two refreshable views go on trying: each refresh ends with an error and copies nothing. When no way back to 0.1.145 is wanted any more, this must be `1`:
+
+```sql
+SELECT position(create_table_query, 'krateo_audit_page_data_3') > 0 FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page'
+```
+
+Then, as an operator, in this order:
+
+```sql
+DROP VIEW IF EXISTS default.rv_page_2 SYNC;
+DROP VIEW IF EXISTS default.rv_check_2 SYNC;
+DROP TABLE IF EXISTS default.krateo_audit_page_data_2 SYNC;
+DROP TABLE IF EXISTS default.page_check_2 SYNC;
+```
 
 **Records that could not be sent.** A record with the action `audit.gap` says how many audit records a program could not send, since when and why. The table keeps these four values together
 (since 0.1.138), as a JSON list of texts in `c_changed_fields`, which such a record never uses: the number, the first and the last time (Unix time in nanoseconds) and the reason. So the table keeps its columns, an
@@ -133,11 +171,11 @@ audit insert is not refused or written twice because of it. The two share the se
 
 | Limit | Where | What happens at the limit |
 |---|---|---|
-| 2 GiB of memory (`max_memory_usage`) | each fill of a day, each refresh of `rv_page_2` | the statement ends with error 241; what it has written stays, and the next refresh or the next run tries again. A sort of more than 512 MiB goes on on the disk first. If one day alone needs more than 2 GiB, each try ends the same way: the refresh then copies nothing, or the fill goes no further back than that day. No value changes the limit |
-| 3 GiB of free disk (`min_free_disk_bytes_to_perform_insert`) | inserts into `krateo_audit_page_data_2`; a sort on the disk keeps the same room free | the insert ends with error 243. `krateo_audit` has no such limit and goes on. It is the number at which `sre-clickhouse-disk-headroom` fires |
+| 2 GiB of memory (`max_memory_usage`) | each fill of a day, each refresh of `rv_page_3` | the statement ends with error 241; what it has written stays, and the next refresh or the next run tries again. A sort of more than 512 MiB goes on on the disk first. If one day alone needs more than 2 GiB, each try ends the same way: the refresh then copies nothing, or the fill goes no further back than that day. No value changes the limit |
+| 3 GiB of free disk (`min_free_disk_bytes_to_perform_insert`) | inserts into `krateo_audit_page_data_3`; a sort on the disk keeps the same room free | the insert ends with error 243. `krateo_audit` has no such limit and goes on. It is the number at which `sre-clickhouse-disk-headroom` fires |
 
 In both cases the table lacks records. `krateo_audit_page_state` moves `complete_from` behind them with the next check. For the newest nine days `sre-audit-page-table-behind` fires after ten checks; for older days, and before the two views exist, the sign is the run of
-the schema: a fill that ends in this way leaves it red (`sre-job-failed`), after twelve tries of about eight minutes together, and the state stays "not complete" until every older day is equal. `rv_page_2` runs half an interval after `rv_page` of the older set, so the two do not begin to heal the same day at the same moment; a healing that takes longer than half an interval
+the schema: a fill that ends in this way leaves it red (`sre-job-failed`), after twelve tries of about eight minutes together, and the state stays "not complete" until every older day is equal. `rv_page_3` runs half an interval after `rv_page` of the older set, so the two do not begin to heal the same day at the same moment; a healing that takes longer than half an interval
 still overlaps with the other.
 
 ## Which of the two a reader asks
@@ -149,12 +187,12 @@ The table holds the last `auditPage.depthDays` days, and less than that while it
 |---|---|---|
 | `reads_table` | `UInt8` | `1`: `krateo_audit_page` reads a prepared table, the second one or, until the switch, the older one. `0`: it reads `krateo_audit`, or it is not there. |
 | `complete_from` | `DateTime64(9, 'UTC')` | from this moment on that table holds every record that `krateo_audit` holds. `2200-01-01 00:00:00` means: not complete, also always when `reads_table` is `0`. |
-| `columns_version` | `UInt16` | which set of columns `krateo_audit_page` offers, by its definition in the database. `1`: 46 columns (`Timestamp`, `ScopeName`, `TraceId` and the `c_` columns), those of 0.1.143 and 0.1.144. `2`: these and [the 24 of 0.1.145](#what-is-made). `0`: the view is missing, or its set has no number here. A number keeps its meaning, and a higher one has all columns of the lower ones. |
+| `columns_version` | `UInt16` | which set of columns `krateo_audit_page` offers, by its definition in the database. `1`: 46 columns (`Timestamp`, `ScopeName`, `TraceId` and the `c_` columns), those of 0.1.143 and 0.1.144. `2`: these and [the 24 of 0.1.145](#what-is-made), the view of 0.1.145. `3`: these and [the six of 0.1.146](#what-is-made). `0`: the view is missing, or its set has no number here. A number keeps its meaning, and a higher one has all columns of the lower ones. |
 
 **The rule.** Read the state for each question, then:
 
-- ask `krateo_audit_page` only if `reads_table` is `1` **and** the start of the period is not before `complete_from` **and** `columns_version` is at least `2`, or the higher number that the question
-  needs. `1` is the older table during an update: ask `krateo_audit` then;
+- ask `krateo_audit_page` only if `reads_table` is `1` **and** the start of the period is not before `complete_from` **and** `columns_version` is at least the number that the question
+  needs: `3` for the six columns of 0.1.146, `2` for the 24 of 0.1.145. `1` is the older table during an update: ask `krateo_audit` then;
 - otherwise ask `krateo_audit`. Also when the state is missing or cannot be read, and when the question to `krateo_audit_page` fails.
 
 ```sql
@@ -176,7 +214,7 @@ It is "not complete" when the newest check is older than three intervals, at lea
 
 **Why it follows the switch.** `reads_table` and `columns_version` are not stored: the state looks at the definition of `krateo_audit_page` each time. Its second text, the one that can name a day, is made before the switch and says "not complete"
 until then, so the one statement of the switch changes all three values together. While the page reads the older table, the state has a third text that looks at both tables and speaks of the one the view names: during an update it
-says `1`, the day from which the older table is complete, and columns `1`; after the switch `1`, the day of the second table, and `2`. The state has more than one text, because a day that is being filled holds rows but not all of them: a run of the schema Job puts the first text back
+says `1`, the day from which the older table is complete, and columns `1`; after the switch `1`, the day of the second table, and `3`. It speaks of these two tables only: while the view names the one of 0.1.145 it says "not complete". The state has more than one text, because a day that is being filled holds rows but not all of them: a run of the schema Job puts the first text back
 (always "not complete") before it fills an older day, and the second one again when every older day is equal. The state reads the days of the table, its check table and `system.tables`, never `krateo_audit`.
 
 **When the two can disagree for a moment.**
@@ -197,21 +235,21 @@ says `1`, the day from which the older table is complete, and columns `1`; after
 **The newest records are never part of the promise.** A check leaves out the last two minutes, and its result holds until the next one. While both views run, the records of the last two minutes, one interval and the time of a check can still be
 on their way. If both stop at the same moment, nothing counts any more, and the state says "not complete" when the newest check is three intervals old. So the limit that always holds is **two minutes and three intervals, which is 3.5 minutes at the
 default of 30 seconds** (three intervals count as one minute where they are shorter). A record older than that is in the table, or the state says that it may not be, with the exception of the late records in the table above. A reader that
-needs the newest minutes asks `krateo_audit` for them. `page_check_2` has the time of the newest check.
+needs the newest minutes asks `krateo_audit` for them. `page_check_3` has the time of the newest check.
 
 ## The order of the steps, and why
 
-1. the table and `page_check_2` (login `page_ddl`);
+1. the table and `page_check_3` (login `page_ddl`);
 2. the view, over `krateo_audit`: from here the page's statements work;
    After it `krateo_audit_page_state` is made with the text that says "not complete"; where it exists already it gets that text back only if an older day has to be filled;
-   An existing view is left as it is until step 6. Where it reads the older table, that table's older days are filled first, and the state gets the text that looks at both tables;
+   An existing view is left as it is until step 6, also one over the table of 0.1.145, which then answers nothing. Where it reads the older table, that table's older days are filled first, and the state gets the text that looks at both tables;
 3. the newest nine days are filled, one INSERT per day, newest first. A row already in the table is not copied again, so a repeat is harmless. This runs
-   only while `rv_page_2` does not exist: afterwards the refresh heals those days itself and a second writer would copy rows twice;
-4. `rv_page_2` and `rv_check_2` are created, only when step 3 left no differing day, so `page_check_2` shows real differences from its first row and the alerts
+   only while `rv_page_3` does not exist: afterwards the refresh heals those days itself and a second writer would copy rows twice;
+4. `rv_page_3` and `rv_check_3` are created, only when step 3 left no differing day, so `page_check_3` shows real differences from its first row and the alerts
    are quiet during the roll;
 5. the older days, from nine days back to `auditPage.depthDays`, one INSERT per day. The refresh does not write those days (see "Who writes which day");
    When every older day is equal, `krateo_audit_page_state` gets its other text;
-6. the switch: `CREATE OR REPLACE VIEW krateo_audit_page ... FROM krateo_audit_page_data_2`, atomic. With `auditPage.read: auto` only when every day is filled,
+6. the switch: `CREATE OR REPLACE VIEW krateo_audit_page ... FROM krateo_audit_page_data_3`, atomic. With `auditPage.read: auto` only when every day is filled,
    both refreshable views exist, every row holds what was copied (its columns give its `c_hash`) and the newest three checks show no difference.
    If the view read the older table, `krateo_audit_page_state` gets its text for the second table alone right after it, in the same run;
 7. the report (CronJob runs only): a day whose table holds more rows than the audit log. It changes nothing. The run ends red with the day, both numbers and the
@@ -222,16 +260,16 @@ needs the newest minutes asks `krateo_audit` for them. `page_check_2` has the ti
 Every step has a guard (a SELECT that says whether it still has to run), so a run against a complete schema issues no DDL. The CronJob repeats the run, so a
 stopped fill resumes by itself and the switch happens by itself, at most one schedule interval after the table is complete. After the days of its list are filled, a run
 asks the guard again and fills what differs by then: records that arrived meanwhile, or that have turned two minutes old, would otherwise hold back the creation of
-`rv_page_2` until the next run. The last line of a run's log counts what it leaves open: `not finished` (days that still differ after two passes over the same list, or five
+`rv_page_3` until the next run. The last line of a run's log counts what it leaves open: `not finished` (days that still differ after two passes over the same list, or five
 passes in all), `not yet` (a view whose condition does not hold, normal for the switch in the first run) and `left to another run`. These are not failures. A fill that times out is not
 repeated within the same run (the server may still be running it); the statements are idempotent and the next run starts from the days that still differ.
 
 ### Two runs at the same time
 
 The Job of an install or upgrade and the CronJob can run at the same moment (`concurrencyPolicy: Forbid` only keeps the CronJob from overlapping itself). The
-INSERTs of steps 3 and 5 and the creation of `rv_page_2` therefore carry one fixed query id, `krateo-audit-page-fill`. ClickHouse refuses a second query with the id
+INSERTs of steps 3 and 5 and the creation of `rv_page_3` therefore carry one fixed query id, `krateo-audit-page-fill`. ClickHouse refuses a second query with the id
 of a query that is still running (`Code: 216`), so it runs one of these statements at a time, and each INSERT compares with a table that already holds everything the
-one before it wrote. The recent fill also looks for `rv_page_2` in the statement itself, because a run may have asked its guard before another run created the view.
+one before it wrote. The recent fill also looks for `rv_page_3` in the statement itself, because a run may have asked its guard before another run created the view.
 
 Since `0.1.140` every other step of the schema that changes something carries an id too, `krateo-schema-change`, shared by all of them: see
 [configuration](configuration.md), "The ClickHouse schema".
@@ -247,21 +285,21 @@ Every day of the table has one writer at a time. The limits are set in one place
 
 | Days | Writer |
 |---|---|
-| today and the eight days before, while `rv_page_2` does not exist | the fill of step 3 (one statement at a time, see the query id above) |
-| the same days, once `rv_page_2` exists | the refresh (`rv_page_2`) |
+| today and the eight days before, while `rv_page_3` does not exist | the fill of step 3 (one statement at a time, see the query id above) |
+| the same days, once `rv_page_3` exists | the refresh (`rv_page_3`) |
 | nine days back and older, down to `auditPage.depthDays` | the fill of step 5 |
 
-A day passes from the refresh to the fill like this. At 23:00, one hour before it becomes nine days old, `rv_page_2` lets go of it: a refresh that starts
+A day passes from the refresh to the fill like this. At 23:00, one hour before it becomes nine days old, `rv_page_3` lets go of it: a refresh that starts
 from then on does not touch it, and one that started before has the hour to end. From midnight on it belongs to the fill, and the next run of the CronJob (at most 15
 minutes later) copies whatever the table lacks of it. In the hour between nobody writes the day: a record that arrives eight days late in that hour is in `krateo_audit`,
-and reaches the table with that run. `rv_check_2` only counts, so it goes on until midnight, and `complete_from` is after that day from the next check on. `sre-audit-page-table-behind` leaves the day out in
+and reaches the table with that run. `rv_check_3` only counts, so it goes on until midnight, and `complete_from` is after that day from the next check on. `sre-audit-page-table-behind` leaves the day out in
 that hour.
 
 A refresh decides at its start which days it copies, and compares them with the rows that the table has. A check can be written between the two. So the refresh copies a day after three differing checks, and compares with the rows of
 every day that differed in at least one check of the last ten intervals: what it compares with always covers what it copies, and no row is copied a second time.
 
 After a pause of more than nine days the same rule holds: the fill completes the days up to the pause, and the refresh goes on with the first new record.
-The hour is enough because the server stops a refresh of `rv_page_2` after 30 minutes (`max_execution_time` in the view); the next refresh copies what is still missing.
+The hour is enough because the server stops a refresh of `rv_page_3` after 30 minutes (`max_execution_time` in the view); the next refresh copies what is still missing.
 The fill never copies a day again: its INSERT takes only the records whose pair of content hash and number (`c_hash`, `c_rn`) the table does not hold for that day.
 Between 23:00 and midnight a run that has not yet switched the page's view to the table can end with `not yet 1` because of such a late record. That is not an error: the
 first run after midnight fills the day and goes on.
@@ -269,7 +307,7 @@ A day that holds rows twice for any reason is named by the CronJob's report, see
 
 A server restarted onto an empty volume starts again at step 1 and the view returns to `krateo_audit`: the page never reads an empty table.
 
-Records younger than two minutes do not count as a difference and a fill does not wait for them: `rv_page_2` brings them with its first refresh.
+Records younger than two minutes do not count as a difference and a fill does not wait for them: `rv_page_3` brings them with its first refresh.
 
 While the view reads `krateo_audit`, records that are identical in all their values and in the nanosecond, with no request id, have the same row identity and
 `c_rn = 0`: the page cannot tell them apart. The table numbers them.
@@ -282,7 +320,7 @@ While the view reads `krateo_audit`, records that are identical in all their val
 | `auditPage.read` | `auto` | `auto`: switch when the table is complete and checked. `source`: the view reads `krateo_audit`, at the cost described under [What a question reads](#what-a-question-reads); not a way back for a page. `table`: switch as soon as the table is complete, without the checks (tests). |
 | `auditPage.depthDays` | `35` | how many days back the table is filled: the page's longest range (30) plus five. |
 | `auditPage.refreshSeconds` | `30` | how often the two views run, 10 to 120 (up to 600 before 0.1.145: lower a higher value before the update). A check leaves out the newest two minutes, and the copy has to come inside them. The alerts' times scale with it (ten runs). |
-| `auditPage.firstFillMinutes` | `60` | how long an empty `page_check_2` stays quiet in `sre-audit-page-check-stopped`, counted from the creation of the table: the first fill takes this long at most. |
+| `auditPage.firstFillMinutes` | `60` | how long an empty `page_check_3` stays quiet in `sre-audit-page-check-stopped`, counted from the creation of the table: the first fill takes this long at most. |
 
 ## Logins and rights
 
@@ -290,41 +328,41 @@ One roll of ClickHouse (four new password variables with the read-only comparer 
 
 | Login | Rights |
 |---|---|
-| `page_ddl` | the schema Job's second login, for the page's steps only: SELECT on `krateo_audit`; SELECT, INSERT and CREATE TABLE on the table and `page_check_2`; of the older set only what an update needs: SELECT and INSERT on `krateo_audit_page_data`, SELECT on `page_check`, DROP VIEW on `rv_page` and `rv_check` (since 0.1.145); CREATE VIEW, ALTER VIEW MODIFY QUERY and ALTER MODIFY COMMENT on the three views, ALTER VIEW MODIFY REFRESH on the two refreshable views; DROP VIEW on `krateo_audit_page` (ClickHouse demands it for `CREATE OR REPLACE VIEW`, the atomic switch of the view's definition) and, since 0.1.134, on the two refreshable views (for `auditPage.enabled: false`); CREATE VIEW and DROP VIEW on `krateo_audit_page_state` (since 0.1.145); SET DEFINER on `page_feed` and `page_view`. No DROP on any other object, no TRUNCATE, ALTER DELETE or UPDATE; nothing on `system`. If the view were ever dropped, the page's statements fail until the next run of the schema CronJob (at most 15 minutes), which creates the view again over `krateo_audit` and, when the table is complete and checked, switches it back. |
-| `page_feed` | the definer of `rv_page_2` and `rv_check_2`: SELECT on `krateo_audit`; SELECT and INSERT on the two tables and their check tables. Localhost only, never logs in. |
-| `page_view` | the definer of `krateo_audit_page` and of its state: SELECT on `krateo_audit` and the two tables; since 0.1.145 SELECT on `page_check` and `page_check_2` and SHOW TABLES on `krateo_audit_page` (its definition, no row). Localhost only, never logs in. |
+| `page_ddl` | the schema Job's second login, for the page's steps only: SELECT on `krateo_audit`; SELECT, INSERT and CREATE TABLE on the table and `page_check_3`; of the older set only what an update needs: SELECT and INSERT on `krateo_audit_page_data`, SELECT on `page_check`, DROP VIEW on `rv_page` and `rv_check` (since 0.1.145); CREATE VIEW, ALTER VIEW MODIFY QUERY and ALTER MODIFY COMMENT on the three views, ALTER VIEW MODIFY REFRESH on the two refreshable views; DROP VIEW on `krateo_audit_page` (ClickHouse demands it for `CREATE OR REPLACE VIEW`, the atomic switch of the view's definition) and, since 0.1.134, on the two refreshable views (for `auditPage.enabled: false`); CREATE VIEW and DROP VIEW on `krateo_audit_page_state` (since 0.1.145); SET DEFINER on `page_feed` and `page_view`. No DROP on any other object, no TRUNCATE, ALTER DELETE or UPDATE; nothing on `system`. If the view were ever dropped, the page's statements fail until the next run of the schema CronJob (at most 15 minutes), which creates the view again over `krateo_audit` and, when the table is complete and checked, switches it back. |
+| `page_feed` | the definer of `rv_page_3` and `rv_check_3`: SELECT on `krateo_audit`; SELECT and INSERT on the two tables and their check tables. Localhost only, never logs in. |
+| `page_view` | the definer of `krateo_audit_page` and of its state: SELECT on `krateo_audit` and the two tables; since 0.1.145 SELECT on `page_check` and SHOW TABLES on `krateo_audit_page` (its definition, no row), since 0.1.146 SELECT on `page_check_3`. Localhost only, never logs in. |
 | `chart_ddl` | unchanged: it still has no right on `krateo_audit` other than CREATE TABLE. |
-| `snowplow_reader` | gains SELECT on `krateo_audit_page` and `page_check` (the page's "as of" line), since 0.1.145 on `page_check_2` and `krateo_audit_page_state`. SELECT on `krateo_audit` stays: it is the portal's way back. |
-| `hyperdx` | gains SELECT on `page_check_2` (up to 0.1.144 on `page_check`), for the three alerts. |
+| `snowplow_reader` | gains SELECT on `krateo_audit_page` and `page_check` (the page's "as of" line), since 0.1.145 on `krateo_audit_page_state` and since 0.1.146 on `page_check_3`. SELECT on `krateo_audit` stays: it is the portal's way back. |
+| `hyperdx` | gains SELECT on `page_check_3` (up to 0.1.144 on `page_check`, in 0.1.145 on `page_check_2`), for the three alerts. |
 
-The rights of 0.1.145 are users.d text and need no restart. The schema Job can start before the server has loaded them: it then waits for them, two minutes at most, as for any right of the same release. If they come later, that run ends
+The rights of 0.1.145 and 0.1.146 are users.d text and need no restart. The schema Job can start before the server has loaded them: it then waits for them, two minutes at most, as for any right of the same release. If they come later, that run ends
 red and names the steps that wait for them; every other step has run, and the next run of the CronJob goes on. Until then the page reads what it read before, and without the state the rule asks `krateo_audit`.
 
 ## Alerts
 
-**During an update** the three alerts can be there before the schema Job has made `page_check_2`, and while the Job waits for its rights. Their question then ends with an error. HyperDX 2.46.0 records the error on the alert, leaves the
-alert's state as it is, and asks again in the next window: no incident opens, and none closes. Wait for the first run of the schema before reading anything into it. From then on an empty `page_check_2` is quiet for `auditPage.firstFillMinutes`. If the
+**During an update** the three alerts can be there before the schema Job has made `page_check_3`, and while the Job waits for its rights. Their question then ends with an error. HyperDX 2.46.0 records the error on the alert, leaves the
+alert's state as it is, and asks again in the next window: no incident opens, and none closes. Wait for the first run of the schema before reading anything into it. From then on an empty `page_check_3` is quiet for `auditPage.firstFillMinutes`. If the
 first fill of the newest nine days takes longer, `sre-audit-page-check-stopped` fires while the page still reads what it read before: raise the value before the update of a large audit log.
 
-All three read `page_check_2` only, return one row whichever state the table is in, and set `maintenancePolicy: Ignore`. They render with the page (gate `auditPage`).
+All three read `page_check_3` only, return one row whichever state the table is in, and set `maintenancePolicy: Ignore`. They render with the page (gate `auditPage`).
 
-Like the other alerts that gate on a table or a counter (the maintenance-window reminder, the collectors' counter alerts), each is a log alert: HyperDX counts the log rows of the container-log source while the gate over `page_check_2` holds, so the three carry `signal: containerLogs` and are not rendered where `defaultAlerts.containerLogs` is false (a collector that collects no container logs has no such rows and the alert could only be blind). Before an incident of these alerts closes, container-log rows must be present in the judged window, which on a platform that collects them always holds.
+Like the other alerts that gate on a table or a counter (the maintenance-window reminder, the collectors' counter alerts), each is a log alert: HyperDX counts the log rows of the container-log source while the gate over `page_check_3` holds, so the three carry `signal: containerLogs` and are not rendered where `defaultAlerts.containerLogs` is false (a collector that collects no container logs has no such rows and the alert could only be blind). Before an incident of these alerts closes, container-log rows must be present in the judged window, which on a platform that collects them always holds.
 
 | Alert | Fires when |
 |---|---|
-| `sre-audit-page-table-behind` | a day differs between the source and the table in each of the newest ten checks (from 23:00 on without the oldest of the nine days, see [Who writes which day](#who-writes-which-day)). A stopped refresh makes the difference grow, so this also covers a stopped `rv_page_2`. Healing of a late record needs about three checks, so ten leave room. |
+| `sre-audit-page-table-behind` | a day differs between the source and the table in each of the newest ten checks (from 23:00 on without the oldest of the nine days, see [Who writes which day](#who-writes-which-day)). A stopped refresh makes the difference grow, so this also covers a stopped `rv_page_3`. Healing of a late record needs about three checks, so ten leave room. |
 | `sre-audit-page-table-doubled` | in a check of the last ten intervals the table holds more rows than the source for some day. Nothing heals this. |
 | `sre-audit-page-check-stopped` | the newest check is older than ten intervals, or there is none and the table is older than `auditPage.firstFillMinutes`. |
 
 Never repair a difference by deleting rows from `krateo_audit`, and never rebuild a day before the comparison. A day is rebuilt only if rows were copied twice (`count()` is higher than `uniqExact((c_hash, c_rn))` by exactly the difference) and a comparison of
-krateo-audit-worm that ran after the alert fired covers the whole day and says `ok` with 0 acknowledged and 0 skipped. The slice `k/n` that belongs to a day is the one with `k = toUInt32(toDate('<day>')) % n`; `fast` and `full` cover every hour of their range. Otherwise change neither table. The rebuild touches only the table: stop `rv_page_2` (`SYSTEM STOP VIEW`), drop the day's partition of
-`krateo_audit_page_data_2`, start the view again; the refresh compares whole days that differ and copies the day back. A day older than the newest nine is filled by the
+krateo-audit-worm that ran after the alert fired covers the whole day and says `ok` with 0 acknowledged and 0 skipped. The slice `k/n` that belongs to a day is the one with `k = toUInt32(toDate('<day>')) % n`; `fast` and `full` cover every hour of their range. Otherwise change neither table. The rebuild touches only the table: stop `rv_page_3` (`SYSTEM STOP VIEW`), drop the day's partition of
+`krateo_audit_page_data_3`, start the view again; the refresh compares whole days that differ and copies the day back. A day older than the newest nine is filled by the
 next run of the schema CronJob.
 
 ### Rows with wrong contents
 
 The CronJob's run ends red with the step `report-page-contents` and names a day and a number of rows: their columns do not give their `c_hash`. Before the switch the page does not read these rows and the switch waits. No difference of counts shows
-them, and nothing repairs them by itself. If the audit log's own comparison is in order for that day (see above), drop the day's partition of `krateo_audit_page_data_2`, with `rv_page_2` stopped if it is one of the newest nine days; it is copied again as
+them, and nothing repairs them by itself. If the audit log's own comparison is in order for that day (see above), drop the day's partition of `krateo_audit_page_data_3`, with `rv_page_3` stopped if it is one of the newest nine days; it is copied again as
 described above. Meanwhile a page that already reads the second table must read `krateo_audit` for that day.
 
 ## The way back, piece by piece
@@ -335,8 +373,8 @@ Each alone; `krateo_audit` is not changed by any of them.
   the right (`snowplow_reader` keeps SELECT on `krateo_audit`);
 - `auditPage.read: source` is **not** that way back. The schema Job puts the view back over `krateo_audit` and the answers are right, but every question then reads all of `krateo_audit` whatever its time range, see
   [What a question reads](#what-a-question-reads). Use it only to compare answers, or for a short time on a small audit log;
-- stop the feed: `SYSTEM STOP VIEW rv_page_2` and `rv_check_2`, as an operator (`page_ddl` has no right to). The first two alerts fire, and the view goes stale: let the page read `krateo_audit` first;
-- remove the views: `auditPage.enabled: false` (since 0.1.134). The schema Job drops `krateo_audit_page_state` first, then `rv_page_2`, `rv_check_2`, `rv_page`, `rv_check` and `krateo_audit_page`. **Whatever
+- stop the feed: `SYSTEM STOP VIEW rv_page_3` and `rv_check_3`, as an operator (`page_ddl` has no right to). The first two alerts fire, and the view goes stale: let the page read `krateo_audit` first;
+- remove the views: `auditPage.enabled: false` (since 0.1.134). The schema Job drops `krateo_audit_page_state` first, then `rv_page_3`, `rv_check_3`, `rv_page`, `rv_check` and `krateo_audit_page`. **Whatever
   reads `krateo_audit_page` must read `krateo_audit` before**, or its statements fail. The tables and `krateo_audit` stay as they are, and
   `auditPage.enabled: true` makes the views of the second set again and fills what is missing. An older table is then no longer kept current: remove it, unless a way back to an earlier version is wanted;
 - a chart version before 0.1.145, with the older table still there: that version's schema puts its own view over its own table back, which was kept current, under its own condition: every day is equal and the newest three checks
@@ -344,9 +382,13 @@ Each alone; `krateo_audit` is not changed by any of them.
   CronJob does it (every 15 minutes by default), once the older table has copied the record and three checks agree. From the moment the server has loaded that version's users until
   then, **every question to `krateo_audit_page` fails** (error 497: its definer has no right on the second table). It never gives an old or a short answer, and the rule asks `krateo_audit`, which has every record. A reader without the rule gets
   the error for that time. To avoid the gap set `auditPage.read: source` first and wait for the schema Job. `krateo_audit_page_state` stays where it is; the
-  portal's login has no right to read it there, so the rule asks `krateo_audit`. `rv_page_2` and `rv_check_2` stay too, and every refresh of theirs ends with an error. After an update to this version they go on by themselves. If there will be none, remove them, then the tables
-  `krateo_audit_page_data_2` and `page_check_2` and the view `krateo_audit_page_state`;
-- the same with the older table removed: set `auditPage.read: source` first and wait for the schema Job, then go back. That version fills its table anew and its view reads `krateo_audit` until then. Without that step `krateo_audit_page` fails until the table is full;
+  portal's login has no right to read it there, so the rule asks `krateo_audit`. `rv_page_3` and `rv_check_3` stay too, and every refresh of theirs ends with an error. After an update to this version they go on by themselves. If there will be none, remove them, then the tables
+  `krateo_audit_page_data_3` and `page_check_3` and the view `krateo_audit_page_state`;
+- 0.1.145: it goes back to its own table, which has stood still meanwhile and is filled up, or is filled anew where it was removed. From the moment the server has loaded that version's users until its schema has switched the view,
+  **every question to `krateo_audit_page` fails** (error 497), and the rule asks `krateo_audit`. `krateo_audit_page_state` fails too, or, where the older table is still there, speaks of that one with `columns_version` `0`, which no reader accepts.
+  `auditPage.read: source` before the way back avoids the gap. The second set stays; its two refreshable views end with an error until an update to this version;
+  After a change between these two versions `sre-audit-page-check-stopped` can fire once, until the first new check has run: look again after one interval (`auditPage.refreshSeconds`).
+- a version before 0.1.145 with the older table removed: set `auditPage.read: source` first and wait for the schema Job, then go back. That version fills its table anew and its view reads `krateo_audit` until then. Without that step `krateo_audit_page` fails until the table is full;
 - remove the tables as well: `auditPage.enabled: false`, then DROP by an operator. `helm uninstall` does not remove the objects (they are made by SQL, not by
   the manifest); a reinstall finds them in place.
 
@@ -358,6 +400,8 @@ blocks (and does not with the view of 0.1.142), the rights, and
 the three alerts as rendered, healthy and broken. With `AUDIT_PAGE_CONCURRENT=K` it proves instead that overlapping runs leave no row twice, each case with a control
 without the query id that does, and that a check written while a refresh starts makes it copy nothing twice. With `AUDIT_PAGE_STATE=UTC,Asia/Kolkata` (a job of its own in the same workflow) it
 proves `krateo_audit_page_state` in every state of the table, on a server in each of the two time zones: each `complete_from` is compared with both tables, a reader that keeps the rule gets the rows of `krateo_audit`, and a
-chart whose text is one day early is found. There too: late and doubled rows at the first moment of the oldest day that the check counts, both refreshes stopped together, and the limits of memory and disk. With `AUDIT_PAGE_FROM=<folder of a chart from 0.1.129 to 0.1.144>` it goes from that chart's table to this one, back and forward, stopped after every step once, and compares every answer of the page's view with
+chart whose text is one day early is found. There too: late and doubled rows at the first moment of the oldest day that the check counts, both refreshes stopped together, and the limits of memory and disk. The six columns of 0.1.146 are compared with planted records whose values stand in the test: an attribute with an empty value, a name that only looks alike, the name or the id alone, and none; a chart that takes one of them from another
+expression is found. With `AUDIT_PAGE_FROM=<folder of a chart from 0.1.129 to 0.1.144>` it goes from that chart's table to this one, back and forward, stopped after every step once, and compares every answer of the page's view with
 `krateo_audit` meanwhile; a missing day, a row with empty new columns, a switch made too early and a state that names the wrong columns are planted and must be found. Two people with different rights must each get exactly their rows of
-`krateo_audit` through the page's view, after every step. The way back is made with a late record in the older table's way and without one: in between every question to the view must be refused, and the rule must give every record. `AUDIT_PAGE_REPLICATED=1` makes `default` a Replicated database for any of them. `tests/clickstack-upgrade-kind.py` names the one roll as the change `audit-page-table`.
+`krateo_audit` through the page's view, after every step. The way back is made with a late record in the older table's way and without one: in between every question to the view must be refused, and the rule must give every record. With the chart of 0.1.145 in that place it proves the update from there, the way back and the removal of its objects (`AUDIT_PAGE_BEFORE=<folder of an older chart>`: 0.1.145 came from that one): no answer is wrong at any moment, and
+until each switch the view is refused or the state says "not complete". `AUDIT_PAGE_REPLICATED=1` makes `default` a Replicated database for any of them. `tests/clickstack-upgrade-kind.py` names the one roll as the change `audit-page-table`.

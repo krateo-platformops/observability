@@ -581,18 +581,20 @@
 # ---- The audit page's tables (0.1.129, docs/audit-page-table.md). Every step below says `when:` one of the auditPage switches, and the steps that
 # need the second login say `login: page_ddl` (chart_ddl has no right on krateo_audit). Steps with `each` run their statement once for every day
 # their `each` query returns (newest first, @DAY@ is the day); the guard is "that query returns a day".
-# Since 0.1.145 there are two sets of objects. The set that this chart makes: krateo_audit_page_data_2, page_check_2, rv_page_2, rv_check_2. Its columns, key and indexes: files/audit-page-table.yaml.
+# There are two sets of objects. The set that this chart makes (since 0.1.146): krateo_audit_page_data_3, page_check_3, rv_page_3, rv_check_3. Its columns, key and indexes: files/audit-page-table.yaml.
 # The set of 0.1.129 to 0.1.144: krateo_audit_page_data, page_check, rv_page, rv_check. It is never made here and never removed while the page is on. Where it is there, its two views go on, the
 # page's view reads it until the other table is complete and checked, and a way back to an older chart finds it current. The steps about it have the word `first` in their names.
+# The set of 0.1.145 alone (the same four names with _2) has no step here and no login of this chart has a right on it. Where the page's view reads that table, every question to the view fails until the switch
+# below, and the state says "not complete" or fails too: a reader that keeps the rule asks krateo_audit. docs/audit-page-table.md says how to remove it.
 # A record of audit records that could not be sent (action audit.gap; 0.1.138) has four values of its own: how many, the first and last time, the reason. The table keeps
 # them together in c_changed_fields, as a JSON list in this order, which such a record never uses, and the page's view gives that column as it is.
 # The table takes no insert while the disk has less free than min_free_disk_bytes_to_perform_insert: the copy stops before krateo_audit's own inserts do, and krateo_audit_page_state says so.
-- name: table-krateo_audit_page_data_2
+- name: table-krateo_audit_page_data_3
   when: auditPage
   login: page_ddl
-  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit') = 1 AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data_2') = 0"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit') = 1 AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data_3') = 0"
   query: |
-    CREATE TABLE IF NOT EXISTS default.krateo_audit_page_data_2
+    CREATE TABLE IF NOT EXISTS default.krateo_audit_page_data_3
     (
       {{ .pageColumns }}
     )
@@ -602,12 +604,12 @@
     TTL toDateTime(Timestamp) + toIntervalDay({{ .pageTtl }})
     SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1, min_free_disk_bytes_to_perform_insert = {{ .pageMinFree }}
 
-- name: table-page_check_2
+- name: table-page_check_3
   when: auditPage
   login: page_ddl
-  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'page_check_2') = 0"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'page_check_3') = 0"
   query: |
-    CREATE TABLE IF NOT EXISTS default.page_check_2
+    CREATE TABLE IF NOT EXISTS default.page_check_3
     (
       `checked_at` DateTime,
       `d` Date,
@@ -632,7 +634,7 @@
 
 # The view the page reads. Until the table is complete and checked it reads krateo_audit (the same answers); the switch below
 # replaces it. With auditPage.read source the view is put back to this text whenever it differs. It computes its columns, so a question with a time range reads all
-# of krateo_audit: for a page this text is a stopgap, not a way back (docs/audit-page-table.md). Its columns and their contents are those of the table, the ones of set 2 too.
+# of krateo_audit: for a page this text is a stopgap, not a way back (docs/audit-page-table.md). Its columns and their contents are those of the table, the ones of the later sets too.
 - name: view-krateo_audit_page-source
   kind: replace-view
   when: auditPageTable
@@ -669,7 +671,7 @@
   view: default.krateo_audit_page_state
   definer: page_view
   replace: absent-or-when
-  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  needs: [krateo_audit, krateo_audit_page_data_3, page_check_3]
   redo: "NOT {{ .pageReadsFirst }} AND (SELECT count() FROM ({{ .pageDaysState }})) > 0"
   body: |
     {{ .pageStateWait }}
@@ -707,57 +709,57 @@
   view: default.krateo_audit_page_state
   definer: page_view
   replace: changed
-  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  needs: [krateo_audit, krateo_audit_page_data_3, page_check_3]
   ready: "(SELECT count() FROM ({{ .pageDaysStateFirst }})) = 0"
   body: |
     {{ .pageStateBoth }}
 
 # First fill of the newest nine days, one INSERT per day, newest day first; idempotent (a row already in the table is not copied again). It runs only
-# while rv_page_2 does not exist: once the refresh runs it heals those days itself, and a second writer would copy rows twice. The Job and the CronJob can
-# run at the same time: `lock` is a fixed query id, so of the statements that carry it (the fills and the creation of rv_page_2) the server runs one at a
-# time, and each fill compares with a table that holds everything the one before it wrote. The statement itself looks for rv_page_2 again: a run may have
+# while rv_page_3 does not exist: once the refresh runs it heals those days itself, and a second writer would copy rows twice. The Job and the CronJob can
+# run at the same time: `lock` is a fixed query id, so of the statements that carry it (the fills and the creation of rv_page_3) the server runs one at a
+# time, and each fill compares with a table that holds everything the one before it wrote. The statement itself looks for rv_page_3 again: a run may have
 # asked its guard before another run created it.
 - name: backfill-recent
   when: auditPageTable
   login: page_ddl
   lock: krateo-audit-page-fill
-  needs: [krateo_audit, krateo_audit_page_data_2]
-  also: "(SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page_2') = 0"
+  needs: [krateo_audit, krateo_audit_page_data_3]
+  also: "(SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page_3') = 0"
   each: "SELECT toString(d) FROM ({{ .pageDaysNewest }}) ORDER BY d DESC"
   query: |
-    INSERT INTO default.krateo_audit_page_data_2 SETTINGS {{ .pageLimits }} SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_2 WHERE toDate(Timestamp) = '@DAY@') AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page_2') = 0
+    INSERT INTO default.krateo_audit_page_data_3 SETTINGS {{ .pageLimits }} SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_3 WHERE toDate(Timestamp) = '@DAY@') AND (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'rv_page_3') = 0
 
 # The refresh and the fill of the older days never write the same day: the limits (pageNewestFrom, pageRefreshFrom, pageOlderTo) are set in one place, in
 # templates/clickhouse-schema.yaml.
-# rv_page_2 starts half an interval after the full one, so that it does not heal a day at the moment in which rv_page of the older set does. Its limits of memory and disk: pageLimits, there too.
-# The two refreshable views start AFTER the first fill, so that page_check_2 holds real differences from its first row on and the alerts stay quiet.
-- name: view-rv_page_2
+# rv_page_3 starts half an interval after the full one, so that it does not heal a day at the moment in which rv_page of the older set does. Its limits of memory and disk: pageLimits, there too.
+# The two refreshable views start AFTER the first fill, so that page_check_3 holds real differences from its first row on and the alerts stay quiet.
+- name: view-rv_page_3
   kind: view
   when: auditPageTable
   login: page_ddl
   lock: krateo-audit-page-fill
-  view: default.rv_page_2
-  target: default.krateo_audit_page_data_2
+  view: default.rv_page_3
+  target: default.krateo_audit_page_data_3
   definer: page_feed
   refresh: "EVERY {{ .pageEvery }} SECOND OFFSET {{ .pageOffset }} SECOND APPEND"
-  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  needs: [krateo_audit, krateo_audit_page_data_3, page_check_3]
   ready: "(SELECT count() FROM ({{ .pageDaysNewest }})) = 0"
   body: |
-    SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE {{ .pageRefreshed }}) WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_2 WHERE {{ .pageHeld }}) SETTINGS max_execution_time = {{ .pageRefreshLimit }}, {{ .pageLimits }}
+    SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE {{ .pageRefreshed }}) WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_3 WHERE {{ .pageHeld }}) SETTINGS max_execution_time = {{ .pageRefreshLimit }}, {{ .pageLimits }}
 
 # The check counts nine days, each of them whole, also in the hour before midnight in which the refresh has let go of the oldest one: it writes no row of the table, and the state has to know.
-- name: view-rv_check_2
+- name: view-rv_check_3
   kind: view
   when: auditPageTable
   login: page_ddl
-  view: default.rv_check_2
-  target: default.page_check_2
+  view: default.rv_check_3
+  target: default.page_check_3
   definer: page_feed
   refresh: "EVERY {{ .pageEvery }} SECOND APPEND"
-  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2]
+  needs: [krateo_audit, krateo_audit_page_data_3, page_check_3]
   ready: "(SELECT count() FROM ({{ .pageDaysNewest }})) = 0"
   body: |
-    SELECT now() AS checked_at, d, sumIf(n, src = 1) AS source_rows, sumIf(n, src = 0) AS page_rows, toInt64(source_rows) - toInt64(page_rows) AS diff FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageCheckFrom }} AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data_2 WHERE toDate(Timestamp) >= {{ .pageCheckFrom }} AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d
+    SELECT now() AS checked_at, d, sumIf(n, src = 1) AS source_rows, sumIf(n, src = 0) AS page_rows, toInt64(source_rows) - toInt64(page_rows) AS diff FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE toDate(Timestamp) >= {{ .pageCheckFrom }} AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.krateo_audit_page_data_3 WHERE toDate(Timestamp) >= {{ .pageCheckFrom }} AND Timestamp < now() - INTERVAL 2 MINUTE GROUP BY d) GROUP BY d
 
 # The older days, from nine days back to auditPage.depthDays, one INSERT per day. Nobody else writes those days (the refresh and its checks look at
 # the newest nine) but another run of the applier, which the `lock` holds back; a stopped fill simply resumes at the next run of the CronJob.
@@ -765,10 +767,10 @@
   when: auditPageTable
   login: page_ddl
   lock: krateo-audit-page-fill
-  needs: [krateo_audit, krateo_audit_page_data_2]
+  needs: [krateo_audit, krateo_audit_page_data_3]
   each: "SELECT toString(d) FROM ({{ .pageDaysOlder }}) ORDER BY d DESC"
   query: |
-    INSERT INTO default.krateo_audit_page_data_2 SETTINGS {{ .pageLimits }} SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_2 WHERE toDate(Timestamp) = '@DAY@')
+    INSERT INTO default.krateo_audit_page_data_3 SETTINGS {{ .pageLimits }} SELECT {{ .pageNames }}, h AS c_hash, rn AS c_rn FROM (SELECT {{ .pageSource }}, {{ .pageIdentity }} AS h, toUInt32(row_number() OVER (PARTITION BY h ORDER BY Timestamp)) AS rn FROM default.krateo_audit WHERE toDate(Timestamp) = '@DAY@') WHERE (h, rn) NOT IN (SELECT c_hash, c_rn FROM default.krateo_audit_page_data_3 WHERE toDate(Timestamp) = '@DAY@')
 
 # The state's text `ready`, where the view does not read the first table. It is made before the switch below and says "not complete" until the switch, so the values change in that one statement.
 # complete_from is the latest of:
@@ -784,7 +786,7 @@
   view: default.krateo_audit_page_state
   definer: page_view
   replace: changed
-  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2, rv_page_2, rv_check_2]
+  needs: [krateo_audit, krateo_audit_page_data_3, page_check_3, rv_page_3, rv_check_3]
   ready: "(SELECT count() FROM ({{ .pageDaysState }})) = 0"
   body: |
     {{ .pageStateReady }}
@@ -801,10 +803,10 @@
   view: default.krateo_audit_page
   definer: page_view
   replace: changed
-  needs: [krateo_audit, krateo_audit_page_data_2, rv_page_2, rv_check_2]
-  ready: "(SELECT count() FROM ({{ .pageDaysNewest }})) = 0 AND (SELECT count() FROM ({{ .pageDaysOlder }})) = 0 AND (SELECT count() FROM default.krateo_audit_page_data_2 WHERE {{ .pageContradicts }}) = 0{{ if eq .pageRead `auto` }} AND (SELECT count() FROM (SELECT DISTINCT checked_at FROM default.page_check_2 ORDER BY checked_at DESC LIMIT 3)) = 3 AND (SELECT count() FROM default.page_check_2 WHERE checked_at IN (SELECT DISTINCT checked_at FROM default.page_check_2 ORDER BY checked_at DESC LIMIT 3) AND diff != 0) = 0{{ end }}"
+  needs: [krateo_audit, krateo_audit_page_data_3, rv_page_3, rv_check_3]
+  ready: "(SELECT count() FROM ({{ .pageDaysNewest }})) = 0 AND (SELECT count() FROM ({{ .pageDaysOlder }})) = 0 AND (SELECT count() FROM default.krateo_audit_page_data_3 WHERE {{ .pageContradicts }}) = 0{{ if eq .pageRead `auto` }} AND (SELECT count() FROM (SELECT DISTINCT checked_at FROM default.page_check_3 ORDER BY checked_at DESC LIMIT 3)) = 3 AND (SELECT count() FROM default.page_check_3 WHERE checked_at IN (SELECT DISTINCT checked_at FROM default.page_check_3 ORDER BY checked_at DESC LIMIT 3) AND diff != 0) = 0{{ end }}"
   body: |
-    SELECT {{ .pageNames }}, c_hash, c_rn FROM default.krateo_audit_page_data_2
+    SELECT {{ .pageNames }}, c_hash, c_rn FROM default.krateo_audit_page_data_3
 
 # After a switch from the first table: the text `both` has done its work and names the first table, which a person may remove later. The same text as above.
 - name: view-krateo_audit_page_state-ready-after
@@ -815,7 +817,7 @@
   view: default.krateo_audit_page_state
   definer: page_view
   replace: changed
-  needs: [krateo_audit, krateo_audit_page_data_2, page_check_2, rv_page_2, rv_check_2]
+  needs: [krateo_audit, krateo_audit_page_data_3, page_check_3, rv_page_3, rv_check_3]
   ready: "(SELECT count() FROM ({{ .pageDaysState }})) = 0"
   body: |
     {{ .pageStateReady }}
@@ -827,7 +829,7 @@
   login: page_ddl
   only: cronjob
   report: "the Audit page table holds more rows than the audit log on these days (see the runbook of the alert sre-audit-page-table-doubled)"
-  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit', 'krateo_audit_page_data_2')) = 2 AND (SELECT count() FROM ({{ .pageDaysDoubled }})) > 0"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name IN ('krateo_audit', 'krateo_audit_page_data_3')) = 2 AND (SELECT count() FROM ({{ .pageDaysDoubled }})) > 0"
   query: |
     SELECT concat('day ', toString(d), ' table ', toString(t), ' audit log ', toString(s)) FROM ({{ .pageDaysDoubled }}) ORDER BY d DESC LIMIT 5
 
@@ -837,11 +839,11 @@
   login: page_ddl
   only: cronjob
   report: "the Audit page table holds rows whose columns are not those of the audit log on these days (docs/audit-page-table.md, Rows with wrong contents)"
-  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data_2') = 1 AND (SELECT count() FROM default.krateo_audit_page_data_2 WHERE {{ .pageContradicts }}) > 0"
+  guard: "SELECT (SELECT count() FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page_data_3') = 1 AND (SELECT count() FROM default.krateo_audit_page_data_3 WHERE {{ .pageContradicts }}) > 0"
   query: |
-    SELECT concat('day ', toString(toDate(Timestamp)), ' rows ', toString(count())) FROM default.krateo_audit_page_data_2 WHERE {{ .pageContradicts }} GROUP BY toDate(Timestamp) ORDER BY toDate(Timestamp) DESC LIMIT 5
+    SELECT concat('day ', toString(toDate(Timestamp)), ' rows ', toString(count())) FROM default.krateo_audit_page_data_3 WHERE {{ .pageContradicts }} GROUP BY toDate(Timestamp) ORDER BY toDate(Timestamp) DESC LIMIT 5
 
-# auditPage.enabled: false (0.1.134): the views of the audit page are removed, those of the first set too. The tables (krateo_audit_page_data_2, page_check_2, and krateo_audit_page_data, page_check
+# auditPage.enabled: false (0.1.134): the views of the audit page are removed, those of the first set too. The tables (krateo_audit_page_data_3, page_check_3, and krateo_audit_page_data, page_check
 # where they are) and krateo_audit stay as they are, and switching the page on again makes the views anew. By name, one statement each, and only while the view exists; DROP VIEW refuses
 # a table. The state goes first, so that no reader is sent to a view that is about to go; then the refreshable ones, so that none is at work while the page's view goes.
 - name: view-krateo_audit_page_state-remove
@@ -851,19 +853,19 @@
   query: |
     DROP VIEW IF EXISTS default.krateo_audit_page_state SYNC
 
-- name: view-rv_page_2-remove
+- name: view-rv_page_3-remove
   when: auditPageOff
   login: page_ddl
-  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_page_2' AND engine = 'MaterializedView'"
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_page_3' AND engine = 'MaterializedView'"
   query: |
-    DROP VIEW IF EXISTS default.rv_page_2 SYNC
+    DROP VIEW IF EXISTS default.rv_page_3 SYNC
 
-- name: view-rv_check_2-remove
+- name: view-rv_check_3-remove
   when: auditPageOff
   login: page_ddl
-  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_check_2' AND engine = 'MaterializedView'"
+  guard: "SELECT count() = 1 FROM system.tables WHERE database = 'default' AND name = 'rv_check_3' AND engine = 'MaterializedView'"
   query: |
-    DROP VIEW IF EXISTS default.rv_check_2 SYNC
+    DROP VIEW IF EXISTS default.rv_check_3 SYNC
 
 - name: view-rv_page-remove
   when: auditPageOff

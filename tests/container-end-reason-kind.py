@@ -10,6 +10,8 @@ chart with its default values, and pods with one container each, made when the c
      at its memory limit (exit code 137). Then the pod is replaced by a new one under a new name, up to three times, each printed as PREMISE NOT MET. Any other end is red.
   1. The reason stands on the stored points of k8s.container.restarts, and it is the one Kubernetes has: OOMKilled for loop and once, Error for exits, none for calm.
   2. A QUERY over these points tells them apart: the restarts have risen and the newest reason is OOMKilled. It names loop and once, not exits and calm.
+     With the reason Error it names exits. loop ends many times, and Kubernetes can call one of these ends Error too (see 0): what Kubernetes said of each end is
+     written down while the test runs, and loop may be named for Error only when Kubernetes said so.
   3. It goes quiet: when once has run on for longer than the query looks back, it is not named any more. The query's 15 and 30 minutes are 4 and 8 here, nothing else.
   4. No gap: k8s.container.ready of loop and exits has a point at least every 60 seconds, grouped by namespace, pod and container, also when the reason changes.
   5. CONTROLS over the same rows: with another word for the reason it names none; without the rise of the restarts it still names once after 3.
@@ -26,6 +28,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -79,6 +82,29 @@ def said(name, seconds=90):
         if reason or time.time() > end:
             return restarts, reason
         time.sleep(2)
+
+
+class Ends(threading.Thread):
+    """Every reason that Kubernetes gives for an end of each pod, read every 3 seconds: {pod: {(restarts, reason)}}. A container here runs for at least 45 seconds between two ends."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.seen, self.reads = {}, 0
+
+    def run(self):
+        while True:
+            try:
+                for p in json.loads(kc("get", "pods", "-o", "json"))["items"]:
+                    s = (p["status"].get("containerStatuses") or [{}])[0]
+                    reason = ((s.get("lastState") or {}).get("terminated") or {}).get("reason")
+                    if reason:
+                        self.seen.setdefault(p["metadata"]["name"], set()).add((s.get("restartCount", 0), reason))
+                self.reads += 1
+            except (SystemExit, Exception):   # one failed reading says nothing; how many there were is printed
+                pass
+            time.sleep(3)
+
+    def said(self, name, word):
+        return any(reason == word for _, reason in self.seen.get(name, set()))
 
 
 def premise():
@@ -176,6 +202,8 @@ def main():
         if not check(wait(240, lambda: int(ch("SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'k8s.container.restarts'")) > 0), "its points arrive"):
             return 1
         start = int(time.time())
+        ends = Ends()
+        ends.start()
         for name, (command, _) in PODS.items():
             kc("apply", "-f", "-", input=json.dumps(pod(name, command)))
 
@@ -194,7 +222,10 @@ def main():
 
         print("--- 2. the query", flush=True)
         check(wait(150, lambda: named() == ["loop", once]), f"2. the query names the containers that passed their memory limit, and only them ({named()})")
-        check(named("Error") == ["exits"], f"2. with the reason Error it names the one that ends with an error ({named('Error')})")
+        errors, loop_too = named("Error"), ends.said("loop", "Error")
+        check("exits" in errors and set(errors) <= {"exits", *(["loop"] if loop_too else [])} and ends.reads >= 10,
+              f"2. with the reason Error it names the one that ends with an error, and loop only when Kubernetes itself called an end of loop Error ({errors}; "
+              f"loop: {sorted(ends.seen.get('loop', []))}, {ends.reads} readings)")
         check(named("made-up") == [], "5. CONTROL: with a word that is no reason it names none")
         first = in_kubernetes(once)[0]
 

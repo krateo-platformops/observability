@@ -71,10 +71,10 @@ After the upgrade it checks:
                      defaults jsonLogs false and logToFile true) where the old one had none, and
                      settings.extraConfig.logger (the same three values) is gone;
        audit-page-state
-                     ClickHouse (0.1.145, from any release with snowplow_reader and hyperdx): snowplow_reader's one GRANT gains SELECT on
-                     default.krateo_audit_page_state and default.page_check_2 at its END; hyperdx's has SELECT on default.page_check_2 in the place
+                     ClickHouse (0.1.145, its names since 0.1.146; from any release before 0.1.145 with snowplow_reader and hyperdx): snowplow_reader's one GRANT gains SELECT on
+                     default.krateo_audit_page_state and default.page_check_3 at its END; hyperdx's has SELECT on default.page_check_3 in the place
                      of default.page_check; page_ddl's, page_feed's and page_view's, where the old release has these three users, go from exactly the
-                     statement of 0.1.129 to 0.1.144 to exactly the fixture's (the table krateo_audit_page_data_2 and its objects). users.d only.
+                     statement of 0.1.129 to 0.1.144 to exactly the fixture's (the table krateo_audit_page_data_3 and its objects). users.d only.
                      Named FIRST, before timestamp-and-trace-times: its suffix is the outermost;
        timestamp-and-trace-times
                      ClickHouse (0.1.143, from any release with snowplow_reader, which has no right on the trace-time lookup table yet):
@@ -2084,8 +2084,8 @@ def _strip_audit_page_table(old, new):
     return problems
 
 
-PAGE_STATE_SUFFIX = ", SELECT ON default.krateo_audit_page_state, SELECT ON default.page_check_2"   # snowplow_reader's
-PAGE_STATE_HYPERDX = (", SELECT ON default.page_check_2", PAGE_HYPERDX_SUFFIX)   # what 0.1.145 has, what was there before
+PAGE_STATE_SUFFIX = ", SELECT ON default.krateo_audit_page_state, SELECT ON default.page_check_3"   # snowplow_reader's
+PAGE_STATE_HYPERDX = (", SELECT ON default.page_check_3", PAGE_HYPERDX_SUFFIX)   # what this version has, what 0.1.144 had
 # the whole statements of 0.1.134 to 0.1.144 (page_ddl before 0.1.134: without the two DROP VIEW at the end, which security-log-table adds)
 PAGE_STATE_BEFORE = {
     "page_ddl": ("GRANT SELECT ON default.krateo_audit, CREATE TABLE, SELECT, INSERT ON default.krateo_audit_page_data, CREATE TABLE, SELECT, INSERT ON default.page_check"
@@ -2096,7 +2096,7 @@ PAGE_STATE_BEFORE = {
 
 
 def _strip_audit_page_state(old, new):
-    """0.1.145 (from any release with snowplow_reader and hyperdx). snowplow_reader's ONE grants item gains its suffix at the end; hyperdx's reads page_check_2 in the
+    """0.1.145, its names since 0.1.146 (from any release before 0.1.145 with snowplow_reader and hyperdx). snowplow_reader's ONE grants item gains its suffix at the end; hyperdx's reads page_check_3 in the
     place of page_check; page_ddl, page_feed and page_view, where the old release has them, hold exactly the fixture's statement, which is then compared as the one of
     0.1.144. Nothing else of the users changes. (Where the old release does not have the three, audit-page-table adds them and compares the whole statement with the
     fixture.) No variable, users.d only. Name this change FIRST: its suffix is the outermost."""
@@ -2107,13 +2107,13 @@ def _strip_audit_page_state(old, new):
         o, n = users(old).get(user), users(new).get(user)
         if o is None:
             continue
-        if n is None or n.get("grants") != fixture.get(user) or "page_check_2" in json.dumps(o.get("grants")):
-            problems.append(f"{user}.grants is {json.dumps((n or {}).get('grants'))[:300]}, want the fixture's, and the old one without page_check_2")
+        if n is None or n.get("grants") != fixture.get(user) or "page_check_3" in json.dumps(o.get("grants")):
+            problems.append(f"{user}.grants is {json.dumps((n or {}).get('grants'))[:300]}, want the fixture's, and the old one without page_check_3")
             continue
         n["grants"] = [{"query": before}]
     was, now = (((users(x).get("hyperdx") or {}).get("grants") or [{}]) for x in (old, new))
-    if len(now) != 1 or now[0].get("query", "").count(PAGE_STATE_HYPERDX[0]) != 1 or "page_check_2" in json.dumps(was):
-        problems.append(f"hyperdx.grants is {json.dumps(now)[:300]}, want SELECT on page_check_2 once, and the old one without it")
+    if len(now) != 1 or now[0].get("query", "").count(PAGE_STATE_HYPERDX[0]) != 1 or "page_check_3" in json.dumps(was):
+        problems.append(f"hyperdx.grants is {json.dumps(now)[:300]}, want SELECT on page_check_3 once, and the old one without it")
     else:
         now[0]["query"] = now[0]["query"].replace(*PAGE_STATE_HYPERDX)
     return problems + _strip_end_suffix_grants(old, new, {"snowplow_reader": PAGE_STATE_SUFFIX})
@@ -2830,7 +2830,7 @@ def self_test():
                 apt_users(n)[user]["grants"] = copy.deepcopy(apt_fixture[user])
         for user, new_ in (("snowplow_reader", lambda q: q + PAGE_STATE_SUFFIX), ("hyperdx", lambda q: q.replace(*PAGE_STATE_HYPERDX[::-1]))):
             g = apt_users(n)[user]["grants"][0]
-            if user not in leave and "page_check_2" not in g["query"]:
+            if user not in leave and "page_check_3" not in g["query"]:
                 g["query"] = new_(g["query"])
         fn(n)
         return n
@@ -3959,10 +3959,10 @@ def wait_stack(kube):
 
 
 def page_view(kube):
-    """The audit page's view as it is: (reads the prepared table of 0.1.145, reads any prepared table, its columns)."""
+    """The audit page's view as it is: (reads the prepared table of 0.1.146, reads any prepared table, its columns)."""
     q = ch(kube, "SELECT create_table_query FROM system.tables WHERE database = 'default' AND name = 'krateo_audit_page'")
     cols = ch(kube, "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.columns WHERE database = 'default' AND table = 'krateo_audit_page' ORDER BY position)")
-    return "krateo_audit_page_data_2" in q, "krateo_audit_page_data" in q, cols.strip()
+    return "krateo_audit_page_data_3" in q, "krateo_audit_page_data" in q, cols.strip()
 
 
 def schema_runs_until(kube, label, done):
@@ -3987,8 +3987,8 @@ def and_back(kube, old, new, values, no_roll):
     data = lambda: ch_snapshot(kube)["data"]
     rows = lambda: ch(kube, "SELECT (SELECT count() FROM default.krateo_audit_page), (SELECT count() FROM default.krateo_audit)").split()
     before, seen = data(), {}
-    # whether a chart makes the table of 0.1.145 or the one before it
-    second = lambda chart: "krateo_audit_page_data_2" in (pathlib.Path(chart) / "files" / "clickhouse-schema.yaml").read_text()
+    # whether a chart makes the table of 0.1.146 or an older one
+    second = lambda chart: "krateo_audit_page_data_3" in (pathlib.Path(chart) / "files" / "clickhouse-schema.yaml").read_text()
     schema_runs_until(kube, "before the way back", lambda: page_view(kube)[0])
     seen["new"] = page_view(kube)
     check(seen["new"][0] and "c_gap_" not in seen["new"][2], f"before the way back: the page's view names the table's columns ({seen['new']})")
