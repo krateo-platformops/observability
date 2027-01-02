@@ -868,7 +868,21 @@ type: application
 # default.security_reads_check, filled every five minutes by a second view. docs/alerts.md.
 # 0.1.144 (also): global.otelRetention.securityLogOrdinaryDays is 180 by default (was 366). It applies to a table that is created; one that exists is not altered, and the schema Job writes one WARN line.
 # Way back from 0.1.144: with the record off, as from any version. With the record on, switch it off on 0.1.144 first (docs/security-log-table.md, "Going back to an earlier version"): an earlier version does not render with the two roles in the values.
-version: 0.1.144
+# 0.1.145: the view krateo_audit_page_state: one row that says whether krateo_audit_page reads the prepared table (reads_table), from when that table holds every record of krateo_audit (complete_from) and which set of columns the view offers (columns_version). Whoever reads the
+# page's view asks it first and reads krateo_audit for a period that starts earlier (docs/audit-page-table.md, "Which of the two a reader asks"). Without a reader of the new view nothing else changes.
+# 0.1.145 (also): 24 more columns for the Audit page, in a second table, krateo_audit_page_data_2, with page_check_2, rv_page_2 and rv_check_2. The schema Job fills it beside krateo_audit_page_data, day by day; krateo_audit_page reads the older table until
+# every day is filled and checked, then one statement changes the view and what krateo_audit_page_state says (columns_version 2). A new installation has the second table only. The older one is never removed by the chart and is kept current until a person
+# removes it: plan the disk of a second table (docs/audit-page-table.md, "The two tables"). The columns, the order key and the indexes are in files/audit-page-table.yaml. The three alerts about the table read page_check_2.
+# 0.1.145 (ClickHouse): users.d text only, no new variable: snowplow_reader gains SELECT on the new view and on page_check_2; hyperdx reads page_check_2 in the place of page_check; page_feed and page_view gain the second table and its check table, page_view
+# also SELECT on page_check and SHOW TABLES on krateo_audit_page; page_ddl makes the second set of objects, and of the older set it may read and fill the table and remove the two refreshable views.
+# 0.1.145 (limits): a fill and a refresh of the second table take at most 2 GiB of memory, and the table takes no insert while less than 3 GiB of the disk are free; krateo_audit has no such limit. krateo_audit_page_state covers nine whole days by the check, in
+# which missing and doubled rows show within one interval, and says "not complete" when the newest check is three intervals old (at least a minute): records younger than two minutes and three intervals are not part of what it says. Have twice the size of the
+# older table plus 3 GiB free before the update (docs/audit-page-table.md, "Memory and disk" and "Which of the two a reader asks").
+# 0.1.145: auditPage.refreshSeconds is 10 to 120 (up to 600 before). A higher value is refused: lower it before the update.
+# Way back from 0.1.145: an earlier version puts its own view over the older table back in its first schema run, or, when one of that table's newest three checks found a difference (a late record), in a later run of the
+# CronJob. Until then every question to krateo_audit_page fails (error 497, never a short answer), and the reader asks krateo_audit. With the older table removed, or to avoid the gap, set
+# auditPage.read: source before it (docs/audit-page-table.md, "The way back, piece by piece").
+version: 0.1.145
 appVersion: "3.8.0"
 dependencies:
   - name: clickstack

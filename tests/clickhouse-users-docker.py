@@ -113,7 +113,8 @@ USERS = {
     "snowplow_reader": ("CLICKHOUSE_USER_SNOWPLOW_READER_SHA256", "clickhouse-snowplow-reader-credentials",
                         "portal_reader_snowplow", d(*TELEMETRY6, "krateo_slo_daily", "krateo_maintenance_windows", *PORTAL_ROLLUPS,
                           "krateo_audit_page", "page_check",   # 0.1.129: the Audit page's view and its check table
-                          "otel_traces_trace_id_ts")),   # 0.1.143: ids, start and end of each trace
+                          "otel_traces_trace_id_ts",   # 0.1.143: ids, start and end of each trace
+                          "krateo_audit_page_state", "page_check_2")),   # 0.1.145: from when the Audit page's table is complete, and the check of the new one
     "analyst": ("CLICKHOUSE_USER_ANALYST_SHA256", "clickhouse-analyst-credentials", "analyst",
                 {**d("otel_logs", "otel_traces", "otel_metrics_gauge", "otel_metrics_sum", "otel_metrics_histogram",
                      "otel_metrics_exponential_histogram", "otel_metrics_summary", "krateo_audit"),
@@ -156,7 +157,7 @@ USERS = {
                     {**d(*OTEL_TABLES, privs="SELECT, INSERT, CREATE TABLE"),
                      "default.otel_traces_trace_id_ts_mv": "CREATE VIEW"}),
     "hyperdx": ("CLICKHOUSE_USER_HYPERDX_SHA256", "clickhouse-hyperdx-credentials", "hyperdx",
-                {**d(*TELEMETRY6, "krateo_maintenance_windows", "page_check", "security_log_check"), "system.data_skipping_indices": "SELECT"}),   # page_check: the page alerts
+                {**d(*TELEMETRY6, "krateo_maintenance_windows", "page_check_2", "security_log_check"), "system.data_skipping_indices": "SELECT"}),   # page_check_2: the page alerts
     "slo_rollup": ("CLICKHOUSE_USER_SLO_ROLLUP_SHA256", "clickhouse-slo-rollup-credentials", "default",
                    {**d("otel_metrics_sum", "otel_metrics_histogram", "krateo_maintenance_windows"),
                     "default.krateo_slo_daily": "SELECT, INSERT, CREATE TABLE, ALTER MODIFY TTL, ALTER ADD COLUMN, ALTER MODIFY ORDER BY",
@@ -234,14 +235,19 @@ USERS = {
     # views, reads the audit table, writes the page's table and its check table; page_view: the page's view reads both) and the schema applier's second
     # login, which creates and fills them. chart_ddl may create krateo_audit and never reads it.
     "page_feed": ("CLICKHOUSE_USER_PAGE_FEED_SHA256", "clickhouse-page-feed-credentials", "default",
-                  {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT, INSERT", "default.page_check": "SELECT, INSERT"}),
+                  {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT, INSERT", "default.page_check": "SELECT, INSERT",
+                   "default.krateo_audit_page_data_2": "SELECT, INSERT", "default.page_check_2": "SELECT, INSERT"}),   # 0.1.145: the table with more columns
     "page_view": ("CLICKHOUSE_USER_PAGE_VIEW_SHA256", "clickhouse-page-view-credentials", "default",
-                  {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT"}),
+                  {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT", "default.page_check": "SELECT",
+                   "default.krateo_audit_page_data_2": "SELECT", "default.page_check_2": "SELECT",
+                   "default.krateo_audit_page": "SHOW TABLES"}),   # 0.1.145: the state reads the view's definition
     "page_ddl": ("CLICKHOUSE_USER_PAGE_DDL_SHA256", "clickhouse-page-ddl-credentials", "default",
-                 {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data": "SELECT, INSERT, CREATE TABLE",
-                  "default.page_check": "SELECT, INSERT, CREATE TABLE",
+                 {"default.krateo_audit": "SELECT", "default.krateo_audit_page_data_2": "SELECT, INSERT, CREATE TABLE",
+                  "default.page_check_2": "SELECT, INSERT, CREATE TABLE",
+                  "default.krateo_audit_page_data": "SELECT, INSERT", "default.page_check": "SELECT", "default.rv_page": "DROP VIEW", "default.rv_check": "DROP VIEW",   # the older set: kept going, never made
                   "default.krateo_audit_page": "CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT",
-                  **{f"default.{v}": "CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT" for v in ("rv_page", "rv_check")},
+                  "default.krateo_audit_page_state": "CREATE VIEW, DROP VIEW",
+                  **{f"default.{v}": "CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT" for v in ("rv_page_2", "rv_check_2")},
                   "page_feed": "SET DEFINER", "page_view": "SET DEFINER"}),
     # The table for security logs (0.1.134, docs/security-log-table.md, tests/security-log-table-docker.py proves it): the collector's login writes and
     # cannot read, the reader reads and cannot write, the DEFINER of the check view reads two columns.
@@ -439,10 +445,11 @@ def check_render(root, docs):
                      and not (user == "audit_sealer" and o == "default.krateo_audit_seal" and p == "ALTER MODIFY SETTING")
                      and not (user == "chart_ddl" and o == "default.krateo_audit_seal" and p == SEAL_COLUMNS_RIGHT)
                      # the one exception besides: page_ddl keeps the page's VIEW (krateo_audit_page, named exactly) in step with the chart: no table of the audit
-                     # log (krateo_audit, krateo_audit_worm, krateo_audit_seal, ...) and not krateo_audit_page_data
+                     # log (krateo_audit, krateo_audit_worm, krateo_audit_seal, ...) and not krateo_audit_page_data or krateo_audit_page_data_2
                      and not (user == "page_ddl" and o == "default.krateo_audit_page"
-                              and p in ("DROP VIEW", "ALTER VIEW MODIFY QUERY", "ALTER MODIFY COMMENT"))]
-        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING and chart_ddl's four columns on the seal table, and page_ddl's DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT on the view krateo_audit_page)")
+                              and p in ("DROP VIEW", "ALTER VIEW MODIFY QUERY", "ALTER MODIFY COMMENT"))
+                     and not (user == "page_ddl" and o == "default.krateo_audit_page_state" and p == "DROP VIEW")]
+        check(not audit_bad, f"{user}: no ALTER/DROP/TRUNCATE on an audit table (but for the sealer's ALTER MODIFY SETTING and chart_ddl's four columns on the seal table, and page_ddl's DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT on the view krateo_audit_page, and its DROP VIEW on krateo_audit_page_state)")
         if user != "audit_sealer":
             check("INSERT" not in got.get("default.krateo_audit_seal", set())
                   and "INSERT" not in got.get("default.krateo_audit_worm", set()),
@@ -551,7 +558,7 @@ def check_render(root, docs):
 DEFAULT_OPEN_VAR = "CLICKHOUSE_USER_DEFAULT_SHA256_OPEN"
 
 
-SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page ")
+SCHEMA_STATEMENT = re.compile(r"(CREATE DATABASE|CREATE TABLE|CREATE MATERIALIZED VIEW) IF NOT EXISTS |ALTER TABLE default\.otel_\w+ MODIFY SETTING non_replicated_deduplication_window = |ALTER TABLE default\.otel_logs ADD COLUMN IF NOT EXISTS TimestampTime |ALTER TABLE [\w.]+ MODIFY (QUERY|COMMENT|REFRESH)|INSERT INTO default\.krateo_audit_page_data(_2)? SETTINGS max_memory_usage = \d+, max_bytes_before_external_sort = \d+, max_bytes_ratio_before_external_sort = 0, min_free_disk_space_for_temporary_data = \d+ SELECT |CREATE OR REPLACE VIEW default\.krateo_audit_page(_state)? ")
 # The step for the seal table's four columns (0.1.140), whole: another column or another change in it is refused.
 SEAL_COLUMNS_STEP = """ALTER TABLE default.krateo_audit_seal
     ADD COLUMN IF NOT EXISTS seal_form UInt8 DEFAULT 1,

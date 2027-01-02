@@ -82,7 +82,7 @@
     ],
     "hyperdx": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows, SELECT ON default.page_check, SELECT ON default.security_log_check"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON system.data_skipping_indices, SELECT ON default.krateo_maintenance_windows, SELECT ON default.page_check_2, SELECT ON default.security_log_check"
       }
     ],
     "llm_usage_ddl": [
@@ -122,17 +122,17 @@
     ],
     "page_ddl": [
       {
-        "query": "GRANT SELECT ON default.krateo_audit, CREATE TABLE, SELECT, INSERT ON default.krateo_audit_page_data, CREATE TABLE, SELECT, INSERT ON default.page_check, CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON default.krateo_audit_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_check, SET DEFINER ON page_feed, SET DEFINER ON page_view, DROP VIEW ON default.rv_page, DROP VIEW ON default.rv_check"
+        "query": "GRANT SELECT ON default.krateo_audit, SELECT, INSERT ON default.krateo_audit_page_data, SELECT ON default.page_check, CREATE TABLE, SELECT, INSERT ON default.krateo_audit_page_data_2, CREATE TABLE, SELECT, INSERT ON default.page_check_2, CREATE VIEW, DROP VIEW, ALTER VIEW MODIFY QUERY, ALTER MODIFY COMMENT ON default.krateo_audit_page, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_page_2, CREATE VIEW, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, ALTER MODIFY COMMENT ON default.rv_check_2, SET DEFINER ON page_feed, SET DEFINER ON page_view, DROP VIEW ON default.rv_page, DROP VIEW ON default.rv_check, DROP VIEW ON default.rv_page_2, DROP VIEW ON default.rv_check_2, CREATE VIEW, DROP VIEW ON default.krateo_audit_page_state"
       }
     ],
     "page_feed": [
       {
-        "query": "GRANT SELECT ON default.krateo_audit, SELECT, INSERT ON default.krateo_audit_page_data, SELECT, INSERT ON default.page_check"
+        "query": "GRANT SELECT ON default.krateo_audit, SELECT, INSERT ON default.krateo_audit_page_data, SELECT, INSERT ON default.page_check, SELECT, INSERT ON default.krateo_audit_page_data_2, SELECT, INSERT ON default.page_check_2"
       }
     ],
     "page_view": [
       {
-        "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_page_data"
+        "query": "GRANT SELECT ON default.krateo_audit, SELECT ON default.krateo_audit_page_data, SELECT ON default.page_check, SELECT ON default.krateo_audit_page_data_2, SELECT ON default.page_check_2, SHOW TABLES ON default.krateo_audit_page"
       }
     ],
     "portal_rollup": [
@@ -172,7 +172,7 @@
     ],
     "snowplow_reader": [
       {
-        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m, SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream, SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows, SELECT ON default.krateo_audit_page, SELECT ON default.page_check, SELECT ON default.otel_traces_trace_id_ts"
+        "query": "GRANT SELECT ON default.otel_logs, SELECT ON default.otel_traces, SELECT ON default.otel_metrics_gauge, SELECT ON default.otel_metrics_sum, SELECT ON default.otel_metrics_histogram, SELECT ON default.krateo_audit, SELECT ON default.krateo_slo_daily, SELECT ON default.krateo_portal_error_1m, SELECT ON default.krateo_portal_usage_1m, SELECT ON default.krateo_portal_hist_1m, SELECT ON default.krateo_portal_log_stream, SELECT ON default.krateo_portal_log_services, SELECT ON default.krateo_maintenance_windows, SELECT ON default.krateo_audit_page, SELECT ON default.page_check, SELECT ON default.otel_traces_trace_id_ts, SELECT ON default.krateo_audit_page_state, SELECT ON default.page_check_2"
       }
     ],
     "sse_proxy": [
@@ -320,7 +320,7 @@
       "GRANT SELECT ON default.otel_metrics_histogram TO hyperdx",
       "GRANT SELECT ON default.otel_metrics_sum TO hyperdx",
       "GRANT SELECT ON default.otel_traces TO hyperdx",
-      "GRANT SELECT ON default.page_check TO hyperdx",
+      "GRANT SELECT ON default.page_check_2 TO hyperdx",
       "GRANT SELECT ON default.security_log_check TO hyperdx",
       "GRANT SELECT ON system.data_skipping_indices TO hyperdx"
     ],
@@ -371,21 +371,32 @@
     "page_ddl": [
       "GRANT SELECT ON default.krateo_audit TO page_ddl",
       "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, CREATE VIEW, DROP VIEW ON default.krateo_audit_page TO page_ddl",
-      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_page_data TO page_ddl",
-      "GRANT SELECT, INSERT, CREATE TABLE ON default.page_check TO page_ddl",
-      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW, DROP VIEW ON default.rv_check TO page_ddl",
-      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW, DROP VIEW ON default.rv_page TO page_ddl",
+      "GRANT SELECT, INSERT ON default.krateo_audit_page_data TO page_ddl",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.krateo_audit_page_data_2 TO page_ddl",
+      "GRANT CREATE VIEW, DROP VIEW ON default.krateo_audit_page_state TO page_ddl",
+      "GRANT SELECT ON default.page_check TO page_ddl",
+      "GRANT SELECT, INSERT, CREATE TABLE ON default.page_check_2 TO page_ddl",
+      "GRANT DROP VIEW ON default.rv_check TO page_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW, DROP VIEW ON default.rv_check_2 TO page_ddl",
+      "GRANT DROP VIEW ON default.rv_page TO page_ddl",
+      "GRANT ALTER MODIFY COMMENT, ALTER VIEW MODIFY QUERY, ALTER VIEW MODIFY REFRESH, CREATE VIEW, DROP VIEW ON default.rv_page_2 TO page_ddl",
       "GRANT SET DEFINER ON page_feed TO page_ddl",
       "GRANT SET DEFINER ON page_view TO page_ddl"
     ],
     "page_feed": [
       "GRANT SELECT ON default.krateo_audit TO page_feed",
       "GRANT SELECT, INSERT ON default.krateo_audit_page_data TO page_feed",
-      "GRANT SELECT, INSERT ON default.page_check TO page_feed"
+      "GRANT SELECT, INSERT ON default.krateo_audit_page_data_2 TO page_feed",
+      "GRANT SELECT, INSERT ON default.page_check TO page_feed",
+      "GRANT SELECT, INSERT ON default.page_check_2 TO page_feed"
     ],
     "page_view": [
       "GRANT SELECT ON default.krateo_audit TO page_view",
-      "GRANT SELECT ON default.krateo_audit_page_data TO page_view"
+      "GRANT SHOW TABLES ON default.krateo_audit_page TO page_view",
+      "GRANT SELECT ON default.krateo_audit_page_data TO page_view",
+      "GRANT SELECT ON default.krateo_audit_page_data_2 TO page_view",
+      "GRANT SELECT ON default.page_check TO page_view",
+      "GRANT SELECT ON default.page_check_2 TO page_view"
     ],
     "portal_rollup": [
       "GRANT SELECT, INSERT, ALTER DELETE, ALTER TTL, CREATE TABLE ON default.krateo_portal_error_1m TO portal_rollup",
@@ -435,6 +446,7 @@
     "snowplow_reader": [
       "GRANT SELECT ON default.krateo_audit TO snowplow_reader",
       "GRANT SELECT ON default.krateo_audit_page TO snowplow_reader",
+      "GRANT SELECT ON default.krateo_audit_page_state TO snowplow_reader",
       "GRANT SELECT ON default.krateo_maintenance_windows TO snowplow_reader",
       "GRANT SELECT ON default.krateo_portal_error_1m TO snowplow_reader",
       "GRANT SELECT ON default.krateo_portal_hist_1m TO snowplow_reader",
@@ -448,7 +460,8 @@
       "GRANT SELECT ON default.otel_metrics_sum TO snowplow_reader",
       "GRANT SELECT ON default.otel_traces TO snowplow_reader",
       "GRANT SELECT ON default.otel_traces_trace_id_ts TO snowplow_reader",
-      "GRANT SELECT ON default.page_check TO snowplow_reader"
+      "GRANT SELECT ON default.page_check TO snowplow_reader",
+      "GRANT SELECT ON default.page_check_2 TO snowplow_reader"
     ],
     "sse_proxy": [
       "GRANT SELECT ON default.krateo_audit TO sse_proxy",

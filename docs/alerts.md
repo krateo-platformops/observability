@@ -1923,10 +1923,10 @@ The runbook query lists the windows; how to close one is in [maintenance-windows
 ## `sre-audit-page-table-behind`, `sre-audit-page-table-doubled`, `sre-audit-page-check-stopped` (0.1.129)
 
 Three alerts (High, `Ignore`) for the table behind the portal's Audit page ([audit-page-table.md](audit-page-table.md)), rendered with the gate `auditPage`
-(`auditPage.enabled`, the schema applier and ClickHouse on) and `defaultAlerts.containerLogs`. Each `where` only gates on a subquery of `page_check`, the small table the
+(`auditPage.enabled`, the schema applier and ClickHouse on) and `defaultAlerts.containerLogs`. Each `where` only gates on a subquery of `page_check_2` (up to 0.1.144 `page_check`), the small table the
 second refreshable view fills (`hyperdx` may read it), and on container-log rows being present. `-behind`: a day differed between `krateo_audit` and the table in each of the
-newest ten checks (the refresh is stopped or failing, and the page is stale while it reads the table; or the table holds more rows). `-doubled`: a day holds more rows in the table than in the source in the
-last five minutes (rows may have been copied twice; nothing heals this by itself, and the runbook asks for the comparison before anything is rebuilt). `-check-stopped`: the newest check is older than five minutes, or there is none and the table is older than `auditPage.firstFillMinutes` (60 by default; an empty `page_check` is quiet until then, because the schema applier starts the check after the first fill). The audit log itself is
+newest ten checks, from 23:00 on without the oldest of the nine days (the refresh is stopped or failing, and the page is stale while it reads the table; or the table holds more rows). `-doubled`: a day holds more rows in the table than in the source in the
+last five minutes (rows may have been copied twice; nothing heals this by itself, and the runbook asks for the comparison before anything is rebuilt). `-check-stopped`: the newest check is older than five minutes, or there is none and the table is older than `auditPage.firstFillMinutes` (60 by default; an empty `page_check_2` is quiet until then, because the schema applier starts the check after the first fill). While `page_check_2` does not exist yet, during an update, the question ends with an error and HyperDX leaves the alert's state as it is ([audit-page-table.md](audit-page-table.md#alerts)). The audit log itself is
 never touched; the runbooks give the queries and the way back: the page reads `krateo_audit` itself ([why not `auditPage.read: source`](audit-page-table.md#the-way-back-piece-by-piece)).
 
 ## `sre-security-reads-not-recorded` and `sre-security-reads-expiry-too-short` (0.1.144)

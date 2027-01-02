@@ -12,6 +12,7 @@
 # And tests/security-log-table-docker.py (0.1.134, docs/security-log-table.md): the table for security logs, its logins, its expiry and its check.
 # And tests/audit-retention-docker.py (0.1.139, docs/audit-retention.md): the line and the alert when krateo_audit has another limit than set.
 # And tests/schema-two-runs-docker.py (0.1.140, docs/configuration.md): two runs of the schema applier do not change the schema at the same time.
+# In a job of its own, the same test from the table of 0.1.144 to the one of this version, back and forward (0.1.145, docs/audit-page-table.md).
 # And, in a job of its own, tests/seal-columns-docker.py (0.1.140, docs/configuration.md): the seal table can take four more columns.
 #
 # A separate workflow, like check-sandbox-verdict: lint.yaml is the org-wide canonical chart lint.
@@ -117,6 +118,57 @@ jobs:
         env:
           SCHEMA_REPLICATED: "1"
         run: python3 tests/schema-two-runs-docker.py .
+
+  # When is the audit page's table complete, in every state of the table, on a server in UTC and on one in another time zone (docs/audit-page-table.md). In a job of its own: it waits a lot.
+  audit-page-state:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The state of the audit page's table on ClickHouse 26.10.3.7
+        env:
+          AUDIT_PAGE_STATE: "UTC,Asia/Kolkata"
+        run: python3 tests/audit-page-table-docker.py .
+
+  # From the table of 0.1.144 to this one, back and forward (docs/audit-page-table.md, "The two tables"). In a job of its own: it waits a lot, and it reads that version from the history.
+  audit-page-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      - name: The chart krateo-observability 0.1.144 (its commit on main)
+        run: |
+          mkdir "$RUNNER_TEMP/before"
+          git archive 1acd8564e35e26166ccf254a31271bdb3d675786 charts/krateo-observability | tar -x -C "$RUNNER_TEMP/before"
+      - name: From the older table to the second one, back and forward, on ClickHouse 26.10.3.7
+        run: AUDIT_PAGE_FROM="$RUNNER_TEMP/before" python3 tests/audit-page-table-docker.py .
+      - name: The same on a Replicated default database
+        env:
+          AUDIT_PAGE_REPLICATED: "1"
+        run: AUDIT_PAGE_FROM="$RUNNER_TEMP/before" python3 tests/audit-page-table-docker.py .
 
   # The seal table is made by the released versions of krateo-audit-worm, so this job reads their tags, and krateo-observability-0.1.139 for the way back.
   seal-columns:

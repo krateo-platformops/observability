@@ -344,11 +344,11 @@ def way_back(srv, v, old, count):
     srv.load_schema(cm)
     since = P.mark(srv)
     rc, log = srv.apply()
-    # From 0.1.138 to 0.1.142 the page's view had four columns c_gap_*: a version of that time puts its own view back, once, and nothing else.
-    want = 1 if "c_gap_count" in json.dumps(cm) else 0
-    what = P.ddl_what(srv, since)
-    check(rc == 0 and P.ddl_since(srv, since) == str(want) and what.startswith("Create page_ddl: CREATE OR REPLACE VIEW default.krateo_audit_page DEFINER" if want else ""),
-          f"{v} 7: the schema Job of the version before changes {'the page view and nothing else' if want else 'nothing'} (rc {rc}, DDL {what or 'none'})")
+    # A version before 0.1.145 makes its own table of the Audit page and its views, as the login page_ddl (docs/audit-page-table.md, "The way back"): not this test's subject.
+    srv.s("SYSTEM FLUSH LOGS")
+    own = srv.s("SELECT count() FROM system.query_log WHERE user = 'chart_ddl' AND type = 'QueryFinish' AND query_kind IN ('Create', 'Alter', 'Drop', 'Rename') "
+                f"AND event_time_microseconds >= toDateTime64('{since}', 6)")
+    check(rc == 0 and own == "0", f"{v} 7: the schema Job of the version before changes nothing but the Audit page's own objects (rc {rc}, other DDL {own}, first statements: {P.ddl_what(srv, since) or 'none'})")
     again = P.mark(srv)
     rc, _ = srv.apply()
     P.no_ddl(srv, again, rc, f"{v} 7: its second run changes nothing")

@@ -1,0 +1,81 @@
+# The Audit page's prepared table krateo_audit_page_data_2 (docs/audit-page-table.md): its columns, its order key and its indexes. This is the one place for all three. The statement that makes the table,
+# the two fills, the refresh, the view over the table, the view over krateo_audit, the check of the contents and the numbers of columns_version are all built from it (templates/clickhouse-schema.yaml).
+#   orderBy  the order key
+#   indexes  lines of the CREATE TABLE, for example "INDEX idx_x c_x TYPE set(0) GRANULARITY 4"
+#   columns  name, type, and expr: what it is in krateo_audit (left out: the column of the same name). codec: another one than ZSTD(1).
+#     set    the number of columns_version from which on the view has it (left out: 1). A new column gets the next number, never one that is out: a reader relies on what a number means.
+#     id     what stands for the column in c_hash, a row's identity (left out: expr). An expr that changes later keeps the old text as its id: with another identity the rows of the last
+#            days would be copied a second time. The check of the contents compares c_hash with the stored columns, so it finds the rows that were copied under another expr.
+# A change of the type of a column, of the key or of the indexes reaches a new table only: a table that is there is not altered. c_hash and c_rn are added by the template.
+orderBy: "(toStartOfFiveMinutes(Timestamp), ScopeName, Timestamp)"
+indexes: []
+columns:
+  - {name: Timestamp, type: DateTime64(9), codec: "Delta(8), ZSTD(1)", id: toUnixTimestamp64Nano(Timestamp)}
+  - {name: ScopeName, type: LowCardinality(String)}
+  - {name: TraceId, type: String}
+  - {name: c_action, type: LowCardinality(String), expr: "LogAttributes['krateo.action']"}
+  - {name: c_phase, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.record_phase']"}
+  - {name: c_request_id, type: String, expr: "LogAttributes['krateo.audit.request_id']"}
+  - {name: c_outcome_a, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.outcome']"}
+  - {name: c_outcome_b, type: LowCardinality(String), expr: "LogAttributes['outcome']"}
+  - {name: c_source_event_id, type: String, expr: "LogAttributes['krateo.audit.source_event.id']"}
+  - {name: c_idp_client, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.identity_provider.client_id']"}
+  - {name: c_session_hash, type: String, expr: "LogAttributes['krateo.audit.identity_provider.session_sha256']"}
+  - {name: c_idp_realm, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.identity_provider.realm']"}
+  - {name: c_idp_error_code, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.identity_provider.error_code']"}
+  - {name: c_idp_broker, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.identity_provider.broker']"}
+  - {name: c_ns, type: LowCardinality(String), expr: "LogAttributes['k8s.namespace.name']"}
+  - {name: c_resource, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.object_ref.resource']"}
+  - {name: c_kind, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.object_ref.kind']"}
+  - {name: c_subresource, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.object_ref.subresource']"}
+  - {name: c_k8s_resource, type: LowCardinality(String), expr: "LogAttributes['k8s.resource.resource']"}
+  - {name: c_k8s_group, type: LowCardinality(String), expr: "LogAttributes['k8s.resource.group']"}
+  - {name: c_k8s_kind, type: LowCardinality(String), expr: "LogAttributes['k8s.resource.kind']"}
+  - {name: c_k8s_name, type: String, expr: "LogAttributes['k8s.resource.name']"}
+  - {name: c_method, type: LowCardinality(String), expr: "LogAttributes['http.request.method']"}
+  - {name: c_verb, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.verb']"}
+  - {name: c_status_code, type: LowCardinality(String), expr: "LogAttributes['http.response.status_code']"}
+  - {name: c_denial_reason, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.denial_reason']"}
+  - {name: c_status_reason, type: String, expr: "LogAttributes['krateo.audit.status_reason']"}
+  - {name: c_incomplete, type: String, expr: "LogAttributes['krateo.audit.incomplete']"}
+  - {name: c_no_trace_context, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.no_trace_context']"}
+  - {name: c_dry_run, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.dry_run']"}
+  - {name: c_user_name, type: String, expr: "LogAttributes['user.name']"}
+  - {name: c_affected_uid, type: String, expr: "LogAttributes['krateo.audit.affected_user.uid']"}
+  - {name: c_affected_name, type: String, expr: "LogAttributes['krateo.audit.affected_user.name']"}
+  - {name: c_membership_group, type: String, expr: "LogAttributes['krateo.audit.membership.group']"}
+  - {name: c_pam_grant_id, type: String, expr: "LogAttributes['krateo.audit.pam.grant_id']"}
+  - {name: c_approver_name, type: String, expr: "LogAttributes['krateo.audit.approver.user.name']"}
+  - {name: c_credential_type, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.credential.type']"}
+  - {name: c_changed_fields, type: String, expr: "if(LogAttributes['krateo.action'] = 'audit.gap', toJSONString([LogAttributes['krateo.audit.gap.count'], LogAttributes['krateo.audit.gap.first_unix_nano'], LogAttributes['krateo.audit.gap.last_unix_nano'], LogAttributes['krateo.audit.gap.reason']]), LogAttributes['krateo.audit.changed_fields'])"}
+  - {name: c_object_name, type: String, expr: "LogAttributes['krateo.audit.object_ref.name']"}
+  - {name: c_api_group, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.object_ref.api_group']"}
+  - {name: c_scopekind, type: LowCardinality(String), expr: "LogAttributes['krateo.audit.object_ref.scope']"}
+  - {name: c_server_address, type: LowCardinality(String), expr: "LogAttributes['server.address']"}
+  - {name: c_url_path, type: LowCardinality(String), expr: "LogAttributes['url.path']"}
+  - {name: c_repeated_count, type: String, expr: "LogAttributes['krateo.audit.repeated.count']"}
+  # set 2 (0.1.145): who acted and decided, and what an access, account, grant or approval record says
+  - {name: c_access_basis, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.basis']"}
+  - {name: c_access_recipients, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.recipients']"}
+  - {name: c_access_recipients_before, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.recipients_before']"}
+  - {name: c_access_recipients_before_count, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.recipients_before_count']"}
+  - {name: c_access_recipients_count, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.recipients_count']"}
+  - {name: c_access_role_kind, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.role_kind']"}
+  - {name: c_access_role_name, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.role_name']"}
+  - {name: c_access_rules_added_count, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.rules_added_count']"}
+  - {name: c_access_rules_removed_count, type: String, set: 2, expr: "LogAttributes['krateo.audit.access.rules_removed_count']"}
+  - {name: c_account_groups, type: String, set: 2, expr: "LogAttributes['krateo.audit.account.groups']"}
+  - {name: c_account_groups_before, type: String, set: 2, expr: "LogAttributes['krateo.audit.account.groups_before']"}
+  - {name: c_account_groups_before_count, type: String, set: 2, expr: "LogAttributes['krateo.audit.account.groups_before_count']"}
+  - {name: c_account_groups_count, type: String, set: 2, expr: "LogAttributes['krateo.audit.account.groups_count']"}
+  - {name: c_acted_by_name, type: String, set: 2, expr: "LogAttributes['krateo.audit.acted_by.name']"}
+  - {name: c_acted_by_program, type: LowCardinality(String), set: 2, expr: "LogAttributes['krateo.audit.acted_by.program']"}
+  - {name: c_actor_class, type: LowCardinality(String), set: 2, expr: "LogAttributes['krateo.audit.actor_class']"}
+  - {name: c_approval_state, type: String, set: 2, expr: "LogAttributes['krateo.audit.approval.state']"}
+  - {name: c_decision, type: LowCardinality(String), set: 2, expr: "LogAttributes['krateo.audit.decision']"}
+  - {name: c_grant_expires_at, type: String, set: 2, expr: "LogAttributes['krateo.audit.grant.expires_at']"}
+  - {name: c_grant_not_before, type: String, set: 2, expr: "LogAttributes['krateo.audit.grant.not_before']"}
+  - {name: c_grant_scope, type: String, set: 2, expr: "LogAttributes['krateo.audit.grant.scope']"}
+  - {name: c_grant_scope_name, type: String, set: 2, expr: "LogAttributes['krateo.audit.grant.scope_name']"}
+  - {name: c_grant_target_namespace, type: String, set: 2, expr: "LogAttributes['krateo.audit.grant.target_namespace']"}
+  - {name: c_decision_text, type: LowCardinality(String), set: 2, expr: "if(Body IN ('access request approved', 'access request rejected'), Body, '')"}

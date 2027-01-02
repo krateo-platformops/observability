@@ -83,6 +83,23 @@ volumes:
 {{- range $n := . }}{{ $p := splitList "." (ternary $n (printf "default.%s" $n) (contains "." $n)) }}{{ $c = append $c (printf "(SELECT count() FROM system.tables WHERE database = '%s' AND name = '%s') = 1" (index $p 0) (index $p 1)) }}{{ end }}
 {{- join " AND " $c }}
 {{- end }}
+{{- /* The days on which krateo_audit and a prepared table of the Audit page differ: d, s (rows of krateo_audit), t (rows of the table). Arguments: table; from and to (SQL dates, both included);
+       settled: leave out the records of the last two minutes; having: the condition (s != t). */}}
+{{- define "krateo-observability.pageDays" }}
+{{- $w := printf "toDate(Timestamp) >= %s AND toDate(Timestamp) <= %s%s" .from .to (ternary " AND Timestamp < now() - INTERVAL 2 MINUTE" "" (default false .settled)) }}
+{{- printf "SELECT d, sumIf(n, src = 1) AS s, sumIf(n, src = 0) AS t FROM (SELECT toDate(Timestamp) AS d, count() AS n, 1 AS src FROM default.krateo_audit WHERE %s GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, count() AS n, 0 AS src FROM default.%s WHERE %s GROUP BY d) GROUP BY d HAVING %s" $w .table $w (default "s != t" .having) }}
+{{- end }}
+{{- /* The days after which a prepared table drops a record, read from the table itself: it keeps the expiry it was made with when auditPage.depthDays changes. 0 = cannot be read. */}}
+{{- define "krateo-observability.pageKept" }}
+{{- printf "ifNull((SELECT max(toUInt32OrZero(extract(engine_full, ' TTL toDateTime[(]Timestamp[)] [+] toIntervalDay[(]([0-9]+)[)]'))) FROM system.tables WHERE database = 'default' AND name = '%s'), 0)" . }}
+{{- end }}
+{{- /* One text of the view krateo_audit_page_state about one prepared table. Arguments: table, check, on (SQL: the page's view reads this table), reads and set (SQL: the other two columns), depth, days, late, window. */}}
+{{- define "krateo-observability.pageStateBody" }}
+{{- printf "SELECT %s AS reads_table, if(on_table = 1 AND kept_days > 2 AND fresh_checks > 0, toTimeZone(toDateTime64(greatest(toDate(now()) - least(%d, kept_days - 2), older_gap + 1, newer_gap + 1), 9), 'UTC'), toDateTime64('2200-01-01 00:00:00', 9, 'UTC')) AS complete_from, %s AS columns_version" .reads .depth .set }}
+{{- printf " FROM (SELECT toUInt8(%s) AS on_table, %s AS kept_days, ifNull((SELECT count() FROM default.%s WHERE checked_at > now() - INTERVAL %d SECOND), 0) AS fresh_checks" .on (include "krateo-observability.pageKept" .table) .check (int .late) }}
+{{- printf ", ifNull((SELECT max(d) FROM (SELECT toDate(now()) - arrayJoin(range(%d, %d)) AS d) WHERE d NOT IN (SELECT d FROM (SELECT toDate(Timestamp) AS d, count() AS n FROM default.%s WHERE toDate(Timestamp) >= toDate(now()) - %d GROUP BY d HAVING n > 0))), toDate(0)) AS older_gap" .days (add1 .depth) .table .depth }}
+{{- printf ", ifNull((SELECT max(d) FROM (SELECT d FROM (SELECT d, argMax(diff, checked_at) AS off, argMax(page_rows, checked_at) AS had, 0 AS has FROM default.%s WHERE checked_at > now() - INTERVAL %d SECOND GROUP BY d UNION ALL SELECT toDate(Timestamp) AS d, 0 AS off, 0 AS had, count() AS has FROM default.%s WHERE toDate(Timestamp) >= toDate(now()) - %d GROUP BY d) GROUP BY d HAVING sum(off) != 0 OR sum(has) < sum(had))), toDate(0)) AS newer_gap)" .check (int .window) .table .days }}
+{{- end }}
 {{- /* securityLogs.sources as the pieces of the check's statement (files/clickhouse-schema.yaml, view-rv_security_log_check), as YAML:
        expected  the array of (name, allowed silence in seconds), so that every source has a row, also one that never wrote
        match     a row of otel_logs -> the source's name, '' for every other row

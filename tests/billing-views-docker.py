@@ -211,7 +211,7 @@ def check_render(root, docs):
     # The collector tables (otel_*, krateo_audit, the trace-id lookup table and its view, their window and column steps) come from the same Job
     # since 0.1.122; tests/otel-dedup-window-docker.py holds their DDL. This test is about the billing and health objects.
     COLLECTOR = ("table-otel_", "table-krateo_audit", "view-otel_traces_trace_id_ts_mv", "setting-otel_", "column-otel_", "columns-krateo_audit_seal",
-                 "table-page_check", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-", "report-collector-user-views", "expiry-cmp.health_records", "expiry-krateo_audit")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
+                 "table-page_check_2", "view-krateo_audit_page", "view-rv_", "backfill-", "report-page-", "report-collector-user-views", "expiry-cmp.health_records", "expiry-krateo_audit")  # (0.1.129) the audit page's steps: tests/audit-page-table-docker.py
     q = [s for s in scripts if not re.sub(r"^\d+-", "", s["name"]).startswith(COLLECTOR) and "non_replicated_deduplication_window" not in s["query"]
          and "ADD COLUMN IF NOT EXISTS TimestampTime" not in s["query"] and "MODIFY QUERY" not in s["query"] and "MODIFY COMMENT" not in s["query"]]
     kind = [re.match(r"(CREATE (?:DATABASE|TABLE|MATERIALIZED VIEW)) IF NOT EXISTS ([\w.]+)", s["query"]) for s in q]
@@ -296,7 +296,8 @@ def check_render(root, docs):
 # Every plain view of the schema (`kind: replace-view`) and the test that asks it a question with a time range and looks at what is read. A view with SQL SECURITY
 # DEFINER that does more than name columns does not hand the reader's range on to its table, and the answers are right all the same: only a look at the plan shows it.
 # A view that runs with the caller's rights hands it on. A new view of either kind belongs here with such a test. (llm_usage.gateway_cost is made by krateo-llm-usage-writer: tests/llm-usage-writer-docker.py measures its reads.)
-PLAIN_VIEWS = {"default.krateo_audit_page": "tests/audit-page-table-docker.py", "krateo_security.v_security_rows": "tests/security-log-table-docker.py",
+PLAIN_VIEWS = {"default.krateo_audit_page": "tests/audit-page-table-docker.py", "default.krateo_audit_page_state": "tests/audit-page-table-docker.py",   # one row, no time range
+               "krateo_security.v_security_rows": "tests/security-log-table-docker.py",
                "krateo_security.v_otel_rows": "tests/security-log-table-docker.py",
                "krateo_security.v_security_read_log": "tests/security-log-reads-docker.py", "krateo_security.v_security_reads_check": "tests/security-log-reads-docker.py"}   # these two run with the caller's rights
 
