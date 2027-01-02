@@ -44,6 +44,7 @@ RELEASE_NS = "krateo-system"
 HOST = f"krateo-clickstack-clickhouse-clickhouse-headless.{RELEASE_NS}.svc"
 OTHER = f"another-server.{RELEASE_NS}.svc"
 PORTAL, SANDBOX = "clickhouse-portal-endpoint", "clickhouse-sandbox-endpoint"
+ANSWERS = ("snowplow_reader 42", "sandbox-reader 42")
 LOGINS = {"snowplow_reader": "clickhouse-snowplow-reader-credentials", "sandbox-reader": "sandbox-reader"}
 FAILS, STARTED = [], []
 LOG = (RES / "run.log").open("a")
@@ -160,6 +161,7 @@ def pem_of(ca):
 
 def only(pem):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # the certificate is required and the name is checked; no authority but the given ones
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.hostname_checks_common_name = False  # as Go: the alternative names only
     ctx.load_verify_locations(cadata=pem)
     return ctx
@@ -176,7 +178,9 @@ def get(box, url, user, password, ctx, tag):
         con.request("GET", "/?" + urllib.parse.urlencode({"query": "SELECT currentUser() || ' ' || toString(40 + 2)", "query_id": tag}), headers={"Authorization": "Basic " + login})
         r = con.getresponse()
         body = r.read().decode().strip()
-        return (body, None) if r.status == 200 else (None, RuntimeError(f"HTTP {r.status}"))
+        # only the two answers the test knows go on, so that no text from a server is printed
+        answer = next((a for a in ANSWERS if a == body), "another answer")
+        return (answer, None) if r.status == 200 else (None, RuntimeError(f"HTTP {r.status}"))
     except OSError as e:
         return None, e
     finally:
@@ -190,6 +194,7 @@ def portal(box, secret, tag):
     if url.startswith("https://"):
         pem = pem_of(secret.get("certificate-authority-data", b""))
         ctx = only(pem) if pem else ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     return get(box, url, secret["username"], secret["password"], ctx, tag)
 
 

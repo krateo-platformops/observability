@@ -10,7 +10,6 @@ server. Nothing of it runs: the kinds of the operators are empty definitions mad
      ConfigMap is in the Secret after the next upgrade and not before; each Secret goes back alone; every password stays.
 """
 import base64
-import hashlib
 import json
 import os
 import pathlib
@@ -93,7 +92,7 @@ def secrets():
 
 
 def passwords(all_):
-    return {n: hashlib.sha256(s["password"].encode()).hexdigest() for n, s in all_.items() if "password" in s}
+    return {n: s["password"] for n, s in all_.items() if "password" in s}   # compared, never printed
 
 
 def definitions(docs):
