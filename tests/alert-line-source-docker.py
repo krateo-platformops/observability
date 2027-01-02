@@ -34,7 +34,7 @@ da = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(da)
 
 NS = da.NS
-GATES = ("postgresBackupCheck", "certificateAuthorities", "authnRunningLine", "authnCertificateTimeouts", "nightlyReview")
+GATES = ("postgresBackupCheck", "certificateAuthorities", "authnRunningLine", "authnCertificateTimeouts", "nightlyReview", "controlPlaneRollback", "usageNotWritten")
 ALL = [x for g in GATES for x in ("--set", f"defaultAlerts.gates.{g}=true")] + ["--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.extended=true"]
 FILELOG = "ResourceAttributes['telemetry.source'] = ''"
 HOUR, DAY = 60, 24 * 60
@@ -170,6 +170,10 @@ LINES = {
     "sre-llm-usage-record-refused": (RAISE, lambda: [usage(5, "usage record refused")], None),
     "sre-session-relay-permissions-unhealthy": (RAISE, lambda: [line(m, "krateo-llm-relay", {"level": "ERROR", "event": "relay.permissions.unhealthy", "reason": "too_old", "msg": "relay permissions"}) for m in (6, 1)], None),
     "sre-snowplow-credential-refused": (RAISE, lambda: [line(5, "snowplow", {"level": "WARN", "msg": "made up", "work_origin": "refresher", "err": {"status": 401, "deny_by": "apiserver"}})], None),
+    "sre-kyverno-requests-dropped": (RAISE, lambda: [line(2, "kyverno-background-controller", "ERR made up > the number of updaterequests exceeds the threshold", ns="kyverno", container="controller")], None),
+    "sre-control-plane-rollback-repeated": (RAISE, lambda: every(8.5, 0.5, 2, lambda m: line(m, "a", "INFO\tmade up\trolling back release", ns="tenant-a", container="syncer")), None),
+    "sre-usage-not-written": (RAISE, lambda: every(28.5, 0.5, 2.5, lambda m: line(m, "cmp-usage-collector", {"level": "ERROR", "msg": "post failed; retried next poll", "logger": "child-reader", "tenant": "alpha"}, container="child-reader")), None),
+    "sre-usage-window-lost": (RAISE, lambda: [line(5, "cmp-usage-collector", {"level": "ERROR", "msg": "window dropped after the late limit", "logger": "child-reader", "tenant": "alpha"}, container="child-reader")], None),
 }
 
 

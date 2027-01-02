@@ -90,6 +90,9 @@ upstream rendered the ConfigMap.
 {{- /* config.gatewayLogNamespaces is this chart's own key too: read it, take it out of the copy. */}}
 {{- $gln := $ctx.Values.config.gatewayLogNamespaces }}
 {{- $_ := unset $ctx.Values.config "gatewayLogNamespaces" }}
+{{- /* config.kyvernoQueue is this chart's own key too: read it, take it out of the copy. */}}
+{{- $kq := $ctx.Values.config.kyvernoQueue | default dict }}
+{{- $_ := unset $ctx.Values.config "kyvernoQueue" }}
 {{- /* config.platformNamesOnPushedMetrics is this chart's own key too: read it, take it out of the copy. */}}
 {{- $pnm := $ctx.Values.config.platformNamesOnPushedMetrics }}
 {{- $_ := unset $ctx.Values.config "platformNamesOnPushedMetrics" }}
@@ -209,6 +212,13 @@ upstream rendered the ConfigMap.
 {{- /* Visitors' addresses, shortened (0.1.59). Node agent only, like the pushed identity. */}}
 {{- if and (or (eq $ctx.Values.mode "daemonset") (eq $ctx.Values.mode "deployment")) (not $gw.forwardOnly) (or $am.enabled (($am.audit | default dict).enabled) (($am.traces | default dict).enabled)) }}
 {{- $base = include "otel-collector-daemonset.withAddressMinimisation" (dict "config" $base "am" $am) }}
+{{- end }}
+{{- /* Kyverno's queue (templates/_kyverno-queue.tpl), off by default. */}}
+{{- if $kq.enabled }}
+{{- if $gw.forwardOnly }}
+{{- fail "opentelemetry-collector.config.kyvernoQueue.enabled is true and krateoGateway.forwardOnly is true: a forward-only collector writes to no ClickHouse. Clear one of them." }}
+{{- end }}
+{{- $base = include "otel-collector-daemonset.withKyvernoQueue" (dict "config" $base "kq" $kq "mode" $ctx.Values.mode) }}
 {{- end }}
 {{- if $exp.endpoint }}
 {{- $base = include "otel-collector-daemonset.withExportCollector" (dict "config" $base "ec" $exp) }}

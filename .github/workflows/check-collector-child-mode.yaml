@@ -39,6 +39,7 @@ on:
       - "tests/collector-deployment-tls-kind.py"
       - "hack/templates/_clickhouse-tls.tpl"
       - "tests/clickhouse-disk-scrape-docker.py"
+      - "tests/kyverno-queue-scrape-docker.py"
       - "tests/refused-requests-docker.py"
       - "tests/audit-collector-final-docker.py"
       - "tests/audit-collector-load-docker.py"
@@ -74,6 +75,7 @@ on:
       - "tests/collector-deployment-tls-kind.py"
       - "hack/templates/_clickhouse-tls.tpl"
       - "tests/clickhouse-disk-scrape-docker.py"
+      - "tests/kyverno-queue-scrape-docker.py"
       - "tests/refused-requests-docker.py"
       - "tests/audit-collector-final-docker.py"
       - "tests/audit-collector-load-docker.py"
@@ -155,6 +157,9 @@ jobs:
       - name: Scrape a stand-in ClickHouse with the chart's own job, parent and child
         if: ${{ !cancelled() }}
         run: python3 tests/clickhouse-disk-scrape-docker.py .
+      - name: Scrape a made-up Kyverno page with the chart's own job, parent and child, and keep one metric
+        if: ${{ !cancelled() }}
+        run: python3 tests/kyverno-queue-scrape-docker.py .
       - name: The three collectors log in to the chart's ClickHouse with the chart's generated Secret
         if: ${{ !cancelled() }}
         timeout-minutes: 15

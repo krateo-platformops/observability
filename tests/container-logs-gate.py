@@ -52,6 +52,7 @@ CONTAINER_LOG = {
     "sre-authn-not-running", "sre-authn-signing-key-changed",
     "sre-authn-certificates-not-issued", "sre-authn-certificates-delayed", "sre-authn-sign-in-errors",
     "sre-nightly-review-partial", "sre-nightly-review-not-running",
+    "sre-kyverno-requests-dropped", "sre-kyverno-queue-long", "sre-control-plane-rollback-repeated", "sre-usage-not-written", "sre-usage-window-lost",
     "sre-audit-page-table-behind", "sre-audit-page-table-doubled", "sre-audit-page-check-stopped",
 }
 # Rules with two sources: container logs where they are collected (fromContainerLogs), another one where they are not. They render in both cases.

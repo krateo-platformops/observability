@@ -148,7 +148,7 @@ def main():
 
     print("\n== 6. severity")
     levels = ("Critical", "High", "Medium", "Low")
-    everything = ["--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true", "--set", "defaultAlerts.gates.nightlyReview=true"]
+    everything = ["--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true", "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true", "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true", "--set", "defaultAlerts.gates.nightlyReview=true", "--set", "defaultAlerts.gates.controlPlaneRollback=true", "--set", "defaultAlerts.gates.usageNotWritten=true"]
     every = alerts(root, *everything)
     # the rules that stand in where container logs are not collected render only there, so they come from that render, and from no other
     stand_in = {a["name"] for a in da["alerts"] if a.get("gate") == "withoutContainerLogs"}

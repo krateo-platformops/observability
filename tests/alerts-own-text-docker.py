@@ -31,7 +31,7 @@ spec.loader.exec_module(da)
 
 ALL = ["--set", "defaultAlerts.extended=true", "--set", "defaultAlerts.sessionRelay.enabled=true", "--set", "defaultAlerts.gates.gatewayRejectsMetric=true",
        "--set", "defaultAlerts.gates.gatewayWarningsMetric=true", "--set", "defaultAlerts.gates.postgresBackupCheck=true", "--set", "defaultAlerts.gates.certificateAuthorities=true",
-       "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true", "--set", "defaultAlerts.gates.nightlyReview=true"]
+       "--set", "defaultAlerts.gates.authnRunningLine=true", "--set", "defaultAlerts.gates.authnCertificateTimeouts=true", "--set", "defaultAlerts.gates.nightlyReview=true", "--set", "defaultAlerts.gates.controlPlaneRollback=true", "--set", "defaultAlerts.gates.usageNotWritten=true"]
 # the other charts of this repository that render alerts over container logs, with everything that adds an alert switched on, and how many alerts read Body at least
 OTHERS = {
     "charts/krateo-audit-worm": (["-f", "ci/signed-export-values.yaml", "--set", "export.verify.enabled=true", "--set", "export.verify.credentials.existingSecret.name=reader-keys",

@@ -288,7 +288,7 @@ class DB:
                       "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
         # the queue alert reads the gauge table the same way
         ch(self.port, "CREATE TABLE otel_metrics_gauge (ResourceAttributes Map(LowCardinality(String), String), ServiceName LowCardinality(String), "
-                      "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64) "
+                      "Attributes Map(LowCardinality(String), String), StartTimeUnix DateTime64(9), TimeUnix DateTime64(9), MetricName String, Value Float64, Flags UInt32) "
                       "ENGINE = MergeTree ORDER BY (ServiceName, MetricName, TimeUnix)")
         # the maintenance alert reads krateo_maintenance_windows and the page alerts read page_check_3: each table's own DDL from the chart's schema file, empty
         for step in yaml.safe_load((self.root / SCHEMA).read_text()):

@@ -576,6 +576,19 @@
               "description": "Names of containers that write only JSON lines beginning with {\"level\":\". A row of theirs that begins otherwise is stored without its text, and what follows the first line break of a row is not stored. [] switches the rule off.",
               "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", "not": {"const": "agentgateway"}}
             },
+            "kyvernoQueue": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Read how many update requests Kyverno has (metric kyverno_updaterequest_total, and no other) from its background controller's pods, every 60 seconds. Off by default. On, the chart also renders a Role and its RoleBinding in that namespace: get, list and watch on pods.",
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "namespace": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+                  "description": "The namespace Kyverno runs in. It must exist."
+                }
+              }
+            },
             "platformNamesOnPushedMetrics": {
               "type": "string",
               "enum": ["count", "remove"],

@@ -486,7 +486,11 @@ type: application
 # rule by value, or no kubelet metric arrives there. A clusterRole.rules in your own values replaces the chart's list and keeps what it holds. docs/configuration.md, tests/kubelet-rights-kind.py.
 # 0.1.78 (all): without the setting the collector's configuration is that of 0.1.77. One new value, none renamed or removed. Rows stored before stay as they are. Way back: take clickhouseErrorContainers out of
 # the values first, then the previous chart version: it does not render with the key.
-version: 0.1.78
+# 0.1.79: the number of update requests Kyverno has (config.kyvernoQueue, off by default): one more scrape, every 60 seconds, of which one metric is kept, kyverno_updaterequest_total. With it come a Role and
+# its RoleBinding in Kyverno's namespace (get, list and watch on pods); the namespace must exist. tests/kyverno-queue-scrape-docker.py, tests/kyverno-queue-render.py.
+# 0.1.79 (all): without the setting the objects and the configuration are those of 0.1.78. One new setting, none renamed or removed. Way back: take kyvernoQueue out of the values first, then the previous chart
+# version: it does not render with the key.
+version: 0.1.79
 appVersion: "0.167.0"
 dependencies:
   - name: opentelemetry-collector

@@ -248,6 +248,11 @@ about whether your cluster has that problem.
 | `sre-authn-sign-in-errors` | core | logs, a gate on `otel_metrics_sum`: `http.server.request.count` of all authn pods rose by at least 5 for status 500 and not at all for 200, on one sign-in address in 15 minutes | above 1 | 5m | n/a (0.1.138, needs authn 0.110.0) |
 | `sre-nightly-review-partial` | core | logs, the newest last line of a nightly review is `[run] PartiallyCompleted: ` and its `degraded=[...]` names a source that `defaultAlerts.nightlyReview.expectedMissing` does not | above 1 | 1h | n/a (0.1.138, off by default, `defaultAlerts.gates.nightlyReview`) |
 | `sre-nightly-review-not-running` | core | logs, no last line of a nightly review for `defaultAlerts.nightlyReview.maxAgeHours` (27) hours while other container logs arrive | above 1 | 1h | n/a (0.1.138, off by default, `defaultAlerts.gates.nightlyReview`) |
+| `sre-kyverno-requests-dropped` | core | logs, a gate: one line "the number of updaterequests exceeds the threshold" of Kyverno's admission or background controller in `defaultAlerts.kyverno.namespace` in the last 24 h | above 1 | 5m | n/a (0.1.147) |
+| `sre-kyverno-queue-long` | core | logs, a gate on `otel_metrics_gauge`: every reading of `kyverno_updaterequest_total` in 15 minutes is at least `defaultAlerts.kyverno.queueAtLeast` (100), with a reading in 12 of the 15 minutes | above 1 | 5m | n/a (0.1.147, needs otel-collector-daemonset 0.1.79 with `config.kyvernoQueue.enabled`) |
+| `sre-control-plane-rollback-repeated` | core | logs, a gate: at least 4 lines "rolling back release" of a virtual cluster's control plane in 10 minutes, per namespace | above 1 | 5m | n/a (0.1.147, off by default, `defaultAlerts.gates.controlPlaneRollback`) |
+| `sre-usage-not-written` | core | logs, a gate: at least 10 lines `post failed; retried next poll` of the usage collector in 30 minutes, per tenant | above 1 | 5m | n/a (0.1.147, off by default, `defaultAlerts.gates.usageNotWritten`) |
+| `sre-usage-window-lost` | core | logs, a gate: one line `showback refused the window; not retried` or `window dropped after the late limit` of the usage collector in the last 24 h | above 1 | 5m | n/a (0.1.147, off by default, `defaultAlerts.gates.usageNotWritten`) |
 | `sre-check-scripts-namespace-differs` | core | logs, a line of a pod with a check script's name whose text was not stored because its namespace is not in the node collector's `scriptOutput.namespaces` (`krateo.not_stored` = `namespace not configured`) | above 1 | 15m | n/a (0.1.138, needs otel-collector-daemonset 0.1.72) |
 | `sre-llm-usage-not-accepted` | core | logs, the usage writer's `usage not accepted` lines that span at least 30 minutes with no `usage accepted` after them, per namespace, part and older block (last 3 h) | above 1 | 15m | n/a (0.1.131, silent without krateo-llm-usage-writer 0.4.0) |
 | `sre-llm-usage-record-refused` | core | logs, a `usage record refused` line of the usage writer in the last 24 h | above 1 | 15m | n/a (0.1.131, silent without krateo-llm-usage-writer 0.4.0) |
@@ -380,6 +385,11 @@ in `values.yaml` and in this table:
 | `sre-security-reads-expiry-too-short` | core | Medium | the record of reads is deleted earlier than set; a planned repair. |
 | `sre-nightly-review-partial` | core | Medium | the review ran with fewer sources, so its findings are incomplete; look within the day |
 | `sre-nightly-review-not-running` | core | Medium | nobody reviewed the platform last night; look within the day |
+| `sre-kyverno-requests-dropped` | core | High | requests that were not taken are not made again by themselves; objects can be missing |
+| `sre-kyverno-queue-long` | core | Medium | the work comes late, none of it is lost yet; look within the day |
+| `sre-control-plane-rollback-repeated` | core | Medium | what ran before keeps running; the update does not arrive |
+| `sre-usage-not-written` | core | High | usage is missing in the figures until a write succeeds |
+| `sre-usage-window-lost` | core | High | the usage of a period is missing in the figures, and nothing tries again |
 | `sre-authn-sign-in-errors` | core | Medium | sign-ins fail at one address of authn; open sessions go on. When nobody gets a certificate, `sre-authn-certificates-not-issued` is the High one |
 | `sre-llm-usage-not-accepted` | core | High | LLM usage does not reach showback, so it is not in the figures and a credit cap does not act on it. |
 | `sre-llm-usage-record-refused` | core | Medium | single records are not in the figures; the rest arrives. |
@@ -445,6 +455,11 @@ own fields while the switch is `true`; with `false` the entry renders as it stan
 | `sre-audit-retention-too-short` | core | gate | the schema Job's own line, `telemetry.source = ''`, container `apply`, the start of the line; the rows counted are any log rows. Without container logs nothing takes its place; with the schema applier off it is left out (`gate: schemaApplier`) |
 | `sre-security-reads-not-recorded`, `sre-security-reads-expiry-too-short` | core | not a container-log rule | `default.security_reads_check` only, so they render in both cases; the rows counted are any log rows (`gate: securityLogReads`) |
 | `sre-llm-usage-not-accepted`, `sre-llm-usage-record-refused` | core | gate | the fixed lines of krateo-llm-usage-writer, `telemetry.source = ''`, the exact `msg` and `component`; the rows counted are any log rows |
+| `sre-kyverno-requests-dropped` | core | gate | one line of Kyverno's admission or background controller, `telemetry.source = ''`, one namespace; the rows counted are any log rows but a control plane's and the usage collector's |
+| `sre-kyverno-queue-long` | core | gate | a gate on `otel_metrics_gauge` (Kyverno's own reading); the rows counted are any log rows but a control plane's and the usage collector's. Marked `containerLogs`: not rendered without container logs |
+| `sre-control-plane-rollback-repeated` | core | gate | one line of the container `syncer`, `telemetry.source = ''`, per namespace; the rows counted are any log rows but a control plane's and the usage collector's |
+| `sre-usage-not-written` | core | gate | the fixed line of cmp-usage-collector, `telemetry.source = ''`, the exact `level`, `logger` and `msg`, per `tenant`; the rows counted are any log rows but a control plane's and the usage collector's |
+| `sre-usage-window-lost` | core | gate | two fixed lines of cmp-usage-collector, `telemetry.source = ''`, the exact `logger` and `msg`; the rows counted are any log rows but a control plane's and the usage collector's |
 | `sre-collector-audit-records-lost`, `sre-collector-losing-data`, `sre-collector-queue-filling` | core | both | a gate on `otel_metrics_sum` (a counter series rose in the last 24 h) or, for the queue, on `otel_metrics_gauge`: the collectors' own readings, stored with and without container logs, so the alerts render in both cases with the same condition (0.1.139, `fromContainerLogs`); the rows counted are any log rows. Only `evidenceWhere` differs: a container line, or without container logs a log row in the same five minutes as a reading of a collector's queue |
 | `sre-export-records-not-delivered` | core | gate | a gate on `otel_metrics_sum` (the export collector's own count) and on that pod's own lines, `telemetry.source = ''`, containers `queue-file-check` and `otel-collector-export`; the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
 | `sre-snowplow-register-filling`, `sre-snowplow-register-full` | core | gate | a gate on `otel_metrics_gauge` (snowplow's own readings); the rows counted are any log rows. Marked `containerLogs`: not rendered without container logs |
@@ -480,6 +495,9 @@ text can stand in many places: a program of another platform on the same cluster
 | `%SEEN_LATELY%` | the event was last seen at most 900 seconds before the collector read it, or carries no time that can be read (above, "Event alerts judge by when the event was last seen") |
 | `%OWN_PROBE%`, `%OWN_USAGE_WRITER%`, `%OWN_COMPOSITION_CONTROLLER%` | the container that writes the line. The charts fix its name, while `ServiceName` is the name of the release |
 | `%OWN_AUTHN%` | authn's container. Its name follows the release's name, so `authn` counts as a whole word in it, and so does the pod's label `helm.sh/chart` |
+| `%OWN_KYVERNO%` | Kyverno's admission or background controller: the container `kyverno`, the container `controller` in a pod of the background controller, or the pod's label `app.kubernetes.io/component` |
+| `%OWN_CONTROL_PLANE%` | the container `syncer` of a virtual cluster's control plane |
+| `%OWN_USAGE_COLLECTOR%` | the usage collector's container `child-reader`, or the pod's label `app.kubernetes.io/name` with `cmp-usage-collector` |
 | `%LOG_NAMESPACE%` | the namespace in the path of the log file. The certificate alerts judge an address per namespace, and a refused composition is left out of `sre-krateo-composition-observe-failure` only beside the error lines of its own controller |
 
 `sre-alert-provider-stalled` counts the lines of one namespace: `defaultAlerts.alertProvider.namespace`, empty for the release's own. Set it when
@@ -1991,3 +2009,41 @@ does not name the Job: the first step of the runbook is a query that lists kind,
 It returns no message text, since a message can quote values, and it leaves out what `defaultAlerts.foreignWorkloads` leaves out of the alert
 (when that does not fit in the runbook's 3,072 characters, the query goes without it and the runbook says so). A Job whose deadline is its normal end would fire at every run: give such a program
 its own time limit, below the Job's deadline. `tests/job-failed-alert-docker.py` holds the rows that count and those that do not.
+
+## Kyverno's queue: `sre-kyverno-requests-dropped` and `sre-kyverno-queue-long` (0.1.147)
+
+For each object that a policy generates or changes, Kyverno keeps an update request until the work is done. Both alerts are about the number of these requests, in the one namespace
+`defaultAlerts.kyverno.namespace` (`kyverno`).
+
+**Requests are dropped** (High, on). One line with "the number of updaterequests exceeds the threshold" from Kyverno's admission or background controller is enough; the fields behind the sentence are not read. It means that Kyverno takes no further request for now, so
+objects can be missing. The alert looks back 24 hours, so a line that is stored late counts too, and one line holds it for a day. What to do: do not restart Kyverno, stop what makes the requests, let the queue get empty, then compare the objects of these policies with what should exist. OK means only that no new
+line came for a day. The alert ignores a maintenance window.
+
+**The queue is long** (Medium, on, silent without its metric). It reads the gauge `kyverno_updaterequest_total`, which otel-collector-daemonset 0.1.79 stores with `config.kyvernoQueue.enabled`
+([configuration.md](configuration.md)). It fires when every reading of 15 minutes is at least `defaultAlerts.kyverno.queueAtLeast` (100) and at least 12 of the 15 minutes have one. Every copy of the
+controller reports the same number, so the lowest reading counts and nothing is added up; one lower reading keeps it quiet. It is a log alert with a gate because HyperDX takes only the last
+reading of a gauge in an interval. **The limit is a starting value:** 100 for 15 minutes was not measured with every set of policies. Policies that make one request for each object can put hundreds into the queue for
+less than a minute, so the duration matters, not a short peak. Look at a week of your own readings (the query in the runbook) and set `queueAtLeast` anew. What to do: see whether the number goes down, and which policy makes the requests. **Limit:** without readings it is silent, also when the controller stands still or cannot be
+read. It is silent as well when Kyverno does not offer the number: that needs Kyverno 1.19 or later and its background controller's metrics as its chart has them by default (Prometheus, port 8000, no TLS). After turning the scrape on, run the runbook's query once: it must return rows. The alerts on pods report a controller that is down. A point that only marks the end of a series (bit 1 of `Flags`, stored with the value 0, for example when the controller's pod is replaced) is no reading.
+
+`tests/kyverno-and-tenant-alerts-docker.py` runs both alerts and the three below, also over lines with colour codes, tabs and JSON as the programs write them, stored by the chart's own collector pipeline. The lines of Kyverno, `rolling back release` and `post failed; retried next poll` follow real ones; the two lines about a window that is given up follow the program's source and were not seen in a running one. `tests/kyverno-queue-scrape-docker.py` the scrape.
+
+## `sre-control-plane-rollback-repeated` (0.1.147)
+
+Off by default: `defaultAlerts.gates.controlPlaneRollback`. The control plane of a virtual cluster (container `syncer`) writes "rolling back release" when an update of something it installs is refused and
+taken back. More than 3 such lines in 10 minutes in one namespace fire the alert (Medium): the update is tried again and again and does not arrive, while what ran before keeps running. Each namespace is counted by
+itself. An alert on log lines has one state for all namespaces, so a second one joins the same incident. The query in the runbook gives the namespace, the number of lines and their times,
+and no text of a line. The reason is only in the control plane's own log, which can quote values: read it there and copy nothing. The line has level `INFO`; the alert does not read the level. A pod that the virtual cluster copied to this cluster does not count, whatever its container is called. **Limit:** a control plane that is stopped writes nothing.
+
+## `sre-usage-not-written` (0.1.147)
+
+Off by default: `defaultAlerts.gates.usageNotWritten`. cmp-usage-collector's `child-reader` writes `post failed; retried next poll` with level `ERROR` when it could not write a tenant's usage. At least 10 such
+lines for the same `tenant` in 30 minutes fire the alert (High); the program reads once a minute and writes one for each failed write. Level, `logger` and message are compared whole. Each tenant is counted by itself; lines without the field count together as one. The
+query in the runbook names the tenant; neither it nor the alert shows the text of a line. What to do: all tenants at once point to the service the collector writes to, a single one to that tenant; each poll tries again, and the usage since the first line is to be compared
+before the incident is closed. **Limit:** when the program is gone there is no line, and the alert is silent; the alerts on pods report that.
+
+## `sre-usage-window-lost` (0.1.147)
+
+Off by default, behind the same switch: `defaultAlerts.gates.usageNotWritten`. The same program writes `showback refused the window; not retried` or `window dropped after the late limit` when it gives a window of a tenant's
+usage up. One such line in the last 24 hours fires the alert (High), because nothing tries again; one that is stored late counts too. `logger` and message are compared whole, the level is not read. The query in the runbook names the tenant and which of the two
+lines it was, never the text of a line. What to do: stop the cause, then find out which period is missing in that tenant's usage. The alert ignores a maintenance window. OK means only that no new line came.
