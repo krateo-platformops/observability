@@ -26,7 +26,10 @@ type: application
 # 0.1.8: clickhouse.tls (false by default; the render is then byte for byte what it was): the jobs connect to the encrypted native port with the CA from a ConfigMap, the client config is secure and strict and trusts only that CA. One definition for every chart that runs clickhouse-client (hack/templates/_clickhouse-client-tls.tpl).
 # 0.1.9: documentation and tests only. README: restoring a backup made with a shorter retention period, renew the expiry dates first (the restored parts carry the dates of the backup): the order hold, restore, start merges,
 # MATERIALIZE TTL, wait, ask for old dates, start expiry; the recipe for a whole cluster follows it (step 8). tests/backup-restore-expiry-docker.py runs the README's statements in the README's order.
-version: 0.1.9
+# 0.1.10: `mode: frequent` (no set has it by default, and the objects of every other set render as before): a second, short-lived set beside an ordinary one, every few minutes, each copy an incremental on
+# the newest good backup of that set; its own limits, its own clean-up CronJob, row counts from system.tables, a stale alert evaluated every 5 minutes (README, "A frequent set"). `copiesCheck.enabled` (false by default): each set writes what it finds in the store and what it leaves there, a frequent set in its clean-up, and the
+# alert <set>-copies-missing compares the lines; a set's copiesConfirmedAt confirms a wanted removal (README, "The copies lines"). With neither, the render is that of 0.1.9 apart from the version.
+version: 0.1.10
 keywords:
   - backup
   - clickhouse

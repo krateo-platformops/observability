@@ -274,7 +274,8 @@
             "type": "string",
             "enum": [
               "full",
-              "incremental"
+              "incremental",
+              "frequent"
             ]
           },
           "fullEvery": {
@@ -284,6 +285,11 @@
           "retentionDays": {
             "type": "integer",
             "minimum": 1
+          },
+          "copiesConfirmedAt": {
+            "description": "A time in UTC. Copies that went missing before it are confirmed as wanted: the alert <set>-copies-missing leaves them out.",
+            "type": "string",
+            "pattern": "^(20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z)?$"
           },
           "maxAge": {
             "type": "string",
@@ -422,6 +428,52 @@
               "type": "string",
               "pattern": "^[A-Za-z0-9_]+$"
             }
+          },
+          "frequent": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Only for mode frequent: every run is an incremental on the newest good backup of baseSet.",
+            "properties": {
+              "baseSet": {
+                "type": "string",
+                "pattern": "^([a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?)?$",
+                "description": "The name of a set of this chart with mode full or incremental. Tables, store and key pair are taken from it."
+              },
+              "runSeconds": {
+                "type": "integer",
+                "minimum": 120,
+                "maximum": 1700,
+                "description": "The limit for the whole run (default 240)."
+              },
+              "backupSeconds": {
+                "type": "integer",
+                "minimum": 60,
+                "description": "The limit for the copy itself (default 120)."
+              },
+              "waitSeconds": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How long a run waits for another backup or a restore to end before it gives up (default 45)."
+              },
+              "alertInterval": {
+                "type": "string",
+                "enum": [
+                  "1m",
+                  "5m",
+                  "15m"
+                ],
+                "description": "How often the stale alert is evaluated (default 5m)."
+              },
+              "cleanupSchedule": {
+                "type": "string",
+                "description": "When expired copies are removed (default 23 * * * *): <minute> * * * *, or every 2 or 3 hours."
+              },
+              "cleanupSeconds": {
+                "type": "integer",
+                "minimum": 60,
+                "description": "How long one clean-up may delete (default 1200); the next one goes on."
+              }
+            }
           }
         }
       }
@@ -454,6 +506,16 @@
         "logRetention": {
           "type": "string",
           "pattern": "^[1-9][0-9]*[mhd]$"
+        }
+      }
+    },
+    "copiesCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Each set says what it finds in the store and what it leaves there, and an Alert per set compares those lines (the README, \"The copies lines\").",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
         }
       }
     },

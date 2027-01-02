@@ -13,7 +13,9 @@ cluster and does nothing. `audit` and `showback` below are only example set name
 | `...-<set>` CronJob, one per set | a run of three containers in one pod (`concurrencyPolicy: Forbid`, `backoffLimit: 0`) |
 | `...-s3`, `...-<set>-s3` ExternalSecret | only when `credentials.externalSecret.enabled`, or a set has its own: syncs the key pair into a Secret |
 | `...` NetworkPolicy | egress for DNS, ClickHouse and the object store, nothing else; no ingress |
+| `...-<set>-copies-missing` Alert | only with `copiesCheck.enabled` (default false) and `alerting.enabled`, per set that is not suspended: its earlier copies are not listed any more |
 | `...-<set>-failed`, `...-<set>-stale` Alerts | per set that is not suspended, `alerting.enabled` (default true) |
+| `...-<set>-cleanup` CronJob and Alert, `...-scripts-frequent` ConfigMap | only with a set of `mode: frequent` ("A frequent set") |
 
 A run is three containers that share an `emptyDir` at `/work`:
 
@@ -68,11 +70,12 @@ sets:
     tables: [otherdb.events]  # and/or single tables, database.table. At least one of the two.
     exceptTables: [mydb.a_dictionary]   # left out of a whole database of `databases` (BACKUP ... EXCEPT TABLES); the database must be in `databases`, and at most one database may have entries
     schedule: "0 * * * *"
-    mode: incremental         # full (default): every run is a full backup
+    mode: incremental         # full (default): every run is a full backup; frequent: a second set beside another, see "A frequent set"
     fullEvery: 7d             # incremental: a full when the latest full is older than this (m, h or d)
     retentionDays: 35         # required; a recovery window, see "How long to keep backups"
     maxAge: 2h                # the stale alert's age; default alerting.maxAge
     suspend: false
+    copiesConfirmedAt: "2027-01-05T10:00:00Z"   # only with copiesCheck, after an alert: see "When earlier copies are not listed any more"
     s3: {bucket: other, prefix: other}                          # any subset of the s3 block
     credentials: {existingSecret: {name: other-keys}}           # or an externalSecret block
 ```
@@ -192,6 +195,65 @@ One JSON line on stdout per run, which the node collector ships to `otel_logs`:
 `result` is `success` or `failed`. `reason` is empty on success and on failure one of `store_unreachable`,
 `store_credentials`, `clickhouse_unreachable`, `backup_failed`, `backup_timeout`, `query_limit`, `metadata_failed`, `secret_in_definition`, `table_missing`, `deadline`. `rows` and `bytes` are 0 on a failure. `store_retries` counts the repeats of store calls in the run (see "Store retries"). Reason `deadline`: the Job's time limit (`activeDeadlineSeconds`) stopped the run; the stage that was running writes this line itself when the pod gets TERM (the log says which stage). A backup that ClickHouse was still writing is not cancelled by that; the next run starts from the store's own state.
 
+## The copies lines
+
+With `copiesCheck.enabled: true` (off by default) every run of a full or incremental set also writes what it finds in the store before it does anything, and what it leaves there:
+
+```json
+{"event":"krateo.backup.copies","set":"audit","at":"start","place":"https://s3.example.net/backups/pre/audit","chains":6,"newest":"20261221T030000Z-1a2b3c4d"}
+```
+
+`at` is `start` (written by the plan stage, in every run that could read the store) or `end` (only in a successful run: after the backup, and once more before each chain that pruning removes).
+`chains` counts the chains up to the newest complete one of which something is still listed (some stores keep naming a folder whose objects are all hidden; such a folder isn't counted, at the price of one short listing for each chain), `newest` is that chain's id, empty when there is none, and `place` is the address the set writes to.
+The job itself compares nothing: it has no memory of earlier runs, and its ClickHouse user may not read the logs. The alert `<set>-copies-missing` compares the lines.
+
+For a set with `mode: frequent` the **clean-up job** writes the lines, not each copy: once at its start, before each good copy it removes, and at its end. There `chains` is the number of good copies (each has a
+`metadata.json` and stands alone), and `newest` is the newest of them. What the clean-up removes by the set's own `retentionDays` is counted, so a copy that has reached its age does not fire the alert. The set has its own path, or its own
+bucket, and so its own `place`: the lines of the two sets are never compared with each other. The comparison happens once per clean-up, so within about an hour with the default `cleanupSchedule`.
+
+## When earlier copies are not listed any more
+
+The alert `<set>-copies-missing` fires when a run finds fewer chains than the line before it says were there, or a newest complete chain that is older (or none at all). For a frequent set read "clean-up" for run and "good copy" for
+chain. What the set itself clears is counted. The run takes its backup as usual, a full one if it finds no base.
+
+**What doesn't fire it:** the first run ever, a new set, and a set that was given another store, bucket or prefix: there is no earlier line for that place, so there is nothing to compare. To confirm
+that a changed place is the wanted one, look at the lines after the next run:
+`SELECT Timestamp, JSONExtractString(Body, 'at') AS step, JSONExtractInt(Body, 'chains') AS chains, JSONExtractString(Body, 'place') AS place FROM otel_logs WHERE ServiceName = 'krateo-store-backup' AND JSONExtractString(Body, 'event') = 'krateo.backup.copies' AND JSONExtractString(Body, 'set') = '<set>' ORDER BY Timestamp DESC`
+shows the new `place` with `chains` 0 at its first start and 1 at its first end. The copies at the old place stay there; no set clears them any more.
+
+**If it was wanted** (somebody cleared the place by hand), set the set's `copiesConfirmedAt` to the time of now, in UTC. What went missing before it is left out; what goes missing later still fires. Without it the
+alert stays until the finding is 7 days old (or older than `alerting.logRetention`).
+
+**Limits.** The comparison starts with the second run after `copiesCheck` was turned on. If it was off for a while and is turned on again within `alerting.logRetention`, chains cleared in between count as missing: set
+`copiesConfirmedAt` to a time after the first run. A line that never reached `otel_logs` can matter: if the last line of a run that cleared a chain is lost, the next run seems to have
+lost that chain. Two runs of one set at the same time (a Job started by hand beside the schedule) can do the same when both clear. For the same reason don't start a frequent set's clean-up by hand while its own one runs. Chains younger than the newest complete one are not counted.
+
+**Bringing hidden copies back.** A store that keeps old versions answers a delete with a delete marker: the file is no longer listed, and its content stays until the store's own rule for old versions removes it. So first of
+all leave that rule alone, or lengthen it. Then, with a key of whoever administers the store (it needs `s3:ListBucketVersions` and `s3:DeleteObjectVersion`; the keys of the sets have no use for the second),
+count what was hidden since the last time everything was there (`AT`, UTC; `P` is `<prefix>/<set>/`):
+
+```sh
+# BEGIN hidden-count
+aws --endpoint-url "$ENDPOINT" s3api list-object-versions --bucket "$BUCKET" --prefix "$P" --output text --query "DeleteMarkers[?LastModified>='$AT'].[Key, VersionId]" | grep -v '/\.lock' | grep -vc '^None$'
+# END hidden-count
+```
+
+and remove those markers. This deletes no content: each file is listed again with the content it had.
+
+```sh
+# BEGIN hidden-back
+aws --endpoint-url "$ENDPOINT" s3api list-object-versions --bucket "$BUCKET" --prefix "$P" --output text --query "DeleteMarkers[?LastModified>='$AT'].[Key, VersionId]" | grep -v '/\.lock' |
+  while read -r key version; do
+    [ -z "$version" ] || aws --endpoint-url "$ENDPOINT" s3api delete-object --bucket "$BUCKET" --key "$key" --version-id "$version" >/dev/null || echo "not brought back: $key"
+  done
+# END hidden-back
+```
+
+The `.lock` files are left out: each backup removes its own when it ends. Chains that the set had cleared since `AT` come back too, and the next successful run (for a frequent set: the next clean-up) clears them again. Then restore the newest of the copies that came back
+("Restore") before you call it done; the reader's key is enough for that. A file that was written over since `AT` has its old content as an older version, which has to be copied on top
+(`aws s3api copy-object --copy-source "<bucket>/<key>?versionId=<old version>"`, files up to 5 GB). `tests/backup-copies-docker.py` runs both blocks above as they stand here, on MinIO; on another store try them
+with made-up data first.
+
 ## A table or database that is not there
 
 Before anything is started, the backup stage checks that every database and every table named by the set exists. If one does not, the run fails
@@ -262,6 +324,76 @@ the audit-worm export, not in backups. Choose `retentionDays` for the longest ti
 ## One destination per set
 
 A set writes to one object store, one bucket and one prefix. There is deliberately no second destination, replica or region setting.
+
+## A frequent set
+
+An ordinary set runs once an hour or once a night. `mode: frequent` adds a second set beside it, with a copy every few minutes that is kept for a few days. It is off until a set names it:
+
+```yaml
+sets:
+  - {name: audit, tables: [default.krateo_audit, default.krateo_audit_seal, default.krateo_audit_worm], schedule: "25 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+  - {name: billing, databases: [showback], schedule: "42 * * * *", mode: incremental, fullEvery: 1d, retentionDays: 35, maxAge: 2h}
+  - {name: audit-recent, mode: frequent, schedule: "1-59/5 * * * *", retentionDays: 3, frequent: {baseSet: audit}}
+  - {name: billing-recent, mode: frequent, schedule: "4-59/5 * * * *", retentionDays: 3, frequent: {baseSet: billing}}
+```
+
+**What a copy is.** Every run is an incremental on the **newest good backup of the base set**, a full or an incremental. It never takes a full backup of its own, and never builds on another frequent copy. So
+a restore reads at most three backups (the copy, the base set's incremental, its full), a copy that failed or was skipped changes nothing for the next one, and a copy holds only what is newer than the base set's last run.
+Tables, store and key pair are the base set's; only `s3.bucket` and `s3.prefix` may differ, for a bucket with a shorter retention lock. The copies lie under `<prefix>/<set>/<day>/<backup>/`.
+
+**Run the base set every hour.** The size of a copy is what was written, or merged into new files, since the base set's last backup. With an hourly base that is half an hour of data on average; with a nightly one half a day, and a large
+merge then makes every copy until the next night as large as the merged file.
+
+**What a merge does to a copy.** An incremental knows files, not rows: ClickHouse merges small parts into a larger one all the time, and the merged part is a new file with old rows. A copy after a merge stores the whole merged part again, and so does every further copy until
+the base set has run. In a test of some hours under a steady load, with an hourly base, most copies were a few percent of the tables' size, and some, after a merge, a quarter to a half of it. In a table without partitions, such as
+`krateo_audit_worm`, one merge can rewrite the whole table (ClickHouse's own limit is 150 GiB a merge); `krateo_audit` has one partition a day, so a merge there is at most one day.
+
+**Will the largest copy fit?** It has `backupSeconds` (120 s): store speed x 120 must be more than the largest merge, for example 6 GB at 50 MB/s. A copy that does not fit ends with `backup_timeout`, and so do the next ones until the base set has run, which has its own, longer limit: the newest copy is then
+up to an hour old, plus the time that backup takes, and `<set>-stale` fires. Compare `stored_bytes` in the run lines with that product. If a merge can become too large, limit it on the table: `ALTER TABLE default.krateo_audit_worm MODIFY SETTING max_bytes_to_merge_at_max_space_in_pool = <bytes>`
+(automatic merges only; parts that are already larger stay as they are; the table keeps more parts). The value must be **many times the size of a usual part** of that table: when only one or two parts fit under it, ClickHouse joins none of them, and the parts pile up.
+Look at `SELECT quantile(0.5)(bytes_on_disk), max(bytes_on_disk), count() FROM system.parts WHERE active AND database = '<db>' AND table = '<table>'` before, and at the number of parts for a few days after.
+
+**How much is missing after a loss.** One interval plus the time a copy takes: what was written after the start of the last good copy. With `1-59/5` that is a little over 5 minutes. Two things lengthen it. A large merge that meets a slow store makes the copies too large to end in
+`backupSeconds`; `max_bytes_to_merge_at_max_space_in_pool` above bounds that. And while a backup of the base set, or of any other set, runs longer than `waitSeconds`, the frequent runs give up until it has ended: keep the base set's full shorter than the time you can afford to miss
+(its `duration_seconds` is in the run line), and give the sets different minutes.
+
+| setting of `frequent` | default | what it limits |
+|---|---|---|
+| `runSeconds` | 240 | the whole run, all steps. With the 30 s a pod has to end it must fit between two runs (the render refuses it otherwise), so a run never makes the next one drop out |
+| `backupSeconds` | 120 | the copy itself; past it the copy is stopped on the server and the run fails with `backup_timeout` |
+| `waitSeconds` | 45 | how long a run waits while ANY other backup or a restore runs on the server; then it gives up with `other_backup_running` |
+| `alertInterval` | `5m` | how often `<set>-stale` is evaluated |
+| `cleanupSchedule`, `cleanupSeconds` | `23 * * * *`, 1200 | when the clean-up job runs (every hour, every 2 or every 3 hours) and how long it may delete |
+
+`clickhouse.queryTimeoutSeconds`, `clickhouse.connectTimeoutSeconds` and `s3.retry` are capped for such a set (20 s, 10 s, and 58 s for one store call), and `pollSeconds` is 2.
+
+**No two runs at once.** One set never runs twice at a time (`Forbid`). Before its copy a frequent run looks into `system.backups` and waits for every other backup. The base set does not look: give it a minute at which no frequent run starts. The seal job of
+`krateo-audit-worm` starts at minutes 0, 15, 30 and 45, its verifier at 7 and its comparison at 13, so `1-59/5` starts next to none of them and, with 240 s, ends before the next seal. Should a copy and a seal meet all the same, the copy is still sound: a seal covers rows that were
+at least `seal.lagSeconds` (300 s) old when it was written, and the tables of one copy are read within seconds of each other. With signed heads (`checkpoint.enabled`) keep the minutes apart: a head is written right after its seal.
+
+**When a run is missed, fails or is stopped.** Nothing has to be repeated: the next run holds everything. A run that could not start within `runSeconds` is left out. A copy whose job was killed has no `metadata.json`, is never chosen by a restore or as a base, and goes with the clean-up; if the server is still writing it, the next run stops it first.
+More reasons in the run line: `no_base` (the base set has no complete backup yet), `base_version` (the ClickHouse server was upgraded since the base set's last backup: start the base set once after an upgrade), `other_backup_running`.
+The line also carries `base`, `stored_bytes` and `stored_files`: what this copy put into the store. `bytes` is, for every set, what a restore of it writes.
+
+**Alerts.** `<set>-stale` fires when no good copy has ended within `maxAge` (default `12m` for such a set), evaluated every `alertInterval`: with 5-minute runs one missed run is quiet, after two it fires 12 to 17 minutes after the last good copy ended.
+`<set>-cleanup` fires when no clean-up has ended well for 6 hours. There is no `<set>-failed`. With `copiesCheck.enabled` there is `<set>-copies-missing` too, over the clean-up's lines ("The copies lines").
+
+**Clean-up.** The CronJob `...-<set>-cleanup` deletes each copy by its own age, which its id carries, `metadata.json` first. The newest good copy always stays. It lists the objects of each day once, and skips a copy of which nothing is listed any more. It logs `{"event":"krateo.backup.cleanup","set":"...","result":"success|partial|failed","reason":"...","deleted":12,"refused":0,"duration_seconds":40}`.
+On a bucket with versioning or a lock see "Pruning": the space comes back with the store's own rule.
+
+**Row counts.** `metadata.json` has the same fields; `rows_before` and `rows_after` come from `system.tables` in one query and no table is read. `rows_final_*` is null: for a merging engine compare the number of distinct keys, or restore the base set's backup too.
+
+### Which of the two to restore
+
+Both sets hold the whole tables, not a part: **restore ONE copy, never one on top of the other.**
+
+1. List the newest copy with a `metadata.json` of the frequent set (`<prefix>/<set>/<greatest day>/<greatest backup>`) and of its base set (`<prefix>/<base set>/<greatest chain>/<greatest backup>`), and read `start_time` in both files. **Take the one with the later `start_time`.** That is the newest state there is; it ends at that time.
+   Look at the day before too when the greatest day has no copy with a `metadata.json`.
+2. To go back to an earlier moment within `retentionDays` of the frequent set, take its last copy with a `start_time` before that moment; for anything older, the base set's.
+3. If a copy of the frequent set cannot be read, take the one before it, and then the base set's newest: the base set does not depend on the frequent one.
+4. The `RESTORE` statement is the one below with the chosen copy's URL. ClickHouse reads the backups it builds on by itself, so the key has to read both sets' paths (and both buckets).
+5. **Room:** about 1.5 times `size_bytes` of the ONE copy you restore, plus 1 GiB. `size_bytes` already counts what the copy takes from the backups below it, so do not add those.
+6. Follow "The whole cluster is gone" with that URL. Its step 2 suspends the jobs of both sets (`-l krateo.io/backup-set`). In step 9 run the **base set first**: until it has run, the frequent copies build on a backup of the old tables and are as large as the tables. Run it **once more when the merges of step 8 are finished**, for the same reason.
 
 ## Pruning
 
@@ -639,6 +771,8 @@ INSERT INTO showback.resource_revisions (tenant, org, composition_id, resource_i
 9. **Resume the jobs** (`"suspend":false` for everything step 2 suspended) and run each set once: `kubectl -n krateo-system create job --from=cronjob/<set cronjob> restore-first-backup`. The chart finds the old chain
    in the bucket. If the old full is younger than `fullEvery` the run is an **incremental** on it (measured: it succeeds, and a restore of it holds exactly the platform's rows); otherwise it is a full in a new chain. Either way
    **the old objects are never touched** (every ETag in the bucket was the same afterwards). To force a full (measured: a new chain, the old one untouched), give the set `fullEvery: 1m` for that one run and set it back.
+   With a frequent set beside it, run the base set a second time when `SELECT count() FROM system.merges` is 0: the merges started in step 8 rewrite the restored parts, and a copy on a backup from before or during them stores those again (measured: about half of the tables once more, after one merge that ended
+   while the base set's backup was running). Do not wait for the merges with the first run: it is the first protection of the restored tables.
 10. **Prove the data can be read** (the section above): `CHECK TABLE` and the full read on every table the backup held, before the counts below mean anything.
 11. **Compare:** a throwaway restore of that first backup (the section above) has the platform's counts; for the old cluster's rows compare with the `metadata.json` of the backup you restored from (`rows_after` of
     the four tables; `krateo_audit` is that number plus the fresh rows, minus the rows its TTL removed).
@@ -672,11 +806,17 @@ differ), by taking each action away in turn and watching the run. Four actions a
 the test checks that ClickHouse really uploaded a 40 MB part file in parts; they are in the policy because a store, or a failed large upload that
 has to be aborted, will want them. The writer has neither `s3:DeleteObjectVersion` nor `s3:BypassGovernanceRetention`, and never needs them.
 
+The example policies also name what the key must not do. The chart needs none of those actions (`tests/backup-copies-docker.py` runs with exactly the writer policy below). Stores differ in the action names they know: try the policies on yours first.
+
 ```json
 {"Version": "2012-10-17", "Statement": [
   {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads"], "Resource": ["arn:aws:s3:::<bucket>"]},
   {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
-   "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
+   "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]},
+  {"Effect": "Deny", "Action": ["s3:DeleteObjectVersion", "s3:BypassGovernanceRetention", "s3:PutObjectRetention", "s3:PutObjectLegalHold"],
+   "Resource": ["arn:aws:s3:::<bucket>/*"]},
+  {"Effect": "Deny", "Action": ["s3:PutBucketObjectLockConfiguration", "s3:PutBucketVersioning", "s3:PutLifecycleConfiguration", "s3:PutBucketPolicy", "s3:DeleteBucket"],
+   "Resource": ["arn:aws:s3:::<bucket>"]}
 ]}
 ```
 
@@ -691,7 +831,9 @@ write with it is refused.
 ```json
 {"Version": "2012-10-17", "Statement": [
   {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketLocation"], "Resource": ["arn:aws:s3:::<bucket>"]},
-  {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]}
+  {"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::<bucket>/<prefix>/*"]},
+  {"Effect": "Deny", "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:BypassGovernanceRetention", "s3:PutObjectRetention", "s3:PutObjectLegalHold"],
+   "Resource": ["arn:aws:s3:::<bucket>/*"]}
 ]}
 ```
 
@@ -704,7 +846,8 @@ Two per set that is not suspended, over the run line (container logs must reach 
 alert-provider-crd, so install after it or set `alerting.enabled: false`):
 
 - `<set>-failed`: a `result=failed` line, within `alerting.maxAge`, with no `success` line after it. Evaluated every 15 minutes; it stays red until a success follows and clears at the next evaluation. `alerting.failedWindow` is still accepted but has no effect since 0.1.2 (HyperDX evaluates once per full interval, so a 1d interval reported a failure up to a day late; the interval is now fixed at 15 minutes).
-- Both alerts find the run's log lines by the service name `krateo-store-backup` (the chart's name, or `nameOverride`). The job's pod carries the annotation `resource.opentelemetry.io/service.name` with that name, because the collector would otherwise take the service name from the release's instance label (`krateo-store-backup-<8 characters>` through core-provider).
+- `<set>-copies-missing`, one more per set with `copiesCheck.enabled` (off by default): the set's earlier copies are not listed any more. See "When earlier copies are not listed any more". It isn't limited to the release's namespace either, and compares only lines of one namespace with each other.
+- All of them find the run's log lines by the service name `krateo-store-backup` (the chart's name, or `nameOverride`). The job's pod carries the annotation `resource.opentelemetry.io/service.name` with that name, because the collector would otherwise take the service name from the release's instance label (`krateo-store-backup-<8 characters>` through core-provider).
 - `<set>-stale`: no `success` line within the set's `maxAge`, **including none ever and a job that never ran**.
 - **Which namespace counts.** `stale` counts only success lines written from the release's own namespace (`k8s.namespace.name`): the platform's node collectors also read the logs of pods that are copies of a customer platform's pods, and such a pod carries the same service name and possibly the same set name, so without this a customer's success would keep this platform's stale alert green while its own backup is dead. `failed` is deliberately **not** limited: a failed backup inside a customer's platform is a fault that must reach whoever runs the platform, and its runbook query shows `pod_namespace`, the namespace of the pod that ran it.
 - **A success clears only a failure of its own namespace.** `failed` pairs a failed line with a later success by set name **and** namespace (a namespace whose newest success is newer than its newest failure is out), so a customer platform's success of a set called `audit` cannot clear our failed `audit` backup, nor ours theirs.

@@ -5,16 +5,19 @@ krateo-store-backup {{ .Chart.Version }} installed as {{ include "krateo-store-b
 sets is empty: nothing is backed up. Add one to `sets` (see values.yaml); each becomes one CronJob.
 {{- else }}
 {{ range $s := $sets }}
-  - {{ $s.name }}: {{ $s.schedule }}, {{ $s.mode }}{{ if eq $s.mode "incremental" }} (a full every {{ $s.fullEverySeconds }}s){{ end }}, pruned after {{ $s.retentionDays }} days{{ if $s.suspend }}, SUSPENDED{{ end }}
+  - {{ $s.name }}: {{ $s.schedule }}, {{ $s.mode }}{{ if eq $s.mode "incremental" }} (a full every {{ $s.fullEverySeconds }}s){{ end }}{{ if eq $s.mode "frequent" }} (each an incremental on the newest backup of {{ $s.baseSet }}){{ end }}, pruned after {{ $s.retentionDays }} days{{ if $s.suspend }}, SUSPENDED{{ end }}
 {{- end }}
 
 Each run logs one JSON line: event krateo.backup.run, result success|failed.
 {{- if .Values.alerting.enabled }}
-Two Alerts per set read it: the last run failed, and no successful backup within maxAge (which includes none ever).
+Two Alerts per set read it: the last run failed, and no successful backup within maxAge (which includes none ever); for a frequent set: no good copy within maxAge, and no clean-up that ended well for 6 hours.
 {{- else }}
 alerting.enabled is false, so nothing watches those lines: a set that stops backing up will be silent.
 {{- end }}
 
 The ClickHouse user needs the grants in the README ("The ClickHouse user").
+{{- if .Values.copiesCheck.enabled }}
+What each set finds in the store and what it leaves there is logged too (event krateo.backup.copies); with alerting.enabled one more Alert per set says when earlier copies are not listed any more.
+{{- end }}
 {{- end }}
 The ClickHouse user needs the grants in the README, and, on the platform's krateo-observability, release 0.1.113 or later (the backup profile's limit of 8 concurrent queries; 0.1.112 has 2).

@@ -1,10 +1,63 @@
+{{- /* The functions that delete from the store: in finalize.sh of every set, and in cleanup.sh of a frequent one. */ -}}
+{{- define "krateo-store-backup.deleteFunctions" -}}
+# delete_tree <prefix> <error file> <data|meta|all> -> 0 when nothing of that kind is listed under the prefix any more, else 1.
+# One `aws s3 rm --recursive` process (it deletes key by key with a plain DeleteObject, as every S3-compatible store has it:
+# no DeleteObjects, no checksum header, never a version id, never a governance bypass). The CLI exits 255 on some
+# client-side errors and 1 on a refused delete, so its exit status decides nothing: the listing afterwards does, and a
+# leftover that is not a refusal is retried. On a versioned bucket the key stops being listed (a delete marker was
+# written) while its version stays: delete_report says so.
+delete_tree() {
+  local p=$1 err=$2 mode=$3 try
+  : > "$err"
+  for try in 1 2 3; do
+    case "$mode" in
+      data) AWS s3 rm "s3://$S3_BUCKET/$p" --recursive --exclude '*/metadata.json' >/dev/null 2>>"$err" ;;
+      meta) AWS s3 rm "s3://$S3_BUCKET/$p" --recursive --exclude '*' --include '*/metadata.json' >/dev/null 2>>"$err" ;;
+      *)    AWS s3 rm "s3://$S3_BUCKET/$p" --recursive >/dev/null 2>>"$err" ;;
+    esac
+    list_keys "$p" > "$W/left.keys" || return 1
+    case "$mode" in
+      data) grep -v '/metadata\.json$' "$W/left.keys" > "$W/left.sel" || true ;;
+      meta) grep '/metadata\.json$' "$W/left.keys" > "$W/left.sel" || true ;;
+      *)    cp "$W/left.keys" "$W/left.sel" ;;
+    esac
+    [ -s "$W/left.sel" ] || return 0
+    if grep -Eq "$STORE_REFUSED" "$err"; then return 1; fi
+  done
+  return 1
+}
+# delete_report <prefix> -> what is still stored under the prefix as a version after the deletes: a bucket with versioning
+# (and every Object Lock bucket) answers a delete with a delete marker, and the version, with its space, stays until a lifecycle
+# rule expires noncurrent versions. Needs s3:ListBucketVersions; without it the answer is "unknown". Prints one word-pair line.
+delete_report() {
+  local n
+  n=$(AWS s3api list-object-versions --bucket "$S3_BUCKET" --prefix "$1" --output json --query 'length(Versions[?IsLatest==`false`] || `[]`)' 2>/dev/null) || { echo "versions_kept=unknown"; return 0; }
+  echo "versions_kept=$n"
+}
+# list_keys <prefix> -> every key under it, one per line; 1 when the store did not answer.
+list_keys() {
+  local out
+  out=$(AWS s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --output json --query 'Contents[].Key' 2>"$W/aws.err") || return 1
+  printf '%s\n' "$out" | jq -r '.[]?'
+}
+{{- end -}}
+{{- /*
+  The scripts of the runs. The ConfigMap <fullname>-scripts is what every ordinary set runs. A second one, <fullname>-scripts-frequent, is rendered only when a
+  set has `mode: frequent`: the same text with the blocks marked `if $frequent`. So a set that is not frequent runs exactly the text it ran before such a
+  set was added.
+*/ -}}
+{{- $copies := .Values.copiesCheck.enabled -}}
+{{- $any := false -}}
+{{- range .Values.sets }}{{ if eq (.mode | default "full") "frequent" }}{{ $any = true }}{{ end }}{{ end -}}
+{{- range $frequent := ternary (list false true) (list false) $any -}}
+{{- if $frequent }}{{ "\n---\n" }}{{ end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "krateo-store-backup.fullname" . }}-scripts
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "krateo-store-backup.fullname" $ }}-scripts{{ if $frequent }}-frequent{{ end }}
+  namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "krateo-store-backup.labels" . | nindent 4 }}
+    {{- include "krateo-store-backup.labels" $ | nindent 4 }}
 data:
   lib.sh: |
     # Shared by the three stages of a run. Never `set -x`, and never put a key into an argument: the object-store
@@ -122,6 +175,15 @@ data:
       return 1
     }
     get_key() { AWSR s3 cp "s3://$S3_BUCKET/$1" -; }
+{{- if $copies }}
+    # copies_line <start|end> <chains> <newest complete chain>: what this run found in the store, or leaves there, as a line of its own. The job has no
+    # memory of earlier runs (it may not read the logs), so it only says what it sees: the alert <set>-copies-missing compares the lines. `place` is the
+    # address the set writes to: another store, bucket or prefix is another place, and is never compared with this one.
+    copies_line() {
+      jq -nc --arg set "$SET_NAME" --arg at "$1" --arg place "$S3_ENDPOINT/$S3_BUCKET/$(set_prefix)" --argjson chains "$2" --arg newest "$3" \
+        '{event: "krateo.backup.copies", set: $set, at: $at, place: $place, chains: $chains, newest: $newest}'
+    }
+{{- end }}
     # store_reason: why the last store call failed, as a closed word.
     store_reason() {
       if grep -Eq "$STORE_REFUSED" "$W/aws.err" 2>/dev/null; then echo store_credentials; else echo store_unreachable; fi
@@ -138,6 +200,49 @@ data:
     trap 'kill -TERM "$CHILD" 2>/dev/null; stage_term "$1"' TERM INT
     wait "$CHILD"
     exit $?
+{{- if $frequent }}
+  plan.sh: |
+    # The plan stage of a frequent set (the AWS CLI image). Every copy of the set is an incremental on the NEWEST good backup of its base set, a full or an
+    # incremental: this stage only finds that backup. It never exits non-zero: a failure is written for the finalize stage, which logs it and fails the Job.
+    set -u
+    . /scripts/lib.sh
+    init_aws
+    : > "$W/plan.env"
+    start=$(now_epoch); put START_EPOCH "$start" "$W/plan.env"
+    stage_fail() { put STAGE_FAIL "$1" "$W/plan.env"; cp "$W/aws.err" "$W/detail.txt" 2>/dev/null; exit 0; }
+    # The base set may have a bucket of its own (the key pair is the same).
+    in_base() { ( S3_BUCKET=$BASE_BUCKET; "$@" ); }
+
+    # The newest chain whose FULL has its metadata.json, then the newest backup of that chain that has one.
+    chains=$(in_base list_dirs "$BASE_SETP/") || stage_fail "$(store_reason)"
+    chain=""; base=""
+    for c in $(printf '%s\n' "$chains" | sort -r); do
+      in_base have_key "$BASE_SETP/$c/$c/metadata.json"; r=$?
+      if [ "$r" -eq 2 ]; then stage_fail "$(store_reason)"; fi
+      if [ "$r" -eq 0 ]; then chain=$c; break; fi
+    done
+    if [ -z "$chain" ]; then
+      echo "the base set $BASE_SET has no complete backup under $BASE_BUCKET/$BASE_SETP/: run it once, then this set can start" > "$W/aws.err"
+      stage_fail no_base
+    fi
+    members=$(in_base list_dirs "$BASE_SETP/$chain/") || stage_fail "$(store_reason)"
+    for m in $(printf '%s\n' "$members" | sort -r); do
+      in_base have_key "$BASE_SETP/$chain/$m/metadata.json"; r=$?
+      if [ "$r" -eq 2 ]; then stage_fail "$(store_reason)"; fi
+      if [ "$r" -eq 0 ]; then base=$m; break; fi
+    done
+    [ -n "$base" ] || { echo "chain $chain of the base set $BASE_SET changed while it was read" > "$W/aws.err"; stage_fail no_base; }
+    meta=$(in_base get_key "$BASE_SETP/$chain/$base/metadata.json") || stage_fail "$(store_reason)"
+    bver=$(printf '%s' "$meta" | jq -r '.clickhouse_version // empty')
+
+    id=$(new_id)
+    put BASE_VERSION "${bver:-}" "$W/plan.env"
+    put KIND incremental "$W/plan.env"
+    # The copies of one UTC day share a directory: <prefix>/<set>/<day>/<backup>/.
+    put CHAIN "${id%%T*}" "$W/plan.env"; put BACKUP_ID "$id" "$W/plan.env"
+    put BASE_ID "$base" "$W/plan.env"; put BASE_CHAIN "$chain" "$W/plan.env"
+    echo "plan: copy $id on $base of set $BASE_SET (chain $chain)" >&2
+{{ else }}
   plan.sh: |
     # The plan stage (the AWS CLI image). Reads the store and decides: a full backup, or an incremental against the latest FULL.
     # It never exits non-zero: a failure is written for the finalize stage, which logs it and fails the Job.
@@ -158,6 +263,19 @@ data:
       if [ "$r" -eq 2 ]; then stage_fail "$(store_reason)"; fi
       if [ "$r" -eq 0 ]; then latest=$c; break; fi
     done
+{{- if $copies }}
+    # The chains up to the newest complete one (ids sort by time; none when no chain is complete). A younger one is what a failed full left.
+    # A chain counts only while something of it is listed: some stores keep naming a folder whose objects are all hidden by delete markers.
+    found=0
+    for c in $chains; do
+      if [[ "$c" > "$latest" ]]; then continue; fi
+      have_key "$SETP/$c/"; r=$?
+      if [ "$r" -eq 2 ]; then stage_fail "$(store_reason)"; fi
+      if [ "$r" -eq 0 ]; then found=$((found + 1)); fi
+    done
+    put COPIES_FOUND "$found" "$W/plan.env"
+    copies_line start "$found" "$latest"
+{{- end }}
 
     id=$(new_id)
     kind=full; chain=$id; base=""
@@ -173,7 +291,7 @@ data:
     put BASE_VERSION "${bver:-}" "$W/plan.env"
     put KIND "$kind" "$W/plan.env"; put CHAIN "$chain" "$W/plan.env"; put BACKUP_ID "$id" "$W/plan.env"; put BASE_ID "$base" "$W/plan.env"
     echo "plan: $kind backup $id in chain $chain${base:+ on base $base}" >&2
-
+{{ end }}
   backup.sh: |
     # The backup stage (the ClickHouse image). Counts the set's tables, runs BACKUP, waits for system.backups to say BACKUP_CREATED,
     # counts again. It never exits non-zero (finalize does), and it never lets a key reach an argument: the client reads
@@ -226,9 +344,13 @@ data:
     put CH_VERSION "$ver" "$W/result.env"
     # The server may have been upgraded since the full backup this one would build on. That mix is not tested: start a new chain.
     if [ "$KIND" = "incremental" ] && [ -n "${BASE_VERSION:-}" ] && [ "$BASE_VERSION" != "$ver" ]; then
+{{- if $frequent }}
+      fail base_version "the server is $ver and the newest backup of the base set $BASE_SET was taken by $BASE_VERSION; that mix is not tested. The next run of the base set takes a full backup; start one by hand to shorten the wait"
+{{- else }}
       log "backup: the server is $ver and the base backup was taken by $BASE_VERSION: a new full backup instead of an incremental"
       KIND=full; CHAIN=$BACKUP_ID; BASE_ID=""
       put KIND full "$W/result.env"; put CHAIN "$BACKUP_ID" "$W/result.env"; put BASE_ID "" "$W/result.env"
+{{- end }}
     fi
 
     # The set: whole databases and single tables, in one statement.
@@ -282,6 +404,34 @@ data:
     # A table-level row TTL is the clause `TTL <expr>` in engine_full (a column TTL does not drop rows).
     CHQ -q "SELECT concat(database, '.', name), engine, toUInt8(position(engine_full, ' TTL ') > 0) FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') AND NOT startsWith(name, '.inner') ORDER BY 1 FORMAT TSV" > "$W/tables.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
 
+{{- if $frequent }}
+
+    # Never beside another backup or a restore of this server: wait for it, at most WAIT_SECONDS, then give this run up (the next one holds everything this one
+    # would have held). A backup into THIS set's own path has no job any more (one run of a set at a time): the job was killed, so the backup is stopped.
+    SETP=$(set_prefix)
+    wait_from=$(now_epoch)
+    while :; do
+      CHQ -q "SELECT id, toUInt8(status = 'CREATING_BACKUP' AND position(name, '/$SETP/') > 0) FROM system.backups WHERE status IN ('CREATING_BACKUP', 'RESTORING') ORDER BY start_time FORMAT TSV" > "$W/others.txt" 2>"$W/ch.err" || fail_ch clickhouse_unreachable "$(cat "$W/ch.err")"
+      [ -s "$W/others.txt" ] || break
+      if [ $(( $(now_epoch) - wait_from )) -ge "${WAIT_SECONDS:-45}" ]; then
+        fail other_backup_running "after ${WAIT_SECONDS:-45} s another backup or a restore was still running on this server: $(cut -f1 "$W/others.txt" | tr '\n' ' ')"
+      fi
+      while IFS=$'\t' read -r oid own; do
+        [ "$own" = "1" ] || continue
+        log "backup: stopping $oid, a copy of this set whose job has ended"
+        CHQ -q "KILL QUERY WHERE query_id = '$oid' ASYNC" </dev/null >/dev/null 2>&1 || true
+      done < "$W/others.txt"
+      nap 3
+    done
+
+    # Counts BEFORE and AFTER the backup, from system.tables: one query for all tables, and no table is read. A merging engine gets no count() FINAL here;
+    # the base set's backups carry those. Same columns as the other sets' counts: table, plain, final, day, why.
+    count_all() {
+      { echo; CHQ -q "SELECT concat(database, '.', name), ifNull(toString(total_rows), '-') FROM system.tables WHERE ($cond) AND (engine LIKE '%MergeTree' OR engine LIKE '%Log') FORMAT TSV" 2>"$W/ch.err"; } > "$W/totals.txt"
+      awk -F'\t' 'NR == FNR {n[$1] = $2; next} {v = ($1 in n) ? n[$1] : "-"; w = (v == "-") ? "no row count in system.tables" : ($2 ~ /(Replacing|Summing|Aggregating|Collapsing)MergeTree$/ ? "count FINAL left out (mode frequent)" : ""); printf "%s\t%s\t-\t-\t%s\n", $1, v, w}' "$W/totals.txt" "$W/tables.txt" > "$1"
+    }
+{{- else }}
+
     # Counts BEFORE and AFTER the backup. A backup is not one instant (each table is snapshotted when the backup reaches it, and a
     # table still being written keeps changing), so no single count can be compared with a restore. Three things the plain
     # count() cannot promise, and what is recorded for them:
@@ -323,6 +473,7 @@ data:
         printf '%s\t%s\t%s\t%s\t%s\n' "$t" "$plain" "$final" "$dayc" "$why" >> "$f"
       done < "$W/tables.txt"
     }
+{{- end }}
     : > "$W/final.skip"
     count_all "$W/rows.before"
 
@@ -331,7 +482,11 @@ data:
     SETP=$(set_prefix)
     url=$(s3_url "$SETP/$CHAIN/$BACKUP_ID")
     base_clause=""
+{{- if $frequent }}
+    base_clause=", base_backup = S3('$(S3_BUCKET=$BASE_BUCKET; s3_url "$BASE_SETP/$BASE_CHAIN/$BASE_ID")', '$AK', '$SK')"
+{{- else }}
     if [ -n "$BASE_ID" ]; then base_clause=", base_backup = S3('$(s3_url "$SETP/$BASE_ID/$BASE_ID")', '$AK', '$SK')"; fi
+{{- end }}
     started=$(now_epoch); put BACKUP_START_EPOCH "$started" "$W/result.env"
     # The statement is written to the client's stdin by shell builtins only.
     ( CH_NOSRV=1; CHQ --query_id "$BACKUP_ID" ) >"$W/submit.out" 2>"$W/ch.err" <<EOF || fail_ch backup_failed "$(cat "$W/ch.err")"
@@ -377,6 +532,12 @@ data:
       fail_ch backup_failed "status $status: $err"
     fi
     bytes=$(CHQ -q "SELECT total_size FROM system.backups WHERE id = '$BACKUP_ID'" 2>/dev/null) || bytes=0
+{{- if $frequent }}
+    # total_size above is what a restore of this copy writes, the base's part included; these two are what THIS copy put into the store.
+    CHQ -q "SELECT uncompressed_size, num_entries FROM system.backups WHERE id = '$BACKUP_ID' FORMAT TSV" > "$W/stored.txt" 2>/dev/null || : > "$W/stored.txt"
+    IFS=$'\t' read -r sb sf < "$W/stored.txt" || true
+    put STORED_BYTES "${sb:-0}" "$W/result.env"; put STORED_FILES "${sf:-0}" "$W/result.env"
+{{- end }}
     count_all "$W/rows.after"
     # table, engine, row ttl, plain before and after, final before and after, day count before and after, why a count is missing
     paste "$W/tables.txt" "$W/rows.before" "$W/rows.after" | awk -F'\t' 'BEGIN {OFS="\t"} {w = ($8 != "") ? $8 : $13; print $1, $2, $3, $5, $10, $6, $11, $7, $12, w}' > "$W/rows.tsv"
@@ -400,46 +561,7 @@ data:
     if [ "$RESULT" = "failed" ] && [ -z "$REASON" ]; then REASON=backup_failed; fi
     SETP=$(set_prefix)
 
-    # delete_tree <prefix> <error file> <data|meta|all> -> 0 when nothing of that kind is listed under the prefix any more, else 1.
-    # One `aws s3 rm --recursive` process (it deletes key by key with a plain DeleteObject, as every S3-compatible store has it:
-    # no DeleteObjects, no checksum header, never a version id, never a governance bypass). The CLI exits 255 on some
-    # client-side errors and 1 on a refused delete, so its exit status decides nothing: the listing afterwards does, and a
-    # leftover that is not a refusal is retried. On a versioned bucket the key stops being listed (a delete marker was
-    # written) while its version stays: delete_report says so.
-    delete_tree() {
-      local p=$1 err=$2 mode=$3 try
-      : > "$err"
-      for try in 1 2 3; do
-        case "$mode" in
-          data) AWS s3 rm "s3://$S3_BUCKET/$p" --recursive --exclude '*/metadata.json' >/dev/null 2>>"$err" ;;
-          meta) AWS s3 rm "s3://$S3_BUCKET/$p" --recursive --exclude '*' --include '*/metadata.json' >/dev/null 2>>"$err" ;;
-          *)    AWS s3 rm "s3://$S3_BUCKET/$p" --recursive >/dev/null 2>>"$err" ;;
-        esac
-        list_keys "$p" > "$W/left.keys" || return 1
-        case "$mode" in
-          data) grep -v '/metadata\.json$' "$W/left.keys" > "$W/left.sel" || true ;;
-          meta) grep '/metadata\.json$' "$W/left.keys" > "$W/left.sel" || true ;;
-          *)    cp "$W/left.keys" "$W/left.sel" ;;
-        esac
-        [ -s "$W/left.sel" ] || return 0
-        if grep -Eq "$STORE_REFUSED" "$err"; then return 1; fi
-      done
-      return 1
-    }
-    # delete_report <prefix> -> what is still stored under the prefix as a version after the deletes: a bucket with versioning
-    # (and every Object Lock bucket) answers a delete with a delete marker, and the version, with its space, stays until a lifecycle
-    # rule expires noncurrent versions. Needs s3:ListBucketVersions; without it the answer is "unknown". Prints one word-pair line.
-    delete_report() {
-      local n
-      n=$(AWS s3api list-object-versions --bucket "$S3_BUCKET" --prefix "$1" --output json --query 'length(Versions[?IsLatest==`false`] || `[]`)' 2>/dev/null) || { echo "versions_kept=unknown"; return 0; }
-      echo "versions_kept=$n"
-    }
-    # list_keys <prefix> -> every key under it, one per line; 1 when the store did not answer.
-    list_keys() {
-      local out
-      out=$(AWS s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$1" --output json --query 'Contents[].Key' 2>"$W/aws.err") || return 1
-      printf '%s\n' "$out" | jq -r '.[]?'
-    }
+{{ include "krateo-store-backup.deleteFunctions" $ | indent 4 }}
 
     if [ "$RESULT" = "success" ]; then
       # Fresh files: whatever an earlier step left in them must not end up in this step's detail.
@@ -460,8 +582,14 @@ data:
       [ -n "$tables" ] && \
         jq -n --arg set "$SET_NAME" --arg chain "$CHAIN" --arg id "$BACKUP_ID" --arg kind "$KIND" --arg base "$BASE_ID" \
         --arg st "$(iso "$BACKUP_START_EPOCH")" --arg en "$(iso "$BACKUP_END_EPOCH")" --arg ver "$CH_VERSION" \
+{{- if $frequent }}
+        --arg bset "$BASE_SET" --arg bpath "$BASE_BUCKET/$BASE_SETP/$BASE_CHAIN/$BASE_ID" --argjson stb "${STORED_BYTES:-0}" --argjson stf "${STORED_FILES:-0}" \
+{{- end }}
         --argjson bytes "${BYTES:-0}" --argjson rows "${ROWS:-0}" --argjson tables "$tables" \
         '{set: $set, chain: $chain, id: $id, kind: $kind, base: (if $base == "" then null else $base end),
+{{- if $frequent }}
+          base_set: $bset, base_path: $bpath, stored_bytes: $stb, stored_files: $stf,
+{{- end }}
           start_time: $st, end_time: $en, clickhouse_version: $ver, size_bytes: $bytes, rows: $rows,
           count_semantics: {
             rows_before_after: "count() of the table just before and just after the backup; null when the count failed (see note).",
@@ -494,8 +622,19 @@ data:
       fi
     fi
 
+{{- if $frequent }}
+
+    # Nothing is deleted here: the clean-up of a frequent set is a job of its own (cleanup.sh), so the line below is written as soon as the copy is good.
+{{- else }}
+
     # Pruning: whole chains, oldest first, only when the chain's NEWEST backup is older than the retention, and never
     # the newest complete chain. A refused delete is logged and the run still succeeds.
+{{- if $copies }}
+    # COPIES_LEFT: the chains this run leaves, counted from what the plan found: one more after a full, one less for each chain removed. Not listed again:
+    # a chain that goes while the run is under way is then missing at the start of the next one. Empty = the plan gave no number, no line is written.
+    COPIES_LEFT=${COPIES_FOUND:-}
+    if [ -n "$COPIES_LEFT" ] && [ "${KIND:-}" = "full" ]; then COPIES_LEFT=$(( COPIES_LEFT + 1 )); fi
+{{- end }}
     prune() {
       local now cutoff chains newest="" c m end members t_epoch
       now=$(now_epoch); cutoff=$(( now - RETENTION_DAYS * 86400 ))
@@ -508,6 +647,12 @@ data:
       [ -n "$newest" ] || return 0
       for c in $(printf '%s\n' "$chains" | sort); do
         [ "$c" = "$newest" ] && break
+{{- if $copies }}
+        # A folder that is still named although nothing in it is listed (delete markers, on some stores) is no chain: nothing to remove, and not counted.
+        have_key "$SETP/$c/"; r=$?
+        if [ "$r" -eq 2 ]; then log "prune: the store did not answer, nothing more pruned"; return 0; fi
+        if [ "$r" -eq 1 ]; then continue; fi
+{{- end }}
         members=$(list_dirs "$SETP/$c/") || { log "prune: listing chain $c failed"; return 0; }
         end=""
         for m in $(printf '%s\n' "$members" | sort -r); do
@@ -527,10 +672,22 @@ data:
           break
         fi
         list_keys "$SETP/$c/" > "$W/chain.keys" || { log "prune: listing chain $c failed"; return 0; }
+{{- if $copies }}
+        # Said BEFORE the chain goes: a run that is stopped in the middle must not leave a number that is too high.
+        [ -z "$COPIES_LEFT" ] || copies_line end "$(( COPIES_LEFT - 1 ))" "$newest"
+{{- end }}
         if delete_tree "$SETP/$c/" "$W/delete.err" data; then
           if delete_tree "$SETP/$c/" "$W/delete.err" meta; then
+{{- if $copies }}
+            [ -z "$COPIES_LEFT" ] || COPIES_LEFT=$(( COPIES_LEFT - 1 ))
+{{- end }}
             log "prune: chain $c: $(wc -l < "$W/chain.keys" | tr -d ' ') objects no longer listed; $(delete_report "$SETP/$c/") (a kept version is a delete marker over a locked or versioned object: the space is freed when the store's lifecycle rule expires noncurrent versions)"
-          else log "prune: chain $c: a delete was refused, left as it is"; fi
+          else log "prune: chain $c: a delete was refused, left as it is"{{ if not $copies }}; fi{{ end }}
+{{- if $copies }}
+            # Part of it may be gone: it counts as left only while something of it is listed.
+            have_key "$SETP/$c/" || [ -z "$COPIES_LEFT" ] || COPIES_LEFT=$(( COPIES_LEFT - 1 ))
+          fi
+{{- end }}
         else
           log "prune: chain $c: a delete was refused ($(head -c 200 "$W/delete.err" | tr '\n' ' ')), left as it is, will retry"
         fi
@@ -538,12 +695,106 @@ data:
       return 0
     }
     if [ "$RESULT" = "success" ]; then prune; fi
+{{- end }}
 
     end=$(now_epoch)
     if [ "$RESULT" = "failed" ] && [ -s "$W/detail.txt" ]; then log "failed ($REASON): $(head -c 1000 "$W/detail.txt" | tr '\n' ' ')"; fi
+{{- if and $copies (not $frequent) }}
+    # A failed run added nothing and removed no chain: its start line stays the last word.
+    if [ "$RESULT" = "success" ] && [ -n "${COPIES_LEFT:-}" ]; then copies_line end "$COPIES_LEFT" "$CHAIN"; fi
+{{- end }}
     jq -nc --arg set "$SET_NAME" --arg result "$RESULT" --arg reason "$([ "$RESULT" = success ] && echo '' || echo "$REASON")" \
       --arg kind "${KIND:-}" --arg id "${BACKUP_ID:-}" --argjson rows "$([ "$RESULT" = success ] && echo "${ROWS:-0}" || echo 0)" \
       --argjson bytes "$([ "$RESULT" = success ] && echo "${BYTES:-0}" || echo 0)" --argjson d "$(( end - START_EPOCH ))" \
       --argjson retries "$({ cat "$W/store_retries" 2>/dev/null || true; } | wc -l | tr -d ' ')" \
+{{- if $frequent }}
+      --arg base "${BASE_ID:-}" --argjson stb "$([ "$RESULT" = success ] && echo "${STORED_BYTES:-0}" || echo 0)" --argjson stf "$([ "$RESULT" = success ] && echo "${STORED_FILES:-0}" || echo 0)" \
+      '{event: "krateo.backup.run", set: $set, result: $result, reason: $reason, kind: $kind, backup_id: $id, base: $base, rows: $rows, bytes: $bytes, stored_bytes: $stb, stored_files: $stf, duration_seconds: $d, store_retries: $retries}'
+{{- else }}
       '{event: "krateo.backup.run", set: $set, result: $result, reason: $reason, kind: $kind, backup_id: $id, rows: $rows, bytes: $bytes, duration_seconds: $d, store_retries: $retries}'
+{{- end }}
     [ "$RESULT" = "success" ]
+{{- if $frequent }}
+
+  cleanup.sh: |
+    # The clean-up of a frequent set (the AWS CLI image), a job of its own. Every copy stands alone on a backup of the base set, so each is deleted by its own
+    # age, which its id carries: a copy older than RETENTION_DAYS goes, finished or not. The newest good copy stays whatever its age. metadata.json goes
+    # first, so that a copy that is half deleted no longer counts as one. It stops after CLEANUP_SECONDS; the next run goes on. Nothing outside this
+    # set's own path is listed or deleted. One JSON line; exits non-zero when the store did not answer or refused.
+    set -u
+    . /scripts/lib.sh
+    init_aws
+    SETP=$(set_prefix)
+    start=$(now_epoch); deleted=0; refused=0; more=false
+    cut=$(date -u -d "@$(( start - RETENTION_DAYS * 86400 ))" +%Y%m%dT%H%M%SZ)
+    finish() { # finish <success|partial|failed> <reason>
+      jq -nc --arg set "$SET_NAME" --arg result "$1" --arg reason "$2" --argjson del "$deleted" --argjson ref "$refused" --argjson d "$(( $(now_epoch) - start ))" \
+        '{event: "krateo.backup.cleanup", set: $set, result: $result, reason: $reason, deleted: $del, refused: $ref, duration_seconds: $d}'
+      [ "$1" != "failed" ]; exit $?
+    }
+{{- include "krateo-store-backup.deleteFunctions" $ | nindent 4 }}
+    # drop_meta <copy's path> -> 0 when the copy has no metadata.json any more. By its key: the filter of delete_tree's mode meta
+    # ('*/metadata.json') is for a chain, one folder above, and does not match a file that lies directly under the path.
+    drop_meta() {
+      local r try
+      : > "$W/delete.err"
+      for try in 1 2 3; do
+        AWS s3 rm "s3://$S3_BUCKET/$1metadata.json" >/dev/null 2>>"$W/delete.err"
+        have_key "$1metadata.json"; r=$?
+        if [ "$r" -eq 1 ]; then return 0; fi
+        if [ "$r" -eq 2 ] || grep -Eq "$STORE_REFUSED" "$W/delete.err"; then return 1; fi
+      done
+      return 1
+    }
+    # live_copies <day> -> every copy of the day of which an object is listed, one per line, with 1 behind it when it has a metadata.json, else 0. From ONE listing of
+    # the day's objects: a store may go on naming the folder of a copy whose objects are all hidden by delete markers, and such a folder is no copy any more.
+    live_copies() {
+      AWSR s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$SETP/$1/" --output json --query 'Contents[].Key' > "$W/day.json" || return 1
+      jq -r --arg p "$SETP/$1/" '[.[]? | ltrimstr($p) | split("/") | select(length > 1)] | group_by(.[0]) | .[]
+        | .[0][0] + (if any(.[]; length == 2 and .[1] == "metadata.json") then " 1" else " 0" end)' "$W/day.json"
+    }
+    days=$(list_dirs "$SETP/") || finish failed "$(store_reason)"
+    days=$(printf '%s\n' "$days" | grep -E '^[0-9]{8}$' | sort || true)
+    # The good copies (those with a metadata.json), and the newest of them: days and ids sort in time order.
+    keep=""; copies=0
+    for d in $days; do
+      live_copies "$d" > "$W/day.$d" || finish failed "$(store_reason)"
+      while read -r m good; do
+        if [ "$good" = 1 ]; then copies=$((copies + 1)); keep=$m; fi
+      done < "$W/day.$d"
+    done
+{{- if $copies }}
+    # What is there before anything is removed, and below what is left: the alert <set>-copies-missing compares the lines. This job alone writes them for the set, one
+    # clean-up after the other; a copy that is finished in between only adds to what the next clean-up finds.
+    copies_line start "$copies" "$keep"
+{{- end }}
+    log "cleanup: copies older than $cut go, $SETP/${keep:-(no good copy)} stays"
+    for d in $days; do
+      if [[ "$d" > "${cut%%T*}" ]]; then break; fi
+      while read -r m good <&3; do
+        if [[ ! "$m" < "$cut" ]]; then break; fi
+        if [ "$m" = "$keep" ]; then continue; fi
+        if [ $(( $(now_epoch) - start )) -ge "$CLEANUP_SECONDS" ]; then more=true; break 2; fi
+{{- if $copies }}
+        # Said BEFORE the copy goes: a job that is stopped in the middle must not leave a number that is too high.
+        if [ "$good" = 1 ]; then copies_line end "$((copies - 1))" "$keep"; fi
+{{- end }}
+        if drop_meta "$SETP/$d/$m/" && delete_tree "$SETP/$d/$m/" "$W/delete.err" all; then deleted=$((deleted + 1)); copies=$((copies - good))
+        else
+          refused=$((refused + 1)); log "cleanup: $d/$m was not deleted: $(head -c 200 "$W/delete.err" | tr '\n' ' ')"
+{{- if $copies }}
+          # It counts as left only while its metadata.json is listed.
+          if [ "$good" = 1 ]; then have_key "$SETP/$d/$m/metadata.json" || copies=$((copies - 1)); fi
+{{- end }}
+          if [ "$refused" -ge 3 ]; then break 2; fi
+        fi
+      done 3< "$W/day.$d"
+    done
+{{- if $copies }}
+    copies_line end "$copies" "$keep"
+{{- end }}
+    if [ "$refused" -gt 0 ]; then finish failed delete_refused; fi
+    if [ "$more" = true ]; then finish partial time; fi
+    finish success ""
+{{- end }}
+{{- end }}

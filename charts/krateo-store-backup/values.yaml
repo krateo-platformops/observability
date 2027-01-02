@@ -83,8 +83,26 @@ clickhouse:
 #     dayColumns: {db.table: ts}        # also record count() FINAL of the last complete UTC day, by this time column
 #     maxAge: 2h                 # alert when no backup succeeded for this long (default alerting.maxAge)
 #     suspend: false
+#     copiesConfirmedAt: "2027-01-05T10:00:00Z"                    # with copiesCheck: what went missing before this time was wanted
 #     s3: {bucket: other, prefix: other}                           # overrides of the s3 block above, any subset
 #     credentials: {existingSecret: {name: other-s3-keys, ...}}    # or an externalSecret block, as above
+#
+# A second, short-lived set beside an ordinary one, with a copy every few minutes (README, "A frequent set"). Nothing of it is on by default:
+#
+#   - name: audit-recent         # at most 24 characters with the chart's own name
+#     mode: frequent             # every run is an incremental on the NEWEST good backup of baseSet, a full or an incremental
+#     schedule: "1-59/5 * * * *" # <first minute>-59/<minutes>
+#     retentionDays: 3           # at least 2 days less than the base set's
+#     maxAge: 12m                # the default of such a set: one missed run is quiet, two are not
+#     s3: {bucket: other}        # only bucket and prefix may differ from the base set's; tables, store and key pair are taken from it
+#     frequent:
+#       baseSet: audit           # required
+#       runSeconds: 240          # limit for the whole run; with the 30 s a pod has to end it must fit between two runs
+#       backupSeconds: 120       # limit for the copy itself
+#       waitSeconds: 45          # a run waits this long for another backup or a restore to end, then it gives up
+#       alertInterval: 5m        # how often the stale alert is evaluated (1m, 5m or 15m)
+#       cleanupSchedule: "23 * * * *"   # expired copies are removed by a CronJob of their own
+#       cleanupSeconds: 1200     # how long one clean-up may delete; the next one goes on
 sets: []
 
 # The row counts the backup records in metadata.json (rows_before, rows_after, and count() FINAL for the engines that merge rows
@@ -112,6 +130,12 @@ alerting:
   # NO EFFECT since 0.1.2, still accepted so that a values file that sets it keeps rendering. The failed-run alert is evaluated every 15 minutes
   # (HyperDX evaluates once per full interval: 1d meant up to a day late); it looks back alerting.maxAge and clears as soon as a later run succeeds.
   failedWindow: 1d
+
+# Each set also says what it finds in the store and what it leaves there (one more JSON line, `krateo.backup.copies`), and with alerting.enabled a third Alert per set
+# compares those lines: <set>-copies-missing, the set's earlier copies are not listed any more. Off by default: no line, no Alert, and the scripts are those of 0.1.9.
+# A full or incremental set writes the lines in every run, a frequent one in its clean-up. See the README ("The copies lines").
+copiesCheck:
+  enabled: false
 
 # Egress policy of the Job pods: DNS, ClickHouse and the object store, nothing else (fail closed). With a CNI that does not
 # enforce NetworkPolicy this is documentation only. Enabled with sets and without `clickhousePeers` and `egress`, the

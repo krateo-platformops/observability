@@ -9,6 +9,8 @@
 {{- $sets := include "krateo-store-backup.sets" . | fromJsonArray }}
 {{- range $s := $sets }}
 {{- $fn := include "krateo-store-backup.fullname" $ }}
+{{- $frequent := eq $s.mode "frequent" }}
+{{- $scripts := printf "%s-scripts" $fn }}{{ if $frequent }}{{ $scripts = printf "%s-scripts-frequent" $fn }}{{ end }}
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -22,13 +24,19 @@ spec:
   schedule: {{ $s.schedule | quote }}
   timeZone: {{ $.Values.timeZone | quote }}
   suspend: {{ $s.suspend }}
+  {{- if $frequent }}
+  {{- /* Never two runs of the set at once, and a run that could not start in its slot is left to the next one. */}}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: {{ $s.deadline }}
+  {{- else }}
   concurrencyPolicy: {{ $.Values.concurrencyPolicy }}
+  {{- end }}
   successfulJobsHistoryLimit: {{ $.Values.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ $.Values.failedJobsHistoryLimit }}
   jobTemplate:
     spec:
       backoffLimit: 0
-      activeDeadlineSeconds: {{ $.Values.activeDeadlineSeconds }}
+      activeDeadlineSeconds: {{ $frequent | ternary $s.deadline $.Values.activeDeadlineSeconds }}
       template:
         metadata:
           labels:
@@ -75,9 +83,9 @@ spec:
                 - name: CH_PORT
                   value: {{ include "krateo-clickhouse-client.port" $.Values.clickhouse | quote }}
                 - name: CH_CONNECT_TIMEOUT
-                  value: {{ $.Values.clickhouse.connectTimeoutSeconds | quote }}
+                  value: {{ $frequent | ternary (min 10 (int $.Values.clickhouse.connectTimeoutSeconds)) $.Values.clickhouse.connectTimeoutSeconds | quote }}
                 - name: CH_QUERY_TIMEOUT
-                  value: {{ $.Values.clickhouse.queryTimeoutSeconds | quote }}
+                  value: {{ $frequent | ternary (min 20 (int $.Values.clickhouse.queryTimeoutSeconds)) $.Values.clickhouse.queryTimeoutSeconds | quote }}
                 - name: CLICKHOUSE_USER
                   {{- if $.Values.clickhouse.user }}
                   value: {{ $.Values.clickhouse.user | quote }}
@@ -122,7 +130,7 @@ spec:
           volumes:
             - name: scripts
               configMap:
-                name: {{ $fn }}-scripts
+                name: {{ $scripts }}
                 defaultMode: 0555
             - name: work
               emptyDir:
@@ -130,4 +138,67 @@ spec:
             {{- with (include "krateo-clickhouse-client.volumes" (dict "ch" $.Values.clickhouse "cmName" (printf "%s-clickhouse-client" (include "krateo-store-backup.fullname" $)))) }}
             {{- . | nindent 12 }}
             {{- end }}
+{{- if $frequent }}
+---
+{{- /* The clean-up of a frequent set: a job of its own, so that a run never waits for it. It speaks to the object store only. */}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ printf "%s-%s-cleanup" $fn $s.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "krateo-store-backup.labels" $ | nindent 4 }}
+    krateo.io/backup-set: {{ $s.name }}
+    krateo.io/backup-job: cleanup
+spec:
+  schedule: {{ $s.cleanupSchedule | quote }}
+  timeZone: {{ $.Values.timeZone | quote }}
+  suspend: {{ $s.suspend }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: {{ $.Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $.Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ add $s.cleanupSeconds 600 }}
+      template:
+        metadata:
+          labels:
+            {{- include "krateo-store-backup.labels" $ | nindent 12 }}
+            krateo.io/backup-set: {{ $s.name }}
+            krateo.io/backup-job: cleanup
+          annotations:
+            resource.opentelemetry.io/service.name: {{ include "krateo-store-backup.name" $ | quote }}
+        spec:
+          restartPolicy: Never
+          {{- with $.Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: cleanup
+              image: "{{ $.Values.image.s3cli.repository }}:{{ $.Values.image.s3cli.tag }}"
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              command: [bash, /scripts/cleanup.sh]
+              env:
+                {{- include "krateo-store-backup.env" (dict "root" $ "s" $s) | nindent 16 }}
+                {{- include "krateo-store-backup.keysEnv" (dict "s" $s) | nindent 16 }}
+              volumeMounts:
+                {{- include "krateo-store-backup.mounts" $ | nindent 16 }}
+              resources:
+                {{- toYaml $.Values.resources | nindent 16 }}
+              {{- with $.Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ $scripts }}
+                defaultMode: 0555
+            - name: work
+              emptyDir:
+                sizeLimit: 256Mi
+{{- end }}
 {{- end }}

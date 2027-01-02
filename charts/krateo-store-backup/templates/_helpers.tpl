@@ -61,8 +61,8 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- fail (printf "krateo-store-backup: set %q has no retentionDays (at least 1): a chain is pruned only when its newest backup is older than it, so it has to be chosen" $name) -}}
 {{- end -}}
 {{- $mode := $set.mode | default "full" -}}
-{{- if not (has $mode (list "full" "incremental")) -}}
-{{- fail (printf "krateo-store-backup: set %q: mode %q is not full or incremental" $name $mode) -}}
+{{- if not (has $mode (list "full" "incremental" "frequent")) -}}
+{{- fail (printf "krateo-store-backup: set %q: mode %q is not full, incremental or frequent" $name $mode) -}}
 {{- end -}}
 {{- $so := $set.s3 | default dict -}}
 {{- $endpoint := $so.endpoint | default $root.Values.s3.endpoint -}}
@@ -137,7 +137,68 @@ conditional and no nested `required` (a custom resource built from it is sparse)
     "maxAgeSeconds" $maxAge "dayColumns" (join "," (sortAlpha $dc)) "finalCountMaxRows" (int (hasKey $set "finalCountMaxRows" | ternary $set.finalCountMaxRows $root.Values.counts.finalMaxRows)) "backupTimeoutSeconds" $bt
     "endpoint" ($endpoint | trimSuffix "/") "bucket" $bucket "prefix" $prefix "region" $region "pathStyle" $pathStyle
     "credSecret" $cred.secret "accessKeyIdKey" $cred.accessKeyIdKey "secretAccessKeyKey" $cred.secretAccessKeyKey
-    "credExternal" $cred.external | toJson -}}
+    "credExternal" $cred.external "copiesConfirmedAt" ($set.copiesConfirmedAt | default "") | toJson -}}
+{{- end -}}
+
+{{/*
+A set with `mode: frequent`, resolved: (dict "root" $ "set" <the set>) -> JSON, the shape of krateo-store-backup.set plus the fields only such a set has.
+It backs up what its base set (frequent.baseSet, an ordinary set of this chart) backs up, to the same store with the same key pair, every run an incremental on
+the newest good backup of the base set. So what the base set already says is taken from there and refused here.
+*/}}
+{{- define "krateo-store-backup.frequentSet" -}}
+{{- $root := .root -}}
+{{- $set := .set -}}
+{{- $name := $set.name | default "" -}}
+{{- $f := $set.frequent | default dict -}}
+{{- $base := dict -}}
+{{- range $o := $root.Values.sets -}}{{- if and $f.baseSet (eq ($o.name | default "") $f.baseSet) -}}{{- $base = $o -}}{{- end -}}{{- end -}}
+{{- if or (not $base) (eq ($base.mode | default "full") "frequent") -}}
+{{- fail (printf "krateo-store-backup: set %q: mode frequent needs frequent.baseSet, the name of a set with mode full or incremental; got %q" $name ($f.baseSet | default "")) -}}
+{{- end -}}
+{{- range $k := list "databases" "tables" "exceptTables" "credentials" "fullEvery" "backupTimeoutSeconds" "finalCountMaxRows" "dayColumns" -}}
+{{- if hasKey $set $k -}}{{- fail (printf "krateo-store-backup: set %q: %s is not for a set with mode frequent: it takes tables, store and key pair from its base set %q, and its limits from `frequent`" $name $k $f.baseSet) -}}{{- end -}}
+{{- end -}}
+{{- $so := $set.s3 | default dict -}}
+{{- range $k := list "endpoint" "region" "pathStyle" -}}
+{{- if hasKey $so $k -}}{{- fail (printf "krateo-store-backup: set %q: s3.%s is not for a set with mode frequent: only bucket and prefix may differ from its base set %q" $name $k $f.baseSet) -}}{{- end -}}
+{{- end -}}
+{{- $b := include "krateo-store-backup.set" (dict "root" $root "set" $base) | fromJson -}}
+{{- $run := int ($f.runSeconds | default 240) -}}
+{{- $copy := int ($f.backupSeconds | default 120) -}}
+{{- $wait := int ($f.waitSeconds | default 45) -}}
+{{- /* Minute schedules only: the gap between two runs must be known, because a run that is longer than it makes the next one drop out. */ -}}
+{{- $sched := $set.schedule | default "" | toString -}}
+{{- if not (regexMatch "^([0-9]+-59|[*])/[0-9]+ [*] [*] [*] [*]$" $sched) -}}
+{{- fail (printf "krateo-store-backup: set %q: with mode frequent the schedule is written <first minute>-59/<minutes> * * * * (for example 1-59/5 * * * *); got %q" $name $sched) -}}
+{{- end -}}
+{{- $step := int (regexFind "[0-9]+$" (index (splitList " " $sched) 0)) -}}
+{{- if or (lt $step 2) (gt $step 30) (ne (mod 60 $step) 0) -}}
+{{- fail (printf "krateo-store-backup: set %q: the minutes between two runs (%d) must divide 60 and be from 2 to 30" $name $step) -}}
+{{- end -}}
+{{- if gt (add $run 30) (mul $step 60) -}}
+{{- fail (printf "krateo-store-backup: set %q: frequent.runSeconds %d and the 30 s a pod has to end do not fit into the %d minutes between two runs" $name $run $step) -}}
+{{- end -}}
+{{- if gt (add $copy $wait 60) $run -}}
+{{- fail (printf "krateo-store-backup: set %q: frequent.backupSeconds %d + frequent.waitSeconds %d + 60 s for the other steps must fit into frequent.runSeconds %d" $name $copy $wait $run) -}}
+{{- end -}}
+{{- if lt (int $b.retentionDays) (add (int ($set.retentionDays | default 0)) 2) -}}
+{{- fail (printf "krateo-store-backup: set %q: its copies can only be restored while the backup they build on exists, so the base set %q needs retentionDays of at least %d" $name $f.baseSet (add (int ($set.retentionDays | default 0)) 2)) -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+ [*](/[1-3])? [*] [*] [*]$" ($f.cleanupSchedule | default "23 * * * *")) -}}
+{{- fail (printf "krateo-store-backup: set %q: frequent.cleanupSchedule is written <minute> * * * * or <minute> */2 * * * (at most every 3 hours: its alert looks back 6); got %q" $name $f.cleanupSchedule) -}}
+{{- end -}}
+{{- if gt (len (printf "%s-%s-cleanup" (include "krateo-store-backup.fullname" $root) $name)) 52 -}}
+{{- fail (printf "krateo-store-backup: set %q: the name of its clean-up CronJob would be longer than 52 characters: use a shorter set name" $name) -}}
+{{- end -}}
+{{- $s3 := dict "endpoint" $b.endpoint "bucket" ($so.bucket | default $b.bucket) "prefix" (hasKey $so "prefix" | ternary $so.prefix $b.prefix) "region" $b.region "pathStyle" $b.pathStyle -}}
+{{- $plain := dict "name" $name "databases" $b.databases "tables" $b.tables "exceptTables" $b.exceptTables "schedule" $sched "mode" "frequent"
+    "retentionDays" $set.retentionDays "maxAge" ($set.maxAge | default "12m") "copiesConfirmedAt" ($set.copiesConfirmedAt | default "") "suspend" ($set.suspend | default false) "backupTimeoutSeconds" $copy "s3" $s3
+    "credentials" (dict "existingSecret" (dict "name" $b.credSecret "accessKeyIdKey" $b.accessKeyIdKey "secretAccessKeyKey" $b.secretAccessKeyKey)) -}}
+{{- $r := include "krateo-store-backup.set" (dict "root" $root "set" $plain) | fromJson -}}
+{{- $basePath := $b.name -}}{{- if $b.prefix -}}{{- $basePath = printf "%s/%s" $b.prefix $b.name -}}{{- end -}}
+{{- $extra := dict "deadline" $run "waitSeconds" $wait "alertInterval" ($f.alertInterval | default "5m") "cleanupSchedule" ($f.cleanupSchedule | default "23 * * * *")
+    "cleanupSeconds" (int ($f.cleanupSeconds | default 1200)) "baseSet" $b.name "baseBucket" $b.bucket "basePath" $basePath -}}
+{{- mergeOverwrite $r $extra | toJson -}}
 {{- end -}}
 
 {{/* Every set, resolved, and the checks over the list (a name is used once). -> JSON list. */}}
@@ -145,7 +206,13 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 {{- $out := list -}}
 {{- $seen := dict -}}
 {{- range $set := .Values.sets -}}
-{{- $r := include "krateo-store-backup.set" (dict "root" $ "set" $set) | fromJson -}}
+{{- $r := dict -}}
+{{- if eq ($set.mode | default "full") "frequent" -}}
+{{- $r = include "krateo-store-backup.frequentSet" (dict "root" $ "set" $set) | fromJson -}}
+{{- else -}}
+{{- if $set.frequent -}}{{- fail (printf "krateo-store-backup: set %q has a `frequent` block but not mode frequent" ($set.name | default "")) -}}{{- end -}}
+{{- $r = include "krateo-store-backup.set" (dict "root" $ "set" $set) | fromJson -}}
+{{- end -}}
 {{- if hasKey $seen $r.name -}}{{- fail (printf "krateo-store-backup: set %q is listed twice" $r.name) -}}{{- end -}}
 {{- $_ := set $seen $r.name true -}}
 {{- $out = append $out $r -}}
@@ -192,16 +259,18 @@ conditional and no nested `required` (a custom resource built from it is sparse)
   value: {{ .s.region | quote }}
 - name: S3_PATH_STYLE
   value: {{ .s.pathStyle | quote }}
+{{- /* A frequent run is short and the next one follows: one store call of it takes 58 s at most (15 + 3 + 2 x (10 + 5) + 10), whatever s3.retry says. */}}
+{{- $retry := eq .s.mode "frequent" | ternary (dict "seconds" 15 "pauseSeconds" 3 "maxAttempts" 2 "readTimeoutSeconds" 10 "connectTimeoutSeconds" 5) .root.Values.s3.retry }}
 - name: AWS_MAX_ATTEMPTS
-  value: {{ .root.Values.s3.retry.maxAttempts | int64 | quote }}
+  value: {{ $retry.maxAttempts | int64 | quote }}
 - name: STORE_RETRY_SECONDS
-  value: {{ .root.Values.s3.retry.seconds | int64 | quote }}
+  value: {{ $retry.seconds | int64 | quote }}
 - name: STORE_RETRY_PAUSE
-  value: {{ .root.Values.s3.retry.pauseSeconds | int64 | quote }}
+  value: {{ $retry.pauseSeconds | int64 | quote }}
 - name: S3_READ_TIMEOUT
-  value: {{ .root.Values.s3.retry.readTimeoutSeconds | int64 | quote }}
+  value: {{ $retry.readTimeoutSeconds | int64 | quote }}
 - name: S3_CONNECT_TIMEOUT
-  value: {{ .root.Values.s3.retry.connectTimeoutSeconds | int64 | quote }}
+  value: {{ $retry.connectTimeoutSeconds | int64 | quote }}
 - name: BACKUP_TIMEOUT_SECONDS
   value: {{ .s.backupTimeoutSeconds | quote }}
 - name: COUNT_MAX_SECONDS
@@ -213,7 +282,19 @@ conditional and no nested `required` (a custom resource built from it is sparse)
 - name: DAY_COLUMNS
   value: {{ .s.dayColumns | quote }}
 - name: POLL_SECONDS
-  value: {{ .root.Values.pollSeconds | quote }}
+  value: {{ eq .s.mode "frequent" | ternary 2 .root.Values.pollSeconds | quote }}
+{{- if eq .s.mode "frequent" }}
+- name: BASE_SET
+  value: {{ .s.baseSet | quote }}
+- name: BASE_BUCKET
+  value: {{ .s.baseBucket | quote }}
+- name: BASE_SETP
+  value: {{ .s.basePath | quote }}
+- name: WAIT_SECONDS
+  value: {{ .s.waitSeconds | int64 | quote }}
+- name: CLEANUP_SECONDS
+  value: {{ .s.cleanupSeconds | int64 | quote }}
+{{- end }}
 {{- end -}}
 
 {{/* The object-store key pair, from the Secret the set resolved to (the CLI and ClickHouse both read it from the environment). */}}
