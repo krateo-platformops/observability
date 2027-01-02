@@ -1633,6 +1633,8 @@ def state_cases(B, srv, usersd, chc, cm, cm_src, cm_off, deeper, flatter, whole)
     at_half_past = lambda q: n(srv, f"SELECT concat(toString(count()), ' ', toString(sum(diff))) FROM ({q.replace('now()', half_past)}) WHERE d = toDate({half_past}) - 8")
     seen = at_half_past(counts), at_half_past(counts.replace("toDate(now()) - 8", "toDate(now() + INTERVAL 1 HOUR) - 8"))
     check(seen == ("1 1", "0 0"), f"at 23:30, when the refresh has let go of that day, the check still counts it and finds the record; (control) with the refresh's limit it would not ({seen})")
+    # first the check has to see it: until then the state is the one from before the record (docs: until the next check)
+    expect_state(srv, "a record at the start of that day", 1, 7, limit=3 * EVERY, early=True)
     if n(srv, "SELECT toHour(now() + INTERVAL 10 MINUTE) IN (23, 0)") == "1":
         info("between 22:50 and midnight the refresh lets go of that day, so the record is copied by hand and the refresh is not judged")
         check(fill(8)[0], "(setup) the day is filled by hand")   # before the refresh runs again: one writer at a time
