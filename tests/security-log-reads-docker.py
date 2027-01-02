@@ -94,9 +94,16 @@ def doc_sql(root, name):
     return m[0]
 
 
+def fingerprint(root, password):
+    """The fingerprint as the page tells the reader to make it: its own command line, run in a shell."""
+    line = 'printf %s "$PASSWORD" | sha256sum'
+    assert f"`{line}`" in (root / DOC).read_text(), f"{DOC}: the command for the fingerprint is not there"
+    return subprocess.run(["sh", "-c", line], env={**os.environ, "PASSWORD": password}, capture_output=True, text=True, check=True).stdout.split()[0]
+
+
 def create_sql(root, person, password, until, role="security_log_reader"):
     s = doc_sql(root, "login-create")
-    for a, b in (("<person>", person), ("<fingerprint>", hashlib.sha256(password.encode()).hexdigest()), ("<2027-01-31T18:00:00Z>", until), ("DEFAULT ROLE security_log_reader", f"DEFAULT ROLE {role}")):
+    for a, b in (("<person>", person), ("<fingerprint>", fingerprint(root, password)), ("<2027-01-31T18:00:00Z>", until), ("DEFAULT ROLE security_log_reader", f"DEFAULT ROLE {role}")):
         assert s.count(a) == 1, f"login-create: {a}"
         s = s.replace(a, b)
     return s
