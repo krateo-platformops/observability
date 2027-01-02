@@ -219,6 +219,9 @@ def main():
         ("a header listed twice, in another case",
          lambda v: v["destinations"][0]["headers"].append({"name": "authorization", "secretKeyRef": {"name": "s", "key": "k"}}), "listed twice"),
         ("an invalid header name", lambda v: v["destinations"][0]["headers"][0].update(name="Bad Name"), "not a valid header name"),
+        ("a reload interval that is not a duration", lambda v: v["destinations"][1]["tls"].update(reloadInterval="often"), "tls.reloadInterval"),
+        ("a reload interval without a client certificate",
+         lambda v: v["destinations"][0].update(tls={"caSecretRef": {"name": "export-ca", "key": "ca.crt"}, "reloadInterval": "5m"}), "without tls.clientCertSecretRef"),
         ("a timeout that is not a duration", lambda v: v["destinations"][0].update(timeout="soon"), "timeout"),
         ("a scope namespace pattern RE2 cannot parse", lambda v: v.update(scope={"namespaces": ["(team"]}), "error parsing regexp"),
         ("an empty scope namespace pattern", lambda v: v.update(scope={"namespaces": [""]}), "is not a pattern"),
@@ -277,6 +280,9 @@ def main():
     check(ex["otlp_http/primary"]["headers"] == {"Authorization": "${env:OTLP_EXPORT_PRIMARY_H0}"}, "the header value is an ${env:} reference")
     check(ex["otlp_grpc/second"]["tls"] == {"ca_file": "/etc/otel-export/second/ca/ca.crt", "cert_file": "/etc/otel-export/second/client/tls.crt",
                                        "key_file": "/etc/otel-export/second/client/tls.key"}, "mutual TLS: CA, client certificate and key are file paths")
+    again = mutate(lambda v: v["destinations"][1]["tls"].update(reloadInterval="5m"))
+    check(relay(docs_of(render(root, again)))["exporters"]["otlp_grpc/second"]["tls"] == {**ex["otlp_grpc/second"]["tls"], "reload_interval": "5m"},
+          "tls.reloadInterval: the client certificate is read again, and nothing else of that exporter's TLS changes")
     flt = cfg["processors"]["filter/scope"]
     check(flt["error_mode"] == "propagate", "filter/scope fails closed: error_mode propagate")
     conds = flt["logs"]["log_record"]

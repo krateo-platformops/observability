@@ -363,29 +363,38 @@ def opens(label, ip, want):
         check(have == sorted(ports), f"{label}: {pod} opens {sorted(ports) or 'nothing'}" + ("" if have == sorted(ports) else f" (it opened {have})"))
 
 
+def fetch(images):
+    for i in images:
+        if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
+            docker_guard.pull_image(i)
+
+
+def create_cluster(images):
+    """A cluster with the network plugin of CNI, the images in it, and the three namespaces."""
+    if CNI == "cilium":
+        sh("bash", str(pathlib.Path(os.environ["CILIUM_SETUP_DIR"], "setup.sh")), CLUSTER, env=dict(os.environ, KUBECONFIG=KC))
+    else:
+        sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "180s")
+    for n, i in enumerate(images):
+        tar = str(WORK / f"image-{n}.tar")
+        plat = sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", i).strip()
+        sh("docker", "save", "--platform", plat, "-o", tar, i)
+        sh("kind", "load", "image-archive", "--name", CLUSTER, tar)
+    ds = kc("get", "ds", "-o", "name", ns="kube-system")
+    check(CNI in ds, f"the network plugin that runs is {CNI} ({ds.split()})")
+    for n in (PLATFORM, NS, OTHER):
+        sh("kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "create", "ns", n)
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     root = pathlib.Path(args[0] if args else ".").resolve()
     if CNI not in ("kindnet", "cilium"):
         raise SystemExit("CNI is kindnet or cilium")
     images = (IMG, PY, TELEMETRYGEN)
-    for i in images:
-        if subprocess.run(["docker", "image", "inspect", i], capture_output=True).returncode:
-            docker_guard.pull_image(i)
+    fetch(images)
     try:
-        if CNI == "cilium":
-            sh("bash", str(pathlib.Path(os.environ["CILIUM_SETUP_DIR"], "setup.sh")), CLUSTER, env=dict(os.environ, KUBECONFIG=KC))
-        else:
-            sh("kind", "create", "cluster", "--name", CLUSTER, "--kubeconfig", KC, "--wait", "180s")
-        for n, i in enumerate(images):
-            tar = str(WORK / f"image-{n}.tar")
-            plat = sh("docker", "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}{{with .Variant}}/{{.}}{{end}}", i).strip()
-            sh("docker", "save", "--platform", plat, "-o", tar, i)
-            sh("kind", "load", "image-archive", "--name", CLUSTER, tar)
-        ds = kc("get", "ds", "-o", "name", ns="kube-system")
-        check(CNI in ds, f"the network plugin that runs is {CNI} ({ds.split()})")
-        for n in (PLATFORM, NS, OTHER):
-            sh("kubectl", "--kubeconfig", KC, "--context", f"kind-{CLUSTER}", "create", "ns", n)
+        create_cluster(images)
         certificate("inside", f"DNS:{HOST}")
         ca = (WORK / "inside-ca.crt").read_text()
         secret("otlp-receiver-tls", NS, {"tls.crt": (WORK / "inside-tls.crt").read_text(), "tls.key": (WORK / "inside-tls.key").read_text()}, "kubernetes.io/tls")

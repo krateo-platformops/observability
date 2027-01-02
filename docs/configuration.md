@@ -30,28 +30,82 @@ passes through unchanged (`additionalProperties: true` under `operator`).
 
 ### `charts/clickhouse-operator`
 
-Wrapper defaults (`values.yaml`) — webhook and cert-manager off:
+Wrapper defaults (`values.yaml`, chart 0.1.8):
 
 ```yaml
 operator:
   webhook:
-    enable: false
+    enabled: false
   certManager:
-    enable: false
+    enabled: false
+  rbac:
+    namespaced: true
+  controller:
+    watchNamespaces: [krateo-system]
+  metrics:
+    enabled: false
+  manager:
+    resources:
+      limits: {cpu: 500m, memory: 256Mi}
+      requests: {cpu: 10m, memory: 128Mi}
+    args: [--leader-elect, --disable-version-update-checks, --zap-log-level=info]
 ```
 
-Everything else is the upstream `clickhouse-operator-helm 0.0.5` default. The upstream keys
+Everything else is the upstream `clickhouse-operator-helm 0.0.7` default. The upstream keys
 that matter (all under `operator.`):
 
 | Key | Upstream default | Effect |
 |---|---|---|
-| `controller.watchNamespaces` | `[]` (all) | Namespaces watched for `ClickHouseCluster`/`KeeperCluster`. |
-| `crd.enable` | `true` | Ship the two CRDs with the release (templated). |
+| `controller.watchNamespaces` | `[]` (all) | Namespaces watched for `ClickHouseCluster`/`KeeperCluster`; the operator has its rights in them (next section). |
+| `crd.enabled` | `true` | Ship the two CRDs with the release (templated). |
 | `crd.keep` | `true` | `helm.sh/resource-policy: keep` on the CRDs — uninstall leaves them. |
-| `manager.image.repository` / `tag` | `ghcr.io/clickhouse/clickhouse-operator` / appVersion (`0.0.5`) | The operator image. |
+| `manager.image.repository` / `tag` | `ghcr.io/clickhouse/clickhouse-operator` / `v` + appVersion (`v0.0.7`) | The operator image. |
 | `manager.resources` | 10m/64Mi req, 500m/128Mi lim | Operator pod resources. |
-| `metrics.enable` / `port` / `secure` | `true` / `8080` / `true` | The controller `/metrics` Service. |
-| `rbac.namespaced` | `false` | `false` = ClusterRole (all namespaces); `true` = Role (release namespace). |
+| `manager.args` | `[--leader-elect]` | The operator's arguments; a list of your own replaces the whole list, so keep `--leader-elect`. |
+| `metrics.enabled` / `port` / `secure` | `true` / `8080` / `true` | The operator's own `/metrics` page and its Service. |
+| `rbac.namespaced` | `false` | `true` = a Role in each namespace of the list; `false` = ClusterRole (all namespaces). |
+| `rbac.helpers.enabled` | `false` | Upstream's admin/editor/viewer roles for people; not rendered. |
+
+#### The namespaces of the operator
+
+The operator has its rights in the namespaces it watches: the one of the release, `krateo-system`, by default. `rbac.namespaced` and
+`controller.watchNamespaces` are one setting in two values, and the chart does not render one without the other.
+
+| Where ClickHouse and Keeper are | Values under `operator.` |
+|---|---|
+| `krateo-system`, and the release too | none |
+| another namespace, and the release too | `controller.watchNamespaces: [databases]` |
+| several namespaces | `controller.watchNamespaces: [krateo-system, databases, reports]`: the release namespace and every other one. Each has to exist before the update. The chart puts the same Role and RoleBinding in each. |
+| any namespace, also ones made later | `rbac.namespaced: false` and `controller.watchNamespaces: []`: a ClusterRole |
+
+Before an update to 0.1.8 list the namespaces that are in use. One that is not in the list keeps its running pods, and the operator does not
+carry out changes there:
+
+```sh
+kubectl get clickhouseclusters,keeperclusters -A
+```
+
+- The update restarts the operator pod once. The ClickHouse and Keeper pods, their StatefulSets and their data stay as they are.
+- `helm upgrade --reuse-values` keeps the values of the earlier chart, so nothing changes for the rights. Use `--reset-then-reuse-values`.
+- After the update none of the release's own ClusterRoles and bindings is left. This command finds nothing:
+
+  ```sh
+  kubectl get clusterroles,clusterrolebindings -o json | jq -r --arg release clickhouse-operator --arg namespace krateo-system '.items[]
+    | select(.metadata.annotations["meta.helm.sh/release-name"] == $release and .metadata.annotations["meta.helm.sh/release-namespace"] == $namespace)
+    | .kind + "/" + .metadata.name'
+  ```
+
+  Helm reports a delete that fails only in its debug log, so look once after the update, with the name and the namespace of your release, and delete by hand
+  what it finds. Roles of the controller that installs the chart don't have these annotations, and stay. With `metrics.enabled: true` the ClusterRoles
+  `…-metrics-auth-role` and `…-metrics-reader` and the binding `…-metrics-auth-rolebinding` belong to the release.
+- The way back is the earlier chart version, with no values.
+
+The operator's own metrics page is off, since nothing in this stack reads it. With `metrics.enabled: true` it is served on port 8080 over HTTPS,
+and the operator asks the API server who the reader is (TokenReview and SubjectAccessReview). These two have no namespace, so upstream renders a
+ClusterRole for them, `…-metrics-auth-role`, and a ClusterRole for a reader, `…-metrics-reader`. With `metrics.secure: false` the page is plain HTTP for
+every reader, and neither is rendered.
+
+`tests/clickhouse-operator-rights-render.py`, `tests/clickhouse-operator-rights-kind.py`.
 
 ### `charts/mongodb-operator`
 
@@ -1585,12 +1639,14 @@ Publishes the platform's telemetry to external OTLP endpoints. Full page: [expor
 - **Tested** by `tests/collector-export-render.py`, `tests/export-docker.py`, `tests/export-queue-storage-docker.py` and `tests/export-loss-counters-docker.py` (workflow `check-export`).
 - Lint and the render gates need one valid destination: `charts/otel-collector-export/ci/default-values.yaml`.
 
-## `charts/krateo-otlp-receiver` — a stand-in for an external telemetry system (`0.1.0`)
+## `charts/krateo-otlp-receiver` — a stand-in for an external telemetry system (`0.1.1`)
 
 Full description, and the values on both sides: [otlp-receiver.md](otlp-receiver.md). In a namespace of its own.
 
 - **Required:** `tls.existingSecret.name` and `auth.existingSecret.name` (key `auth.existingSecret.key`, default `token`), or the switches
   `tls.insecurePlaintext` and `auth.insecureNoToken`. The token has at least 32 characters, or the collector does not start; it is read at the start only.
+- **Or, with cert-manager and no Secret made by hand:** `certManager.enabled` (`false`), `certManager.duration` (`2160h`), `certManager.renewBefore` (`720h`),
+  `certManager.reloadInterval` (`5m`), `certManager.publisher.image`. The sender is then told by its client certificate.
 - **Who may send:** `sender.namespace` (`krateo-system`) and `sender.podLabels` (the export's); `sender.egressPolicy` (`false`) adds the matching rule in
   the sender's namespace. `metrics.allowFrom` (`[]`): who may read the counters. `networkPolicy.enabled` (`true`).
 - **Keeping the data:** `store.enabled` (`false`), `store.size`, `store.storageClassName`, `store.fileMegabytes`, `store.files`, `store.days`.

@@ -5,6 +5,7 @@ Run: python3 tests/otlp-receiver-render.py [repo-root]     Needs helm and PyYAML
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,11 +30,11 @@ def merged(a, b):
     return {k: merged(a[k], b[k]) if isinstance(a.get(k), dict) and isinstance(b.get(k), dict) else b.get(k, a.get(k)) for k in {**a, **b}}
 
 
-def render(values, ns=NS):
+def render(values, ns=NS, chart=CHART):
     with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
         json.dump(values, f)
         f.flush()
-        r = subprocess.run(["helm", "template", "r", str(CHART), "-n", ns, "-f", f.name], capture_output=True, text=True)
+        r = subprocess.run(["helm", "template", "r", str(chart), "-n", ns, "-f", f.name], capture_output=True, text=True)
     docs = [d for d in yaml.safe_load_all(r.stdout) if d] if r.returncode == 0 else []
     return {(d["kind"], d["metadata"]["name"]): d for d in docs}, r.stderr
 
@@ -148,5 +149,151 @@ for n, x in c["service"]["pipelines"].items():
     for part in ("receivers", "processors", "exporters"):
         for i in x.get(part, []):
             check(i in c.get(part, {}) or i in c["connectors"], f"{n}: {i} is defined")
+
+# ---- certManager: nothing made by hand
+CERTS = {"certManager": {"enabled": True}}
+PLATFORM = "krateo-system"
+
+
+def by_place(values, chart=CHART):
+    """{(kind, namespace, name): object}; render() leaves the namespace out."""
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+        json.dump(values, f)
+        f.flush()
+        r = subprocess.run(["helm", "template", "r", str(chart), "-n", NS, "-f", f.name], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    docs = [d for d in yaml.safe_load_all(r.stdout) if d]
+    got = {(d["kind"], d["metadata"]["namespace"], d["metadata"]["name"]): d for d in docs}
+    return got if len(got) == len(docs) else None
+
+
+def wrong(docs):
+    """What in a render with certManager breaks a rule of the design; empty = nothing. The planted mistakes below show that each rule is looked at."""
+    if docs is None:
+        return ["it does not render, or renders an object twice"]
+    bad = []
+    if [k for k in docs if k[0].startswith("Cluster")]:
+        bad.append("something is cluster-wide")
+    for ns, who in ((NS, "server"), (PLATFORM, "client")):
+        ca, leaf = docs.get(("Certificate", ns, f"{NAME}-{who}-ca")), docs.get(("Certificate", ns, f"{NAME}-{who}"))
+        issuer, first = docs.get(("Issuer", ns, f"{NAME}-{who}-ca")), docs.get(("Issuer", ns, f"{NAME}-selfsigned"))
+        if not (ca and leaf and issuer and first):
+            bad.append(f"{who}: a certificate or an issuer is missing in {ns}")
+            continue
+        ca, leaf = ca["spec"], leaf["spec"]
+        if not (ca["isCA"] and ca["issuerRef"] == {"group": "cert-manager.io", "kind": "Issuer", "name": f"{NAME}-selfsigned"} and first["spec"] == {"selfSigned": {}} and issuer["spec"] == {"ca": {"secretName": ca["secretName"]}}
+                and leaf["issuerRef"] == {"group": "cert-manager.io", "kind": "Issuer", "name": f"{NAME}-{who}-ca"}):
+            bad.append(f"{who}: not issued by the CA of its own namespace")
+        if ca["privateKey"]["rotationPolicy"] != "Never" or leaf["privateKey"]["rotationPolicy"] != "Always":
+            bad.append(f"{who}: the CA changes its key at a renewal, or the certificate does not")
+        if leaf["usages"] != ["digital signature", f"{who} auth"] or leaf.get("isCA"):
+            bad.append(f"{who}: the certificate is good for something else")
+    for ns, to, who, kind, resource in ((NS, PLATFORM, "server", "Secret", "secrets"), (PLATFORM, NS, "client", "ConfigMap", "configmaps")):
+        target = f"{NAME}-{who}-ca-public"
+        empty, role, binding = docs.get((kind, to, target)), docs.get(("Role", to, target)), docs.get(("RoleBinding", to, target))
+        if not (empty and role and binding):
+            bad.append(f"{who}: the object that crosses, or the right to write it, is missing")
+            continue
+        if "data" in empty or "stringData" in empty:
+            bad.append(f"{who}: the chart writes content into {target}, and an upgrade would take the certificate away")
+        if role["rules"] != [{"apiGroups": [""], "resources": [resource], "resourceNames": [target], "verbs": ["patch"]}]:
+            bad.append(f"{who}: the right is more than patch on one object")
+        if binding["subjects"] != [{"kind": "ServiceAccount", "name": f"{NAME}-publisher", "namespace": ns}]:
+            bad.append(f"{who}: the right is somebody else's")
+        p = docs["Deployment", ns, f"{NAME}-publisher"]["spec"]["template"]
+        sources = [v["secret"] for v in p["spec"]["volumes"] if "secret" in v]
+        if [(x["secretName"], x.get("items")) for x in sources] != [(f"{NAME}-{who}", [{"key": "ca.crt", "path": "ca.crt"}])]:
+            bad.append(f"{who}: the publisher's pod has more of the Secret than the public certificate")
+        c = p["spec"]["containers"][0]
+        if {e["name"]: e["value"] for e in c["env"]} != {"TARGET": f"/api/v1/namespaces/{to}/{resource}/{target}", "FIELD": "stringData" if kind == "Secret" else "data"}:
+            bad.append(f"{who}: the publisher writes to another place")
+        if not (c["securityContext"]["readOnlyRootFilesystem"] and c["securityContext"]["capabilities"] == {"drop": ["ALL"]} and p["spec"]["securityContext"]["runAsNonRoot"] and c["resources"]["limits"]["memory"]):
+            bad.append(f"{who}: the publisher's pod is not locked down")
+        for selector in (docs["Service", NS, NAME]["spec"]["selector"], docs["NetworkPolicy", NS, NAME]["spec"]["podSelector"]["matchLabels"]):
+            if selector.items() <= p["metadata"]["labels"].items():
+                bad.append(f"{who}: the receiver's Service or policy selects the publisher")
+    c = yaml.safe_load(docs["ConfigMap", NS, NAME]["data"]["relay"])
+    for proto in ("grpc", "http"):
+        tls = c["receivers"]["otlp"]["protocols"][proto].get("tls", {})
+        if not (tls.get("client_ca_file") == "/etc/otlp-receiver/client-ca/ca.crt" and tls.get("client_ca_file_reload") is True and tls.get("reload_interval") == "5m" and tls.get("cert_file")):
+            bad.append(f"{proto}: lets in a sender without a certificate, or does not read a renewed one")
+    vols = {v["name"]: v for v in docs["Deployment", NS, NAME]["spec"]["template"]["spec"]["volumes"]}
+    if vols["tls"]["secret"]["secretName"] != f"{NAME}-server" or vols.get("client-ca", {}).get("configMap") != {"name": f"{NAME}-client-ca-public", "items": [{"key": "ca.crt", "path": "ca.crt"}]}:
+        bad.append("the receiver's pod reads another certificate or another CA")
+    return bad
+
+
+docs = by_place(CERTS)
+check(wrong(docs) == [], f"certManager.enabled alone renders what the design says {wrong(docs)}")
+check(not re.search("bearertokenauth|OTLP_RECEIVER_TOKEN|redaction", json.dumps([docs["ConfigMap", NS, NAME], docs["Deployment", NS, NAME]])), "and no token is asked for")
+check({k[1] for k in docs} == {NS, PLATFORM}, "objects in the release namespace and the sender's only")
+check(docs["Certificate", NS, NAME + "-server"]["spec"]["dnsNames"][0] == f"{NAME}.{NS}.svc" and docs["Certificate", NS, NAME + "-server"]["spec"]["duration"] == "2160h", "the certificate is for the Service's name, for 90 days")
+images = yaml.safe_load((CHART / "Chart.yaml").read_text())["annotations"]["krateo.io/images"].split()
+check({c["image"] for d in docs.values() if d["kind"] == "Deployment" for c in d["spec"]["template"]["spec"]["containers"]} == set(images), "every image is in the chart's annotation")
+off = by_place(GOOD)
+check(not [k for k in off if k[0] in ("Certificate", "Issuer", "Role", "RoleBinding", "ServiceAccount", "Secret") or k[1] != NS or "publisher" in k[2]], "off: nothing of it")
+check(all(x["tls"]["reload_interval"] == "1h" and "client_ca_file" not in x["tls"] for x in yaml.safe_load(off["ConfigMap", NS, NAME]["data"]["relay"])["receivers"]["otlp"]["protocols"].values()), "off: TLS as in 0.1.0")
+other = by_place(merged(CERTS, {"sender": {"namespace": "elsewhere"}}))
+check(bool(other) and {k[1] for k in other} == {NS, "elsewhere"} and other["Role", "elsewhere", NAME + "-server-ca-public"], "another sender namespace: the client's side is there")
+for label, more in (("a certificate Secret", {"tls": GOOD["tls"]}), ("a token Secret", {"auth": GOOD["auth"]}), ("plaintext", {"tls": OPEN["tls"]}), ("no token", {"auth": OPEN["auth"]})):
+    refused(f"certManager and {label}", merged(CERTS, more), "certManager.enabled makes the certificates of both sides")
+for key, value, word in (("duration", "90d", "certManager.duration"), ("renewBefore", "30m", "certManager.renewBefore"), ("renewBefore", "2160h", "must be shorter"), ("reloadInterval", "soon", "certManager.reloadInterval")):
+    refused(f"certManager.{key} {value}", merged(CERTS, {"certManager": {key: value}}), word)
+refused("the unknown key certManager.nothing", merged(CERTS, {"certManager": {"nothing": "x"}}), "nothing")
+refused("certManager in krateo-system", CERTS, "a namespace of its own", ns=PLATFORM)
+
+# every ci/*-values.yaml together, as the checks of a release render the chart
+r = subprocess.run(["helm", "template", "r", str(CHART), "-n", NS, *[x for f in sorted(CHART.glob("ci/*-values.yaml")) for x in ("-f", str(f))]], capture_output=True, text=True)
+ran = {c["image"] for d in yaml.safe_load_all(r.stdout) if d and d["kind"] == "Deployment" for c in d["spec"]["template"]["spec"]["containers"]} if r.returncode == 0 else set()
+check(ran == set(images), f"all ci values together render, with every image of the annotation {r.stderr[-300:]}")
+
+# helm upgrade --reuse-values takes the earlier chart's defaults, which have no certManager
+with tempfile.TemporaryDirectory() as tmp:
+    copy = pathlib.Path(tmp) / NAME
+    shutil.copytree(CHART, copy)
+    v = yaml.safe_load((copy / "values.yaml").read_text())
+    check(bool(v.pop("certManager", None)), "the defaults have certManager (the control)")
+    (copy / "values.yaml").write_text(yaml.safe_dump(v))
+    for label, more in (("TLS and a token", GOOD), ("neither", OPEN)):
+        check(bool(by_place(more, copy)) and by_place(more, copy) == by_place(more), f"values without certManager, {label}: the same render")
+    got, err = render(CERTS, chart=copy)
+    check(not got and "--reset-then-reuse-values" in err and "nil pointer" not in err, "values without certManager, and certManager.enabled: refused, and the message names the option to use")
+
+# each rule, broken on purpose in a copy of the chart
+PLANTED = (
+    ("the whole Secret is mounted in the publisher", "publishers.yaml", "            items:\n              - key: ca.crt\n                path: ca.crt\n", "", "more of the Secret"),
+    ("the publisher may read as well", "publishers.yaml", "verbs: [patch]", "verbs: [get, patch]", "more than patch"),
+    ("the publisher may write every object of the kind", "publishers.yaml", "    resourceNames: [{{ $target }}]\n", "", "more than patch"),
+    ("the chart writes the object's content", "publishers.yaml", "---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\n", "data: {}\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\n", "writes content"),
+    ("the right goes to an account of the other side", "publishers.yaml", "    name: {{ $pub }}\n    namespace: {{ $side.from }}\n---", "    name: {{ $pub }}\n    namespace: {{ $side.to }}\n---", "somebody else's"),
+    ("a ClusterIssuer signs", "certificates.yaml", "    kind: Issuer\n    name: {{ $ca }}", "    kind: ClusterIssuer\n    name: {{ $ca }}", "its own namespace"),
+    ("the CA's key changes at a renewal", "certificates.yaml", "rotationPolicy: Never", "rotationPolicy: Always", "changes its key"),
+    ("a certificate for both directions", "certificates.yaml", "{{ $side.who }} auth]", "server auth, client auth]", "good for something else"),
+    ("no client certificate is demanded", "configmap.yaml", "  client_ca_file: /etc/otlp-receiver/client-ca/ca.crt\n", "", "without a certificate"),
+    ("the client CA is read at the start only", "configmap.yaml", "  client_ca_file_reload: true\n", "", "does not read a renewed one"),
+    ("the publisher carries the receiver's name", "_helpers.tpl", "app.kubernetes.io/name: krateo-otlp-receiver-publisher", "app.kubernetes.io/name: krateo-otlp-receiver", "selects the publisher"),
+)
+for label, file, old, new, word in PLANTED:
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = pathlib.Path(tmp) / NAME
+        shutil.copytree(CHART, copy)
+        text = (copy / "templates" / file).read_text()
+        (copy / "templates" / file).write_text(text.replace(old, new))
+        found = wrong(by_place(CERTS, copy))
+        check(text.count(old) == 1 and any(word in x for x in found), f"planted: {label}: found" + ("" if any(word in x for x in found) else f" (place {text.count(old)}, {found})"))
+
+# ---- the publisher's own code, without a cluster
+space = {"__name__": "publish"}
+exec(compile((CHART / "files/publish.py").read_text(), "publish.py", "exec"), space)
+PEM = "-----BEGIN CERTIFICATE-----\nTUFERQ==\n-----END CERTIFICATE-----\n"
+check(space["certificates"](PEM) == PEM and space["certificates"](PEM + "\n" + PEM).count("BEGIN") == 2, "publisher: one certificate, and a list of two")
+for label, text in (("a private key next to it", PEM + "-----BEGIN PRIVATE KEY-----\nTUFERQ==\n-----END PRIVATE KEY-----\n"), ("an empty file", ""), ("other text", "hello\n" + PEM)):
+    try:
+        space["certificates"](text)
+        said = None
+    except ValueError as e:
+        said = str(e)
+    check(bool(said) and "TUFERQ" not in said, f"publisher: {label}: nothing is published, and the message holds nothing of the file")
 print(f"{len(FAILS)} failed")
 sys.exit(1 if FAILS else 0)

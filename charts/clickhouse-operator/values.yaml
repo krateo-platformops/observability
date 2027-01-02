@@ -14,6 +14,19 @@ operator:
     enabled: false
   certManager:
     enabled: false
+  # The operator has its rights in the namespaces it watches, and watches the ones ClickHouse and Keeper are in. The two values belong together,
+  # and the chart refuses one without the other (templates/operator-rights.yaml):
+  #   rbac.namespaced: true          a Role in the release namespace, and one in every other namespace of the list
+  #   controller.watchNamespaces     the release namespace, and every other namespace with a ClickHouseCluster or a KeeperCluster. Each has to exist.
+  # A release in another namespace than krateo-system sets the list. To watch all namespaces, with a ClusterRole: namespaced: false and watchNamespaces: [].
+  rbac:
+    namespaced: true
+  controller:
+    watchNamespaces: [krateo-system]
+  # The operator's own metrics page (port 8080, HTTPS). Nothing in this stack reads it, and to ask who a reader is the operator needs a ClusterRole
+  # (TokenReview and SubjectAccessReview have no namespace). `enabled: true` brings back the page, its Service and that ClusterRole.
+  metrics:
+    enabled: false
   # Upstream sets the manager to 128Mi. On a production cluster the kernel OOM-killed it 4 times in the week to
   # 2026-11-08, each followed by its restart within about 1.5s, and it idles at 73Mi, above the
   # upstream 64Mi request. A killed operator stops reconciling ClickHouse until it comes back.

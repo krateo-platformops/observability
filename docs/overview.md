@@ -33,7 +33,7 @@ a `values.schema.json` per chart so `core-provider` can generate typed compositi
 
 | Path | Chart name | OCI artifact | Version (`Chart.yaml`) |
 |------|------------|--------------|------------------------|
-| `charts/clickhouse-operator` | `clickhouse-operator` | `oci://ghcr.io/krateo-platformops/charts/clickhouse-operator` | `0.1.0`, wraps `clickhouse-operator-helm 0.0.5` |
+| `charts/clickhouse-operator` | `clickhouse-operator` | `oci://ghcr.io/krateo-platformops/charts/clickhouse-operator` | `0.1.8`, wraps `clickhouse-operator-helm 0.0.7` |
 | `charts/mongodb-operator` | `mongodb-operator` | `oci://ghcr.io/krateo-platformops/charts/mongodb-operator` | `0.1.0`, wraps `community-operator 0.13.0` |
 | `charts/krateo-observability` | `krateo-observability` | `oci://ghcr.io/krateo-platformops/charts/krateo-observability` | `0.1.11`, `appVersion 3.0.2` |
 | `charts/otel-collector-deployment` | `otel-collector-deployment` | `oci://ghcr.io/krateo-platformops/charts/otel-collector-deployment` | `0.3.14`, image `otel-collector:1.0.6` |
@@ -45,7 +45,7 @@ placeholder), so a release tag publishes each chart at its own declared version 
 artifact name is the chart name (see [release](./release.md)).
 
 - **The two operator wrappers** (`charts/clickhouse-operator`, `charts/mongodb-operator`,
-  both `0.1.0`) are thin dependency wrappers over the unforked upstream operator charts —
+  versions in the table) are thin dependency wrappers over the unforked upstream operator charts —
   they install the data-layer CRDs and controllers the ClickStack wrapper's CRs need. They
   were folded in from the retired `clickstack-operators-chart` repo (see [log](./log.md)).
 - **The ClickStack wrapper** (`charts/krateo-observability`) is the heaviest piece. It
@@ -71,14 +71,16 @@ artifact name is the chart name (see [release](./release.md)).
 
 ### `charts/clickhouse-operator` (data-layer operator)
 
-A dependency wrapper (wrapper `0.1.0`) over the unforked `clickhouse-operator-helm 0.0.5`
+A dependency wrapper (wrapper `0.1.8`) over the unforked `clickhouse-operator-helm 0.0.7`
 (`oci://ghcr.io/clickhouse`). At defaults it renders the operator Deployment
 `<release>-operator-controller-manager` (image
-`ghcr.io/clickhouse/clickhouse-operator:v0.0.5`) watching all namespaces, the two CRDs
-`clickhouseclusters.clickhouse.com` and `keeperclusters.clickhouse.com`, operator RBAC + a
-ServiceAccount, and a secure metrics Service on port 8080. The wrapper's own defaults turn
-**off** the upstream admission webhook and the cert-manager integration
-(`operator.webhook.enable: false`, `operator.certManager.enable: false`) — the operator
+`ghcr.io/clickhouse/clickhouse-operator:v0.0.7`) watching the release namespace
+`krateo-system`, the two CRDs `clickhouseclusters.clickhouse.com` and
+`keeperclusters.clickhouse.com`, a ServiceAccount, and a Role in the namespace it watches
+([configuration](./configuration.md#the-namespaces-of-the-operator)). The wrapper's own
+defaults turn **off** the operator's metrics page, the upstream admission webhook and the
+cert-manager integration
+(`operator.webhook.enabled: false`, `operator.certManager.enabled: false`) — the operator
 reconciles `ClickHouseCluster`/`KeeperCluster` without the webhook, so no
 `Certificate`/`Issuer`/`WebhookConfiguration` objects are rendered. This is the operator the
 ClickStack wrapper's `ClickHouseCluster`/`KeeperCluster` CRs depend on.

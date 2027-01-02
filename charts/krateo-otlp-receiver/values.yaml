@@ -5,7 +5,26 @@
 # The render refuses the namespace krateo-system and the sender's namespace.
 global: {}
 
-# The server certificate. REQUIRED: a Secret of type kubernetes.io/tls (tls.crt, tls.key) in the release namespace, valid for
+# true = nobody makes a Secret: cert-manager issues the certificates of both sides, from two certificate authorities that exist for this pair only, and
+# renews them. This receiver then accepts only senders with a certificate of the client CA; there is no token. `tls` and `auth` below stay as they are.
+# Needs cert-manager in the cluster, and a release that may write in sender.namespace too: the sender's certificate is issued there. At most one receiver
+# for each sender namespace. The sender reads two Secrets in its namespace: krateo-otlp-receiver-client (tls.crt, tls.key: its certificate) and
+# krateo-otlp-receiver-server-ca-public (ca.crt). See docs/otlp-receiver.md, "Certificates without hand-made Secrets".
+certManager:
+  enabled: false
+  # Of the two certificates in use, in hours: how long they are valid, and how long before the end they are renewed. At least 1h (cert-manager).
+  duration: 2160h
+  renewBefore: 720h
+  # How often this receiver reads its own certificate again, at the next connection.
+  reloadInterval: 5m
+  # The pod on each side that hands the PUBLIC certificate of its CA to the other side. It has no private key mounted.
+  publisher:
+    image:
+      repository: quay.io/kiwigrid/k8s-sidecar
+      tag: "2.10.1"
+      pullPolicy: IfNotPresent
+
+# The server certificate. REQUIRED without certManager: a Secret of type kubernetes.io/tls (tls.crt, tls.key) in the release namespace, valid for
 # krateo-otlp-receiver.<release namespace>.svc. A renewed certificate is read within an hour, without a restart.
 tls:
   existingSecret:
@@ -13,7 +32,7 @@ tls:
   # true = no TLS. Only together with auth.insecureNoToken: a token is not accepted over plaintext.
   insecurePlaintext: false
 
-# Who may send. REQUIRED: a Secret in the release namespace that holds the token alone, WITHOUT the word "Bearer" and without a line break at
+# Who may send. REQUIRED without certManager: a Secret in the release namespace that holds the token alone, WITHOUT the word "Bearer" and without a line break at
 # the end: letters and digits, at least 32. With a shorter or an empty one the collector does not start. The value is compared whole: one in
 # another form lets nobody in who does not know it, and the right sender is refused. It is read at the start only: after a change, and to
 # withdraw a token, restart the pod. There is no default token.
@@ -65,6 +84,7 @@ image:
   # Empty = the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent
+# With certManager.enabled a pod runs in sender.namespace too: a Secret named here must exist in both namespaces.
 imagePullSecrets: []
 resources:
   limits:

@@ -1,0 +1,5 @@
+# For the gates that render every chart, with and without a namespace named: helm takes the namespace "default" when none is, and the chart refuses a
+# list of watched namespaces without the release namespace. Nothing to copy from here: see docs/configuration.md.
+operator:
+  controller:
+    watchNamespaces: [krateo-system, default]

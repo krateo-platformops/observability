@@ -29,11 +29,13 @@ global: {}
 #         name: ""
 #         certKey: tls.crt
 #         keyKey: tls.key
+#       reloadInterval: 5m                # read the client certificate and key again, so that a renewed one needs no restart. Omitted = at the
+#                                         # start only. The CA (caSecretRef) is read at the start only, whatever stands here.
 #     compression: gzip                   # gzip | none
 #     timeout: 10s                        # one export request
 #
 # A header is a credential, so the render refuses headers on a plaintext destination (an http:// URL, or grpc with tls.insecure).
-# A Secret change is not seen until the pod restarts (the checksum/config annotation follows the ConfigMap only).
+# Any other Secret change is not seen until the pod restarts (the checksum/config annotation follows the ConfigMap only).
 destinations: []
 
 # ExternalSecrets this chart renders (external-secrets.io/v1), each creating the Secret `name` that a destination's

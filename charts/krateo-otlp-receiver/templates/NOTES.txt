@@ -1,5 +1,9 @@
 The receiver listens at krateo-otlp-receiver.{{ .Release.Namespace }}.svc, 4317 (OTLP/gRPC) and 4318 (OTLP/HTTP).
-{{- if .Values.tls.insecurePlaintext }}
+{{- if include "krateo-otlp-receiver.certManager" . }}
+It accepts only senders with a certificate of its client CA. In {{ .Values.sender.namespace }} the sender reads the Secrets
+krateo-otlp-receiver-client (tls.crt, tls.key) and krateo-otlp-receiver-server-ca-public (ca.crt).
+The pods wait until cert-manager has issued the certificates: kubectl -n {{ .Release.Namespace }} get certificates
+{{- else if .Values.tls.insecurePlaintext }}
 WARNING: without TLS and without a token.
 {{- else if .Values.auth.insecureNoToken }}
 WARNING: without a token: everything that reaches the port is accepted.

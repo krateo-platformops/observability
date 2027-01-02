@@ -44,6 +44,10 @@
 #               and traces are counted exactly, over HTTP and gRPC, also after the receiver was away for two minutes; other pods get no connection,
 #               a wrong token is refused, a token Secret in the wrong form lets nobody in, uninstalling leaves nothing behind, and no text of a record is in the receiver's log. Then the export is switched, by values only, to a receiver
 #               outside the cluster on the same machine, and back.
+#               The same job, with certManager.enabled and cert-manager: no Secret is made by hand; a sender without a certificate, or with one of another
+#               CA, gets the server's TLS alert on both ports, and the export's own certificate is accepted before and after; both certificates and both
+#               authorities are renewed, and records sent after each renewal arrive, exactly counted; the same after an upgrade, a removal and a new install,
+#               the change from hand-made Secrets to cert-manager, and the way back to the published 0.1.0.
 #
 # A separate workflow on purpose: lint.yaml is the org-wide canonical chart-repo lint.
 
@@ -56,6 +60,7 @@ on:
       - "charts/krateo-otlp-receiver/**"
       - "tests/otlp-receiver-render.py"
       - "tests/otlp-receiver-kind.py"
+      - "tests/otlp-receiver-certificates-kind.py"
       - "tests/collector-export-render.py"
       - "tests/export-docker.py"
       - "tests/export-fields-docker.py"
@@ -91,6 +96,7 @@ on:
       - "charts/krateo-otlp-receiver/**"
       - "tests/otlp-receiver-render.py"
       - "tests/otlp-receiver-kind.py"
+      - "tests/otlp-receiver-certificates-kind.py"
       - "tests/collector-export-render.py"
       - "tests/export-docker.py"
       - "tests/export-fields-docker.py"
@@ -332,7 +338,7 @@ jobs:
 
   receiver:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@v7
         with:
@@ -350,3 +356,5 @@ jobs:
         uses: ./.github/actions/install-kind
       - name: The stand-in receiver counts what the export sends, on kind
         run: python3 tests/otlp-receiver-kind.py .
+      - name: The same with certificates from cert-manager and no Secret made by hand, on kind
+        run: python3 tests/otlp-receiver-certificates-kind.py .

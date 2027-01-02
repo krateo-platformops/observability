@@ -20,7 +20,11 @@ type: application
 # 0.1.7: the operator logs at INFO (--zap-log-level=info, through operator.manager.args), not at the DEBUG its development-mode logger
 # defaults to; most of its log volume was DEBUG. WARN and ERROR lines and their stack traces are kept. The only rendered change is the
 # manager Deployment's args, so the operator pod restarts once; the ClickHouse and Keeper pods are not touched.
-version: 0.1.7
+# 0.1.8: the operator has its rights in the namespaces it watches (operator.rbac.namespaced: true with operator.controller.watchNamespaces, default
+# [krateo-system]): a Role in each. A release in another namespace, or ClickHouse in several, sets the list; the render says
+# so when the release namespace is not in it. operator.metrics.enabled is false: nothing in this stack reads the operator's metrics page, and it needs
+# a ClusterRole of its own. The operator pod restarts once; the ClickHouse and Keeper pods are not touched.
+version: 0.1.8
 appVersion: "0.0.7"
 home: https://krateo.io
 icon: https://raw.githubusercontent.com/krateo-platformops/.github/main/brand/logo.svg

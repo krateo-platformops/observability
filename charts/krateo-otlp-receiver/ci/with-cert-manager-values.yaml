@@ -1,0 +1,12 @@
+# Certificates from cert-manager, no Secret made by hand, and the policy in the sender's namespace. The empty names are the chart's defaults. They are written here,
+# and this file is the last one by name, because some checks render the chart with every ci/*-values.yaml together, and certManager refuses a Secret named beside it.
+certManager:
+  enabled: true
+tls:
+  existingSecret:
+    name: ""
+auth:
+  existingSecret:
+    name: ""
+sender:
+  egressPolicy: true

@@ -53,9 +53,110 @@ certificate's key and, with `store.enabled`, the data. Who may only read logs se
 
 `tls.insecurePlaintext: true` and `auth.insecureNoToken: true` switch TLS and the token off. A token over plaintext is refused, on both sides.
 
+## Certificates without hand-made Secrets
+
+From 0.1.1, with cert-manager in the cluster, nobody has to make a certificate or a token. Everything above about the two Secrets then does not apply:
+
+```yaml
+# krateo-otlp-receiver, release namespace otlp-receiver
+certManager:
+  enabled: true
+sender:
+  egressPolicy: true           # see "The network"
+```
+
+```yaml
+# otel-collector-export 0.1.11 or later, in krateo-system
+destinations:
+  - name: stand-in
+    endpoint: https://krateo-otlp-receiver.otlp-receiver.svc:4318
+    protocol: http
+    signals: [logs, metrics, traces]
+    tls:
+      caSecretRef: {name: krateo-otlp-receiver-server-ca-public, key: ca.crt}
+      clientCertSecretRef: {name: krateo-otlp-receiver-client}
+      reloadInterval: 5m
+delivery:
+  retryMaxElapsedTime: 900s    # longer than a change of the client CA's key takes, see "Renewal"
+```
+
+**Who is let in:** a sender that shows a certificate of the client CA, over TLS. There is no token. This CA exists for this pair only, and its issuer signs for
+the sender's namespace only. So these can send, as far as the network lets them reach the port:
+
+- who may create a `Certificate` in the sender's namespace, read its Secrets, create a pod in it or open a shell in the export's pod;
+- who may change the ConfigMap `krateo-otlp-receiver-client-ca-public` in the receiver's namespace: with another CA in it, the receiver accepts that CA's
+  certificates.
+
+The certificate is checked when a connection is opened, not again later. **To shut out a certificate that got into other hands,** change the client CA's key
+("Renewal") and then restart the receiver (`kubectl -n otlp-receiver rollout restart deploy/krateo-otlp-receiver`): until then a connection that is open goes on.
+
+| Object | Namespace | What | Private key in it |
+|---|---|---|---|
+| Secrets `krateo-otlp-receiver-server-ca`, `krateo-otlp-receiver-server` | the receiver's | the server CA, the receiver's certificate | yes |
+| Secrets `krateo-otlp-receiver-client-ca`, `krateo-otlp-receiver-client` | the export's | the client CA, the export's certificate | yes |
+| Secret `krateo-otlp-receiver-server-ca-public` | the export's | the server CA's certificate | no |
+| ConfigMap `krateo-otlp-receiver-client-ca-public` | the receiver's | the client CA's certificate | no |
+
+**No private key leaves its namespace.** On each side one small pod, `krateo-otlp-receiver-publisher`, has only the public certificate mounted and writes it into
+the one object of the other namespace. Its account may `patch` that object by name and nothing else. Who may change one of these two objects decides whom that
+side trusts. The pods need the API server: if a namespace denies outgoing traffic by default, allow that.
+
+**Needed:** the `cert-manager.io` API before the install (without it the install fails with `no matches for kind "Certificate"`), and the right to create objects
+in the export's namespace too. With `imagePullSecrets`, the Secrets must exist in both namespaces. One such receiver for each export namespace. The pods of both sides wait until the certificates are there.
+The chart also makes two Roles, each with `patch` on one object of the other side: the Secret `<release>-server-ca-public` in the export's namespace and the
+ConfigMap `<release>-client-ca-public` in the receiver's. Kubernetes lets an account create a Role only with rights it has itself, so whoever installs the
+chart needs `patch` on that Secret and on that ConfigMap itself, or `escalate` and `bind` on Roles.
+
+### Renewal
+
+**It needs nobody.** The two certificates are valid for 90 days (`certManager.duration`) and renewed 30 days before the end (`certManager.renewBefore`); both
+collectors read the new one within `reloadInterval` after it has reached their pod, for new connections. The two CAs are valid for ten years and renewed after
+five with the same key, so the old and the new one verify the same certificates. The export reads the CA at its start only.
+
+**To change the client CA's key on purpose,** delete the Secret `krateo-otlp-receiver-client-ca`, wait for the new one, then delete `krateo-otlp-receiver-client`. Until
+the new certificate is everywhere, the receiver refuses the export's new connections: some minutes, up to `reloadInterval` of them for the export to read its
+certificate again. The export tries a batch again for `delivery.retryMaxElapsedTime` and then drops it. The 900 seconds above are more than that usually takes, and no
+guarantee; the default of 120 seconds is too short. What waits is in the export's memory, so do not restart the export meanwhile, or keep its queue on disk
+("The queue on disk" in [export.md](export.md)).
+
+**To change the server CA's key,** or when somebody has deleted its Secret: cert-manager makes a new CA at once, but leaves the receiver's certificate as it is until
+that one is renewed, up to 60 days later. Only then does the export stop delivering. So do all of it at once:
+
+1. Delete `krateo-otlp-receiver-server-ca`, wait for the new one, then delete `krateo-otlp-receiver-server`.
+2. Wait until the Secret `krateo-otlp-receiver-server-ca-public` in the export's namespace holds the new CA certificate.
+3. Restart the export. Until then its new connections fail. Without its queue on disk, what waits in its memory gets one last try and is then lost.
+
+### Uninstall, and install again
+
+**After an uninstall** cert-manager leaves the four Secrets with keys; a later install uses them again. To delete them:
+
+```bash
+kubectl -n otlp-receiver delete secret krateo-otlp-receiver-server krateo-otlp-receiver-server-ca
+kubectl -n krateo-system delete secret krateo-otlp-receiver-client krateo-otlp-receiver-client-ca
+```
+
+An install after that has two new CAs: an export that still runs from before has to be restarted once the Secret `krateo-otlp-receiver-server-ca-public` is filled again.
+
+### From hand-made Secrets to cert-manager
+
+An upgrade from 0.1.0 restarts the receiver and changes nothing else. To change a receiver that runs, both sides need new values, and for some minutes the receiver does not run or
+refuses the export. What the export takes in that time arrives afterwards **only if its queue is on disk**: its pod is replaced in step 3.
+
+1. On the export, with its present destination: `delivery.queueStorage.enabled: true` and `delivery.retryMaxElapsedTime: 900s`. Wait until its pod is Ready.
+2. On the receiver: `certManager.enabled: true`, and take out `tls.existingSecret` and `auth.existingSecret` (both together are refused). The old pod ends first; the
+   new one waits for the certificates. Wait until it is Ready and the Secret `krateo-otlp-receiver-server-ca-public` in the export's namespace has `ca.crt`.
+3. On the export: take out `headers`, and set `tls` as in the values above. Keep the destination's `name`, because the queue belongs to it.
+
+Steps 2 and 3 together must take less than `retryMaxElapsedTime`. The receiver's counters begin at zero in step 2. The way back is the same in the other
+direction, the receiver first. Without the queue on disk, remove the destination and the receiver ("Take it away") and install them again: what the platform writes in
+between does not reach this receiver. The platform's own store is not affected either way.
+
+With Helm by hand: `helm upgrade --reuse-values` from 0.1.0 works as long as `certManager` stays off. To switch it on, give all your values again, or use
+`--reset-then-reuse-values`: with `--reuse-values` the chart's defaults for `certManager` are missing, and the render says so.
+
 ## Connect the export
 
-A third Secret, in the **export's** namespace, holds the header's value with the word `Bearer` in front, and the CA:
+With `certManager.enabled` the values are in the section above. Otherwise a third Secret, in the **export's** namespace, holds the header's value with the word `Bearer` in front, and the CA:
 
 ```bash
 kubectl -n krateo-system create secret generic otlp-receiver-access \
@@ -163,9 +264,10 @@ To be sure that everything is gone, delete the volume (next section, step 2).
 1. Remove the destination from the export (with no destination left, remove the export). Otherwise it keeps trying and counts failures.
 2. `helm -n otlp-receiver uninstall <release>`: this also deletes the claim and the policy in the export's namespace. The volume goes with
    the claim only if its StorageClass has `reclaimPolicy: Delete`. With `Retain` the data stays: look with `kubectl get pv` and delete it by hand.
-3. Delete the three Secrets and the namespace.
+3. Delete the three Secrets and the namespace. With `certManager.enabled`: the four Secrets named in "Uninstall, and install again".
 
 ## Tests
 
 `tests/otlp-receiver-render.py` (what is refused, what is rendered) and `tests/otlp-receiver-kind.py` (both charts on kind: exact numbers, the network, the
-token and its Secret in the wrong form, the log, two minutes away, the store, the switch to a receiver outside the cluster, and uninstalling), both in the workflow `check-export`.
+token and its Secret in the wrong form, the log, two minutes away, the store, the switch to a receiver outside the cluster, and uninstalling) and
+`tests/otlp-receiver-certificates-kind.py` (certificates from cert-manager: who is let in, renewal, an upgrade, uninstalling and installing again, the change from hand-made Secrets and back), all in the workflow `check-export`.

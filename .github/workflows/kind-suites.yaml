@@ -20,6 +20,8 @@
 #   events-missing     tests/events-missing-kind.py (four jobs, each its own kind cluster; about 15 to 28 minutes): the event of the maintenance-window sync's Job, from Kubernetes through the
 #                      chart's collector into ClickHouse, and sre-kubernetes-events-missing with the collector stopped, the CronJob suspended, the Job failing and without a pod;
 #                      then the change of the CronJob's name with helm, there and back
+#   clickhouse-operator-rights tests/clickhouse-operator-rights-kind.py (two parts, each its own kind cluster, the first also on Kubernetes 1.32; about 20 to 25 minutes): the operator
+#                      with its rights in the namespaces it watches: a new install, the update from the published 0.1.7 with data, and back
 #   tenant shipper     tests/tenant-shipper-kind.py, in check-tenant-shipper-kind.yaml (weekly, by hand, and on
 #                      pull requests that touch it)
 #
@@ -43,6 +45,8 @@ on:
       - "tests/authn-counters-kind.py"
       - "tests/container-end-reason-kind.py"
       - "tests/events-missing-kind.py"
+      - "tests/clickhouse-operator-rights-kind.py"
+      - "charts/clickhouse-operator/**"
       - "tests/customer-order-alerts-docker.py"
       - "tests/export-identity-kind.py"
       - "tests/slo_grid.py"
@@ -309,6 +313,50 @@ jobs:
         uses: ./.github/actions/install-kind
       - name: The event of the sync's Job through the chart's collector, then the alert with each of its causes
         run: python3 tests/events-missing-kind.py . --part ${{ matrix.part }}
+  clickhouse-operator-rights:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: fresh
+            kubernetes: "1.36"
+            node: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          - part: update
+            kubernetes: "1.36"
+            node: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          - part: fresh
+            kubernetes: "1.32"
+            node: kindest/node:v1.32.11@sha256:5fc52d52a7b9574015299724bd68f183702956aa4a2116ae75a63cb574b35af8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+      - name: Install PyYAML
+        run: pip install --quiet pyyaml
+      # Not the kind of .github/actions/install-kind: `kind load` into a node image of Kubernetes 1.36 needs kind 0.32 or later. The same download script, and
+      # the sha256 GitHub's release API publishes for the asset.
+      - name: Install kind v0.33.0 (pinned sha256)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash .github/actions/install-kind/fetch-release-asset.sh kubernetes-sigs/kind v0.33.0 kind-linux-amd64 \
+            aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "${RUNNER_TEMP}/kind-linux-amd64"
+          sudo install -m 0755 "${RUNNER_TEMP}/kind-linux-amd64" /usr/local/bin/kind
+          kind version
+      - name: The ClickHouse operator with its rights in the namespaces it watches (${{ matrix.part }}, Kubernetes ${{ matrix.kubernetes }})
+        env:
+          KIND_NODE_IMAGE: ${{ matrix.node }}
+        run: python3 tests/clickhouse-operator-rights-kind.py . --part ${{ matrix.part }}
   clickstack-upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 90
